@@ -4,7 +4,9 @@
 //! as the hard bound, so a failed summary changes nothing.
 
 use super::events::{DraftEvent, ProgressEvent, send_progress};
-use super::execution::{ResolvedModelAccess, SettledAttemptSummary};
+use super::execution::{
+    ModelQueryControl, ModelQueryInterruption, ResolvedModelAccess, SettledAttemptSummary,
+};
 use super::knobs::SummaryCompaction;
 use super::{MemoryPreamble, remap_memory_after_trim, retained_context_snapshot, retention_layout};
 use crate::agent::history::{estimate_history_tokens, estimate_system_floor_tokens};
@@ -400,12 +402,17 @@ pub(crate) async fn compact_after_turn(
 
     send_progress(on_delta, ProgressEvent::CompactingContext).await;
     let mut attempts: Vec<SettledAttemptSummary> = Vec::new();
-    let call = {
-        // The summary keeps the configured effort: a turn's raised thinking
-        // level selects effort for the answer, not for this auxiliary request.
-        let query = zeroclaw_api::REASONING_EFFORT_OVERRIDE.scope(
+    let deadline = (settings.timeout_secs > 0)
+        .then(|| {
+            tokio::time::Instant::now().checked_add(Duration::from_secs(settings.timeout_secs))
+        })
+        .flatten();
+    // The summary keeps the configured effort: a turn's raised thinking
+    // level selects effort for the answer, not for this auxiliary request.
+    let result = zeroclaw_api::REASONING_EFFORT_OVERRIDE
+        .scope(
             None,
-            access.run_model_query(
+            access.run_model_query_controlled(
                 ChatRequest {
                     messages: &messages,
                     tools: None,
@@ -413,26 +420,20 @@ pub(crate) async fn compact_after_turn(
                     thinking_level: None,
                 },
                 &mut attempts,
+                ModelQueryControl {
+                    deadline,
+                    cancellation_token,
+                },
             ),
-        );
-        let bounded = async {
-            if settings.timeout_secs == 0 {
-                SummaryCall::Done(query.await)
-            } else {
-                match tokio::time::timeout(Duration::from_secs(settings.timeout_secs), query).await
-                {
-                    Ok(result) => SummaryCall::Done(result),
-                    Err(_) => SummaryCall::TimedOut,
-                }
-            }
-        };
-        match cancellation_token {
-            Some(token) => tokio::select! {
-                () = token.cancelled() => SummaryCall::Cancelled,
-                call = bounded => call,
-            },
-            None => bounded.await,
-        }
+        )
+        .await;
+    let call = match result {
+        Ok(response) => SummaryCall::Done(Ok(response)),
+        Err(error) => match error.downcast_ref::<ModelQueryInterruption>().copied() {
+            Some(ModelQueryInterruption::TimedOut) => SummaryCall::TimedOut,
+            Some(ModelQueryInterruption::Cancelled) => SummaryCall::Cancelled,
+            None => SummaryCall::Done(Err(error)),
+        },
     };
     super::max_iter::emit_summary_attempt_usage(event_tx, &attempts).await;
 
@@ -751,6 +752,442 @@ mod tests {
         .await
     }
 
+    struct InterruptedCompactionProvider {
+        calls: Arc<AtomicUsize>,
+        usage: Option<zeroclaw_api::model_provider::TokenUsage>,
+        cancel_on_call: Option<(usize, CancellationToken)>,
+        break_ledger: Option<std::path::PathBuf>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for InterruptedCompactionProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("unused")
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some((target, token)) = &self.cancel_on_call
+                && call == *target
+            {
+                token.cancel();
+            }
+            if call == 1 {
+                if let Some(path) = &self.break_ledger {
+                    std::fs::create_dir_all(path).unwrap();
+                }
+                Ok(ChatResponse {
+                    text: None,
+                    tool_calls: Vec::new(),
+                    usage: self.usage.clone(),
+                    reasoning_content: None,
+                })
+            } else {
+                std::future::pending().await
+            }
+        }
+    }
+
+    impl Attributable for InterruptedCompactionProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+
+        fn alias(&self) -> &str {
+            "interrupted-compaction-test"
+        }
+    }
+
+    fn interrupted_provider(
+        calls: Arc<AtomicUsize>,
+        usage: bool,
+        cancel_on_call: Option<(usize, CancellationToken)>,
+        backoff_ms: u64,
+    ) -> zeroclaw_providers::reliable::ReliableModelProvider {
+        zeroclaw_providers::reliable::ReliableModelProvider::new(
+            "reliable",
+            vec![(
+                "fallback".to_owned(),
+                Box::new(InterruptedCompactionProvider {
+                    calls,
+                    usage: usage.then_some(zeroclaw_api::model_provider::TokenUsage {
+                        input_tokens: Some(80),
+                        output_tokens: Some(5),
+                        ..Default::default()
+                    }),
+                    cancel_on_call,
+                    break_ledger: None,
+                }),
+            )],
+            1,
+            backoff_ms,
+        )
+    }
+
+    async fn run_interrupted_compaction(
+        provider: &dyn ModelProvider,
+        cancel: Option<&CancellationToken>,
+        events: &Sender<TurnEvent>,
+        trace_id: &str,
+    ) -> CompactionOutcome {
+        let mut history = conversation(6);
+        let original = snapshot(&history);
+        let mut crumb = false;
+        let mut memory = None;
+        let access = ResolvedModelAccess {
+            model_provider: provider,
+            provider_name: "fallback",
+            model: "model",
+            dispatch_model: "model",
+            temperature: None,
+        };
+        let outcome = compact_after_turn(
+            SummaryCompaction {
+                timeout_secs: 1,
+                ..settings()
+            },
+            &access,
+            &mut history,
+            false,
+            &mut crumb,
+            &mut memory,
+            Some(6_000),
+            0,
+            limits(10_000),
+            cancel,
+            None,
+            Some(events),
+            &NoopObserver,
+            None,
+            trace_id,
+        )
+        .await;
+        assert_eq!(snapshot(&history), original);
+        outcome
+    }
+
+    async fn assert_goal_interruption(
+        cancel_call: Option<usize>,
+        backoff_ms: u64,
+        usage: bool,
+        expected: zeroclaw_goal::GoalAccountingState,
+        expected_calls: usize,
+        expected_events: usize,
+    ) {
+        use zeroclaw_goal::GoalTaskRegistry;
+        use zeroclaw_goal::accounting::{GoalOperationAccountingFactory, GoalOperationRequest};
+
+        let (store, factory, tracker, scope, _directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        let token = CancellationToken::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = interrupted_provider(
+            Arc::clone(&calls),
+            usage,
+            cancel_call.map(|call| (call, token.clone())),
+            backoff_ms,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let outcome = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(Arc::clone(&accountant)),
+                run_interrupted_compaction(
+                    &provider,
+                    cancel_call.map(|_| &token),
+                    &tx,
+                    "turn-test",
+                ),
+            )
+            .await;
+        assert_eq!(outcome, CompactionOutcome::Failed);
+        accountant.quiesce().await;
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert_eq!(goal.accounting_state, expected);
+        assert!(goal.pending_call_id.is_none());
+        assert!(goal.pending_call_epoch.is_none());
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                .unwrap()
+                .0,
+            if usage { 85 } else { 0 }
+        );
+        let mut observed = 0;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(
+                event,
+                TurnEvent::Usage {
+                    input_tokens: Some(80),
+                    output_tokens: Some(5),
+                    accepted: false,
+                    ..
+                }
+            ) {
+                observed += 1;
+            }
+        }
+        assert_eq!(observed, expected_events);
+        let admission = accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await;
+        if expected == zeroclaw_goal::GoalAccountingState::Complete {
+            admission.unwrap();
+            accountant.release_unstarted().await.unwrap();
+        } else {
+            assert!(
+                admission.is_err(),
+                "incomplete accounting must fence the next call"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_goal_timeout_during_retry_backoff_preserves_usage() {
+        assert_goal_interruption(
+            None,
+            60_000,
+            true,
+            zeroclaw_goal::GoalAccountingState::Complete,
+            1,
+            1,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn compaction_goal_cancel_during_retry_backoff_preserves_usage() {
+        assert_goal_interruption(
+            Some(1),
+            60_000,
+            true,
+            zeroclaw_goal::GoalAccountingState::Complete,
+            1,
+            1,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn compaction_goal_timeout_in_second_attempt_remains_unknown() {
+        assert_goal_interruption(
+            None,
+            50,
+            true,
+            zeroclaw_goal::GoalAccountingState::OutcomeUnknown,
+            2,
+            1,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn compaction_goal_cancel_in_second_attempt_remains_unknown() {
+        assert_goal_interruption(
+            Some(2),
+            50,
+            true,
+            zeroclaw_goal::GoalAccountingState::OutcomeUnknown,
+            2,
+            1,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn compaction_goal_missing_usage_still_fails_closed() {
+        assert_goal_interruption(
+            None,
+            60_000,
+            false,
+            zeroclaw_goal::GoalAccountingState::Missing,
+            1,
+            0,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn compaction_pre_cancelled_goal_does_not_start_a_call() {
+        use zeroclaw_goal::GoalTaskRegistry;
+        use zeroclaw_goal::accounting::GoalOperationAccountingFactory;
+
+        let (store, factory, tracker, scope, _directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        let token = CancellationToken::new();
+        token.cancel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = interrupted_provider(Arc::clone(&calls), true, None, 60_000);
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        assert_eq!(
+            zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                .scope(
+                    Some(Arc::clone(&accountant)),
+                    run_interrupted_compaction(&provider, Some(&token), &tx, "turn-test")
+                )
+                .await,
+            CompactionOutcome::Failed
+        );
+        accountant.quiesce().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert_eq!(
+            goal.accounting_state,
+            zeroclaw_goal::GoalAccountingState::Complete
+        );
+        assert!(goal.pending_call_id.is_none());
+        assert!(goal.pending_call_epoch.is_none());
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                .unwrap()
+                .0,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_ordinary_timeout_bills_previous_attempt_once() {
+        use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
+        use std::collections::HashMap;
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let tracker = Arc::new(
+            crate::cost::CostTracker::new(
+                zeroclaw_config::schema::CostConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                directory.path(),
+            )
+            .unwrap(),
+        );
+        let pricing = Arc::new(HashMap::from([(
+            "fallback".to_owned(),
+            HashMap::from([
+                ("model.input".to_owned(), 1.0),
+                ("model.output".to_owned(), 2.0),
+            ]),
+        )]));
+        let context = ToolLoopCostTrackingContext::new(Arc::clone(&tracker), pricing);
+        let turn_usage = Arc::clone(&context.turn_usage);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = interrupted_provider(Arc::clone(&calls), true, None, 60_000);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let outcome = TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(
+                Some(context),
+                run_interrupted_compaction(&provider, None, &tx, "turn-test"),
+            )
+            .await;
+        assert_eq!(outcome, CompactionOutcome::Failed);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let usage = *turn_usage.lock();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (80, 5));
+        assert_eq!(
+            tracker
+                .get_summary_in_bounds(None, None)
+                .unwrap()
+                .request_count,
+            1
+        );
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(event, TurnEvent::Usage { .. }));
+        }
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn compaction_goal_settlement_error_is_not_hidden_by_timeout() {
+        use zeroclaw_goal::GoalTaskRegistry;
+        use zeroclaw_goal::accounting::{GoalOperationAccountingFactory, GoalOperationRequest};
+
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut logs = zeroclaw_log::subscribe_or_install();
+        while logs.try_recv().is_ok() {}
+        let (store, factory, _tracker, scope, directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = zeroclaw_providers::reliable::ReliableModelProvider::new(
+            "reliable",
+            vec![(
+                "fallback".to_owned(),
+                Box::new(InterruptedCompactionProvider {
+                    calls: Arc::clone(&calls),
+                    usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                        input_tokens: Some(80),
+                        output_tokens: Some(5),
+                        ..Default::default()
+                    }),
+                    cancel_on_call: None,
+                    break_ledger: Some(directory.path().join("state/costs.jsonl")),
+                }),
+            )],
+            1,
+            60_000,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        assert_eq!(
+            zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                .scope(
+                    Some(Arc::clone(&accountant)),
+                    run_interrupted_compaction(
+                        &provider,
+                        None,
+                        &tx,
+                        "compaction-ledger-failure-test"
+                    )
+                )
+                .await,
+            CompactionOutcome::Failed
+        );
+        accountant.quiesce().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert!(goal.pending_call_id.is_some());
+        assert!(
+            accountant
+                .admit(GoalOperationRequest::new("fallback", "model"))
+                .await
+                .is_err()
+        );
+        let mut failure = None;
+        while let Ok(record) = logs.try_recv() {
+            if let Some(attributes) = record.get("attributes")
+                && attributes.get("trace_id").and_then(|v| v.as_str())
+                    == Some("compaction-ledger-failure-test")
+                && let Some(error) = attributes.get("error").and_then(|v| v.as_str())
+            {
+                failure = Some(error.to_owned());
+            }
+        }
+        let failure = failure.expect("compaction failure must be logged");
+        assert!(failure.contains("model query timed out"), "{failure}");
+        assert!(
+            !failure.contains("summary call timed out after"),
+            "{failure}"
+        );
+        assert!(
+            failure.contains("cost") || failure.contains("settle"),
+            "{failure}"
+        );
+    }
+
     #[test]
     fn trigger_tokens_uses_budget_then_configured_window() {
         assert_eq!(trigger_tokens(0.5, &limits(10_000)), Some(5_000));
@@ -1056,6 +1493,83 @@ mod tests {
         let row = breadcrumb_slot(&history, true).expect("the summary row");
         assert_eq!(row.summary, Some("before\n</summary>\n\nafter"));
         assert_eq!(row.client_context, Some("ledger\n&lt;/summary>"));
+    }
+
+    #[tokio::test]
+    async fn exhausted_goal_budget_skips_compaction_without_pausing_or_changing_history() {
+        use zeroclaw_goal::accounting::{
+            GoalOperationAccountingFactory, GoalOperationRequest, GoalOperationSettlement,
+            GoalUsageEvent, GoalUsagePricing,
+        };
+        use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry, GoalTransitionResult};
+
+        let (store, factory, _tracker, scope, _directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        accountant
+            .settle(GoalOperationSettlement {
+                accounting_state: GoalAccountingState::Complete,
+                events: vec![GoalUsageEvent {
+                    provider_ref: "fallback".into(),
+                    model: "model".into(),
+                    usage: zeroclaw_api::model_provider::TokenUsage {
+                        input_tokens: Some(10),
+                        output_tokens: Some(2),
+                        cached_input_tokens: Some(0),
+                        cache_creation_input_tokens: Some(0),
+                        ..Default::default()
+                    },
+                    pricing: GoalUsagePricing::RateSheet,
+                }],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .update_session_goal_limits(
+                    scope.task_id(),
+                    scope.session_id(),
+                    scope.execution_epoch(),
+                    Some(1),
+                    None
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let provider = ScriptedProvider::new(Reply::Text("summary".into()));
+        let mut history = conversation(6);
+        let before = snapshot(&history);
+        let mut crumb = false;
+        let mut memory = None;
+        let outcome = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accountant),
+                run(Run {
+                    provider: &provider,
+                    history: &mut history,
+                    crumb: &mut crumb,
+                    memory: &mut memory,
+                    reported: 6_000,
+                    budget: 10_000,
+                    cancel: None,
+                    events: None,
+                }),
+            )
+            .await;
+        assert_eq!(outcome, CompactionOutcome::Failed);
+        assert_eq!(snapshot(&history), before);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        let task = store
+            .current_goal_for_session(scope.session_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.status, zeroclaw_api::task::TaskStatus::Running);
     }
 
     #[tokio::test]

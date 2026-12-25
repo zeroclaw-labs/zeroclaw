@@ -309,8 +309,8 @@ fn map_prop_error(err: anyhow::Error, path: &str) -> ConfigApiError {
 use zeroclaw_config::typed_value::coerce_for_set_prop as json_to_setprop_string;
 
 use crate::principal_gate::{
-    ConfigWriteAuthorization, ConfigWriteSet, RequestPrincipal, authorize_config_write,
-    authorize_whole_config_write,
+    ConfigWriteAuthorization, ConfigWriteSet, RequestPrincipal, authorize_config_read,
+    authorize_config_write, authorize_whole_config_write,
 };
 use zeroclaw_api::grants::Verb;
 
@@ -349,110 +349,59 @@ fn lookup_prop_field(
         })
 }
 
-/// Validate a scoped edit while retaining unrelated pre-existing diagnostics.
-/// Goal failures are checked against all inputs before generic validation.
-/// If a retained Goal error stopped validation, check the retired Gemini
-/// settings that follow Goal before accepting the edit.
-/// Other failures keep the existing reported-path policy: pathless errors and
-/// errors overlapping changed paths reject the write.
+/// Classify candidate validation against the published pre-edit configuration.
+///
+/// Only diagnostics already present in the baseline and safely unrelated to
+/// the candidate's mutation set are returned as warnings. The config crate
+/// owns the fail-closed classification; this adapter preserves one gateway
+/// warning log per retained diagnostic.
 fn scoped_validate(
     working: &zeroclaw_config::schema::Config,
+    baseline: &zeroclaw_config::schema::Config,
+    can_read_config: bool,
 ) -> Result<Vec<zeroclaw_config::validation_warnings::ValidationWarning>, ConfigApiError> {
-    // Goal validation may report an error at an input that was not itself
-    // edited. Compare its declared inputs before the general first-error pass,
-    // so an earlier unrelated validation error cannot mask introduced Goal
-    // invalidity.
-    let retained_goal_error = match working.validate_goal_config() {
-        Ok(()) => None,
-        Err(error) => {
-            let error = ConfigApiError::from_validation(error);
-            let goal_inputs_changed = working.goal_validation_input_paths().iter().any(|input| {
-                working
-                    .dirty_paths
-                    .iter()
-                    .any(|dirty| paths_overlap(input, dirty))
-            });
-            if goal_inputs_changed {
-                return Err(error);
-            }
-            Some(error)
-        }
-    };
-
-    if let Err(e) = working.validate() {
-        let api_err = ConfigApiError::from_validation(e);
-        // This inherited generic classification still compares only the
-        // reported error path; it is not a general proof about other
-        // validators' inputs.
-        if reported_error_rejects(working, &api_err) {
-            return Err(api_err);
-        }
-        let retired_error = if retained_goal_error
-            .as_ref()
-            .is_some_and(|goal_error| same_reported_error(goal_error, &api_err))
-            && let Err(error) = working.validate_retired_gemini_cli()
-        {
-            let error = ConfigApiError::from_validation(error);
-            if reported_error_rejects(working, &error) {
-                return Err(error);
-            }
-            Some(error)
+    let warnings = working.validate_edit_against(baseline).map_err(|error| {
+        if can_read_config {
+            error
         } else {
-            None
-        };
-
-        let err_path = api_err.path.as_deref().unwrap_or("");
+            ConfigApiError::new(
+                ConfigApiCode::ValidationFailed,
+                "Configuration validation failed; Config read access is required for details",
+            )
+        }
+    })?;
+    for warning in &warnings {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                 .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                .with_attrs(::serde_json::json!({"path": err_path})),
+                .with_attrs(::serde_json::json!({"path": warning.path.as_str()})),
             &format!(
-                "validate() failed on a path outside this PATCH's dirty set; saving anyway and \
-             surfacing as a warning: {}",
-                api_err.message
+                "pre-existing validation error outside this edit's mutation set is retained; \
+                 saving and surfacing it as a warning: {}",
+                warning.message
             )
         );
-        let retained_goal_error =
-            retained_goal_error.filter(|error| !same_reported_error(error, &api_err));
-        return Ok(std::iter::once(api_err)
-            .chain(retained_goal_error)
-            .chain(retired_error)
-            .map(|error| {
-                zeroclaw_config::validation_warnings::ValidationWarning::new(
-                    "pre_existing_validation_error",
-                    error.message,
-                    error.path.unwrap_or_default(),
-                )
-            })
-            .collect());
     }
-    Ok(Vec::new())
+    Ok(warnings)
 }
 
-fn reported_error_rejects(
-    working: &zeroclaw_config::schema::Config,
-    error: &ConfigApiError,
-) -> bool {
-    error.path.as_deref().is_none_or(|path| {
-        path.is_empty()
-            || working
-                .dirty_paths
-                .iter()
-                .any(|dirty| paths_overlap(path, dirty))
-    })
-}
-
-fn same_reported_error(left: &ConfigApiError, right: &ConfigApiError) -> bool {
-    left.code == right.code && left.path == right.path && left.message == right.message
-}
-
-/// Return whether two dotted config paths are equal or one is an ancestor of
-/// the other.
-fn paths_overlap(left: &str, right: &str) -> bool {
-    left == right
-        || left.starts_with(&format!("{right}."))
-        || right.starts_with(&format!("{left}."))
+/// Preserve the warning signal without disclosing unrelated configuration to
+/// a caller who is authorized to write but has no Config read grant.
+fn redact_write_only_warnings(
+    warnings: &mut Vec<zeroclaw_config::validation_warnings::ValidationWarning>,
+    can_read_config: bool,
+) {
+    if !can_read_config && !warnings.is_empty() {
+        warnings.clear();
+        warnings.push(
+            zeroclaw_config::validation_warnings::ValidationWarning::new(
+                zeroclaw_config::validation_warnings::CONFIG_WARNING_DETAILS_HIDDEN,
+                "Configuration warnings exist; Config read access is required for details",
+                "configuration",
+            ),
+        );
+    }
 }
 
 /// Map a config-commit admission/allocate failure (generation closing,
@@ -2055,17 +2004,10 @@ pub async fn handle_prop_put(
         return error_response(map_prop_error(e, &body.path));
     }
 
-    let scoped_validation_warnings = match scoped_validate(&new_config) {
-        Ok(ws) => ws,
-        Err(err) => return error_response(err),
-    };
-
-    let mut warnings = new_config.collect_warnings();
-    warnings.extend(scoped_validation_warnings);
+    let before = state.config.read().clone();
     // The complete write set, classified against the configuration being
     // replaced: a PUT under a map key that did not exist is the creation
-    // it is. Authorized before the persist and the comment write below.
-    let before = state.config.read().clone();
+    // it is. Authorize before validation can reveal unrelated config details.
     let authorization = match authorize_config_write(
         &principal,
         ConfigWriteSet::by_effect(
@@ -2078,6 +2020,15 @@ pub async fn handle_prop_put(
         Ok(authorization) => authorization,
         Err(denied) => return denied.into_response(),
     };
+    let scoped_validation_warnings =
+        match scoped_validate(&new_config, &before, authorization.can_read_config()) {
+            Ok(ws) => ws,
+            Err(err) => return error_response(err),
+        };
+
+    let mut warnings = new_config.collect_warnings();
+    warnings.extend(scoped_validation_warnings);
+    redact_write_only_warnings(&mut warnings, authorization.can_read_config());
     let agent_config_reservation =
         match zeroclaw_config::alias_refs::agent_alias_for_prop_path(&body.path)
             .map(|alias| state.agent_lifecycle.reserve_config_mutation(alias))
@@ -2146,16 +2097,10 @@ pub async fn handle_prop_delete(
         return error_response(map_prop_error(e, &q.path));
     }
 
-    let scoped_validation_warnings = match scoped_validate(&new_config) {
-        Ok(ws) => ws,
-        Err(err) => return error_response(err),
-    };
-
-    let mut warnings = new_config.collect_warnings();
-    warnings.extend(scoped_validation_warnings);
+    let before = state.config.read().clone();
     // Clearing a scalar prop leaves the field declared, so the effect diff
     // alone would read as an update; the route's semantics are a removal.
-    let before = state.config.read().clone();
+    // Authorize before validation can reveal unrelated config details.
     let authorization = match authorize_config_write(
         &principal,
         ConfigWriteSet::by_effect(
@@ -2169,6 +2114,15 @@ pub async fn handle_prop_delete(
         Ok(authorization) => authorization,
         Err(denied) => return denied.into_response(),
     };
+    let scoped_validation_warnings =
+        match scoped_validate(&new_config, &before, authorization.can_read_config()) {
+            Ok(ws) => ws,
+            Err(err) => return error_response(err),
+        };
+
+    let mut warnings = new_config.collect_warnings();
+    warnings.extend(scoped_validation_warnings);
+    redact_write_only_warnings(&mut warnings, authorization.can_read_config());
     let agent_config_reservation =
         match zeroclaw_config::alias_refs::agent_alias_for_prop_path(&q.path)
             .map(|alias| state.agent_lifecycle.reserve_config_mutation(alias))
@@ -3634,6 +3588,9 @@ pub async fn handle_patch(
 
         match op.op.as_str() {
             "test" => {
+                if let Err(denied) = authorize_config_read(&principal, &_cfg_guard) {
+                    return denied.into_response();
+                }
                 // Secret values can't leave the server, so a differential
                 // test response would be the only signal — ban the op.
                 if is_sensitive {
@@ -3795,12 +3752,30 @@ pub async fn handle_patch(
         }
     }
 
-    // Per-PATCH validation is scoped to the dirty paths. See
-    // `scoped_validate` for the contract.
-    let scoped_validation_warnings = match scoped_validate(&working) {
-        Ok(ws) => ws,
-        Err(err) => return error_response(err),
+    let before = state.config.read().clone();
+    // The batch's complete write set: every member's path classified by
+    // effect against the configuration being replaced, `remove` pinned to
+    // the removal it is. Authorize the whole batch before validation can
+    // reveal unrelated config details.
+    let mut writes = ConfigWriteSet::by_effect(
+        &before,
+        &working,
+        working.dirty_paths.iter().map(String::as_str),
+    );
+    for op in ops.iter().filter(|op| op.op == "remove") {
+        writes = writes.with(json_pointer_to_dotted(&op.path), Verb::Delete);
+    }
+    let authorization = match authorize_config_write(&principal, writes, &_cfg_guard) {
+        Ok(authorization) => authorization,
+        Err(denied) => return denied.into_response(),
     };
+    // Per-PATCH validation is classified against the pre-edit baseline. See
+    // `scoped_validate` for the contract.
+    let scoped_validation_warnings =
+        match scoped_validate(&working, &before, authorization.can_read_config()) {
+            Ok(ws) => ws,
+            Err(err) => return error_response(err),
+        };
 
     // Collect (path, comment) pairs from any op that supplied a non-None
     // comment. Applied after save() so the comment-preserving sync_table
@@ -3817,23 +3792,7 @@ pub async fn handle_patch(
     // callers see it.
     let mut warnings = working.collect_warnings();
     warnings.extend(scoped_validation_warnings);
-    // The batch's complete write set: every member's path classified by
-    // effect against the configuration being replaced, `remove` pinned to
-    // the removal it is. One unauthorized member refuses the whole batch
-    // before anything is written.
-    let before = state.config.read().clone();
-    let mut writes = ConfigWriteSet::by_effect(
-        &before,
-        &working,
-        working.dirty_paths.iter().map(String::as_str),
-    );
-    for op in ops.iter().filter(|op| op.op == "remove") {
-        writes = writes.with(json_pointer_to_dotted(&op.path), Verb::Delete);
-    }
-    let authorization = match authorize_config_write(&principal, writes, &_cfg_guard) {
-        Ok(authorization) => authorization,
-        Err(denied) => return denied.into_response(),
-    };
+    redact_write_only_warnings(&mut warnings, authorization.can_read_config());
     let mut agent_config_reservations = Vec::with_capacity(agent_aliases.len());
     for alias in agent_aliases {
         match state.agent_lifecycle.reserve_config_mutation(&alias) {
@@ -3890,6 +3849,9 @@ pub struct InitQuery {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct InitResponse {
     pub initialized: Vec<String>,
+    /// Non-fatal warnings about the saved configuration, when present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<zeroclaw_config::validation_warnings::ValidationWarning>,
 }
 
 /// POST /api/config/init?section=model_providers — instantiate `None` nested
@@ -3913,19 +3875,20 @@ pub async fn handle_init(
         .collect();
 
     if initialized.is_empty() {
-        return axum::Json(InitResponse { initialized }).into_response();
+        return axum::Json(InitResponse {
+            initialized,
+            warnings: Vec::new(),
+        })
+        .into_response();
     }
 
     for section in &initialized {
         working.mark_dirty(section);
     }
 
-    if let Err(err) = scoped_validate(&working) {
-        return error_response(err);
-    }
-    // Initialization brings whole sections into being; each is a creation
-    // in the write set.
     let before = state.config.read().clone();
+    // Initialization brings whole sections into being; each is a creation
+    // in the write set. Authorize before validation reveals config details.
     let writes = initialized.iter().fold(
         ConfigWriteSet::by_effect(
             &before,
@@ -3938,11 +3901,23 @@ pub async fn handle_init(
         Ok(authorization) => authorization,
         Err(denied) => return denied.into_response(),
     };
+    let scoped_warnings = match scoped_validate(&working, &before, authorization.can_read_config())
+    {
+        Ok(warnings) => warnings,
+        Err(err) => return error_response(err),
+    };
+    let mut warnings = working.collect_warnings();
+    warnings.extend(scoped_warnings);
+    redact_write_only_warnings(&mut warnings, authorization.can_read_config());
     if let Err(e) = persist_and_swap(&state, authorization, working, _cfg_guard).await {
         return e;
     }
 
-    axum::Json(InitResponse { initialized }).into_response()
+    axum::Json(InitResponse {
+        initialized,
+        warnings,
+    })
+    .into_response()
 }
 
 #[derive(Debug, Serialize)]
@@ -6080,7 +6055,7 @@ mod tests {
     fn goal_assert_saved_warnings(
         status: StatusCode,
         json: &serde_json::Value,
-        existing_error_path: &str,
+        existing_error_paths: &[&str],
         removed_tool_paths: &[&str],
     ) {
         assert_eq!(status, StatusCode::OK, "{json}");
@@ -6095,7 +6070,7 @@ mod tests {
         };
         assert_eq!(
             paths_for("pre_existing_validation_error"),
-            [existing_error_path],
+            existing_error_paths,
             "{json}"
         );
         assert_eq!(
@@ -6232,7 +6207,7 @@ mod tests {
         goal_assert_saved_warnings(
             status,
             &json,
-            "providers.models.gemini_cli.home",
+            &["providers.models.gemini_cli.home", "gemini_cli.enabled"],
             &["gemini_cli.enabled"],
         );
         assert!(
@@ -6464,7 +6439,7 @@ mod tests {
         )
         .await;
 
-        goal_assert_saved_warnings(status, &json, "goal.verifier.model_provider", &[]);
+        goal_assert_saved_warnings(status, &json, &["goal.verifier.model_provider"], &[]);
         let saved = goal_read_saved_config(&path);
         // A default-valued false can be omitted on disk; the typed reload
         // must still be disabled and preserve the unrelated verifier.
@@ -6492,7 +6467,7 @@ mod tests {
         )
         .await;
 
-        goal_assert_saved_warnings(status, &json, "goal.verifier.model_provider", &[]);
+        goal_assert_saved_warnings(status, &json, &["goal.verifier.model_provider"], &[]);
         let saved = goal_read_saved_config(&path);
         assert_eq!(saved.gemini_cli.timeout_secs, 120);
         assert!(!saved.gemini_cli.enabled);
@@ -6679,6 +6654,1171 @@ mod tests {
         assert_eq!(
             std::fs::read(&state.config.read().config_path).unwrap(),
             disk_before
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_patch_enabling_without_verifier_rejects_without_publishing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = temp_config(&tmp);
+        assert!(!config.goal.enabled);
+        assert!(config.goal.verifier.model_provider.as_str().is_empty());
+        config.save().await.unwrap();
+        let disk_before = std::fs::read(&config.config_path).unwrap();
+        let state = test_state(config);
+        let published_before = serde_json::to_value(state.config.read().clone()).unwrap();
+        let revision_before = state.config.revision();
+
+        let (status, json) = response_json(
+            handle_patch(
+                State(state.clone()),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([{
+                    "op": "replace",
+                    "path": "/goal/enabled",
+                    "value": true
+                }])),
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["code"], "required_field_empty", "{json}");
+        assert_eq!(json["path"], "goal.verifier.model_provider", "{json}");
+        assert_eq!(state.config.revision(), revision_before);
+        assert_eq!(
+            serde_json::to_value(state.config.read().clone()).unwrap(),
+            published_before
+        );
+        assert_eq!(
+            std::fs::read(&state.config.read().config_path).unwrap(),
+            disk_before
+        );
+        assert!(
+            !state
+                .pending_reload
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p5_dirty_timeout_does_not_mask_unrelated_invalid_field() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.gateway.host.clear();
+        config.save().await.unwrap();
+        let disk_before = std::fs::read(&config.config_path).unwrap();
+        let state = test_state(config);
+        let published_before = serde_json::to_value(state.config.read().clone()).unwrap();
+        let revision_before = state.config.revision();
+
+        let (status, json) = response_json(
+            handle_patch(
+                State(state.clone()),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([{
+                    "op": "replace",
+                    "path": "/delegate/timeout_secs",
+                    "value": 0
+                }])),
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["code"], "invalid_numeric_range", "{json}");
+        assert_eq!(json["path"], "delegate.timeout_secs", "{json}");
+        assert_eq!(state.config.revision(), revision_before);
+        assert_eq!(
+            serde_json::to_value(state.config.read().clone()).unwrap(),
+            published_before
+        );
+        assert_eq!(
+            std::fs::read(&state.config.read().config_path).unwrap(),
+            disk_before
+        );
+        assert!(
+            !state
+                .pending_reload
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p9_dirty_signal_account_does_not_mask_http_url_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.channels.signal.insert(
+            "s".to_string(),
+            zeroclaw_config::schema::SignalConfig {
+                enabled: true,
+                http_url: String::new(),
+                account: "+15551234567".to_string(),
+                ..Default::default()
+            },
+        );
+        config.save().await.unwrap();
+        let disk_before = std::fs::read(&config.config_path).unwrap();
+        let state = test_state(config);
+        let published_before = serde_json::to_value(state.config.read().clone()).unwrap();
+        let revision_before = state.config.revision();
+
+        let (status, json) = response_json(
+            handle_patch(
+                State(state.clone()),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([{
+                    "op": "replace",
+                    "path": "/channels/signal/s/account",
+                    "value": ""
+                }])),
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["code"], "required_field_empty", "{json}");
+        assert_eq!(json["path"], "channels.signal.s.http_url", "{json}");
+        assert_eq!(state.config.revision(), revision_before);
+        assert_eq!(
+            serde_json::to_value(state.config.read().clone()).unwrap(),
+            published_before
+        );
+        assert_eq!(
+            std::fs::read(&state.config.read().config_path).unwrap(),
+            disk_before
+        );
+        assert!(
+            !state
+                .pending_reload
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p13_memory_backend_edit_does_not_mask_typed_memory_error()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.memory.types.enabled = true;
+        config.memory.backend = "sqlite".to_string();
+        config.save().await.unwrap();
+        let disk_before = std::fs::read(&config.config_path).unwrap();
+        let state = test_state(config);
+        let published_before = serde_json::to_value(state.config.read().clone()).unwrap();
+        let revision_before = state.config.revision();
+
+        let (status, json) = response_json(
+            handle_patch(
+                State(state.clone()),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([{
+                    "op": "replace",
+                    "path": "/memory/backend",
+                    "value": "none"
+                }])),
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["code"], "invalid_format", "{json}");
+        assert_eq!(json["path"], "memory.types.enabled", "{json}");
+        assert_eq!(state.config.revision(), revision_before);
+        assert_eq!(
+            serde_json::to_value(state.config.read().clone()).unwrap(),
+            published_before
+        );
+        assert_eq!(
+            std::fs::read(&state.config.read().config_path).unwrap(),
+            disk_before
+        );
+        assert!(
+            !state
+                .pending_reload
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+
+    async fn assert_editor_patch_rejected_without_mutation(
+        config: zeroclaw_config::schema::Config,
+        operations: serde_json::Value,
+        expected_code: &str,
+        expected_path: Option<&str>,
+    ) {
+        config.save().await.unwrap();
+        let disk_before = std::fs::read(&config.config_path).unwrap();
+        let state = test_state(config);
+        let published_before = serde_json::to_value(state.config.read().clone()).unwrap();
+        let revision_before = state.config.revision();
+
+        let (status, json) = response_json(
+            handle_patch(
+                State(state.clone()),
+                None,
+                HeaderMap::new(),
+                axum::Json(operations),
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["code"], expected_code, "{json}");
+        match expected_path {
+            Some(path) => assert_eq!(json["path"], path, "{json}"),
+            None => assert!(json.get("path").is_none(), "{json}"),
+        }
+        assert!(
+            json.get("op_index").is_none(),
+            "validation errors have no op_index: {json}"
+        );
+        assert_eq!(state.config.revision(), revision_before);
+        assert_eq!(
+            serde_json::to_value(state.config.read().clone()).unwrap(),
+            published_before
+        );
+        assert_eq!(
+            std::fs::read(&state.config.read().config_path).unwrap(),
+            disk_before
+        );
+        assert!(
+            !state
+                .pending_reload
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p2_enabling_dangling_verifier_rejects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        goal_configure_test_verifier(&mut config);
+        config.goal.verifier.model_provider = "openai.missing".into();
+        assert_editor_patch_rejected_without_mutation(
+            config,
+            serde_json::json!([{
+                "op": "replace",
+                "path": "/goal/enabled",
+                "value": true
+            }]),
+            "dangling_reference",
+            Some("goal.verifier.model_provider"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p4_websocket_interval_upper_bound_rejects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = temp_config(&tmp);
+        assert_editor_patch_rejected_without_mutation(
+            config,
+            serde_json::json!([{
+                "op": "replace",
+                "path": "/gateway/websocket_ping_interval_secs",
+                "value": zeroclaw_config::schema::GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS + 1
+            }]),
+            "invalid_numeric_range",
+            Some("gateway.websocket_ping_interval_secs"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p11_pathless_validation_error_rejects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.security.otp.token_ttl_secs = 100;
+        config.security.otp.cache_valid_secs = 50;
+        assert_editor_patch_rejected_without_mutation(
+            config,
+            serde_json::json!([{
+                "op": "replace",
+                "path": "/gateway/websocket_ping_interval_secs",
+                "value": 45
+            }]),
+            "validation_failed",
+            None,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p22_batch_dirty_error_rejects_whole_batch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.gateway.host.clear();
+        assert_editor_patch_rejected_without_mutation(
+            config,
+            serde_json::json!([
+                {
+                    "op": "replace",
+                    "path": "/gateway/websocket_ping_interval_secs",
+                    "value": 45
+                },
+                {
+                    "op": "replace",
+                    "path": "/delegate/timeout_secs",
+                    "value": 0
+                }
+            ]),
+            "invalid_numeric_range",
+            Some("delegate.timeout_secs"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p6_unrelated_edit_retains_all_baseline_warnings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.gateway.host.clear();
+        config.nodes.mdns.max_peers = 0;
+        goal_configure_test_verifier(&mut config);
+        config.goal.enabled = true;
+        config.goal.verifier.model_provider = "openai.missing".into();
+        config.save().await.unwrap();
+        let state = test_state(config);
+        let (status, json) = response_json(
+            handle_patch(
+                State(state.clone()),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([{
+                    "op": "replace",
+                    "path": "/gateway/websocket_ping_interval_secs",
+                    "value": 45
+                }])),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let warnings: Vec<_> = json["warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .filter(|warning| warning["code"] == "pre_existing_validation_error")
+            .collect();
+        assert_eq!(warnings.len(), 3, "{json}");
+        assert_eq!(warnings[0]["path"], "gateway.host");
+        assert_eq!(warnings[1]["path"], "nodes.mdns.max_peers");
+        assert_eq!(warnings[2]["path"], "goal.verifier.model_provider");
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| warning["code"] == "pre_existing_validation_error")
+        );
+        assert_eq!(state.config.read().gateway.websocket_ping_interval_secs, 45);
+        let persisted = zeroclaw_config::migration::migrate_to_current(
+            &std::fs::read_to_string(&state.config.read().config_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted.gateway.websocket_ping_interval_secs, 45);
+        assert!(persisted.gateway.host.is_empty());
+        assert_eq!(persisted.nodes.mdns.max_peers, 0);
+        assert_eq!(persisted.goal.verifier.model_provider, "openai.missing");
+    }
+
+    #[tokio::test]
+    async fn editor_validation_dashboard_warning_survives_unrelated_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.gateway.dashboard_sign_in.session_lifetime_secs = 0;
+        config.save().await.unwrap();
+        let state = test_state(config);
+        let (status, json) = response_json(
+            handle_patch(
+                State(state.clone()),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([{
+                    "op": "replace",
+                    "path": "/gateway/websocket_ping_interval_secs",
+                    "value": 45
+                }])),
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(json["warnings"].as_array().unwrap().iter().any(|warning| {
+            warning["code"] == "pre_existing_validation_error"
+                && warning["path"] == "gateway.dashboard_sign_in.session_lifetime_secs"
+        }));
+        let persisted = zeroclaw_config::migration::migrate_to_current(
+            &std::fs::read_to_string(&state.config.read().config_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted.gateway.websocket_ping_interval_secs, 45);
+        assert_eq!(persisted.gateway.dashboard_sign_in.session_lifetime_secs, 0);
+    }
+
+    #[tokio::test]
+    async fn editor_validation_dashboard_warning_does_not_hide_new_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.gateway.dashboard_sign_in.session_lifetime_secs = 0;
+        assert_editor_patch_rejected_without_mutation(
+            config,
+            serde_json::json!([
+                {
+                    "op": "replace",
+                    "path": "/gateway/dashboard_sign_in/session_lifetime_secs",
+                    "value": 28800
+                },
+                {
+                    "op": "replace",
+                    "path": "/gateway/dashboard_sign_in/oidc",
+                    "value": ["missing"]
+                }
+            ]),
+            "dangling_reference",
+            Some("gateway.dashboard_sign_in.oidc"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn editor_validation_dashboard_activation_rejects_invalid_lifetime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.gateway.dashboard_sign_in.session_lifetime_secs = 0;
+        config.gateway.require_pairing = true;
+        config.permission_profiles.insert(
+            "operator".into(),
+            zeroclaw_config::schema::PermissionProfileConfig::default(),
+        );
+        config.oidc.insert(
+            "corp".into(),
+            zeroclaw_config::schema::OidcConfig {
+                issuer: "https://sso.example.com".into(),
+                audience: "zeroclaw".into(),
+                claim_path: "groups".into(),
+                profile_map: [("staff".into(), "operator".into())].into_iter().collect(),
+                ..zeroclaw_config::schema::OidcConfig::default()
+            },
+        );
+        assert_editor_patch_rejected_without_mutation(
+            config,
+            serde_json::json!([{
+                "op": "replace",
+                "path": "/gateway/dashboard_sign_in/oidc",
+                "value": ["corp"]
+            }]),
+            "invalid_numeric_range",
+            Some("gateway.dashboard_sign_in.session_lifetime_secs"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p7_unrelated_edit_retains_otp_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.security.otp.challenge_max_attempts = 0;
+        config.save().await.unwrap();
+        let state = test_state(config);
+        let (status, json) = response_json(
+            handle_patch(
+                State(state),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([{
+                    "op": "replace",
+                    "path": "/gateway/websocket_ping_interval_secs",
+                    "value": 45
+                }])),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let warnings: Vec<_> = json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|warning| warning["code"] == "pre_existing_validation_error")
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["path"], "security.otp.challenge_max_attempts");
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p10_unrelated_edit_retains_goal_cost_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.goal.default_cost_limit_usd = Some(-1.0);
+        config.save().await.unwrap();
+        let state = test_state(config);
+        let (status, json) = response_json(
+            handle_patch(
+                State(state),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([{
+                    "op": "replace", "path": "/gateway/websocket_ping_interval_secs", "value": 45
+                }])),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let warnings: Vec<_> = json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|warning| warning["code"] == "pre_existing_validation_error")
+            .collect();
+        assert_eq!(warnings.len(), 1, "{json}");
+        assert_eq!(warnings[0]["path"], "goal.default_cost_limit_usd");
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p10_dirty_verifier_rejects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.goal.default_cost_limit_usd = Some(-1.0);
+        assert_editor_patch_rejected_without_mutation(
+            config,
+            serde_json::json!([{
+                "op": "replace",
+                "path": "/goal/verifier/model",
+                "value": "  "
+            }]),
+            "invalid_numeric_range",
+            Some("goal.default_cost_limit_usd"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p15_editing_invalid_host_retains_mdns_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.gateway.host.clear();
+        config.nodes.mdns.max_peers = 0;
+        config.save().await.unwrap();
+        let state = test_state(config);
+        let (status, json) = response_json(
+            handle_patch(
+                State(state.clone()),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([{
+                    "op": "replace",
+                    "path": "/gateway/host",
+                    "value": "127.0.0.1"
+                }])),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let warnings: Vec<_> = json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|warning| warning["code"] == "pre_existing_validation_error")
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["path"], "nodes.mdns.max_peers");
+        assert_eq!(state.config.read().gateway.host, "127.0.0.1");
+        let persisted = zeroclaw_config::migration::migrate_to_current(
+            &std::fs::read_to_string(&state.config.read().config_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted.gateway.host, "127.0.0.1");
+        assert_eq!(persisted.nodes.mdns.max_peers, 0);
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p17_put_rejects_dirty_timeout_and_warns_when_valid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.gateway.host.clear();
+        config.save().await.unwrap();
+        let disk_before = std::fs::read(&config.config_path).unwrap();
+        let state = test_state(config);
+        let published_before = serde_json::to_value(state.config.read().clone()).unwrap();
+        let revision_before = state.config.revision();
+        let (status, json) = response_json(
+            handle_prop_put(
+                State(state.clone()),
+                None,
+                axum::Json(PropPutBody {
+                    path: "delegate.timeout_secs".into(),
+                    value: serde_json::json!(0),
+                    comment: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["path"], "delegate.timeout_secs");
+        assert!(json.get("op_index").is_none());
+        assert_eq!(state.config.revision(), revision_before);
+        assert_eq!(
+            serde_json::to_value(state.config.read().clone()).unwrap(),
+            published_before
+        );
+        assert_eq!(
+            std::fs::read(&state.config.read().config_path).unwrap(),
+            disk_before
+        );
+        assert!(
+            !state
+                .pending_reload
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+
+        let (status, json) = response_json(
+            handle_prop_put(
+                State(state.clone()),
+                None,
+                axum::Json(PropPutBody {
+                    path: "delegate.timeout_secs".into(),
+                    value: serde_json::json!(30),
+                    comment: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let warnings: Vec<_> = json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|warning| warning["code"] == "pre_existing_validation_error")
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["path"], "gateway.host");
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p18_put_secret_preserves_response_shape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.gateway.host.clear();
+        config.channels.telegram.insert(
+            "t".into(),
+            zeroclaw_config::schema::TelegramConfig {
+                enabled: true,
+                bot_token: "tok".into(),
+                ..Default::default()
+            },
+        );
+        config.save().await.unwrap();
+        let state = test_state(config);
+        let (status, json) = response_json(
+            handle_prop_put(
+                State(state),
+                None,
+                axum::Json(PropPutBody {
+                    path: "channels.telegram.t.bot_token".into(),
+                    value: serde_json::json!("tok2"),
+                    comment: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "path": "channels.telegram.t.bot_token",
+                "populated": true
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p19_delete_goal_verifier_rejects_without_mutation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        goal_configure_test_verifier(&mut config);
+        config.goal.enabled = true;
+        config.gateway.host.clear();
+        config.sop.sops_dir = Some("sops".into());
+        config.save().await.unwrap();
+        let config_path = config.config_path.clone();
+        let disk_before = std::fs::read(&config.config_path).unwrap();
+        let state = test_state(config);
+        let published_before = serde_json::to_value(state.config.read().clone()).unwrap();
+        let revision_before = state.config.revision();
+        let (status, json) = response_json(
+            handle_prop_delete(
+                State(state.clone()),
+                None,
+                Query(PropQuery {
+                    path: "goal.verifier.model_provider".into(),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["code"], "required_field_empty");
+        assert_eq!(json["path"], "goal.verifier.model_provider");
+        assert!(json.get("op_index").is_none());
+        assert_eq!(state.config.revision(), revision_before);
+        assert_eq!(
+            serde_json::to_value(state.config.read().clone()).unwrap(),
+            published_before
+        );
+        assert_eq!(
+            std::fs::read(&state.config.read().config_path).unwrap(),
+            disk_before
+        );
+        assert!(
+            !state
+                .pending_reload
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+
+        let (status, json) = response_json(
+            handle_prop_delete(
+                State(state.clone()),
+                None,
+                Query(PropQuery {
+                    path: "sop.sops_dir".into(),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["path"], "sop.sops_dir");
+        let warnings: Vec<_> = json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|warning| warning["code"] == "pre_existing_validation_error")
+            .collect();
+        assert_eq!(
+            warnings[0]["path"], "gateway.host",
+            "unrelated DELETE must preserve the baseline warning"
+        );
+        let persisted = zeroclaw_config::migration::migrate_to_current(
+            &std::fs::read_to_string(&config_path).unwrap(),
+        )
+        .unwrap();
+        assert!(persisted.sop.sops_dir.is_none());
+        assert!(state.config.read().sop.sops_dir.is_none());
+        assert_eq!(state.config.read().config_path, config_path);
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p20_init_retains_unrelated_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.gateway.host.clear();
+        config.save().await.unwrap();
+        let state = test_state(config);
+        let (status, json) = response_json(
+            handle_init(
+                State(state.clone()),
+                None,
+                Query(InitQuery {
+                    section: Some("transcription.openai".into()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json["initialized"],
+            serde_json::json!(["transcription.openai"])
+        );
+        assert!(json["warnings"].as_array().unwrap().iter().any(|warning| {
+            warning["code"] == "pre_existing_validation_error" && warning["path"] == "gateway.host"
+        }));
+        let reloaded = zeroclaw_config::migration::migrate_to_current(
+            &std::fs::read_to_string(&state.config.read().config_path).unwrap(),
+        )
+        .unwrap();
+        assert!(reloaded.transcription.openai.is_some());
+        assert!(reloaded.gateway.host.is_empty());
+        let (status, no_op) = response_json(
+            handle_init(
+                State(state),
+                None,
+                Query(InitQuery {
+                    section: Some("transcription.openai".into()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{no_op}");
+        assert_eq!(no_op, serde_json::json!({"initialized": []}));
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p8_telegram_url_error_is_scoped_to_dirty_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.channels.telegram.insert(
+            "t".into(),
+            zeroclaw_config::schema::TelegramConfig {
+                enabled: true,
+                bot_token: "tok".into(),
+                api_base_url: "ftp://invalid.example".into(),
+                ..Default::default()
+            },
+        );
+        config.save().await.unwrap();
+        let state = test_state(config);
+        let (status, json) = response_json(
+            handle_patch(
+                State(state.clone()),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([{
+                    "op": "replace",
+                    "path": "/gateway/websocket_ping_interval_secs",
+                    "value": 45
+                }])),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let warnings: Vec<_> = json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|warning| warning["code"] == "pre_existing_validation_error")
+            .collect();
+        assert_eq!(warnings.len(), 1, "{json}");
+        assert_eq!(warnings[0]["path"], "channels.telegram.t.api_base_url");
+        assert_eq!(state.config.read().gateway.websocket_ping_interval_secs, 45);
+
+        let (status, json) = response_json(
+            handle_patch(
+                State(state),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([{
+                    "op": "replace",
+                    "path": "/channels/telegram/t/api_base_url",
+                    "value": "ftp://still-invalid.example"
+                }])),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["code"], "invalid_format");
+        assert_eq!(json["path"], "channels.telegram.t.api_base_url");
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p25_dangling_user_profile_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.users.insert(
+            "u".into(),
+            zeroclaw_config::schema::UserConfig {
+                uid: Some(1000),
+                permission_profiles: vec!["missing".into()],
+                ..Default::default()
+            },
+        );
+        assert_editor_patch_rejected_without_mutation(
+            config,
+            serde_json::json!([{
+                "op": "replace",
+                "path": "/gateway/websocket_ping_interval_secs",
+                "value": 45
+            }]),
+            "dangling_reference",
+            Some("users.u.permission_profiles"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p1_authenticated_route_rejects_without_publishing() {
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.gateway.require_pairing = true;
+        config.gateway.paired_tokens = vec!["zc_paired".into()];
+        config.save().await.unwrap();
+        let disk_before = std::fs::read(&config.config_path).unwrap();
+        let mut state = test_state(config.clone());
+        let published_before = serde_json::to_value(state.config.read().clone()).unwrap();
+        let revision_before = state.config.revision();
+        state.pairing = Arc::new(PairingGuard::new(
+            true,
+            &config.gateway.paired_tokens,
+            zeroclaw_config::pairing::PairingCodePolicy::default(),
+        ));
+        let auth = Arc::new(
+            crate::principal_gate::GatewayInboundAuth::from_config(
+                &config,
+                Arc::clone(&state.pairing),
+            )
+            .unwrap(),
+        );
+        let router = crate::config_admin_router(crate::principal_gate::ConfigRouteAuth::new(
+            &auth,
+            &state.config,
+        ))
+        .with_state(state.clone());
+        let request = axum::http::Request::builder()
+            .method("PATCH")
+            .uri("/api/config")
+            .header("authorization", "Bearer zc_paired")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!([{
+                    "op": "replace",
+                    "path": "/goal/enabled",
+                    "value": true
+                }])
+                .to_string(),
+            ))
+            .unwrap();
+        let (status, json) = response_json(router.oneshot(request).await.unwrap()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["code"], "required_field_empty");
+        assert_eq!(json["path"], "goal.verifier.model_provider");
+        assert_eq!(state.config.revision(), revision_before);
+        assert_eq!(
+            serde_json::to_value(state.config.read().clone()).unwrap(),
+            published_before
+        );
+        assert_eq!(
+            std::fs::read(&state.config.read().config_path).unwrap(),
+            disk_before
+        );
+        assert!(
+            !state
+                .pending_reload
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(!state.config.read().goal.enabled);
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_p21_env_overridden_secret_is_not_persisted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.gateway.host.clear();
+        config.composio.api_key = Some("disk-secret".into());
+        config.save().await.unwrap();
+        let original_disk: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&config.config_path).unwrap()).unwrap();
+        let original_disk_secret = original_disk["composio"]["api_key"].clone();
+        config.composio.api_key = Some("env-secret".into());
+        config.env_overridden_paths = std::collections::HashSet::from(["composio.api_key".into()]);
+        let config_path = config.config_path.clone();
+        let state = test_state(config);
+        let (status, json) = response_json(
+            handle_patch(
+                State(state.clone()),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([{
+                    "op": "replace",
+                    "path": "/gateway/websocket_ping_interval_secs",
+                    "value": 45
+                }])),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let raw = std::fs::read_to_string(config_path).unwrap();
+        assert!(!raw.contains("env-secret"), "env override leaked to disk");
+        let persisted: toml::Value = toml::from_str(&raw).unwrap();
+        assert_eq!(
+            persisted["schema_version"].as_integer(),
+            Some(i64::from(
+                zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+            ))
+        );
+        let reloaded = zeroclaw_config::migration::migrate_to_current(&raw).unwrap();
+        assert_eq!(
+            reloaded.schema_version,
+            zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(reloaded.gateway.websocket_ping_interval_secs, 45);
+        assert_eq!(persisted["composio"]["api_key"], original_disk_secret);
+        assert_eq!(state.config.read().gateway.websocket_ping_interval_secs, 45);
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_cross_field_input_edit_is_rejected_without_publishing() {
+        // An unchanged TTL error still rejects edits to its announce-interval input.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.nodes.mdns.peer_ttl_secs = 30;
+        config.nodes.mdns.announce_interval_secs = 60;
+
+        assert_editor_patch_rejected_without_mutation(
+            config,
+            serde_json::json!([{
+                "op": "replace",
+                "path": "/nodes/mdns/announce_interval_secs",
+                "value": 120
+            }]),
+            "invalid_numeric_range",
+            Some("nodes.mdns.peer_ttl_secs"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_unrelated_edit_keeps_cross_field_warning() {
+        // Unrelated saves preserve the TTL warning and the complete persisted state.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.nodes.mdns.peer_ttl_secs = 30;
+        config.nodes.mdns.announce_interval_secs = 60;
+        let max_tasks = config.scheduler.max_tasks + 1;
+        config.save().await.unwrap();
+        let state = test_state(config);
+
+        let (status, json) = response_json(
+            handle_patch(
+                State(state.clone()),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([{
+                    "op": "replace",
+                    "path": "/scheduler/max_tasks",
+                    "value": max_tasks
+                }])),
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let warnings: Vec<_> = json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|warning| warning["code"] == "pre_existing_validation_error")
+            .collect();
+        assert_eq!(warnings.len(), 1, "{json}");
+        assert_eq!(warnings[0]["path"], "nodes.mdns.peer_ttl_secs", "{json}");
+        assert_eq!(state.config.read().scheduler.max_tasks, max_tasks);
+        assert_eq!(state.config.read().nodes.mdns.peer_ttl_secs, 30);
+        assert_eq!(state.config.read().nodes.mdns.announce_interval_secs, 60);
+        let reloaded = zeroclaw_config::migration::migrate_to_current(
+            &std::fs::read_to_string(&state.config.read().config_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&reloaded).unwrap(),
+            serde_json::to_value(state.config.read().clone()).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn editor_validation_regression_natural_key_matches_indexed_route_diagnostic() {
+        use zeroclaw_config::schema::ModelRouteConfig;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        goal_configure_test_verifier(&mut config);
+        config.model_routes = vec![
+            ModelRouteConfig {
+                hint: "reasoning".into(),
+                model_provider: "openai.default".into(),
+                model: String::new(),
+                ..Default::default()
+            },
+            ModelRouteConfig {
+                hint: "fast".into(),
+                model_provider: "openai.default".into(),
+                model: "m".into(),
+                ..Default::default()
+            },
+        ];
+        config.save().await.unwrap();
+        let state = test_state(config);
+
+        let (status, json) = response_json(
+            handle_patch(
+                State(state.clone()),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([{
+                    "op": "replace",
+                    "path": "/model_routes/fast/model",
+                    "value": "m2"
+                }])),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let warnings: Vec<_> = json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|warning| warning["code"] == "pre_existing_validation_error")
+            .collect();
+        assert_eq!(warnings.len(), 1, "{json}");
+        assert_eq!(warnings[0]["code"], "pre_existing_validation_error");
+        assert_eq!(warnings[0]["path"], "model_routes[0].model");
+        let config_path = state.config.read().config_path.clone();
+        let disk_before = std::fs::read(&config_path).unwrap();
+        let reloaded = zeroclaw_config::migration::migrate_to_current(
+            std::str::from_utf8(&disk_before).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reloaded.model_routes[0].model, "");
+        assert_eq!(reloaded.model_routes[1].model, "m2");
+        let revision_before = state.config.revision();
+        let pending_before = state
+            .pending_reload
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        let (status, json) = response_json(
+            handle_patch(
+                State(state.clone()),
+                None,
+                HeaderMap::new(),
+                axum::Json(serde_json::json!([{
+                    "op": "replace",
+                    "path": "/model_routes/reasoning/model",
+                    "value": "  "
+                }])),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["code"], "required_field_empty", "{json}");
+        assert_eq!(json["path"], "model_routes[0].model", "{json}");
+        assert_eq!(std::fs::read(config_path).unwrap(), disk_before);
+        assert_eq!(state.config.revision(), revision_before);
+        assert_eq!(
+            state
+                .pending_reload
+                .load(std::sync::atomic::Ordering::Relaxed),
+            pending_before
         );
     }
 

@@ -20,6 +20,7 @@ use crate::observability::ObserverEvent;
 use crate::tools::ToolSpec;
 use anyhow::Result;
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode};
 use zeroclaw_config::schema::StreamReasoningMode;
@@ -300,6 +301,9 @@ pub(crate) fn announce_budget_warning(
 /// with non-streaming fallback, or plain non-streaming chat with optional
 /// per-step timeout and cancel select. See [`ProviderCallOutcome`] for the
 /// cancel asymmetry this function must preserve.
+/// Callers must admit Goal work and pass its pre-dispatch gate first. The guard
+/// is held until the dispatch future is first polled (or the stream is
+/// constructed), even if an outer cancellation select yields beforehand.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn call_provider(
     ctx: &TurnCtx<'_>,
@@ -314,6 +318,7 @@ pub(crate) async fn call_provider(
     iteration: usize,
     guard_tools: Option<&[ToolSpec]>,
     known_tool_names: &std::collections::HashSet<String>,
+    dispatch_start: Option<zeroclaw_goal::task::GoalDispatchStart>,
 ) -> Result<ProviderCallOutcome> {
     let mut streamed_live_deltas = false;
     let mut streamed_protocol_suppressed = false;
@@ -326,23 +331,27 @@ pub(crate) async fn call_provider(
         // The stream is lazily consumed inside this call-scoped owner. Its
         // permitted non-stream recovery therefore shares the same Reliable
         // attempt ledger instead of opening a second scope.
-        let scope = zeroclaw_providers::dispatch::AccountedChatScope::new();
+        let scope = Arc::new(zeroclaw_providers::dispatch::AccountedChatScope::new());
+        crate::agent::cost::register_goal_attempt_scope(&scope);
         let handoff = ProviderCallHandoff::new(&scope);
         let (result, live_deltas, protocol_suppressed, visible_text, recovered_image_request) = scope
             .scope(Box::pin(zeroclaw_providers::reliable::scope_provider_fallback(Box::pin(async {
-                    match consume_provider_streaming_response_with_policy(
-                        active_model_provider,
-                        original_request,
-                        active_dispatch_model,
-                        ctx.temperature,
-                        ctx.cancellation_token,
-                        ctx.on_delta,
-                        ctx.event_tx,
-                        ctx.strict_tool_parsing,
-                        ctx.draft_reasoning,
-                        policy,
-                        guard_tools,
-                        known_tool_names,
+                    match crate::agent::cost::release_after_first_poll(
+                        dispatch_start,
+                        consume_provider_streaming_response_with_policy(
+                            active_model_provider,
+                            original_request,
+                            active_dispatch_model,
+                            ctx.temperature,
+                            ctx.cancellation_token,
+                            ctx.on_delta,
+                            ctx.event_tx,
+                            ctx.strict_tool_parsing,
+                            ctx.draft_reasoning,
+                            policy,
+                            guard_tools,
+                            known_tool_names,
+                        ),
                     )
                     .await
                     {
@@ -600,11 +609,12 @@ pub(crate) async fn call_provider(
         // Non-streaming path: wrap with optional per-step timeout from
         // pacing config to catch hung model responses.
         let dispatcher = ProviderDispatch::from_ref(active_model_provider);
-        let scope = zeroclaw_providers::dispatch::AccountedChatScope::new();
+        let scope = Arc::new(zeroclaw_providers::dispatch::AccountedChatScope::new());
+        crate::agent::cost::register_goal_attempt_scope(&scope);
         let handoff = ProviderCallHandoff::new(&scope);
         // Both attempts belong to one inference step: recovery must not
         // outlive cancellation or receive a fresh timeout allowance.
-        let chat_future = async {
+        let chat_future = crate::agent::cost::release_after_first_poll(dispatch_start, async {
             let result = scope
                 .scope(Box::pin(with_exact_dispatch_route(
                     active_model_provider_name.to_string(),
@@ -658,7 +668,7 @@ pub(crate) async fn call_provider(
                 }
                 result => result,
             }
-        };
+        });
 
         let result = match ctx.pacing.step_timeout_secs {
             Some(step_secs) if step_secs > 0 => {
@@ -699,6 +709,7 @@ pub(crate) async fn call_provider(
         (result, handoff.take())
     };
     let (attempts, _, accepted_route) = accounting.into_attempts_and_parts();
+    crate::agent::cost::register_goal_returned_attempts(&attempts);
 
     let chat_result = chat_result.map_err(|error| {
         if error
@@ -1334,12 +1345,155 @@ mod streaming_fallback_tests {
         ModelRefusalError, StreamError, StreamEvent, ToolRoundPolicy,
     };
     use zeroclaw_config::schema::PacingConfig;
+    use zeroclaw_goal::{
+        accounting::{
+            GOAL_OPERATION_ACCOUNTING, GoalAbandonmentSettlement, GoalOperationAccounting,
+            GoalOperationGuard, GoalOperationRequest, GoalOperationSettlement,
+        },
+        task::{GoalAccountingState, GoalDispatchStart},
+    };
     use zeroclaw_providers::compatible::{AuthStyle, OpenAiCompatibleModelProvider};
     use zeroclaw_providers::reliable::ReliableModelProvider;
     use zeroclaw_providers::traits::{StreamOptions, StreamResult, TokenUsage};
     use zeroclaw_providers::{
         ModelProvider, ReliableProviderTerminalFailure, ReliableProviderTerminalFailureKind,
     };
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Ordinary-call fixture mirrors the production seam"
+    )]
+    async fn call_provider(
+        ctx: &TurnCtx<'_>,
+        provider: &dyn ModelProvider,
+        provider_name: &str,
+        model: &str,
+        dispatch_model: &str,
+        request: ChatRequest<'_>,
+        recovery_messages: Option<&[ChatMessage]>,
+        streaming: bool,
+        policy: ToolRoundPolicy,
+        iteration: usize,
+        guard_tools: Option<&[ToolSpec]>,
+        known_tool_names: &std::collections::HashSet<String>,
+    ) -> Result<ProviderCallOutcome> {
+        super::call_provider(
+            ctx,
+            provider,
+            provider_name,
+            model,
+            dispatch_model,
+            request,
+            recovery_messages,
+            streaming,
+            policy,
+            iteration,
+            guard_tools,
+            known_tool_names,
+            None,
+        )
+        .await
+    }
+
+    struct DispatchGateProvider {
+        gate: Arc<tokio::sync::Mutex<()>>,
+        calls: AtomicUsize,
+    }
+
+    impl Attributable for DispatchGateProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+
+        fn alias(&self) -> &str {
+            "dispatch-gate-test"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for DispatchGateProvider {
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> Result<String> {
+            unreachable!("the fixture uses structured chat")
+        }
+
+        async fn chat(&self, _: ChatRequest<'_>, _: &str, _: Option<f64>) -> Result<ChatResponse> {
+            assert!(
+                self.gate.try_lock().is_err(),
+                "dispatch must hold the gate on entry"
+            );
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn goal_dispatch_gate_survives_cooperative_yield_before_provider_poll() {
+        for step_timeout_secs in [None, Some(10)] {
+            let gate = Arc::new(tokio::sync::Mutex::new(()));
+            let start =
+                zeroclaw_goal::task::GoalDispatchStart::new(Arc::clone(&gate).lock_owned().await);
+            let provider = DispatchGateProvider {
+                gate: Arc::clone(&gate),
+                calls: AtomicUsize::new(0),
+            };
+            let observer = NoopObserver;
+            let pacing = PacingConfig {
+                step_timeout_secs,
+                ..Default::default()
+            };
+            let token = tokio_util::sync::CancellationToken::new();
+            let mut ctx = recovery_test_ctx(&observer, &pacing);
+            ctx.cancellation_token = Some(&token);
+            let messages = [ChatMessage::user("test")];
+            let known_tool_names = std::collections::HashSet::new();
+            let mut call = Box::pin(super::call_provider(
+                &ctx,
+                &provider,
+                "test-provider",
+                "test-model",
+                "test-model",
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking_level: None,
+                    thinking: None,
+                },
+                None,
+                false,
+                ToolRoundPolicy::Batch,
+                0,
+                None,
+                &known_tool_names,
+                Some(start),
+            ));
+
+            // Exhaust the current task's cooperative budget without yielding.
+            // Tokio's select then returns Pending before polling either arm.
+            while tokio::task::coop::has_budget_remaining() {
+                tokio::task::coop::consume_budget().await;
+            }
+            assert!(futures_util::poll!(call.as_mut()).is_pending());
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+            assert!(
+                gate.try_lock().is_err(),
+                "the unpolled dispatch must retain the gate"
+            );
+
+            tokio::task::yield_now().await;
+            assert!(futures_util::poll!(call.as_mut()).is_pending());
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+            assert!(
+                gate.try_lock().is_ok(),
+                "the gate must not cover the response wait"
+            );
+        }
+    }
 
     fn recovery_test_ctx<'a>(observer: &'a NoopObserver, pacing: &'a PacingConfig) -> TurnCtx<'a> {
         TurnCtx {
@@ -2792,6 +2946,10 @@ mod streaming_fallback_tests {
     #[derive(Clone, Copy)]
     enum LimitFixtureReply {
         Success,
+        JsonUsageMissingInput,
+        JsonUsageExplicitZero,
+        FallbackChain,
+        FallbackChainUnattributed,
         Cap(&'static str),
         Retryable,
     }
@@ -2806,12 +2964,26 @@ mod streaming_fallback_tests {
         Arc<AtomicUsize>,
         tokio::task::JoinHandle<()>,
     ) {
+        native_stream_fixture(
+            [LIMIT_OPEN, before_limit, LIMIT_TAIL, after_limit, stop].concat(),
+            nonstream,
+        )
+        .await
+    }
+
+    async fn native_stream_fixture(
+        sse: String,
+        nonstream: LimitFixtureReply,
+    ) -> (
+        zeroclaw_providers::anthropic::AnthropicModelProvider,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use axum::response::IntoResponse;
         let address = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", address.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
         let request_count = Arc::clone(&calls);
-        let sse = [LIMIT_OPEN, before_limit, LIMIT_TAIL, after_limit, stop].concat();
         let app = Router::new().route(
             "/v1/messages",
             post(move |axum::Json(request): axum::Json<serde_json::Value>| {
@@ -2834,6 +3006,30 @@ mod streaming_fallback_tests {
                                 "usage": {"input_tokens": 11, "output_tokens": 4},
                             }))
                             .into_response(),
+                            LimitFixtureReply::JsonUsageMissingInput | LimitFixtureReply::JsonUsageExplicitZero => {
+                                let mut usage = serde_json::json!({"cache_read_input_tokens":4,"output_tokens":2});
+                                if matches!(nonstream, LimitFixtureReply::JsonUsageExplicitZero) {
+                                    usage["input_tokens"] = serde_json::json!(0);
+                                }
+                                axum::Json(serde_json::json!({"model":"wire-model-version", "content":[{"type":"text", "text":"done"}], "stop_reason":"end_turn", "usage":usage})).into_response()
+                            }
+                            LimitFixtureReply::FallbackChain | LimitFixtureReply::FallbackChainUnattributed => {
+                                let mut prior = serde_json::json!({
+                                    "type": "message", "input_tokens": 7, "output_tokens": 2
+                                });
+                                if matches!(nonstream, LimitFixtureReply::FallbackChain) {
+                                    prior["model"] = serde_json::json!("model-a");
+                                }
+                                axum::Json(serde_json::json!({
+                                    "model": "model-b",
+                                    "content": [{"type": "text", "text": "recovered"}],
+                                    "stop_reason": "end_turn",
+                                    "usage": {"input_tokens": 11, "output_tokens": 4, "iterations": [
+                                        prior,
+                                        {"type": "fallback_message", "model": "model-b", "input_tokens": 11, "output_tokens": 4}
+                                    ]},
+                                })).into_response()
+                            }
                             LimitFixtureReply::Retryable => (
                                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                                 "fixture temporarily unavailable",
@@ -2852,6 +3048,192 @@ mod streaming_fallback_tests {
                 .base_url(&base)
                 .build();
         (provider, calls, server)
+    }
+
+    async fn stream_with_optional_output(
+        visible: bool,
+        output: Option<u64>,
+    ) -> ProviderCallOutcome {
+        let open = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":8}}}\n\n";
+        let text = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"visible\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+        );
+        let usage = output.map_or_else(
+            || serde_json::json!({}),
+            |output| serde_json::json!({"output_tokens": output}),
+        );
+        let delta = serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": usage,
+        });
+        let text = if visible { text } else { "" };
+        let sse = format!("{open}{text}data: {delta}\n\n{LIMIT_CLOSE}");
+        let (native, calls, server) = native_stream_fixture(sse, LimitFixtureReply::Success).await;
+        let provider =
+            ReliableModelProvider::new("test", vec![("primary".into(), Box::new(native))], 0, 0);
+        let outcome = call_native_limit(
+            &recovery_test_ctx(&NoopObserver, &PacingConfig::default()),
+            &provider,
+        )
+        .await;
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        let expected_requests = if visible { 1 } else { 2 };
+        assert_eq!(calls.load(Ordering::Relaxed), expected_requests);
+        assert_eq!(outcome.attempts.len(), expected_requests);
+        let expected_text = if visible { "visible" } else { "recovered" };
+        assert_eq!(
+            outcome.chat_result.as_ref().unwrap().text.as_deref(),
+            Some(expected_text)
+        );
+        outcome
+    }
+
+    async fn settle_rejected_stream_rows(
+        attempts: &[zeroclaw_providers::dispatch::AccountedAttempt],
+    ) -> Vec<zeroclaw_config::cost::types::CostRecord> {
+        let workspace = tempfile::tempdir().unwrap();
+        let tracker = Arc::new(
+            crate::cost::CostTracker::new(
+                zeroclaw_config::schema::CostConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                workspace.path(),
+            )
+            .unwrap(),
+        );
+        let pricing = Arc::new(std::collections::HashMap::from([(
+            "primary".into(),
+            [
+                ("requested-model.input".into(), 1.0),
+                ("requested-model.output".into(), 2.0),
+            ]
+            .into_iter()
+            .collect(),
+        )]));
+        let context = ToolLoopCostTrackingContext::new(tracker, pricing);
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(
+                Some(context),
+                crate::agent::cost::settle_provider_attempts(attempts, None),
+            )
+            .await
+            .unwrap();
+        match std::fs::read_to_string(workspace.path().join("state/costs.jsonl")) {
+            Ok(rows) => rows
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("reading isolated cost ledger: {error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_native_stream_does_not_price_omitted_output() {
+        use zeroclaw_providers::dispatch::{AttemptUsageOutcome, InvalidUsageReason};
+
+        // Check the control before the failing case, including its durable row.
+        let zero = stream_with_optional_output(false, Some(0)).await;
+        let rows = settle_rejected_stream_rows(&zero.attempts[..1]).await;
+        let [row] = rows.as_slice() else {
+            panic!("expected one rejected cost row for measured zero: {rows:?}");
+        };
+        assert_eq!((row.usage.input_tokens, row.usage.output_tokens), (8, 0));
+        assert!((row.usage.cost_usd - 8.0 / 1_000_000.0).abs() < 1e-12);
+
+        let omitted = stream_with_optional_output(false, None).await;
+        let rejected = &omitted.attempts[..1];
+        let rows = settle_rejected_stream_rows(rejected).await;
+        assert!(
+            matches!(rejected[0].outcome(), AttemptUsageOutcome::Invalid {
+                observed,
+                reason: InvalidUsageReason::MissingOutput,
+            } if observed.input_tokens == Some(8) && observed.output_tokens.is_none())
+                && rows.is_empty(),
+            "rejected attempt: {:?}; ledger rows: {rows:?}",
+            rejected[0].outcome()
+        );
+    }
+
+    #[tokio::test]
+    async fn unclassified_native_stream_cannot_price_incomplete_rejected_usage() {
+        use zeroclaw_providers::dispatch::AttemptUsageOutcome;
+
+        let outcome = stream_with_optional_output(true, None).await;
+        assert!(
+            matches!(outcome.attempts[0].outcome(), AttemptUsageOutcome::OutcomeUnknown {
+                observed: Some(observed),
+            } if observed.input_tokens == Some(8) && observed.output_tokens.is_none())
+        );
+        // A later protocol rejection settles these attempts without calling
+        // the semantic-empty rejection recorder.
+        let rows = settle_rejected_stream_rows(&outcome.attempts).await;
+        assert!(rows.is_empty(), "unexpected rejected cost rows: {rows:?}");
+    }
+
+    #[tokio::test]
+    async fn goal_rejected_stream_fallback_keeps_both_attempts_and_fences_successor() {
+        use zeroclaw_config::cost::types::CostRecord;
+        use zeroclaw_goal::{accounting::GoalOperationAccountingFactory, task::GoalTaskRegistry};
+
+        for (output, expected_state) in [
+            (None, GoalAccountingState::Invalid),
+            (Some(0), GoalAccountingState::OutcomeUnknown),
+        ] {
+            let (store, factory, tracker, scope, directory) =
+                crate::goal_accounting::tests::fixture().await;
+            let accountant = factory.for_scope(scope.clone());
+            let request = || GoalOperationRequest::new("primary", "requested-model");
+            accountant.admit(request()).await.unwrap();
+            GOAL_OPERATION_ACCOUNTING
+                .scope(Some(accountant.clone()), async {
+                    let outcome = stream_with_optional_output(false, output).await;
+                    crate::agent::cost::settle_provider_attempts(&outcome.attempts, Some(1))
+                        .await
+                        .unwrap();
+                })
+                .await;
+
+            let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+            assert_eq!(goal.accounting_state, expected_state, "output: {output:?}");
+            assert!(goal.pending_call_id.is_none());
+            assert_eq!(
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                    .unwrap()
+                    .0,
+                23,
+            );
+            let ledger =
+                std::fs::read_to_string(directory.path().join("state/costs.jsonl")).unwrap();
+            let records: Vec<CostRecord> = ledger
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let [rejected, fallback] = records.as_slice() else {
+                panic!("expected one ledger row per physical attempt: {records:?}");
+            };
+            assert_eq!(
+                (rejected.usage.input_tokens, rejected.usage.output_tokens),
+                (8, 0),
+            );
+            assert_eq!(
+                (fallback.usage.input_tokens, fallback.usage.output_tokens),
+                (11, 4),
+            );
+            assert!(
+                records
+                    .iter()
+                    .all(|row| row.task_id.as_deref() == Some(scope.task_id()))
+            );
+            let err = accountant.admit(request()).await.unwrap_err();
+            assert!(err.to_string().contains("incomplete"), "{err:#}");
+        }
     }
 
     async fn call_native_limit(
@@ -2890,6 +3272,181 @@ mod streaming_fallback_tests {
     }
 
     #[tokio::test]
+    async fn native_limit_recovery_expands_fallback_chain_after_stream_attempt() {
+        use zeroclaw_providers::dispatch::{AttemptChargeability, AttemptUsageOutcome};
+
+        const MALFORMED_LATER_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":\"4\"}}\n\n";
+
+        // Only the stream's own evidence settles its usage. A recovered reply
+        // must neither weaken a final count nor complete a lower bound.
+        for (after_limit, final_usage) in [("", true), (MALFORMED_LATER_USAGE, false)] {
+            let (primary, calls, server) = native_limit_provider_with_nonstream(
+                "",
+                after_limit,
+                LIMIT_CLOSE,
+                LimitFixtureReply::FallbackChain,
+            )
+            .await;
+            let provider = ReliableModelProvider::new(
+                "test",
+                vec![("primary".into(), Box::new(primary))],
+                0,
+                0,
+            );
+            let observer = NoopObserver;
+            let pacing = PacingConfig::default();
+            let ctx = recovery_test_ctx(&observer, &pacing);
+            let outcome = call_native_limit(&ctx, &provider).await;
+            server.abort();
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            assert_eq!(
+                outcome.chat_result.unwrap().text.as_deref(),
+                Some("recovered")
+            );
+            let attempts = outcome.attempts;
+            assert_eq!(attempts.len(), 3);
+            assert_native_limit_usage(attempts[0].outcome(), final_usage);
+            for (attempt, (model, input, output)) in attempts[1..]
+                .iter()
+                .zip([("model-a", 7, 2), ("model-b", 11, 4)])
+            {
+                assert_eq!(attempt.model(), model);
+                assert!(attempt.is_model_attributed());
+                assert_eq!(attempt.chargeability(), AttemptChargeability::Billable);
+                assert!(
+                    matches!(
+                        attempt.outcome(),
+                        AttemptUsageOutcome::Complete(usage)
+                            if usage.input_tokens == Some(input)
+                                && usage.output_tokens == Some(output)
+                    ),
+                    "{attempt:?}"
+                );
+            }
+
+            let recorder = Arc::new(CapSettlementRecorder::default());
+            GOAL_OPERATION_ACCOUNTING
+                .scope(Some(recorder.clone()), async {
+                    crate::agent::cost::settle_provider_attempts(&attempts, Some(2))
+                        .await
+                        .unwrap();
+                })
+                .await;
+            let settled = recorder.settled.lock();
+            assert_eq!(settled.len(), 1);
+            assert_eq!(
+                settled[0].accounting_state,
+                if final_usage {
+                    GoalAccountingState::Complete
+                } else {
+                    GoalAccountingState::OutcomeUnknown
+                }
+            );
+            assert_eq!(
+                settled[0]
+                    .events
+                    .iter()
+                    .map(|event| (event.usage.input_tokens, event.usage.output_tokens))
+                    .collect::<Vec<_>>(),
+                vec![(Some(12), Some(3)), (Some(7), Some(2)), (Some(11), Some(4)),]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_fallback_handoff_settles_attributed_and_unattributed_attempts_once() {
+        use crate::agent::turn::execution::ProviderCallHandoff;
+        use std::collections::HashMap;
+        use zeroclaw_providers::dispatch::{AccountedChatScope, ProviderDispatch};
+
+        for attributed in [true, false] {
+            let reply = if attributed {
+                LimitFixtureReply::FallbackChain
+            } else {
+                LimitFixtureReply::FallbackChainUnattributed
+            };
+            let (provider, calls, server) =
+                native_limit_provider_with_nonstream("", "", LIMIT_CLOSE, reply).await;
+            let workspace = tempfile::TempDir::new().unwrap();
+            let tracker = Arc::new(
+                crate::cost::CostTracker::new(
+                    zeroclaw_config::schema::CostConfig::default(),
+                    workspace.path(),
+                )
+                .unwrap(),
+            );
+            let rates = HashMap::from([
+                ("model-a.input".to_string(), 1.0),
+                ("model-a.output".to_string(), 2.0),
+                ("model-b.input".to_string(), 3.0),
+                ("model-b.output".to_string(), 4.0),
+                ("(unattributed).input".to_string(), 99.0),
+                ("(unattributed).output".to_string(), 99.0),
+            ]);
+            let ctx = ToolLoopCostTrackingContext::new(
+                tracker,
+                Arc::new(HashMap::from([("limit-fixture".to_string(), rates)])),
+            );
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let task = zeroclaw_spawn::spawn!(async move {
+                TOOL_LOOP_COST_TRACKING_CONTEXT
+                    .scope(Some(ctx), async move {
+                        let scope = AccountedChatScope::new();
+                        let _handoff = ProviderCallHandoff::new(&scope);
+                        let messages = [ChatMessage::user("go")];
+                        scope
+                            .scope(ProviderDispatch::from_ref(&provider).chat(
+                                ChatRequest {
+                                    messages: &messages,
+                                    tools: None,
+                                    thinking: None,
+                                    thinking_level: None,
+                                },
+                                "model-a",
+                                None,
+                            ))
+                            .await
+                            .expect("fallback response");
+                        ready_tx.send(()).unwrap();
+                        std::future::pending::<()>().await;
+                    })
+                    .await;
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), ready_rx)
+                .await
+                .expect("decoded fallback")
+                .expect("task alive");
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            let stored = std::fs::read_to_string(workspace.path().join("state/costs.jsonl"))
+                .expect("cost ledger");
+            let rows: Vec<zeroclaw_config::cost::types::CostRecord> = stored
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(
+                rows[0].usage.model,
+                if attributed {
+                    "model-a"
+                } else {
+                    "(unattributed)"
+                }
+            );
+            assert_eq!(rows[0].usage.pricing_available, attributed);
+            assert_eq!(
+                rows[0].usage.unpriced_tokens,
+                if attributed { 0 } else { 9 }
+            );
+            assert_eq!(rows[1].usage.model, "model-b");
+            assert!(rows[1].usage.pricing_available);
+            assert!(rows[1].usage.cost_usd > 0.0);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn native_output_limit_recovers_only_without_output_or_tool_activity() {
         const TEXT: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial answer\"}}\n\n";
         const TOOL: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"input\":{}}}\n\n";
@@ -2923,23 +3480,23 @@ mod streaming_fallback_tests {
             "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"none\"}}\n\n";
         const NULL: &str =
             "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null}}\n\n";
-        for (before, after, backup, reliable, successful) in [
-            (TEXT, "", true, true, false),
-            ("", TOOL, true, true, false),
-            (BAD_TEXT, "", true, true, false),
-            (BAD_START, "", true, true, false),
-            (NONEMPTY_START, "", true, true, false),
-            (EMPTY_START, "", true, true, true),
-            (PARTIAL_MARKER, "", true, true, false),
-            (COMPLETE_MARKER, "", true, true, true),
-            (MISSING_REASON, "", true, true, true),
-            ("", MISSING_REASON, true, true, true),
-            ("", NONE_LITERAL, true, true, false),
-            (NULL, "", true, true, true),
-            ("", NULL, true, true, true),
-            ("", "", true, true, true),
-            ("", "", false, true, true),
-            ("", "", false, false, false),
+        for (before, after, backup, reliable, successful, final_usage) in [
+            (TEXT, "", true, true, false, true),
+            ("", TOOL, true, true, false, false),
+            (BAD_TEXT, "", true, true, false, true),
+            (BAD_START, "", true, true, false, true),
+            (NONEMPTY_START, "", true, true, false, true),
+            (EMPTY_START, "", true, true, true, true),
+            (PARTIAL_MARKER, "", true, true, false, true),
+            (COMPLETE_MARKER, "", true, true, true, true),
+            (MISSING_REASON, "", true, true, true, true),
+            ("", MISSING_REASON, true, true, true, true),
+            ("", NONE_LITERAL, true, true, false, false),
+            (NULL, "", true, true, true, true),
+            ("", NULL, true, true, true, true),
+            ("", "", true, true, true, true),
+            ("", "", false, true, true, true),
+            ("", "", false, false, false, true),
         ] {
             let (primary, calls, server) =
                 native_limit_provider(before, after, LIMIT_CLOSE, None).await;
@@ -2975,14 +3532,7 @@ mod streaming_fallback_tests {
             );
             assert_eq!(outcome.attempts.len(), 1 + usize::from(successful));
             assert_eq!(outcome.accepted_route.is_some(), successful);
-            assert!(matches!(
-                outcome.attempts[0].outcome(),
-                zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
-                if usage.input_tokens == Some(12)
-                    && usage.output_tokens == Some(3)
-                    && usage.cached_input_tokens == Some(4)
-                    && usage.cache_creation_input_tokens == Some(2)
-            ));
+            assert_native_limit_usage(outcome.attempts[0].outcome(), final_usage);
             if successful {
                 assert_eq!(
                     outcome.chat_result.unwrap().usage.unwrap().input_tokens,
@@ -2996,6 +3546,32 @@ mod streaming_fallback_tests {
                 ));
             }
         }
+    }
+
+    fn assert_native_limit_usage(
+        outcome: &zeroclaw_providers::dispatch::AttemptUsageOutcome,
+        final_usage: bool,
+    ) {
+        use zeroclaw_providers::dispatch::AttemptUsageOutcome::{Complete, OutcomeUnknown};
+        let usage = match (outcome, final_usage) {
+            (Complete(usage), true)
+            | (
+                OutcomeUnknown {
+                    observed: Some(usage),
+                },
+                false,
+            ) => usage,
+            _ => panic!("unexpected cap accounting {outcome:?}, final={final_usage}"),
+        };
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cached_input_tokens,
+                usage.cache_creation_input_tokens,
+            ),
+            (Some(12), Some(3), Some(4), Some(2)),
+        );
     }
 
     #[tokio::test]
@@ -3079,17 +3655,7 @@ mod streaming_fallback_tests {
             );
             assert_eq!(outcome.attempts.len(), 1 + usize::from(recover), "{label}");
             assert_eq!(outcome.accepted_route.is_some(), recover, "{label}");
-            assert!(
-                matches!(
-                    outcome.attempts[0].outcome(),
-                    zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
-                    if usage.input_tokens == Some(12)
-                        && usage.output_tokens == Some(3)
-                        && usage.cached_input_tokens == Some(4)
-                        && usage.cache_creation_input_tokens == Some(2)
-                ),
-                "{label}"
-            );
+            assert_native_limit_usage(outcome.attempts[0].outcome(), recover);
             if recover {
                 assert_eq!(
                     outcome.chat_result.unwrap().usage.unwrap().input_tokens,
@@ -3180,14 +3746,7 @@ mod streaming_fallback_tests {
         };
         assert_eq!(rejected.provider_ref(), "native-leaf");
         assert_eq!(accepted.provider_ref(), "rescue");
-        assert!(matches!(
-            rejected.outcome(),
-            zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
-                if usage.input_tokens == Some(12)
-                    && usage.output_tokens == Some(3)
-                    && usage.cached_input_tokens == Some(4)
-                    && usage.cache_creation_input_tokens == Some(2)
-        ));
+        assert_native_limit_usage(rejected.outcome(), true);
         assert_eq!(
             outcome.chat_result.unwrap().usage.unwrap().input_tokens,
             Some(11),
@@ -3382,16 +3941,18 @@ mod streaming_fallback_tests {
             server.abort();
             assert!(server.await.unwrap_err().is_cancelled());
             assert_eq!(primary_calls.load(Ordering::Relaxed), 1, "{label}");
-            let actual = calls.lock().unwrap();
-            let actual_names: Vec<_> = actual.iter().map(|(name, _)| *name).collect();
-            assert_eq!(actual_names, expected, "{label}");
-            for (name, model) in actual.iter() {
-                let expected_model = if *name == "fresh" {
-                    "requested-model"
-                } else {
-                    "pinned-inner"
-                };
-                assert_eq!(model, expected_model, "{label}: {name}");
+            {
+                let actual = calls.lock().unwrap();
+                let actual_names: Vec<_> = actual.iter().map(|(name, _)| *name).collect();
+                assert_eq!(actual_names, expected, "{label}");
+                for (name, model) in actual.iter() {
+                    let expected_model = if *name == "fresh" {
+                        "requested-model"
+                    } else {
+                        "pinned-inner"
+                    };
+                    assert_eq!(model, expected_model, "{label}: {name}");
+                }
             }
             let attempts: Vec<_> = outcome.attempts.iter().map(|a| a.provider_ref()).collect();
             assert_eq!(
@@ -3399,13 +3960,15 @@ mod streaming_fallback_tests {
                 [&["native-leaf"][..], expected].concat(),
                 "{label}"
             );
-            assert!(matches!(
-                outcome.attempts[0].outcome(),
-                zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
-                    if usage.input_tokens == Some(12) && usage.output_tokens == Some(3)
-                        && usage.cached_input_tokens == Some(4)
-                        && usage.cache_creation_input_tokens == Some(2)
-            ));
+            assert_native_limit_usage(outcome.attempts[0].outcome(), true);
+            if label == "visible inner cap" {
+                assert!(matches!(
+                    outcome.attempts[1].outcome(),
+                    zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown {
+                        observed: Some(usage)
+                    } if usage.input_tokens == Some(5) && usage.output_tokens == Some(1)
+                ));
+            }
 
             match label {
                 "preserve origin" | "visible inner cap" => {
@@ -3450,7 +4013,7 @@ mod streaming_fallback_tests {
                         Some(11)
                     );
                     if label == "inner accepted" {
-                        check_priced_nested_limit_settlement(&outcome.attempts);
+                        check_priced_nested_limit_settlement(&outcome.attempts).await;
                     }
                 }
             }
@@ -3518,7 +4081,7 @@ mod streaming_fallback_tests {
         }
     }
 
-    fn check_priced_nested_limit_settlement(
+    async fn check_priced_nested_limit_settlement(
         attempts: &[zeroclaw_providers::dispatch::AccountedAttempt],
     ) {
         let workspace = tempfile::tempdir().unwrap();
@@ -3557,9 +4120,13 @@ mod streaming_fallback_tests {
         .collect();
         let context = ToolLoopCostTrackingContext::new(tracker, Arc::new(pricing));
         let totals = Arc::clone(&context.turn_usage);
-        TOOL_LOOP_COST_TRACKING_CONTEXT.sync_scope(Some(context), || {
-            crate::agent::cost::settle_provider_attempts(attempts, Some(1));
-        });
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(context), async {
+                crate::agent::cost::settle_provider_attempts(attempts, Some(1))
+                    .await
+                    .unwrap();
+            })
+            .await;
         let totals = *totals.lock();
         assert_eq!(
             (
@@ -3667,17 +4234,493 @@ mod streaming_fallback_tests {
 
     #[tokio::test]
     async fn native_output_limit_drop_during_recovery_settles_only_rejected_attempt() {
-        check_native_output_limit_cancellation(true, false).await;
-        check_native_output_limit_cancellation(true, true).await;
+        check_native_output_limit_cancellation(true, false, None).await;
+        check_native_output_limit_cancellation(true, true, None).await;
     }
 
     #[tokio::test]
     async fn native_output_limit_cooperative_cancel_settles_only_rejected_attempt() {
-        check_native_output_limit_cancellation(false, false).await;
-        check_native_output_limit_cancellation(false, true).await;
+        check_native_output_limit_cancellation(false, false, None).await;
+        check_native_output_limit_cancellation(false, true, None).await;
     }
 
-    async fn check_native_output_limit_cancellation(abrupt: bool, nested: bool) {
+    #[derive(Default)]
+    struct CapSettlementRecorder {
+        abandonment: parking_lot::Mutex<Option<GoalAbandonmentSettlement>>,
+        settled: parking_lot::Mutex<Vec<GoalOperationSettlement>>,
+    }
+
+    #[async_trait]
+    impl GoalOperationAccounting for CapSettlementRecorder {
+        async fn admit(&self, _: GoalOperationRequest) -> Result<()> {
+            Ok(())
+        }
+
+        fn admission_guard(&self) -> Result<GoalOperationGuard> {
+            Ok(GoalOperationGuard::new(()))
+        }
+
+        fn set_abandonment_settlement(&self, source: GoalAbandonmentSettlement) {
+            self.abandonment.lock().replace(source);
+        }
+
+        async fn begin_dispatch(&self) -> Result<GoalDispatchStart> {
+            Ok(GoalDispatchStart::new(
+                Arc::new(tokio::sync::Mutex::new(())).lock_owned().await,
+            ))
+        }
+
+        async fn settle(&self, settlement: GoalOperationSettlement) -> Result<()> {
+            self.settled.lock().push(settlement);
+            Ok(())
+        }
+
+        async fn release_unstarted(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn pricing_complete(&self) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_native_output_limit_drop_leaves_settlement_to_goal() {
+        let recorder = Arc::new(CapSettlementRecorder::default());
+        GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(recorder.clone()),
+                check_native_output_limit_cancellation(true, false, Some(&recorder)),
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn goal_native_output_limit_recovery_with_final_usage_settles_complete() {
+        check_goal_native_output_limit(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn goal_native_output_limit_recovery_with_lower_bound_usage_stays_unknown() {
+        check_goal_native_output_limit(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn goal_native_output_limit_denied_recovery_with_final_usage_settles_complete() {
+        check_goal_native_output_limit(true, false).await;
+    }
+
+    async fn check_goal_native_output_limit(
+        final_usage: bool,
+        recover: bool,
+    ) -> Vec<zeroclaw_providers::dispatch::AccountedAttempt> {
+        check_goal_native_output_limit_with_suffix(final_usage, recover, "", final_usage).await
+    }
+
+    async fn check_goal_native_output_limit_with_suffix(
+        final_usage: bool,
+        recover: bool,
+        suffix: &str,
+        expected_complete: bool,
+    ) -> Vec<zeroclaw_providers::dispatch::AccountedAttempt> {
+        let cap = if final_usage {
+            LIMIT_TAIL
+        } else {
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n"
+        };
+        let (primary, calls, server) = native_stream_fixture(
+            [LIMIT_OPEN, cap, suffix, LIMIT_CLOSE].concat(),
+            LimitFixtureReply::Success,
+        )
+        .await;
+        let provider: Box<dyn ModelProvider> = if recover {
+            Box::new(ReliableModelProvider::new(
+                "test",
+                vec![("primary".into(), Box::new(primary))],
+                0,
+                0,
+            ))
+        } else {
+            Box::new(primary)
+        };
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let ctx = recovery_test_ctx(&observer, &pacing);
+        let recorder = Arc::new(CapSettlementRecorder::default());
+        let attempts = GOAL_OPERATION_ACCOUNTING
+            .scope(Some(recorder.clone()), async {
+                let outcome = call_native_limit(&ctx, provider.as_ref()).await;
+                if recover {
+                    assert_eq!(
+                        outcome.chat_result.unwrap().text.as_deref(),
+                        Some("recovered"),
+                    );
+                } else {
+                    assert!(
+                        zeroclaw_providers::anthropic_incomplete_from_error(
+                            &outcome.chat_result.unwrap_err()
+                        )
+                        .is_some()
+                    );
+                }
+                crate::agent::cost::settle_provider_attempts(
+                    &outcome.attempts,
+                    recover.then_some(1),
+                )
+                .await
+                .unwrap();
+                outcome.attempts
+            })
+            .await;
+        let settled = recorder.settled.lock();
+        assert_eq!(settled.len(), 1);
+        assert_eq!(
+            settled[0].accounting_state,
+            if expected_complete {
+                GoalAccountingState::Complete
+            } else {
+                GoalAccountingState::OutcomeUnknown
+            }
+        );
+        let events = &settled[0].events;
+        assert_eq!(events.len(), 1 + usize::from(recover));
+        assert_eq!(events[0].usage.input_tokens, Some(12));
+        assert_eq!(
+            events[0].usage.output_tokens,
+            Some(if final_usage { 3 } else { 1 })
+        );
+        assert_eq!(events[0].usage.cached_input_tokens, Some(4));
+        assert_eq!(events[0].usage.cache_creation_input_tokens, Some(2));
+        if recover {
+            assert_eq!(events[1].usage.input_tokens, Some(11));
+            assert_eq!(events[1].usage.output_tokens, Some(4));
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1 + usize::from(recover));
+        server.abort();
+        attempts
+    }
+
+    #[tokio::test]
+    async fn goal_native_output_limit_final_usage_persists_and_gates_successor() {
+        use crate::goal_accounting::{
+            ModelProviderGoalUsagePricer, RuntimeGoalOperationAccountingFactory,
+        };
+        use std::collections::HashMap;
+        use zeroclaw_goal::{accounting::GoalOperationAccountingFactory, task::GoalTaskRegistry};
+
+        for (final_usage, suffix, expected_tokens, expected_state) in [
+            (true, "", 30, GoalAccountingState::Complete),
+            (false, "", 28, GoalAccountingState::OutcomeUnknown),
+            (
+                true,
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":\"4\"}}\n\n",
+                30,
+                GoalAccountingState::OutcomeUnknown,
+            ),
+        ] {
+            let attempts = check_goal_native_output_limit_with_suffix(
+                final_usage,
+                true,
+                suffix,
+                expected_state == GoalAccountingState::Complete,
+            )
+            .await;
+            let (store, _fixture_factory, tracker, scope, _dir) =
+                crate::goal_accounting::tests::fixture().await;
+            let pricing = Arc::new(HashMap::from([(
+                "primary".to_owned(),
+                ["input", "output", "cached_input", "cache_write"]
+                    .into_iter()
+                    .map(|dimension| (format!("requested-model.{dimension}"), 1.0))
+                    .collect(),
+            )]));
+            let factory = RuntimeGoalOperationAccountingFactory::new(
+                store.clone() as Arc<dyn GoalTaskRegistry>,
+                Arc::clone(&tracker),
+                "main",
+                Arc::new(ModelProviderGoalUsagePricer::new(pricing)),
+            )
+            .unwrap();
+            let accountant = factory.for_scope(scope.clone());
+            accountant
+                .admit(GoalOperationRequest::new("primary", "requested-model"))
+                .await
+                .unwrap();
+            GOAL_OPERATION_ACCOUNTING
+                .scope(Some(accountant.clone()), async {
+                    crate::agent::cost::settle_provider_attempts(&attempts, Some(1))
+                        .await
+                        .unwrap();
+                })
+                .await;
+            let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+            assert_eq!(goal.accounting_state, expected_state);
+            assert!(goal.pending_call_id.is_none());
+            assert_eq!(
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                    .unwrap()
+                    .0,
+                expected_tokens
+            );
+            let next = accountant
+                .admit(GoalOperationRequest::new("primary", "requested-model"))
+                .await;
+            if expected_state == GoalAccountingState::Complete {
+                next.unwrap();
+                accountant.release_unstarted().await.unwrap();
+            } else {
+                assert!(next.unwrap_err().to_string().contains("incomplete"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_successful_anthropic_stream_requires_trustworthy_usage() {
+        use crate::goal_accounting::{
+            ModelProviderGoalUsagePricer, RuntimeGoalOperationAccountingFactory,
+        };
+        use std::collections::HashMap;
+        use zeroclaw_goal::{accounting::GoalOperationAccountingFactory, task::GoalTaskRegistry};
+
+        let cases = [
+            (
+                r#"{"input_tokens":6,"cache_read_input_tokens":null,"cache_creation_input_tokens":null,"output_tokens":1}"#,
+                r#"{"input_tokens":null,"output_tokens":3}"#,
+                GoalAccountingState::Complete,
+                9,
+            ),
+            (
+                r#"{"input_tokens":null,"output_tokens":1}"#,
+                r#"{"input_tokens":null,"output_tokens":3}"#,
+                GoalAccountingState::OutcomeUnknown,
+                3,
+            ),
+            (
+                r#"{"input_tokens":6,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":1}"#,
+                r#"{"output_tokens":3}"#,
+                GoalAccountingState::Complete,
+                15,
+            ),
+            (
+                r#"{"input_tokens":6,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":1}"#,
+                r#"{"input_tokens":20,"output_tokens":3}"#,
+                GoalAccountingState::Complete,
+                29,
+            ),
+            (
+                r#"{"input_tokens":"20","cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":1}"#,
+                r#"{"output_tokens":3}"#,
+                GoalAccountingState::OutcomeUnknown,
+                9,
+            ),
+            (
+                r#"{"input_tokens":6,"cache_read_input_tokens":"500","cache_creation_input_tokens":2,"output_tokens":1}"#,
+                r#"{"output_tokens":3}"#,
+                GoalAccountingState::OutcomeUnknown,
+                11,
+            ),
+            (
+                r#"{"output_tokens":1}"#,
+                r#"{"output_tokens":3}"#,
+                GoalAccountingState::OutcomeUnknown,
+                3,
+            ),
+            (
+                r#"{"input_tokens":6,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":1}"#,
+                r#"{"input_tokens":"20","output_tokens":3}"#,
+                GoalAccountingState::OutcomeUnknown,
+                15,
+            ),
+            (
+                r#"{"input_tokens":6,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":1}"#,
+                r#"{"output_tokens":"3"}"#,
+                GoalAccountingState::OutcomeUnknown,
+                13,
+            ),
+        ];
+        for (initial_usage, final_usage, expected_state, expected_tokens) in cases {
+            let stream = format!(
+                concat!(
+                    "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{}}}}}\n\n",
+                    "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"done\"}}}}\n\n",
+                    "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
+                    "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{}}}\n\n",
+                    "event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                ),
+                initial_usage, final_usage
+            );
+            let (provider, calls, server) =
+                native_stream_fixture(stream, LimitFixtureReply::Success).await;
+            let (store, _fixture_factory, tracker, scope, _dir) =
+                crate::goal_accounting::tests::fixture().await;
+            let pricing = Arc::new(HashMap::from([(
+                "primary".to_owned(),
+                ["input", "output", "cached_input", "cache_write"]
+                    .into_iter()
+                    .map(|dimension| (format!("requested-model.{dimension}"), 1.0))
+                    .collect(),
+            )]));
+            let factory = RuntimeGoalOperationAccountingFactory::new(
+                store.clone() as Arc<dyn GoalTaskRegistry>,
+                Arc::clone(&tracker),
+                "main",
+                Arc::new(ModelProviderGoalUsagePricer::new(pricing)),
+            )
+            .unwrap();
+            let accountant = factory.for_scope(scope.clone());
+            accountant
+                .admit(GoalOperationRequest::new("primary", "requested-model"))
+                .await
+                .unwrap();
+            GOAL_OPERATION_ACCOUNTING
+                .scope(Some(accountant.clone()), async {
+                    let observer = NoopObserver;
+                    let pacing = PacingConfig::default();
+                    let ctx = recovery_test_ctx(&observer, &pacing);
+                    let outcome = call_native_limit(&ctx, &provider).await;
+                    assert_eq!(outcome.chat_result.unwrap().text.as_deref(), Some("done"));
+                    crate::agent::cost::settle_provider_attempts(&outcome.attempts, Some(1))
+                        .await
+                        .unwrap();
+                })
+                .await;
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            server.abort();
+            let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+            assert_eq!(goal.accounting_state, expected_state, "{initial_usage}");
+            assert_eq!(
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                    .unwrap()
+                    .0,
+                expected_tokens
+            );
+            let next = accountant
+                .admit(GoalOperationRequest::new("primary", "requested-model"))
+                .await;
+            if expected_state == GoalAccountingState::Complete {
+                next.unwrap();
+                accountant.release_unstarted().await.unwrap();
+            } else {
+                assert!(next.unwrap_err().to_string().contains("incomplete"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_native_thinking_json_requires_complete_input_usage() {
+        use crate::goal_accounting::{
+            ModelProviderGoalUsagePricer, RuntimeGoalOperationAccountingFactory,
+        };
+        use std::collections::HashMap;
+        use zeroclaw_goal::{accounting::GoalOperationAccountingFactory, task::GoalTaskRegistry};
+
+        for (reply, expected_state) in [
+            (
+                LimitFixtureReply::JsonUsageMissingInput,
+                GoalAccountingState::OutcomeUnknown,
+            ),
+            (
+                LimitFixtureReply::JsonUsageExplicitZero,
+                GoalAccountingState::Complete,
+            ),
+        ] {
+            let (provider, calls, server) = native_stream_fixture(String::new(), reply).await;
+            let (store, _, tracker, scope, _directory) =
+                crate::goal_accounting::tests::fixture().await;
+            let rates: HashMap<_, _> = ["input", "output", "cached_input", "cache_write"]
+                .into_iter()
+                .map(|dimension| (format!("requested-model.{dimension}"), 1.0))
+                .collect();
+            let pricing = Arc::new(HashMap::from([
+                ("primary".to_owned(), rates.clone()),
+                ("limit-fixture".to_owned(), rates),
+            ]));
+            let factory = RuntimeGoalOperationAccountingFactory::new(
+                store.clone() as Arc<dyn GoalTaskRegistry>,
+                Arc::clone(&tracker),
+                "main",
+                Arc::new(ModelProviderGoalUsagePricer::new(pricing)),
+            )
+            .unwrap();
+            let accountant = factory.for_scope(scope.clone());
+            accountant
+                .admit(GoalOperationRequest::new("primary", "requested-model"))
+                .await
+                .unwrap();
+            GOAL_OPERATION_ACCOUNTING
+                .scope(Some(accountant.clone()), async {
+                    let observer = NoopObserver;
+                    let pacing = PacingConfig::default();
+                    let ctx = recovery_test_ctx(&observer, &pacing);
+                    let messages = [ChatMessage::user("go")];
+                    let outcome = call_provider(
+                        &ctx,
+                        &provider,
+                        "primary",
+                        "requested-model",
+                        "requested-model",
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
+                                budget_tokens: 1024,
+                                display: None,
+                            }),
+                            thinking_level: None,
+                        },
+                        None,
+                        true,
+                        ToolRoundPolicy::Batch,
+                        0,
+                        None,
+                        &std::collections::HashSet::new(),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(outcome.chat_result.unwrap().text.as_deref(), Some("done"));
+                    assert_eq!(outcome.attempts[0].model(), "requested-model");
+                    assert_eq!(outcome.attempts[0].provider_ref(), "limit-fixture");
+                    crate::agent::cost::settle_provider_attempts(&outcome.attempts, Some(1))
+                        .await
+                        .unwrap();
+                })
+                .await;
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            server.abort();
+            let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+            assert_eq!(goal.accounting_state, expected_state);
+            assert_eq!(
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                    .unwrap()
+                    .0,
+                6
+            );
+            let (_, cost, priced) = tracker
+                .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                .unwrap();
+            assert!(priced);
+            assert!(cost > 0.0);
+            let next = accountant
+                .admit(GoalOperationRequest::new("primary", "requested-model"))
+                .await;
+            if expected_state == GoalAccountingState::Complete {
+                next.unwrap();
+                accountant.release_unstarted().await.unwrap();
+            } else {
+                assert!(next.is_err());
+            }
+        }
+    }
+
+    async fn check_native_output_limit_cancellation(
+        abrupt: bool,
+        nested: bool,
+        goal: Option<&CapSettlementRecorder>,
+    ) {
         let (primary, calls, server) = native_limit_provider("", "", LIMIT_CLOSE, None).await;
         let started = Arc::new(tokio::sync::Notify::new());
         let inner = ReliableModelProvider::new(
@@ -3764,13 +4807,37 @@ mod streaming_fallback_tests {
                 assert!(is_tool_loop_cancelled(&outcome.chat_result.unwrap_err()));
                 assert!(outcome.accepted_route.is_none());
                 assert_eq!(outcome.attempts.len(), 2);
-                crate::agent::cost::settle_provider_attempts(&outcome.attempts, None);
+                crate::agent::cost::settle_provider_attempts(&outcome.attempts, None)
+                    .await
+                    .unwrap();
                 None
             }
         }).await;
         drop(call);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(sibling_calls.load(Ordering::Relaxed), 0);
+        if let Some(recorder) = goal {
+            assert_eq!(totals.lock().input_tokens, 0);
+            assert!(!workspace.path().join("state/costs.jsonl").exists());
+            assert!(recorder.settled.lock().is_empty());
+            let source = recorder.abandonment.lock().take().unwrap();
+            recorder.settle(source()).await.unwrap();
+            {
+                let settled = recorder.settled.lock();
+                assert_eq!(settled.len(), 1);
+                assert_eq!(
+                    settled[0].accounting_state,
+                    GoalAccountingState::OutcomeUnknown
+                );
+                assert_eq!(settled[0].events.len(), 1);
+                assert_eq!(settled[0].events[0].usage.input_tokens, Some(12));
+                assert_eq!(settled[0].events[0].usage.output_tokens, Some(3));
+            }
+            assert!(!workspace.path().join("state/costs.jsonl").exists());
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            return;
+        }
         let totals = *totals.lock();
         assert_eq!(
             (

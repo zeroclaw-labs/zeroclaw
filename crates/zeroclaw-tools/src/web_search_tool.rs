@@ -3062,6 +3062,7 @@ fn codex_search_failure(err: anyhow::Error) -> anyhow::Error {
     // Only the tool's own dispatch callback has already selected a Fluent message.
     // Never forward an opaque provider error, including its source chain.
     let key = match err.downcast::<SearchError>() {
+        Ok(SearchError::UnaccountedGoal) => "tool-web-search-tool-error-goal-usage-unavailable",
         Ok(SearchError::Dispatch(refusal)) => return refusal,
         Ok(SearchError::RateLimited) => {
             return http_search_failure("codex", reqwest::StatusCode::TOO_MANY_REQUESTS);
@@ -3592,6 +3593,14 @@ mod tests {
             )
         );
         assert!(other.contains("503") && !other.contains(RATE_LIMITED_HINT.as_str()));
+    }
+
+    #[test]
+    fn codex_goal_search_refusal_explains_that_no_request_was_sent() {
+        use zeroclaw_providers::openai_codex::search::SearchError;
+        let message = codex_search_failure(SearchError::UnaccountedGoal.into()).to_string();
+        assert!(message.contains("No request was sent"), "{message}");
+        assert!(message.contains("Goal can continue"), "{message}");
     }
 
     // Tool locale and catalogs are cached process-wide. Use a fresh process so

@@ -1976,7 +1976,7 @@ rpc_type! {
 }
 
 rpc_type! {
-    /// Per-(provider, model) usage for one turn. Counts every billable
+    /// Per-(provider, model) usage for one turn. Counts every usage-bearing
     /// attempt, including rejected fallback attempts.
     #[derive(Default, PartialEq)]
     pub struct ProviderUsageTotals {
@@ -1992,8 +1992,11 @@ rpc_type! {
 rpc_type! {
     /// Turn-wide usage totals on `TurnComplete`, the RPC counterpart of the
     /// gateway chat socket's `done` frame. Totals and `usage_by_provider`
-    /// include every billable attempt; the `last_*` fields and context
-    /// limits describe the accepted call that served the turn.
+    /// include recorded usage for usage-bearing attempts and may be incomplete.
+    /// The `model` and `last_*` fields describe the accepted attempt; an
+    /// unknown model can be labelled `(unattributed)`. Context limits follow
+    /// the route used to dispatch that call, which can differ from the
+    /// provider-reported model after server-side fallback.
     #[derive(Default, PartialEq)]
     pub struct TurnUsageTotals {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2003,7 +2006,8 @@ rpc_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub tokens_used: Option<u64>,
         /// Sum of `usage_by_provider[*].cost_usd`; absent when the sum is
-        /// not positive (an unpriced turn).
+        /// not positive. This can mean unpriced usage or a known zero cost;
+        /// absence alone does not distinguish them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub cost_usd: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2012,10 +2016,10 @@ rpc_type! {
         pub model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub last_input_tokens: Option<u64>,
-        /// Proactive-trim budget of the serving route.
+        /// Proactive-trim budget of the route used for the accepted call.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub max_context_tokens: Option<u64>,
-        /// Configured context window of the serving model.
+        /// Configured context window of the route used for the accepted call.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub model_context_window: Option<u64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

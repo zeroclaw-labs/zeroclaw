@@ -14,6 +14,30 @@ use zeroclaw_api::model_provider::{
 
 pub(crate) mod accounting;
 
+/// Mark a Goal-owned tool call as requiring accounted model usage.
+pub async fn scope_goal_tool_usage<F: Future>(future: F) -> F::Output {
+    accounting::scope_goal_tool_usage(future).await
+}
+
+/// Whether the current tool call belongs to a Goal requiring accounted usage.
+#[must_use]
+pub fn goal_tool_usage_required() -> bool {
+    accounting::goal_tool_usage_required()
+}
+
+/// Whether a provider error identifies a refused unaccounted Goal tool call.
+#[must_use]
+pub fn is_unaccounted_goal_tool_call(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<accounting::UnaccountedGoalToolCall>())
+}
+
+/// Refuse Goal tool model work unless an outer accounting collector is active.
+pub fn require_goal_tool_collector() -> anyhow::Result<()> {
+    accounting::require_goal_tool_collector().map_err(Into::into)
+}
+
 tokio::task_local! {
     static PROFILE_EFFORT_ENABLED: bool;
 }
@@ -29,6 +53,12 @@ pub(crate) fn profile_effort_enabled() -> bool {
         .try_with(|enabled| *enabled)
         .unwrap_or(false)
 }
+
+/// Display label for usage whose serving model could not be established.
+///
+/// The label alone does not determine priceability: a real model may have the
+/// same name. Use the attempt's `is_model_attributed()` method instead.
+pub const UNATTRIBUTED_MODEL: &str = "(unattributed)";
 
 /// Why a provider supplied usage observation cannot be billed as complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +83,7 @@ pub enum AttemptUsageOutcome {
     },
 }
 
-/// Derived completeness of all physical leaves in one call report.
+/// Derived completeness of all reported model attempts in one call report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallAccountingState {
     Complete,
@@ -72,20 +102,42 @@ impl AttemptUsageOutcome {
     }
 }
 
-/// One actual physical provider leaf, in first-poll order.
+/// Whether the provider bills a reported attempt, independently of its usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptChargeability {
+    /// Apply the ordinary rate sheet to this attempt.
+    Billable,
+    /// Provider evidence establishes that the attempt is not billed.
+    NotBilled,
+    /// The available provider evidence does not establish chargeability.
+    Unknown,
+}
+
+/// One provider/model attempt, in dispatch order. A provider may report more
+/// than one attempt within a single physical request.
 #[derive(Debug, Clone)]
 pub struct AccountedAttempt {
     provider_ref: String,
     model: String,
+    model_attributed: bool,
     outcome: AttemptUsageOutcome,
+    chargeability: AttemptChargeability,
 }
 
 impl AccountedAttempt {
-    pub(crate) fn new(provider_ref: String, model: String, outcome: AttemptUsageOutcome) -> Self {
+    pub(crate) fn new(
+        provider_ref: String,
+        model: String,
+        model_attributed: bool,
+        outcome: AttemptUsageOutcome,
+        chargeability: AttemptChargeability,
+    ) -> Self {
         Self {
             provider_ref,
             model,
+            model_attributed,
             outcome,
+            chargeability,
         }
     }
 
@@ -94,14 +146,27 @@ impl AccountedAttempt {
         &self.provider_ref
     }
 
+    /// Serving model, or [`UNATTRIBUTED_MODEL`] when it was not established.
     #[must_use]
     pub fn model(&self) -> &str {
         &self.model
     }
 
+    /// Whether `model()` identifies the model that performed this attempt.
+    #[must_use]
+    pub fn is_model_attributed(&self) -> bool {
+        self.model_attributed
+    }
+
     #[must_use]
     pub fn outcome(&self) -> &AttemptUsageOutcome {
         &self.outcome
+    }
+
+    /// Provider billing classification, independent of usage completeness.
+    #[must_use]
+    pub fn chargeability(&self) -> AttemptChargeability {
+        self.chargeability
     }
 }
 
@@ -113,19 +178,25 @@ impl AccountedAttempt {
 pub struct RejectedAttempt {
     provider_ref: String,
     model: String,
+    model_attributed: bool,
     usage: crate::traits::TokenUsage,
+    chargeability: AttemptChargeability,
 }
 
 impl RejectedAttempt {
     pub(crate) fn new(
         provider_ref: String,
         model: String,
+        model_attributed: bool,
         usage: crate::traits::TokenUsage,
+        chargeability: AttemptChargeability,
     ) -> Self {
         Self {
             provider_ref,
             model,
+            model_attributed,
             usage,
+            chargeability,
         }
     }
 
@@ -136,15 +207,27 @@ impl RejectedAttempt {
     }
 
     #[must_use]
-    /// Served model used for rejected-cost attribution.
+    /// Served model, or [`UNATTRIBUTED_MODEL`] if it was not established.
     pub fn model(&self) -> &str {
         &self.model
     }
 
+    /// Whether `model()` identifies the model that performed this attempt.
     #[must_use]
-    /// Final cumulative usage snapshot for this one physical attempt.
+    pub fn is_model_attributed(&self) -> bool {
+        self.model_attributed
+    }
+
+    #[must_use]
+    /// Final cumulative usage snapshot for this rejected model attempt.
     pub fn usage(&self) -> &crate::traits::TokenUsage {
         &self.usage
+    }
+
+    /// Provider billing classification, independent of usage completeness.
+    #[must_use]
+    pub fn chargeability(&self) -> AttemptChargeability {
+        self.chargeability
     }
 
     #[must_use]
@@ -158,7 +241,9 @@ impl RejectedAttempt {
     }
 }
 
-/// Immutable actual route of a transport-successful Reliable completion.
+/// Immutable selected dispatch route of a transport-successful completion.
+/// A provider's server-side fallback can report a different serving model in
+/// the accounted attempts without changing this route's selected model.
 #[derive(Debug, Clone)]
 pub struct AcceptedRoute {
     provider_ref: String,
@@ -186,7 +271,8 @@ impl AcceptedRoute {
     }
 
     #[must_use]
-    /// Served model that produced the accepted candidate.
+    /// Model selected for the accepted dispatch route. It need not be the
+    /// model reported by a provider's server-side fallback.
     pub fn model(&self) -> &str {
         &self.model
     }
@@ -258,7 +344,9 @@ impl AccountedCallReport {
                 } => Some(RejectedAttempt::new(
                     attempt.provider_ref().to_string(),
                     attempt.model().to_string(),
+                    attempt.is_model_attributed(),
                     usage.clone(),
+                    attempt.chargeability(),
                 )),
                 _ => None,
             })
@@ -267,7 +355,7 @@ impl AccountedCallReport {
         self
     }
 
-    /// Actual physical provider leaves, in first-poll order.
+    /// Reported provider/model attempts, in dispatch order.
     #[must_use]
     pub fn attempts(&self) -> &[AccountedAttempt] {
         &self.attempts
@@ -304,7 +392,8 @@ impl AccountedCallReport {
     }
 
     #[must_use]
-    /// Rejected attempts, in dispatch order, for cost-only accounting.
+    /// Rejected attempts, in dispatch order, with reported usage. An attempt
+    /// can report tokens even when the provider confirms it was not billed.
     pub fn rejected_attempts(&self) -> &[RejectedAttempt] {
         &self.rejected_attempts
     }
@@ -343,8 +432,9 @@ impl AccountedCallReport {
     }
 }
 
-/// A successful response plus billed usage from Reliable attempts that were
-/// rejected before that response was accepted.
+/// A successful response plus reported usage from attempts rejected before
+/// that response was accepted. Reported tokens do not by themselves imply
+/// that an attempt was billed.
 ///
 /// `response.usage` always describes the accepted attempt. The sidecar is for
 /// cost accounting only; it must not be used as context-window usage or
@@ -453,8 +543,8 @@ impl AccountedChatScope {
     }
 
     /// Record usage for a terminal stream response rejected by runtime semantic
-    /// validation. It preserves the physical leaf and changes only its usage
-    /// completeness to an interrupted lower bound.
+    /// validation. It preserves the physical leaf and valid lower-bound usage
+    /// without treating incomplete counters as reported zero.
     pub fn record_stream_semantic_rejection_usage(&self, usage: crate::traits::TokenUsage) {
         accounting::record_stream_semantic_rejection_usage(usage);
     }
@@ -596,6 +686,9 @@ where
     let mut recovery = None;
     let mut started = false;
     futures_util::future::poll_fn(move |cx| {
+        if let Err(error) = accounting::require_goal_tool_collector() {
+            return Poll::Ready(Err(error.into()));
+        }
         if structured && !started {
             started = true;
             match accounting::cap_recovery_for_chat(receiver, requested) {
@@ -635,6 +728,9 @@ where
     let mut future = Box::pin(future);
     let mut attempt = accounting::AttemptState::unstarted(provider_ref, model);
     futures_util::future::poll_fn(move |cx| {
+        if let Err(error) = accounting::require_goal_tool_collector() {
+            return Poll::Ready(Err(error.into()));
+        }
         attempt.start();
         let mut poll = || Pin::as_mut(&mut future).poll(cx);
         let result = match attempt.lease() {
@@ -659,6 +755,18 @@ fn finish_provider_error(lease: &accounting::AttemptLease, error: &anyhow::Error
     } else {
         lease.finish_error_with_usage(crate::reliable::terminal_error_usage(error));
     }
+}
+
+/// Refuse a Goal tool stream before the provider constructs it.
+///
+/// This is an ordinary stream error because `StreamError::Terminal` is reserved
+/// for completed non-streaming calls. A caller that falls back reaches the
+/// non-streaming guard, which returns the typed refusal without dispatching.
+fn refused_goal_tool_stream<T: Send + 'static>()
+-> Option<stream::BoxStream<'static, StreamResult<T>>> {
+    let error = accounting::require_goal_tool_collector().err()?;
+    let refusal = zeroclaw_api::model_provider::StreamError::ModelProvider(error.to_string());
+    Some(stream::once(std::future::ready(Err(refusal))).boxed())
 }
 
 impl ProviderDispatch {
@@ -767,6 +875,8 @@ where
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<AccountedChatResponse> {
+        // This private collector is not settled into a surrounding Goal.
+        accounting::refuse_goal_tool_private_collector()?;
         let scope = AccountedChatScope::new();
         let result = scope.scope(self.chat(request, model, temperature)).await;
         if result.is_ok() {
@@ -861,6 +971,9 @@ where
         options: StreamOptions,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        if let Some(refused) = refused_goal_tool_stream() {
+            return refused;
+        }
         let attribution = zeroclaw_log::attribution_span!(&*self.inner);
         // Enter attribution synchronously so model_scope uses it as parent.
         // Enter model_scope while constructing the inner stream as well as while
@@ -926,6 +1039,9 @@ where
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
+        if let Some(refused) = refused_goal_tool_stream() {
+            return refused;
+        }
         let provider_ref = provider_reference(&*self.inner);
         let model_name = model.to_string();
         let mut inner_stream = self.inner.call_target().stream_chat_with_system(
@@ -962,6 +1078,9 @@ where
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
+        if let Some(refused) = refused_goal_tool_stream() {
+            return refused;
+        }
         let provider_ref = provider_reference(&*self.inner);
         let model_name = model.to_string();
         let mut inner_stream = self.inner.call_target().stream_chat_with_history(
@@ -1087,6 +1206,8 @@ where
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<AccountedChatResponse> {
+        // Do not shadow an outer Goal collector with an unsettled private one.
+        accounting::refuse_goal_tool_private_collector()?;
         let scope = AccountedChatScope::new();
         let result = scope
             .scope(self.chat_with_tools(messages, tools, model, temperature))
@@ -1988,6 +2109,241 @@ mod tests {
             let chunks = [StreamChunk::delta("ok"), StreamChunk::final_chunk()];
             stream::iter(chunks.map(Ok)).boxed()
         }
+    }
+
+    #[tokio::test]
+    async fn goal_tool_dispatch_refuses_unaccounted_model_calls() {
+        let provider = EveryMethodFake;
+        let dispatch = ProviderDispatch::from_ref(&provider);
+        let history = [ChatMessage::user("hello")];
+        let request = ChatRequest {
+            messages: &history,
+            tools: None,
+            thinking_level: None,
+            thinking: None,
+        };
+        scope_goal_tool_usage(async {
+            let error = dispatch.chat(request, "m", None).await.unwrap_err();
+            assert!(is_unaccounted_goal_tool_call(&error));
+            assert!(crate::reliable::is_non_retryable(&error));
+            let budget = zeroclaw_api::model_provider::GenerationAttemptBudget::new(1);
+            assert!(
+                dispatch
+                    .chat_with_attempt_budget(request, "m", None, ToolRoundPolicy::Batch, &budget)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(budget.remaining(), 1);
+            assert!(dispatch.chat_accounted(request, "m", None).await.is_err());
+            assert!(dispatch.simple_chat("hello", "m", None).await.is_err());
+            assert!(
+                dispatch
+                    .chat_with_history(&history, "m", None)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                dispatch
+                    .chat_with_tools(&history, &[], "m", None)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                dispatch
+                    .chat_with_tools_accounted(&history, &[], "m", None)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                dispatch
+                    .chat_with_system(None, "hello", "m", None)
+                    .await
+                    .is_err()
+            );
+            let mut stream = dispatch.stream_chat(request, "m", None, StreamOptions::new(true));
+            assert!(stream.next().await.unwrap().is_err());
+            let mut stream = dispatch.stream_chat_with_system(
+                None,
+                "hello",
+                "m",
+                None,
+                StreamOptions::new(true),
+            );
+            assert!(stream.next().await.unwrap().is_err());
+            let mut stream =
+                dispatch.stream_chat_with_history(&history, "m", None, StreamOptions::new(true));
+            assert!(stream.next().await.unwrap().is_err());
+            assert!(dispatch.list_models().await.is_ok());
+        })
+        .await;
+
+        assert!(dispatch.chat(request, "m", None).await.is_ok());
+        let scope = AccountedChatScope::new();
+        assert!(
+            scope_goal_tool_usage(scope.scope(dispatch.chat(request, "m", None)))
+                .await
+                .is_ok()
+        );
+        scope_goal_tool_usage(scope.scope(async {
+            assert!(dispatch.chat_accounted(request, "m", None).await.is_err());
+            assert!(
+                dispatch
+                    .chat_with_tools_accounted(&history, &[], "m", None)
+                    .await
+                    .is_err()
+            );
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_tool_stream_refusal_precedes_provider_stream_construction() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct EagerStream(Arc<AtomicUsize>);
+        impl Attributable for EagerStream {
+            fn role(&self) -> Role {
+                Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+            }
+            fn alias(&self) -> &str {
+                "eager"
+            }
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for EagerStream {
+            async fn chat_with_system(
+                &self,
+                _: Option<&str>,
+                _: &str,
+                _: &str,
+                _: Option<f64>,
+            ) -> anyhow::Result<String> {
+                Ok("ok".into())
+            }
+            async fn chat(
+                &self,
+                _: ChatRequest<'_>,
+                _: &str,
+                _: Option<f64>,
+            ) -> anyhow::Result<ChatResponse> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(ChatResponse {
+                    text: Some("ok".into()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                })
+            }
+            fn stream_chat_with_tool_round_policy(
+                &self,
+                _: ChatRequest<'_>,
+                _: &str,
+                _: Option<f64>,
+                _: StreamOptions,
+                _: ToolRoundPolicy,
+            ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                stream::empty().boxed()
+            }
+            fn stream_chat_with_system(
+                &self,
+                _: Option<&str>,
+                _: &str,
+                _: &str,
+                _: Option<f64>,
+                _: StreamOptions,
+            ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                stream::empty().boxed()
+            }
+            fn stream_chat_with_history(
+                &self,
+                _: &[ChatMessage],
+                _: &str,
+                _: Option<f64>,
+                _: StreamOptions,
+            ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                stream::empty().boxed()
+            }
+        }
+
+        async fn assert_refused<T>(mut stream: stream::BoxStream<'static, StreamResult<T>>) {
+            let error = match stream.next().await {
+                Some(Err(error)) => error,
+                _ => panic!("expected a stream refusal"),
+            };
+            assert!(matches!(
+                error,
+                zeroclaw_api::model_provider::StreamError::ModelProvider(ref message)
+                    if message.contains("was not sent")
+            ));
+            assert!(stream.next().await.is_none());
+        }
+
+        let constructions = Arc::new(AtomicUsize::new(0));
+        let provider = EagerStream(Arc::clone(&constructions));
+        let dispatch = ProviderDispatch::from_ref(&provider);
+        let request = ChatRequest {
+            messages: &[],
+            tools: None,
+            thinking_level: None,
+            thinking: None,
+        };
+        let history = [ChatMessage::user("hello")];
+        scope_goal_tool_usage(async {
+            assert_refused(dispatch.stream_chat(request, "m", None, StreamOptions::new(true)))
+                .await;
+            let error = dispatch.chat(request, "m", None).await.unwrap_err();
+            assert!(is_unaccounted_goal_tool_call(&error));
+            assert!(crate::reliable::is_non_retryable(&error));
+            assert_refused(dispatch.stream_chat_with_system(
+                None,
+                "hello",
+                "m",
+                None,
+                StreamOptions::new(true),
+            ))
+            .await;
+            let error = dispatch.chat(request, "m", None).await.unwrap_err();
+            assert!(is_unaccounted_goal_tool_call(&error));
+            assert!(crate::reliable::is_non_retryable(&error));
+            assert_refused(dispatch.stream_chat_with_history(
+                &history,
+                "m",
+                None,
+                StreamOptions::new(true),
+            ))
+            .await;
+            let error = dispatch.chat(request, "m", None).await.unwrap_err();
+            assert!(is_unaccounted_goal_tool_call(&error));
+            assert!(crate::reliable::is_non_retryable(&error));
+        })
+        .await;
+        assert_eq!(constructions.load(Ordering::SeqCst), 0);
+
+        async fn exercise(
+            dispatch: &ProviderDispatchRef<'_>,
+            request: ChatRequest<'_>,
+            history: &[ChatMessage],
+        ) {
+            dispatch.chat(request, "m", None).await.unwrap();
+            drop(dispatch.stream_chat(request, "m", None, StreamOptions::new(true)));
+            drop(dispatch.stream_chat_with_system(
+                None,
+                "hello",
+                "m",
+                None,
+                StreamOptions::new(true),
+            ));
+            drop(dispatch.stream_chat_with_history(history, "m", None, StreamOptions::new(true)));
+        }
+        exercise(&dispatch, request, &history).await;
+        assert_eq!(constructions.load(Ordering::SeqCst), 4);
+        let scope = AccountedChatScope::new();
+        scope_goal_tool_usage(scope.scope(exercise(&dispatch, request, &history))).await;
+        assert_eq!(constructions.load(Ordering::SeqCst), 8);
+        assert!(AccountedChatScope::new().take().attempts().is_empty());
     }
 
     /// Runs one dispatcher call in its own accounting scope and summarises

@@ -577,9 +577,17 @@ async fn execute_one_tool_with_provenance(
     // thread stack (cron_uses_memory_free_8695).
     let execute = scope_parent_turn_events(
         parent_events,
-        Box::pin(crate::agent::turn::without_tool_protocol_prompts(
-            context.run(tool.execute_with_context(call_arguments.clone(), &context)),
-        )),
+        Box::pin(async {
+            let execution = crate::agent::turn::without_tool_protocol_prompts(
+                context.run(tool.execute_with_context(call_arguments.clone(), &context)),
+            );
+            // Only Goal-owned tools require an admitted accounting collector.
+            if crate::agent::cost::goal_operation_accounting_is_scoped() {
+                zeroclaw_providers::dispatch::scope_goal_tool_usage(execution).await
+            } else {
+                execution.await
+            }
+        }),
     )
     .instrument(tool_span.clone());
     let tool_result = LOCAL_FILE_DIFF_CAPTURE
@@ -1124,6 +1132,105 @@ mod tests {
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
     use zeroclaw_api::tool::{Tool, ToolExecutionContext};
+
+    struct ScopeProbeTool;
+
+    impl zeroclaw_api::attribution::Attributable for ScopeProbeTool {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::System
+        }
+        fn alias(&self) -> &str {
+            "scope-probe"
+        }
+    }
+
+    #[async_trait]
+    impl Tool for ScopeProbeTool {
+        fn name(&self) -> &str {
+            "scope_probe"
+        }
+        fn description(&self) -> &str {
+            "Reports the current accounting scope"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
+        async fn execute(&self, _: serde_json::Value) -> anyhow::Result<crate::tools::ToolResult> {
+            Ok(crate::tools::ToolResult {
+                success: true,
+                output: zeroclaw_providers::dispatch::goal_tool_usage_required()
+                    .to_string()
+                    .into(),
+                error: None,
+            })
+        }
+    }
+
+    struct ScopeProbeAccountant;
+
+    #[async_trait]
+    impl zeroclaw_goal::accounting::GoalOperationAccounting for ScopeProbeAccountant {
+        async fn admit(
+            &self,
+            _: zeroclaw_goal::accounting::GoalOperationRequest,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn admission_guard(&self) -> anyhow::Result<zeroclaw_goal::accounting::GoalOperationGuard> {
+            unreachable!()
+        }
+        async fn begin_dispatch(&self) -> anyhow::Result<zeroclaw_goal::task::GoalDispatchStart> {
+            unreachable!()
+        }
+        async fn settle(
+            &self,
+            _: zeroclaw_goal::accounting::GoalOperationSettlement,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn release_unstarted(&self) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn pricing_complete(&self) -> anyhow::Result<bool> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_tool_execution_scopes_model_usage_without_changing_ordinary_turns() {
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(ScopeProbeTool)];
+        // Bind metadata for the lifetime of both async tool calls.
+        let meta = test_turn_meta();
+        let run = || {
+            execute_one_tool(
+                "scope_probe",
+                serde_json::json!({}),
+                Some("test-call"),
+                ToolDispatchContext {
+                    interactive_authorization: false,
+                    tools_registry: &tools,
+                    activated_tools: None,
+                    excluded_tools: &[],
+                    approval: None,
+                    model_switch_callback: None,
+                },
+                &meta,
+                &NoopObserver,
+                None,
+                None,
+                None,
+            )
+        };
+        assert_eq!(run().await.unwrap().output, "false");
+        let accountant: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+            Arc::new(ScopeProbeAccountant);
+        let goal = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(Some(accountant), run())
+            .await
+            .unwrap();
+        assert_eq!(goal.output, "true");
+        assert_eq!(run().await.unwrap().output, "false");
+    }
 
     #[tokio::test]
     async fn local_file_diff_executor_requires_live_native_read_admission() {

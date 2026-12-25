@@ -2702,11 +2702,11 @@ fn hard_link_for_backup(original: &Path, link: &Path) -> std::io::Result<()> {
     std::fs::hard_link(original, link)
 }
 
-/// Fsync the directory entry so a subsequent rename inside it is durable.
+/// Fsync the directory so names created or renamed inside it are durable.
 /// Uses `FILE_FLAG_BACKUP_SEMANTICS` on Windows, tolerating the expected
 /// `ERROR_ACCESS_DENIED` (5) from `FlushFileBuffers` on directory handles while
 /// propagating directory-open and all other flush errors.
-fn sync_directory(path: &Path) -> Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         let dir = std::fs::File::open(path)

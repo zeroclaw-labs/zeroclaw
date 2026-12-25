@@ -64,7 +64,7 @@ fn session_goal_task(task_id: &str, session_id: &str) -> TaskRecord {
         originator_chain: Vec::new(),
         delivered: false,
         idem_key: None,
-        principal_id: Some("matrix:@operator:example.test".into()),
+        principal_id: Some("@operator:example.test".into()),
         session_id: Some(session_id.into()),
         execution_epoch: 0,
         started_at: "2026-08-30T00:00:00Z".into(),
@@ -284,7 +284,7 @@ fn migration_converges_upstream_v8_without_losing_terminal_settlement_schema() {
         verify
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .expect("read schema version"),
-        13
+        14
     );
     let columns: Vec<String> = verify
         .prepare("PRAGMA table_info(tasks)")
@@ -1371,7 +1371,7 @@ async fn migration_fails_nonterminal_legacy_goals_but_keeps_terminal_audit_rows(
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read migrated schema version");
     assert_eq!(
-        schema_version, 13,
+        schema_version, 14,
         "migration records the final control-plane schema"
     );
     let running: (String, Option<String>, Option<String>) = verify
@@ -1802,10 +1802,10 @@ async fn boot_recovery_fails_corrupt_session_goal_without_extension() {
         .expect("open replacement fixture database")
         .execute(
             "INSERT INTO tasks (
-                 id, kind, agent, status, owner_pid, owner_boot_id, session_id,
-                 execution_epoch, started_at
+                 id, kind, agent, status, owner_pid, owner_boot_id, principal_id,
+                 session_id, execution_epoch, started_at
              ) VALUES ('corrupt-replace', 'goal', 'main', 'running', 999999, 'boot-old',
-                       'session-replace', 1, 'now')",
+                       '@operator:example.test', 'session-replace', 1, 'now')",
             [],
         )
         .expect("insert corrupt replacement fixture");
