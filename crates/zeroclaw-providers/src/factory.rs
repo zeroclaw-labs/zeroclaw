@@ -1753,7 +1753,7 @@ impl FamilyProviderFactory for TelnyxModelProviderConfig {
         &self,
         alias: &str,
         key: Option<&str>,
-        api_url: Option<&str>,
+        _api_url: Option<&str>,
         opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
         let mut b = crate::telnyx::TelnyxModelProvider::builder(alias)

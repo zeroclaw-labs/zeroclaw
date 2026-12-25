@@ -47050,7 +47050,7 @@ default_model = "legacy-model"
         }
 
         let mut masked = config.clone();
-        crate::traits::MaskSecrets::mask_secrets(&mut masked);
+        crate::traits::MaskSecrets::mask_secrets(&mut masked).unwrap();
         let masked_json = serde_json::to_string(&masked).unwrap();
         for (path, value) in paths {
             assert!(!masked_json.contains(value), "{path} survives masking");
@@ -47211,7 +47211,7 @@ default_model = "legacy-model"
             .find(|field| field.name == path)
             .unwrap_or_else(|| panic!("{path} must be a property"));
         let mut masked = config.clone();
-        crate::traits::MaskSecrets::mask_secrets(&mut masked);
+        crate::traits::MaskSecrets::mask_secrets(&mut masked).unwrap();
         let mut snapshot = serde_json::to_value(&masked).unwrap();
         for segment in path.split('.') {
             snapshot = snapshot[segment].clone();

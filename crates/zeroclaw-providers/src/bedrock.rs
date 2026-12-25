@@ -922,14 +922,6 @@ impl BedrockModelProvider {
         format!("https://{ENDPOINT_PREFIX}.{region}.amazonaws.com/model/{model_id}/converse")
     }
 
-    fn converse_url(&self, region: &str, model_id: &str) -> String {
-        #[cfg(test)]
-        if let Some(base_url) = &self.test_base_url {
-            return format!("{base_url}/model/{model_id}/converse");
-        }
-        Self::endpoint_url(region, model_id)
-    }
-
     fn request_url(&self, region: &str, model_id: &str) -> anyhow::Result<reqwest::Url> {
         #[cfg(test)]
         if let Some(base_url) = &self.test_base_url {

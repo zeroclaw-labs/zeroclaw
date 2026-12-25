@@ -1,7 +1,5 @@
 //! Provider-neutral embedding contract.
 
-use async_trait::async_trait;
-
 /// Identity persisted alongside vector data.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
