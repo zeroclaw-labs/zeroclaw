@@ -350,6 +350,50 @@ want only specific `<server>__<tool>` calls auto-approved. To disconnect,
 remove `"health"` from the bundles granted to the agent and restart the
 session.
 
+### Example: video and image generation with Magic Hour
+
+[Magic Hour](https://magichour.ai/mcp) hosts a Streamable HTTP MCP server for
+creating and editing video, images, and audio. It needs a Magic Hour account and
+an [API key](https://magichour.ai/developer?tab=api-keys). Generations use that
+account's credits.
+
+```toml
+[[mcp.servers]]
+name = "magic_hour"
+transport = "http"
+url = "https://mcp.magichour.ai/?profile=core"
+tool_timeout_secs = 600
+
+[mcp_bundles.media]
+servers = ["magic_hour"]
+
+[agents.assistant]
+mcp_bundles = ["media"]
+```
+
+Merge these entries into your existing `config.toml` and append `"media"` to
+the intended agent's `mcp_bundles` list. Then store the key through the masked
+prompt as `Bearer YOUR_API_KEY`, and restart the session:
+
+```sh
+zeroclaw config set mcp.servers.magic_hour.headers.Authorization
+```
+
+`?profile=core` lists the main creation, upload, account, and wait tools. The
+[full list](https://docs.magichour.ai/integration/mcp-tools.md) at
+`https://mcp.magichour.ai/` is several times larger, so pair it with
+[deferred loading](#deferred-loading). The profile only shortens the list. It
+does not limit what the key can do.
+
+Start with `magic_hour__get_account_info`, which reads the credit balance.
+Tools that create media spend credits, so leave them out of
+`risk_profiles.<alias>.auto_approve` and list any that must always prompt under
+`always_ask`. Prompts and any files you supply are sent to Magic Hour. When a
+job runs longer than the timeout, call the matching `magic_hour__wait_for_*`
+tool with the returned project ID instead of creating the media again. To
+disconnect, remove `"magic_hour"` from the bundles granted to the agent and
+restart the session.
+
 ## Editing servers
 
 Three surfaces edit the same `[[mcp.servers]]` table:
