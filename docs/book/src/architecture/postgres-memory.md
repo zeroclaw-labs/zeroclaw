@@ -102,6 +102,8 @@ of an existing `vector(N)` column is not automatic: migrate the column offline
   are not logged.
 - Vector retrieval runs only on the shared plane (`recall` / `recall_for_agents`).
   Principal-scoped (`*_for_principal`) operations stay fail-closed.
-- Rollback: set `vector_enabled = false` or `search_mode = "bm25"`. The column and
-  extension may remain without affecting keyword recall; stored memory rows are
-  preserved.
+- Rollback: `memory.search_mode = "bm25"` only stops vector retrieval; `store`
+  can still call the embedder for writes. To stop sending new writes to the
+  embedder, set `storage.postgres.<alias>.vector_enabled = false` and reopen the
+  backend with that configuration. The column and extension may remain without
+  affecting keyword recall; stored memory rows are preserved.

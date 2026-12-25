@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
 use postgres::types::ToSql;
-use postgres::{Client, NoTls, Row};
+use postgres::{Client, IsolationLevel, NoTls, Row};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -708,26 +708,13 @@ impl PostgresMemory {
         Ok(())
     }
 
-    fn vectors_marked_stale_on_client(
-        client: &mut Client,
-        qualified_meta: &str,
-        table: &str,
-    ) -> Result<bool> {
-        let key = Self::stale_meta_key(table);
-        let row = client.query_opt(
-            &format!("SELECT value FROM {qualified_meta} WHERE key = $1"),
-            &[&key],
-        )?;
-        Ok(row.is_some_and(|row| row.get::<_, String>(0) != "0"))
-    }
-
-    fn mark_vectors_stale_on_client(
-        client: &mut Client,
+    fn mark_vectors_stale_tx(
+        tx: &mut postgres::Transaction<'_>,
         qualified_meta: &str,
         table: &str,
     ) -> Result<()> {
         let key = Self::stale_meta_key(table);
-        client.execute(
+        tx.execute(
             &format!(
                 "INSERT INTO {qualified_meta} (key, value) VALUES ($1, '1') \
                  ON CONFLICT (key) DO UPDATE SET value = '1'"
@@ -735,6 +722,61 @@ impl PostgresMemory {
             &[&key],
         )?;
         Ok(())
+    }
+
+    fn inspect_embedding_column_tx(
+        tx: &mut postgres::Transaction<'_>,
+        schema: &str,
+        table: &str,
+    ) -> Result<EmbeddingColumnState> {
+        let row = tx.query_opt(
+            "
+            SELECT format_type(a.atttypid, a.atttypmod)
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1
+              AND c.relname = $2
+              AND a.attname = 'embedding'
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+            ",
+            &[&schema, &table],
+        )?;
+        Ok(match row {
+            Some(row) => parse_embedding_column_type(&row.get::<_, String>(0)),
+            None => EmbeddingColumnState::Missing,
+        })
+    }
+
+    fn vectors_marked_stale_on_transaction(
+        tx: &mut postgres::Transaction<'_>,
+        qualified_meta: &str,
+        table: &str,
+    ) -> Result<bool> {
+        let key = Self::stale_meta_key(table);
+        let row = tx.query_opt(
+            &format!("SELECT value FROM {qualified_meta} WHERE key = $1"),
+            &[&key],
+        )?;
+        Ok(row.is_some_and(|row| row.get::<_, String>(0) != "0"))
+    }
+
+    fn stored_embedding_identity_on_transaction(
+        tx: &mut postgres::Transaction<'_>,
+        qualified_meta: &str,
+        table: &str,
+    ) -> Result<Option<EmbeddingIdentity>> {
+        let keys = Self::identity_meta_keys(table).to_vec();
+        let rows = tx.query(
+            &format!("SELECT key, value FROM {qualified_meta} WHERE key = ANY($1) ORDER BY key"),
+            &[&keys],
+        )?;
+        Ok(Self::identity_from_meta_rows(
+            table,
+            rows.into_iter()
+                .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1))),
+        ))
     }
 
     fn mark_vectors_stale_if_meta_exists(
@@ -1423,11 +1465,17 @@ impl PostgresMemory {
             let vector_entries = if need_vector {
                 match vector_literal.as_deref() {
                     Some(literal) => {
-                        let stored_identity_result = Self::stored_embedding_identity_on_client(
-                            &mut client,
-                            &qualified_meta,
-                            &table,
-                        );
+                        let mut tx = client
+                            .build_transaction()
+                            .isolation_level(IsolationLevel::RepeatableRead)
+                            .read_only(true)
+                            .start()?;
+                        let stored_identity_result =
+                            Self::stored_embedding_identity_on_transaction(
+                                &mut tx,
+                                &qualified_meta,
+                                &table,
+                            );
                         let (stored_identity, metadata_unavailable) = match stored_identity_result {
                             Ok(identity) => (identity, false),
                             Err(error) => {
@@ -1453,8 +1501,8 @@ impl PostgresMemory {
                             .as_ref()
                             .is_some_and(|expected| stored_identity.as_ref() == Some(expected));
                         let vectors_stale = if !metadata_unavailable && identity_matches {
-                            match Self::vectors_marked_stale_on_client(
-                                &mut client,
+                            match Self::vectors_marked_stale_on_transaction(
+                                &mut tx,
                                 &qualified_meta,
                                 &table,
                             ) {
@@ -1539,11 +1587,15 @@ impl PostgresMemory {
                             if until_owned.is_some() {
                                 params.push(&until_owned);
                             }
-                            match client.query(&sql, &params) {
-                                Ok(rows) => rows
-                                    .iter()
-                                    .map(Self::row_to_entry)
-                                    .collect::<Result<Vec<MemoryEntry>>>()?,
+                            match tx.query(&sql, &params) {
+                                Ok(rows) => {
+                                    let entries = rows
+                                        .iter()
+                                        .map(Self::row_to_entry)
+                                        .collect::<Result<Vec<MemoryEntry>>>()?;
+                                    tx.commit()?;
+                                    entries
+                                }
                                 Err(error) => {
                                     if matches!(mode_for_thread, SearchMode::Embedding) {
                                         return Err(anyhow::Error::from(error)
@@ -2144,7 +2196,9 @@ impl Memory for PostgresMemory {
         let qualified_table = self.qualified_table.clone();
         let qualified_agents = self.qualified_agents.clone();
         let qualified_meta = self.qualified_meta.clone();
+        let schema = self.schema.clone();
         let table = self.table.clone();
+        let vector_enabled = self.vector_enabled;
         let expected_identity = snapshot.identity.clone();
         let key = key.to_string();
         let content = content.to_string();
@@ -2186,45 +2240,49 @@ impl Memory for PostgresMemory {
                     session_id = EXCLUDED.session_id
                 "
             );
-            let write_embedding_fallback = |client: &mut Client| -> Result<()> {
-                match client.execute(
-                    &stmt_with_embedding,
-                    &[
-                        &id,
-                        &key,
-                        &content,
-                        &category,
-                        &now,
-                        &now,
-                        &sid,
-                        &aid,
-                        &None::<String>,
-                    ],
-                ) {
-                    Ok(_) => Ok(()),
-                    Err(error) => {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({
-                                "key": key.as_str(),
-                                "error": format!("{error}"),
-                            })),
-                            "memory store: could not write the embedding column; persisting row without touching it"
-                        );
-                        client.execute(
-                            &stmt_plain,
-                            &[&id, &key, &content, &category, &now, &now, &sid, &aid],
-                        )?;
-                        if let Err(marker_error) = Self::mark_vectors_stale_on_client(
-                            client,
-                            &qualified_meta,
-                            &table,
+
+            // Plain/fallback writer: content + old-vector invalidation happen in
+            // one transaction. It also detects a column created after a
+            // disabled handle opened, and never commits content before the
+            // stale marker is written.
+            let write_fallback = |client: &mut Client| -> Result<()> {
+                let mut tx = client.transaction()?;
+                Self::lock_identity_guard_tx(&mut tx, &qualified_meta, &table)?;
+                let column_state =
+                    Self::inspect_embedding_column_tx(&mut tx, &schema, &table)?;
+                if column_state.is_vector() {
+                    let embedding_write = {
+                        let mut sp = tx.savepoint("zc_embedding_write")?;
+                        match sp.execute(
+                            &stmt_with_embedding,
+                            &[
+                                &id,
+                                &key,
+                                &content,
+                                &category,
+                                &now,
+                                &now,
+                                &sid,
+                                &aid,
+                                &None::<String>,
+                            ],
                         ) {
+                            Ok(_) => {
+                                sp.commit()?;
+                                Ok(())
+                            }
+                            Err(error) => {
+                                drop(sp);
+                                Err(error)
+                            }
+                        }
+                    };
+                    match embedding_write {
+                        Ok(()) => {
+                            tx.commit()?;
+                            return Ok(());
+                        }
+                        Err(error) => {
                             ::zeroclaw_log::record!(
                                 WARN,
                                 ::zeroclaw_log::Event::new(
@@ -2234,87 +2292,73 @@ impl Memory for PostgresMemory {
                                 .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                                 .with_attrs(::serde_json::json!({
                                     "key": key.as_str(),
-                                    "error": format!("{marker_error}"),
+                                    "error": format!("{error}"),
                                 })),
-                                "memory store: saved content without updating the embedding column, but could not mark table vectors stale"
+                                "memory store: could not write the embedding column; persisting row without touching it"
                             );
                         }
-                        Ok(())
                     }
                 }
-            };
-
-            if include_embedding_column {
-                if let Some(literal) = embedding_literal {
-                    let mut fallback = false;
-                    {
-                        let mut tx = client.transaction()?;
-                        let metadata = Self::lock_identity_guard_tx(&mut tx, &qualified_meta, &table)
-                            .and_then(|()| {
-                                Self::stored_embedding_identity_for_update_tx(
-                                    &mut tx,
-                                    &qualified_meta,
-                                    &table,
-                                )
-                            });
-                        match metadata {
-                            Ok(stored_identity) => {
-                                let identity_matches = expected_identity.as_ref().is_some_and(
-                                    |expected| stored_identity.as_ref() == Some(expected),
-                                );
-                                let final_embedding = if identity_matches {
-                                    Some(literal)
-                                } else {
-                                    ::zeroclaw_log::record!(
-                                        WARN,
-                                        ::zeroclaw_log::Event::new(
-                                            module_path!(),
-                                            ::zeroclaw_log::Action::Note
-                                        )
-                                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                        .with_attrs(::serde_json::json!({
-                                            "key": key.as_str(),
-                                            "stored_identity": stored_identity.map(|identity| identity.to_string()),
-                                            "expected_identity": expected_identity.as_ref().map(ToString::to_string),
-                                        })),
-                                        "memory store: embedding identity changed before the database write; persisting row without a vector"
-                                    );
-                                    None
-                                };
-                                match tx.execute(
-                                    &stmt_with_embedding,
-                                    &[
-                                        &id,
-                                        &key,
-                                        &content,
-                                        &category,
-                                        &now,
-                                        &now,
-                                        &sid,
-                                        &aid,
-                                        &final_embedding,
-                                    ],
-                                ) {
-                                    Ok(_) => tx.commit()?,
-                                    Err(error) => {
-                                        ::zeroclaw_log::record!(
-                                            WARN,
-                                            ::zeroclaw_log::Event::new(
-                                                module_path!(),
-                                                ::zeroclaw_log::Action::Note
-                                            )
-                                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                            .with_attrs(::serde_json::json!({
-                                                "key": key.as_str(),
-                                                "error": format!("{error}"),
-                                            })),
-                                            "memory store: vector write failed; retrying row without a vector"
-                                        );
-                                        fallback = true;
-                                    }
-                                }
+                tx.execute(
+                    &stmt_plain,
+                    &[&id, &key, &content, &category, &now, &now, &sid, &aid],
+                )?;
+                if column_state.is_vector() || vector_enabled {
+                    let marker_write = {
+                        let mut sp = tx.savepoint("zc_vectors_stale")?;
+                        match Self::mark_vectors_stale_tx(&mut sp, &qualified_meta, &table) {
+                            Ok(()) => {
+                                sp.commit()?;
+                                Ok(())
                             }
                             Err(error) => {
+                                drop(sp);
+                                Err(error)
+                            }
+                        }
+                    };
+                    if let Err(marker_error) = marker_write {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "key": key.as_str(),
+                                "error": format!("{marker_error}"),
+                            })),
+                            "memory store: saved content without updating the embedding column, but could not mark table vectors stale"
+                        );
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            };
+
+            if include_embedding_column
+                && let Some(literal) = embedding_literal
+            {
+                let mut fallback = false;
+                {
+                    let mut tx = client.transaction()?;
+                    let metadata = Self::lock_identity_guard_tx(&mut tx, &qualified_meta, &table)
+                        .and_then(|()| {
+                            Self::stored_embedding_identity_for_update_tx(
+                                &mut tx,
+                                &qualified_meta,
+                                &table,
+                            )
+                        });
+                    match metadata {
+                        Ok(stored_identity) => {
+                            let identity_matches = expected_identity.as_ref().is_some_and(
+                                |expected| stored_identity.as_ref() == Some(expected),
+                            );
+                            let final_embedding = if identity_matches {
+                                Some(literal)
+                            } else {
                                 ::zeroclaw_log::record!(
                                     WARN,
                                     ::zeroclaw_log::Event::new(
@@ -2324,27 +2368,69 @@ impl Memory for PostgresMemory {
                                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                                     .with_attrs(::serde_json::json!({
                                         "key": key.as_str(),
-                                        "error": format!("{error}"),
+                                        "stored_identity": stored_identity.map(|identity| identity.to_string()),
+                                        "expected_identity": expected_identity.as_ref().map(ToString::to_string),
                                     })),
-                                    "memory store: embedding metadata unavailable; persisting row without a vector"
+                                    "memory store: embedding identity changed before the database write; persisting row without a vector"
                                 );
-                                fallback = true;
+                                None
+                            };
+                            match tx.execute(
+                                &stmt_with_embedding,
+                                &[
+                                    &id,
+                                    &key,
+                                    &content,
+                                    &category,
+                                    &now,
+                                    &now,
+                                    &sid,
+                                    &aid,
+                                    &final_embedding,
+                                ],
+                            ) {
+                                Ok(_) => tx.commit()?,
+                                Err(error) => {
+                                    ::zeroclaw_log::record!(
+                                        WARN,
+                                        ::zeroclaw_log::Event::new(
+                                            module_path!(),
+                                            ::zeroclaw_log::Action::Note
+                                        )
+                                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                        .with_attrs(::serde_json::json!({
+                                            "key": key.as_str(),
+                                            "error": format!("{error}"),
+                                        })),
+                                        "memory store: vector write failed; retrying row without a vector"
+                                    );
+                                    fallback = true;
+                                }
                             }
                         }
+                        Err(error) => {
+                            ::zeroclaw_log::record!(
+                                WARN,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Note
+                                )
+                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({
+                                    "key": key.as_str(),
+                                    "error": format!("{error}"),
+                                })),
+                                "memory store: embedding metadata unavailable; persisting row without a vector"
+                            );
+                            fallback = true;
+                        }
                     }
-                    if fallback {
-                        write_embedding_fallback(&mut client)?;
-                    }
-                } else {
-                    // No validated vector to guard: never read identity metadata
-                    // just to save content, and clear stale vectors best-effort.
-                    write_embedding_fallback(&mut client)?;
+                }
+                if fallback {
+                    write_fallback(&mut client)?;
                 }
             } else {
-                client.execute(
-                    &stmt_plain,
-                    &[&id, &key, &content, &category, &now, &now, &sid, &aid],
-                )?;
+                write_fallback(&mut client)?;
             }
             Ok(())
         })
@@ -4472,5 +4558,157 @@ mod tests {
             &memory.qualified_table,
             "k"
         ));
+    }
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_disabled_handle_invalidates_vectors_written_after_it_opened() {
+        let database_url = postgres_test_url();
+        let runtime = vector_test_runtime();
+        let schema = TestSchema::create(&database_url, "disabled_live_writer");
+        let disabled = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Bm25,
+            Arc::new(TestEmbedding::new(4)),
+            None,
+            false,
+        );
+        let enabled = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Hybrid,
+            Arc::new(TestEmbedding::new(4)),
+            Some(test_identity("model-a", 4)),
+            true,
+        );
+        runtime.block_on(async {
+            enabled
+                .store("k", "teal old content", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            disabled
+                .store("k", "updated while disabled", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            let old_vector_hits = enabled.recall("teal", 5, None, None, None).await.unwrap();
+            assert!(
+                old_vector_hits.is_empty(),
+                "plain write from a live disabled handle must clear or invalidate the old vector"
+            );
+            let keyword_hits = enabled
+                .recall("updated while disabled", 5, None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(keyword_hits.len(), 1);
+            assert_eq!(keyword_hits[0].key, "k");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_recall_checks_identity_and_vectors_in_one_snapshot() {
+        let database_url = postgres_test_url();
+        let runtime = vector_test_runtime();
+        let schema = TestSchema::create(&database_url, "recall_snapshot");
+        let memory = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Embedding,
+            Arc::new(TestEmbedding::new(4)),
+            Some(test_identity("model-a", 4)),
+            true,
+        );
+        runtime.block_on(async {
+            memory
+                .store("old_row", "banana bread", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        });
+        let qualified_table = memory.qualified_table.clone();
+        let qualified_meta = memory.qualified_meta.clone();
+        let qualified_agents = memory.qualified_agents.clone();
+        let database_url_for_admin = database_url.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let admin = std::thread::spawn(move || {
+            let mut client =
+                Client::connect(&database_url_for_admin, NoTls).expect("admin connection");
+            let mut tx = client.transaction().expect("admin transaction");
+            tx.batch_execute(&format!(
+                "LOCK TABLE {qualified_table} IN ACCESS EXCLUSIVE MODE"
+            ))
+            .expect("lock memories table");
+            locked_tx.send(()).expect("signal lock acquired");
+            go_rx.recv().expect("wait for recall start");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let blocked: i64 = tx
+                    .query_one(
+                        "SELECT COUNT(*) FROM pg_stat_activity
+                         WHERE datname = current_database()
+                           AND wait_event_type = 'Lock'
+                           AND query ILIKE '%FROM %memories%'",
+                        &[],
+                    )
+                    .expect("poll blocked recall")
+                    .get(0);
+                if blocked > 0 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "recall never blocked on the memories lock"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            let model_key = PostgresMemory::identity_meta_keys("memories")[1].clone();
+            tx.execute(
+                &format!("UPDATE {qualified_meta} SET value = $1 WHERE key = $2"),
+                &[&"model-b", &model_key],
+            )
+            .expect("switch stored model while recall is paused");
+            let default_id: String = tx
+                .query_one(
+                    &format!("SELECT id FROM {qualified_agents} WHERE alias = 'default' LIMIT 1"),
+                    &[],
+                )
+                .expect("default agent")
+                .get(0);
+            tx.execute(
+                &format!(
+                    "INSERT INTO {qualified_table}
+                        (id, key, content, category, created_at, updated_at, agent_id, embedding)
+                     VALUES ($1, $2, $3, 'core', NOW(), NOW(), $4, $5::TEXT::VECTOR)"
+                ),
+                &[
+                    &Uuid::new_v4().to_string(),
+                    &"new_row",
+                    &"new row content",
+                    &default_id,
+                    &"[1,0,0,0]",
+                ],
+            )
+            .expect("write vector from another connection");
+            tx.commit().expect("commit concurrent model change");
+        });
+
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("admin lock acquired");
+        go_tx.send(()).expect("release admin poll");
+        let hits = runtime.block_on(async {
+            memory
+                .recall("favourite color", 10, None, None, None)
+                .await
+                .unwrap()
+        });
+        admin.join().expect("admin thread should finish");
+        assert!(
+            hits.iter().all(|entry| entry.key != "new_row"),
+            "recall must use one snapshot for identity checks and vector search: {hits:?}"
+        );
     }
 }
