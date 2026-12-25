@@ -96,6 +96,7 @@ const SUPPORTED_PROXY_SERVICE_KEYS: &[&str] = &[
     "tool.composio",
     "tool.file_download",
     "tool.http_request",
+    "tool.mcp",
     "tool.pushover",
     "tool.web_search",
     "memory.embeddings",
@@ -3389,6 +3390,42 @@ pub struct Synap402ModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── GMI Cloud ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GmiCloudEndpoint {
+    #[default]
+    Default,
+}
+
+impl GmiCloudEndpoint {
+    /// Canonical GMI Cloud endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `GmiCloudModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.gmi-serving.com/v1";
+}
+
+impl ModelEndpoint for GmiCloudEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.gmicloud"]
+pub struct GmiCloudModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── OVH ──
 
 #[derive(
@@ -4706,6 +4743,7 @@ impl_default_family_endpoint! {
     AtmorouterModelProviderConfig,
     AigrowModelProviderConfig,
     Synap402ModelProviderConfig,
+    GmiCloudModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,
@@ -6960,7 +6998,7 @@ fn mcp_required_by_transport() -> serde_json::Value {
 }
 
 /// Configuration for a single external MCP server.
-#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(
     feature = "schema-export",
@@ -7000,6 +7038,27 @@ pub struct McpServerConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub headers: HashMap<String, String>,
+    /// Enable OAuth (authorization-code + PKCE) for this server's HTTP/SSE
+    /// transport: discovery via RFC 9728/8414, dynamic public-client
+    /// registration via RFC 7591 when `oauth_client_id` is unset, and a
+    /// loopback browser callback. Mutually exclusive with a configured
+    /// `authorization` header. Access/refresh tokens are persisted in the
+    /// encrypted auth-profile store and never appear in this file. Ignored
+    /// by stdio (validated as an error).
+    #[serde(default)]
+    pub oauth: bool,
+    /// Pre-registered public client id for `oauth = true`. Public metadata
+    /// under RFC 8252/9728, not a secret; ZeroClaw never manages a client
+    /// secret. When unset, dynamic registration is used if the
+    /// authorization server advertises it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[credential_class = "public_value"]
+    pub oauth_client_id: Option<String>,
+    /// OAuth scopes to request with `oauth = true` (RFC 6749 scope-token
+    /// grammar each). Sent as one space-joined `scope` parameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[credential_class = "public_value"]
+    pub oauth_scopes: Option<Vec<String>>,
     /// Optional per-call timeout in seconds (hard capped in validation).
     #[serde(default)]
     pub tool_timeout_secs: Option<u64>,
@@ -7070,6 +7129,9 @@ impl Default for McpServerConfig {
             args: Vec::new(),
             env: HashMap::new(),
             headers: HashMap::new(),
+            oauth: false,
+            oauth_client_id: None,
+            oauth_scopes: None,
             tool_timeout_secs: None,
             max_response_bytes: None,
             deny_delegate_inheritance: false,
@@ -9101,6 +9163,14 @@ pub struct GatewayConfig {
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub paired_tokens: Vec<String>,
 
+    /// Paired bearer tokens bound to a `[users.<name>]` roster entry
+    /// (managed automatically, not user-edited): each token's SHA-256 hash
+    /// mapped to the entry's durable principal id. A token listed here
+    /// authenticates as that roster user and is never also listed in
+    /// `paired_tokens`. Written with `paired_tokens` in one save.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub paired_token_users: HashMap<String, String>,
+
     /// Max `/pair` requests per minute per client key.
     #[serde(default = "default_pair_rate_limit")]
     pub pair_rate_limit_per_minute: u32,
@@ -9147,6 +9217,12 @@ pub struct GatewayConfig {
     /// Persist gateway WebSocket chat sessions to SQLite. Default: true.
     #[serde(default = "default_true")]
     pub session_persistence: bool,
+
+    /// At gateway startup, import legacy WebChat sessions and disable legacy chat writes.
+    /// Requires session persistence and a restart after older gateway processes have stopped.
+    /// Enable only when clients are ready to use `/acp` for WebChat.
+    #[serde(default)]
+    pub acp_webchat_cutover: bool,
 
     /// Auto-archive stale gateway sessions older than N hours. 0 = disabled. Default: 0.
     #[serde(default)]
@@ -9326,6 +9402,7 @@ impl Default for GatewayConfig {
             allow_public_bind: false,
             allow_remote_admin: false,
             paired_tokens: Vec::new(),
+            paired_token_users: HashMap::new(),
             pair_rate_limit_per_minute: default_pair_rate_limit(),
             webhook_rate_limit_per_minute: default_webhook_rate_limit(),
             webhook_secret: None,
@@ -9335,6 +9412,7 @@ impl Default for GatewayConfig {
             idempotency_ttl_secs: default_idempotency_ttl_secs(),
             idempotency_max_keys: default_gateway_idempotency_max_keys(),
             session_persistence: true,
+            acp_webchat_cutover: false,
             session_ttl_hours: 0,
             session_titles: true,
             websocket_ping_interval_secs: default_gateway_websocket_ping_interval_secs(),
@@ -10713,7 +10791,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), or "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), "exa" (requires API key), or "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Subscription model to use only for the explicit "codex" search backend.
@@ -10810,6 +10888,18 @@ pub struct WebSearchConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub deepseek_api_key: Option<String>,
+    /// Exa API key (required if search_provider is `"exa"`). Obtain at <https://dashboard.exa.ai/api-keys>.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub exa_api_key: Option<String>,
+    /// Search type Exa runs when search_provider is `"exa"`: `"auto"` (default,
+    /// live retrieval, full parameter set) or `"lite"` (cache-only, never
+    /// fetches a page live, and rejects `contents.summary`, `outputSchema`,
+    /// `subpages` and freshness parameters).
+    #[serde(default)]
+    pub exa_search_type: Option<String>,
     /// SearXNG instance URL (required if search_provider is `"searxng"`), e.g. `"https://searx.example.com"`.
     #[serde(default)]
     pub searxng_instance_url: Option<String>,
@@ -10862,6 +10952,8 @@ impl Default for WebSearchConfig {
             searchapi_api_key: None,
             perplexity_api_key: None,
             deepseek_api_key: None,
+            exa_api_key: None,
+            exa_search_type: None,
             searxng_instance_url: None,
             searxng_tls_ca_cert_path: None,
             max_results: default_web_search_max_results(),
@@ -12099,6 +12191,55 @@ impl Default for FileUploadBundleConfig {
     }
 }
 
+// ── send_via attachments ────────────────────────────────────────
+
+/// Limits on the workspace files the `send_via` tool attaches to one immediate
+/// send (`[tools.send_via]`).
+///
+/// Attachments are refused unless the recipient's peer group sets
+/// `attachments_enabled = true` and the target channel can deliver files. A call
+/// that exceeds any limit sends nothing.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[prefix = "tools.send_via"]
+pub struct SendViaToolConfig {
+    /// Maximum number of files attached to one `send_via` call. Default: 10.
+    #[serde(default = "default_send_via_max_attachments")]
+    pub max_attachments: u32,
+
+    /// Maximum size in bytes of each attached file. Default: 10 MiB.
+    #[serde(default = "default_send_via_max_attachment_bytes")]
+    pub max_attachment_bytes: u64,
+
+    /// Maximum combined size in bytes of all files attached to one `send_via`
+    /// call. Default: 20 MiB.
+    #[serde(default = "default_send_via_max_total_attachment_bytes")]
+    pub max_total_attachment_bytes: u64,
+}
+
+fn default_send_via_max_attachments() -> u32 {
+    10
+}
+
+fn default_send_via_max_attachment_bytes() -> u64 {
+    10 * 1024 * 1024
+}
+
+fn default_send_via_max_total_attachment_bytes() -> u64 {
+    20 * 1024 * 1024
+}
+
+impl Default for SendViaToolConfig {
+    fn default() -> Self {
+        Self {
+            max_attachments: default_send_via_max_attachments(),
+            max_attachment_bytes: default_send_via_max_attachment_bytes(),
+            max_total_attachment_bytes: default_send_via_max_total_attachment_bytes(),
+        }
+    }
+}
+
 // ── File Download ───────────────────────────────────────────────
 
 /// Standalone file download tool configuration (`[file_download]`).
@@ -13166,6 +13307,12 @@ fn validate_mcp_config(config: &McpConfig) -> Result<()> {
                         );
                     }
                 }
+                if server.oauth || server.oauth_client_id.is_some() || server.oauth_scopes.is_some()
+                {
+                    anyhow::bail!(
+                        "mcp.servers[{i}] oauth settings require transport=http or transport=sse"
+                    );
+                }
             }
             McpTransport::Http | McpTransport::Sse => {
                 let url = server
@@ -13214,9 +13361,76 @@ fn validate_mcp_config(config: &McpConfig) -> Result<()> {
                         );
                     }
                 }
+
+                validate_mcp_oauth_fields(server, i)?;
             }
         }
     }
+    Ok(())
+}
+
+/// OAuth contract for one MCP server entry: opt-in, remote transports only,
+/// never alongside a configured `authorization` header (two bearer credentials
+/// would be ambiguous), and oauth sub-fields require `oauth = true`.
+fn validate_mcp_oauth_fields(server: &McpServerConfig, i: usize) -> Result<()> {
+    if server.oauth {
+        if server
+            .headers
+            .keys()
+            .any(|key| key.trim().eq_ignore_ascii_case("authorization"))
+        {
+            anyhow::bail!(
+                "mcp.servers[{i}] cannot combine oauth = true with a configured authorization header; remove the header or set oauth = false"
+            );
+        }
+    } else if server.oauth_client_id.is_some() || server.oauth_scopes.is_some() {
+        anyhow::bail!("mcp.servers[{i}].oauth_client_id and oauth_scopes require oauth = true");
+    }
+
+    if let Some(client_id) = server.oauth_client_id.as_deref() {
+        if client_id.trim().is_empty() {
+            validation_bail!(
+                RequiredFieldEmpty,
+                format!("mcp.servers[{i}].oauth_client_id"),
+                "mcp.servers[{i}].oauth_client_id must not be empty when set"
+            );
+        }
+        // Deliberately stricter than RFC 6749's *VSCHAR client-id (Appendix
+        // A.1, which technically permits spaces, '"', and '\\'): control
+        // characters and whitespace in a client id would be percent-encoded
+        // into the authorization URL and rejected by real ASes anyway, so
+        // ZeroClaw requires the RFC 6749 scope-token alphabet
+        // ( %x21 / %x23-5B / %x5D-7E ) fail-closed at config validation.
+        if !client_id
+            .bytes()
+            .all(|b| matches!(b, 0x21 | 0x23..=0x5B | 0x5D..=0x7E))
+        {
+            anyhow::bail!(
+                "mcp.servers[{i}].oauth_client_id contains characters outside the accepted client-id alphabet (printable ASCII except space, \", and '\\')"
+            );
+        }
+    }
+
+    if let Some(scopes) = server.oauth_scopes.as_ref() {
+        if scopes.is_empty() {
+            anyhow::bail!("mcp.servers[{i}].oauth_scopes must not be empty when set");
+        }
+        for scope in scopes {
+            // RFC 6749 section 3.3: scope-token = 1*( %x21 / %x23-5B / %x5D-7E ).
+            // Rejects empty tokens and embedded whitespace, which would corrupt
+            // the single space-joined `scope` parameter.
+            let valid = !scope.is_empty()
+                && scope
+                    .bytes()
+                    .all(|b| matches!(b, 0x21 | 0x23..=0x5B | 0x5D..=0x7E));
+            if !valid {
+                anyhow::bail!(
+                    "mcp.servers[{i}].oauth_scopes contains an invalid scope token (RFC 6749 scope-token grammar required, no whitespace): {scope:?}"
+                );
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -15993,7 +16207,7 @@ fn is_valid_env_var_name(name: &str) -> bool {
 /// aliases (which become the `oidc.<alias>` provider selection key) and
 /// roster entry names / durable principal ids. Conservative charset so the
 /// composed keys stay unambiguous in logs, TOML paths, and principal ids.
-fn is_valid_auth_section_name(name: &str) -> bool {
+pub(crate) fn is_valid_auth_section_name(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
         Some(first) if first.is_ascii_alphanumeric() => {}
@@ -16882,7 +17096,8 @@ fn is_scope_token(scope: &str) -> bool {
 }
 
 /// One local roster identity (`[users.<name>]`) for the local auth
-/// providers (peer credentials today; SSH keys and passwords are
+/// providers: peer credentials, and gateway pairing tokens the operator
+/// bound to the entry when minting their code (SSH keys and passwords are
 /// separately tracked extensions).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -16898,8 +17113,9 @@ pub struct UserConfig {
     /// new principal.
     pub principal_id: Option<String>,
     /// Unix uid accepted for this user over the local socket (peer
-    /// credential). Required today: it is the only roster credential the
-    /// accepted provider set supports.
+    /// credential). Required today, also for a user who only connects
+    /// remotely with a bound pairing token: give such a user a uid no
+    /// account on the daemon host holds.
     pub uid: Option<u32>,
     /// The `[permission_profiles.<alias>]` entries granting this user's
     /// permissions, merged by deterministic union. Required; a user with
@@ -16935,9 +17151,9 @@ impl UserConfig {
         }
         if self.uid.is_none() {
             anyhow::bail!(
-                "users.{name}.uid is required: the peer-credential provider is the only \
-                 supported roster credential today, and an entry with no credential can \
-                 never authenticate"
+                "users.{name}.uid is required: every roster entry needs a local peer \
+                 credential today, even one that only connects remotely with a bound \
+                 pairing token (give that user a uid no account on the daemon host holds)"
             );
         }
         if self.permission_profiles.iter().all(|p| p.trim().is_empty()) {
@@ -21004,6 +21220,21 @@ pub struct MatrixConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub interrupt_on_new_message: bool,
+    /// Optional Matrix user ID of the operator to notify when an inbound
+    /// message is turned away by the sender allowlist (e.g.
+    /// `"@operator:example.org"`). When set, the channel delivers a short
+    /// heads-up DM naming the sender, the source room, and a bounded preview
+    /// of the turned-away message, plus an authorization hint. The sender
+    /// allowlist runs before room and mention filtering. Blank values behave
+    /// as unset. Restart or rebuild the Matrix listener to apply changes.
+    /// Unlike the Telegram owner notice there is no sender-echo guard:
+    /// Matrix sends no public stub to the turned-away sender, so the notice
+    /// is the only signal: an operator testing from an unauthorized MXID
+    /// still receives it. Notices are limited to one per (sender, room) pair
+    /// and one in total per alias every five minutes.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub owner_user_id: Option<String>,
     /// Streaming mode for progressive response delivery.
     /// `"off"` (default): single final message. `"partial"`: edit-in-place draft.
     /// `"single_message"`: progress draft plus separate final message.
@@ -29033,6 +29264,7 @@ impl Config {
         if self.wss.enabled
             && self.oidc.is_empty()
             && self.gateway.paired_tokens.is_empty()
+            && self.gateway.paired_token_users.is_empty()
             && !self.gateway.require_pairing
         {
             validation_bail!(
@@ -31133,6 +31365,23 @@ impl Config {
         Ok(config_path)
     }
 
+    fn finish_dirty_save(&mut self) {
+        // The writer intentionally skips restoring references at explicitly
+        // edited paths. Retire those old references only after the write
+        // succeeds, before this config is published or used for another save.
+        self.onepassword_reference_snapshots.retain(|path, _| {
+            if self.dirty_paths.contains(path) {
+                return false;
+            }
+            // Removing a route marks the whole entry dirty. Match the
+            // full hint so deleting "fast" preserves "fast.code".
+            path.strip_prefix("model_routes.")
+                .and_then(|field| field.strip_suffix(".api_key"))
+                .is_none_or(|hint| self.model_routes.iter().any(|r| r.hint == hint))
+        });
+        self.clear_dirty();
+    }
+
     /// Incremental save: only the paths in `self.dirty_paths` are written
     /// against the existing on-disk file. Non-dirty entries (including
     /// secret ciphertext) are left untouched; dirty paths whose value
@@ -31188,7 +31437,7 @@ impl Config {
                     // This value just created the file; `written` is the
                     // path the full save actually wrote.
                     self.loaded_from = Some(written);
-                    self.clear_dirty();
+                    self.finish_dirty_save();
                     Ok(())
                 }
                 Err(e) => Err(e),
@@ -31326,7 +31575,7 @@ impl Config {
         write_config_atomically(&config_path, &toml_str).await?;
         log_migration_saved(&migrated);
         log_retirements_saved(&retired);
-        self.clear_dirty();
+        self.finish_dirty_save();
         Ok(())
     }
 }
@@ -35892,6 +36141,44 @@ zeroclaw-operators = "operator"
         config
             .validate()
             .expect("an existing paired token is a path");
+
+        config.gateway.paired_tokens.clear();
+        config
+            .gateway
+            .paired_token_users
+            .insert("a".repeat(64), "alice".into());
+        config
+            .validate()
+            .expect("a roster-bound paired token is a path too");
+    }
+
+    /// The binding map is gateway-managed state: no property-path surface
+    /// (the gateway's config API, RPC `config/set`) may read or write it.
+    #[::core::prelude::v1::test]
+    fn paired_token_users_is_not_a_config_property() {
+        let mut config = Config::default();
+        config
+            .gateway
+            .paired_token_users
+            .insert("a".repeat(64), "alice".into());
+        assert!(
+            !config
+                .prop_fields()
+                .iter()
+                .any(|p| p.name.starts_with("gateway.paired_token_users")
+                    || p.name.starts_with("gateway.paired-token-users")),
+            "the binding map must not surface as a property"
+        );
+        for path in [
+            "gateway.paired_token_users",
+            "gateway.paired-token-users",
+            &format!("gateway.paired_token_users.{}", "b".repeat(64)),
+        ] {
+            assert!(
+                config.set_prop(path, "alice").is_err(),
+                "{path} must not be settable"
+            );
+        }
     }
 
     #[::core::prelude::v1::test]
@@ -43822,6 +44109,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
     #[test]
     async fn matrix_config_serde() {
         let mc = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -43867,6 +44155,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
     #[test]
     async fn matrix_config_toml_roundtrip() {
         let mc = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -44097,6 +44386,7 @@ access_token = "tok"
             matrix: HashMap::from([(
                 "default".to_string(),
                 MatrixConfig {
+                    owner_user_id: None,
                     ack_reaction_in_progress: None,
                     ack_reaction_done: None,
                     ack_reaction_error: None,
@@ -44937,6 +45227,7 @@ allowed_numbers = ["+1", "+2"]
             g.paired_tokens.is_empty(),
             "No pre-paired tokens by default"
         );
+        assert!(g.paired_token_users.is_empty());
         assert_eq!(g.pair_rate_limit_per_minute, 10);
         assert_eq!(g.webhook_rate_limit_per_minute, 60);
         assert!(!g.trust_forwarded_headers);
@@ -44969,6 +45260,7 @@ allowed_numbers = ["+1", "+2"]
             allow_public_bind: false,
             allow_remote_admin: false,
             paired_tokens: vec!["zc_test_token".into()],
+            paired_token_users: HashMap::from([("a".repeat(64), "alice".to_string())]),
             pair_rate_limit_per_minute: 12,
             webhook_rate_limit_per_minute: 80,
             webhook_secret: None,
@@ -44978,6 +45270,7 @@ allowed_numbers = ["+1", "+2"]
             idempotency_ttl_secs: 600,
             idempotency_max_keys: 4096,
             session_persistence: true,
+            acp_webchat_cutover: false,
             session_ttl_hours: 0,
             session_titles: false,
             websocket_ping_interval_secs: 30,
@@ -45000,6 +45293,7 @@ allowed_numbers = ["+1", "+2"]
         assert!(!parsed.session_titles);
         assert!(!parsed.allow_public_bind);
         assert_eq!(parsed.paired_tokens, vec!["zc_test_token"]);
+        assert_eq!(parsed.paired_token_users, g.paired_token_users);
         assert_eq!(parsed.pair_rate_limit_per_minute, 12);
         assert_eq!(parsed.webhook_rate_limit_per_minute, 80);
         assert!(parsed.trust_forwarded_headers);
@@ -47552,6 +47846,14 @@ name = "weather-tool"
             (
                 "security",
                 "[security]\naudit = \"should-be-a-table-not-a-string\"\n",
+            ),
+            (
+                "tools.send_via",
+                "[tools]\noptional = []\n\n[tools.send_via]\nmax_attachments = \"none\" # off\n",
+            ),
+            (
+                "tools",
+                "[tools]\noptional = \"bad\"\n\n[tools.send_via]\nmax_attachments = \"none\" # off\n",
             ),
         ] {
             let raw =
@@ -52682,6 +52984,206 @@ high_entropy_tokens = false
     }
 
     #[test]
+    async fn validate_mcp_config_accepts_oauth_server() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth: true,
+                oauth_scopes: Some(vec!["openid".to_string(), "profile".to_string()]),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        validate_mcp_config(&cfg).expect("oauth http server should validate");
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_oauth_with_authorization_header() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth: true,
+                headers: HashMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer static".to_string(),
+                )]),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        let err = validate_mcp_config(&cfg).expect_err("two bearer credentials should fail");
+        assert!(
+            err.to_string().contains("authorization header"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_oauth_with_lowercase_authorization_header() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth: true,
+                headers: HashMap::from([("authorization".to_string(), "x".to_string())]),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        let err = validate_mcp_config(&cfg).expect_err("case-insensitive clash should fail");
+        assert!(
+            err.to_string().contains("authorization header"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_oauth_on_stdio() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                name: "svc".to_string(),
+                transport: McpTransport::Stdio,
+                command: "server".to_string(),
+                oauth: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = validate_mcp_config(&cfg).expect_err("oauth on stdio should fail");
+        assert!(
+            err.to_string().contains("require transport=http"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_oauth_fields_without_oauth_enabled() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth_client_id: Some("client-123".to_string()),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        let err = validate_mcp_config(&cfg).expect_err("client id without oauth should fail");
+        assert!(
+            err.to_string().contains("require oauth = true"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_empty_oauth_client_id() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth: true,
+                oauth_client_id: Some("  ".to_string()),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        let err = validate_mcp_config(&cfg).expect_err("empty client id should fail");
+        assert!(
+            err.to_string()
+                .contains("oauth_client_id must not be empty"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_non_grammatical_oauth_client_id() {
+        for client_id in ["client 123", "client\u{7}", "cli\"ent"] {
+            let cfg = McpConfig {
+                enabled: true,
+                servers: vec![McpServerConfig {
+                    oauth: true,
+                    oauth_client_id: Some(client_id.to_string()),
+                    ..http_server("svc", "https://mcp.example.com/mcp")
+                }],
+                ..Default::default()
+            };
+            let err = match validate_mcp_config(&cfg) {
+                Ok(()) => panic!("client id {client_id:?} must be rejected"),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains("accepted client-id alphabet"),
+                "got: {err}"
+            );
+        }
+        // RFC 6749-legal ids (including the URL-ish and base64-ish shapes ASes
+        // actually issue) must keep validating.
+        for client_id in [
+            "a",
+            "client-123",
+            "client_123",
+            "a.b~c-d",
+            "c1/2+3=4",
+            "cli/ent",
+        ] {
+            let cfg = McpConfig {
+                enabled: true,
+                servers: vec![McpServerConfig {
+                    oauth: true,
+                    oauth_client_id: Some(client_id.to_string()),
+                    ..http_server("svc", "https://mcp.example.com/mcp")
+                }],
+                ..Default::default()
+            };
+            if let Err(err) = validate_mcp_config(&cfg) {
+                panic!("client id {client_id:?} must validate: {err}");
+            }
+        }
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_malformed_oauth_scopes() {
+        for scopes in [
+            vec![],
+            vec!["has space".to_string()],
+            vec!["has\"quote".to_string()],
+            vec!["has\\backslash".to_string()],
+            vec!["".to_string()],
+        ] {
+            let cfg = McpConfig {
+                enabled: true,
+                servers: vec![McpServerConfig {
+                    oauth: true,
+                    oauth_scopes: Some(scopes.clone()),
+                    ..http_server("svc", "https://mcp.example.com/mcp")
+                }],
+                ..Default::default()
+            };
+            let err = validate_mcp_config(&cfg).expect_err("malformed scopes should fail");
+            assert!(err.to_string().contains("scope"), "got: {err}");
+        }
+    }
+
+    #[test]
+    async fn validate_mcp_config_accepts_rfc6749_scope_grammar() {
+        // Printable ASCII except '"' and '\\' is the RFC 6749 scope-token
+        // alphabet (%x21 / %x23-5B / %x5D-7E: backtick and '~' are inside it);
+        // URL-shaped scopes must keep validating.
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth: true,
+                oauth_scopes: Some(vec![
+                    "openid".to_string(),
+                    "offline_access".to_string(),
+                    "https://mcp.example.com/mcp".to_string(),
+                    "read:items!*()-./_[]`~".to_string(),
+                ]),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        validate_mcp_config(&cfg).expect("RFC 6749 scope tokens should validate");
+    }
+
+    #[test]
     async fn mcp_transport_required_leaf_is_the_single_source() {
         // The relationship every consumer reads. Wire names must match the
         // `rename_all = "lowercase"` serde representation.
@@ -52896,6 +53398,70 @@ bot_token = "enc:v1:UNRELATED-CIPHERTEXT-THAT-MUST-SURVIVE"
         config.loaded_from = Some(config_path.clone());
         config.config_path = config_path;
         config
+    }
+
+    /// Every pairing persist rewrites `gateway.paired_token_users` as a whole
+    /// next to `paired_tokens`: an incremental save must add new bindings and
+    /// drop revoked ones on disk, and drop the table once it is empty.
+    #[test]
+    async fn save_dirty_writes_and_prunes_paired_token_users() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "schema_version = {}\n",
+                crate::migration::CURRENT_SCHEMA_VERSION
+            ),
+        )
+        .unwrap();
+        let mut config = Config {
+            config_path: config_path.clone(),
+            ..Default::default()
+        };
+        config.secrets.encrypt = false;
+        let reload = |path: &std::path::Path| -> Config {
+            let written = std::fs::read_to_string(path).unwrap();
+            toml::from_str(&written)
+                .unwrap_or_else(|e| panic!("rewritten config must reparse: {e}\n---\n{written}"))
+        };
+
+        let shared = "c".repeat(64);
+        let alice = "a".repeat(64);
+        let bob = "b".repeat(64);
+        config.gateway.paired_tokens = vec![shared.clone()];
+        config.gateway.paired_token_users =
+            HashMap::from([(alice.clone(), "alice".into()), (bob.clone(), "bob".into())]);
+        config.mark_dirty("gateway.paired_tokens");
+        config.mark_dirty("gateway.paired_token_users");
+        config.save_dirty().await.expect("first save");
+        let on_disk = reload(&config_path);
+        assert_eq!(on_disk.gateway.paired_tokens, vec![shared.clone()]);
+        assert_eq!(
+            on_disk.gateway.paired_token_users,
+            config.gateway.paired_token_users
+        );
+
+        config.gateway.paired_token_users.remove(&alice);
+        config.mark_dirty("gateway.paired_tokens");
+        config.mark_dirty("gateway.paired_token_users");
+        config.save_dirty().await.expect("revocation save");
+        assert_eq!(
+            reload(&config_path).gateway.paired_token_users,
+            HashMap::from([(bob.clone(), "bob".to_string())]),
+            "a revoked binding must be gone from disk"
+        );
+
+        config.gateway.paired_token_users.clear();
+        config.mark_dirty("gateway.paired_tokens");
+        config.mark_dirty("gateway.paired_token_users");
+        config.save_dirty().await.expect("last revocation save");
+        let written = std::fs::read_to_string(&config_path).unwrap();
+        assert!(
+            !written.contains("paired_token_users"),
+            "an empty binding map leaves no table behind; got:\n{written}"
+        );
+        assert_eq!(reload(&config_path).gateway.paired_tokens, vec![shared]);
     }
 
     #[test]
@@ -56317,6 +56883,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn matrix_secret_fields_discovered() {
         let mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56361,6 +56928,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn matrix_secret_fields_empty_not_set() {
         let mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56410,6 +56978,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn set_secret_updates_field() {
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56448,6 +57017,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn set_secret_unknown_name_fails() {
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56497,6 +57067,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         config.channels.matrix.insert(
             "default".to_string(),
             MatrixConfig {
+                owner_user_id: None,
                 ack_reaction_in_progress: None,
                 ack_reaction_done: None,
                 ack_reaction_error: None,
@@ -56545,6 +57116,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         config.channels.matrix.insert(
             "default".to_string(),
             MatrixConfig {
+                owner_user_id: None,
                 ack_reaction_in_progress: None,
                 ack_reaction_done: None,
                 ack_reaction_error: None,
@@ -56598,6 +57170,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         config.channels.matrix.insert(
             "default".to_string(),
             MatrixConfig {
+                owner_user_id: None,
                 ack_reaction_in_progress: None,
                 ack_reaction_done: None,
                 ack_reaction_error: None,
@@ -56719,6 +57292,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         let store = crate::secrets::SecretStore::new(dir.path(), true);
 
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56768,6 +57342,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         let store = crate::secrets::SecretStore::new(dir.path(), true);
 
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56813,6 +57388,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         let store = crate::secrets::SecretStore::new(dir.path(), false);
 
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56853,6 +57429,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
 
     fn test_matrix_config() -> MatrixConfig {
         MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56998,6 +57575,22 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         assert_description(&email, ".observer_mode", "never modifies any IMAP flag");
         assert_description(&email, ".html_image_domains", "reduced to its alt text");
         assert_description(&email, ".quote_original", "quotes the message it answers");
+
+        let send_via = SendViaToolConfig::default().prop_fields();
+        assert_description(&send_via, ".max_attachments", "files attached to one");
+        assert_description(&send_via, ".max_attachment_bytes", "each attached file");
+        assert_description(
+            &send_via,
+            ".max_total_attachment_bytes",
+            "combined size in bytes",
+        );
+
+        let peer_group = crate::multi_agent::PeerGroupConfig::default().prop_fields();
+        assert_description(
+            &peer_group,
+            ".attachments_enabled",
+            "may attach workspace files",
+        );
 
         let model_provider = ModelProviderConfig::default().prop_fields();
         assert_description(
@@ -58062,6 +58655,70 @@ api_key = "op://zeroclaw/provider/openai-api-key"
         );
     }
 
+    /// A header name can contain dots. Losing its reference at load would make
+    /// every direct model edit look like drift, and a full save write the
+    /// resolved value.
+    #[cfg(unix)]
+    #[test]
+    async fn onepassword_reference_under_a_dotted_header_survives_loading() {
+        let _env_guard = env_override_lock().await;
+        let dir = TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        write_fake_op(&bin_dir, "#!/bin/sh\nprintf '%s\\n' 'resolved-header'\n");
+        let path = match std::env::var_os("PATH") {
+            Some(existing) if !existing.is_empty() => {
+                format!("{}:{}", bin_dir.display(), existing.to_string_lossy())
+            }
+            _ => bin_dir.display().to_string(),
+        };
+        let _path_guard = EnvValueGuard::set("PATH", path);
+        let _config_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", dir.path());
+        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+schema_version = 4
+
+[risk_profiles.default]
+
+[agents.research]
+model_provider = "custom.old"
+risk_profile = "default"
+
+[providers.models.custom.old]
+model = "test-model"
+uri = "http://127.0.0.1:9001"
+
+[providers.models.custom.new]
+model = "test-model"
+uri = "http://127.0.0.1:9002"
+
+[providers.models.custom.new.extra_headers]
+"X-Foo.bar" = "op://test/header/key"
+"#,
+        )
+        .unwrap();
+
+        let config = Config::load_or_init().await.unwrap();
+        let (_, _, profile) = config.providers.models.find_by_name("custom.new").unwrap();
+        assert_eq!(profile.extra_headers["X-Foo.bar"], "resolved-header");
+        config
+            .check_model_edit_base("research", "custom.new")
+            .await
+            .expect("nothing changed on disk");
+
+        config.save().await.unwrap();
+        let saved: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            saved["providers"]["models"]["custom"]["new"]["extra_headers"]["X-Foo.bar"].as_str(),
+            Some("op://test/header/key")
+        );
+    }
+
     #[cfg(unix)]
     #[expect(
         clippy::disallowed_methods,
@@ -58192,6 +58849,140 @@ api_key = "op://zeroclaw/provider/openai-api-key"
 
     #[cfg(unix)]
     #[test]
+    async fn model_edit_guard_keeps_loaded_route_references_and_encrypted_oauth() {
+        check_loaded_route_references("op://test/route/key", "resolved-route-fixture").await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    async fn model_edit_guard_distinguishes_overlapping_route_references() {
+        check_loaded_route_references("op://test/route/code", "resolved-code-fixture").await;
+    }
+
+    #[cfg(unix)]
+    async fn check_loaded_route_references(code_ref: &str, code_value: &str) {
+        let _env_guard = env_override_lock().await;
+        let dir = TempDir::new().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let op = write_fake_op(
+            &bin,
+            r#"#!/bin/sh
+test "$1" = read || exit 65
+case "$2" in
+    op://test/route/key) echo resolved-route-fixture ;;
+    op://test/route/code) echo resolved-code-fixture ;;
+    *) exit 65 ;;
+esac
+echo "$2" >> "$0.log"
+"#,
+        );
+        let existing = std::env::var_os("PATH").unwrap_or_default();
+        let search_path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&existing)))
+                .unwrap();
+        let _path_guard = EnvValueGuard::set("PATH", search_path);
+        let _config_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", dir.path());
+        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+        let path = dir.path().join("config.toml");
+        let store = crate::secrets::SecretStore::new(dir.path(), true);
+        let token = store.encrypt("oauth-fixture").unwrap();
+        let input = format!(
+            r#"
+schema_version = 4
+[secrets]
+encrypt = true
+[providers.models.custom.old]
+model = "old"
+uri = "http://127.0.0.1:9001"
+[providers.models.qwen.selected]
+model = "new"
+oauth_refresh_token = "{token}"
+[agents.research]
+model_provider = "custom.old"
+[[model_routes]]
+hint = "fast"
+model_provider = "custom.old"
+model = "old"
+api_key = "op://test/route/key"
+[[model_routes]]
+hint = "fast.code"
+model_provider = "qwen.selected"
+model = "new"
+api_key = "{code_ref}"
+"#
+        );
+        std::fs::write(&path, &input).unwrap();
+        let mut config = Config::load_or_init().await.unwrap();
+        assert_eq!(
+            config.model_routes[0].api_key.as_deref(),
+            Some("resolved-route-fixture")
+        );
+        assert_eq!(config.model_routes[1].api_key.as_deref(), Some(code_value));
+        assert_eq!(
+            config.providers.models.qwen["selected"]
+                .oauth_refresh_token
+                .as_deref(),
+            Some("oauth-fixture")
+        );
+        config
+            .check_model_edit_base("research", "qwen.selected")
+            .await
+            .unwrap();
+
+        for (changed, expected) in [
+            (
+                // In the distinct case, only the longer hint changes.
+                input.replace(code_ref, "op://test/route/other"),
+                crate::ModelEditError::RoutesDrift,
+            ),
+            (
+                input.replace(&token, &store.encrypt("rotated-fixture").unwrap()),
+                crate::ModelEditError::ProviderSettingsDrift,
+            ),
+        ] {
+            std::fs::write(&path, &changed).unwrap();
+            let error = config
+                .check_model_edit_base("research", "qwen.selected")
+                .await
+                .unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+        }
+        std::fs::write(&path, input).unwrap();
+        config
+            .set_prop_persistent("agents.research.model_provider", "qwen.selected")
+            .unwrap();
+        config.save_dirty().await.unwrap();
+        config
+            .check_model_edit_base("research", "custom.old")
+            .await
+            .unwrap();
+        assert!(config.delete_map_key("model_routes", "fast").unwrap());
+        config.mark_dirty("model_routes.fast");
+        config.save_dirty().await.unwrap();
+        config
+            .check_model_edit_base("research", "custom.old")
+            .await
+            .unwrap();
+        config.save().await.unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let parsed: toml::Value = toml::from_str(&saved).unwrap();
+        let routes = parsed["model_routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0]["hint"].as_str(), Some("fast.code"));
+        assert_eq!(routes[0]["api_key"].as_str(), Some(code_ref));
+        assert!(!saved.contains(code_value));
+        assert!(!saved.contains("resolved-route-fixture"));
+        // No additional reads during comparison, drift rejection, or either save.
+        let log = std::fs::read_to_string(op.with_extension("log")).unwrap();
+        let mut reads: Vec<_> = log.lines().collect();
+        reads.sort_unstable();
+        assert_eq!(reads, [code_ref, "op://test/route/key"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     async fn dirty_onepassword_secret_edit_replaces_reference() {
         let _env_guard = env_override_lock().await;
         let dir = TempDir::new().unwrap();
@@ -58255,6 +59046,14 @@ api_key = "op://zeroclaw/provider/openai-api-key"
             .unwrap();
         let store = crate::secrets::SecretStore::new(dir.path(), true);
         assert_eq!(store.decrypt(encrypted).unwrap(), "sk-proj-new-direct-key");
+        config
+            .check_model_edit_base("research", "openai.default")
+            .await
+            .unwrap();
+        config.save().await.unwrap();
+        let saved = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!saved.contains("op://zeroclaw/provider/openai-api-key"));
+        assert!(!saved.contains("sk-proj-new-direct-key"));
     }
 
     #[test]
@@ -60720,6 +61519,10 @@ allowed_users = []
             (
                 "rate_limit_max_keys",
                 "how many client keys the rate limiter tracks",
+            ),
+            (
+                "gateway.paired_token_users",
+                "maps SHA-256 hashes of pairing tokens to roster principal IDs",
             ),
             ("max_auth_lifetime_secs", "a duration"),
             ("token_ttl_secs", "a duration"),

@@ -621,8 +621,14 @@ pub struct Agent {
     history_trim_generation: u64,
     classification_config: zeroclaw_config::schema::QueryClassificationConfig,
     /// True while the configured baseline may be replaced by automatic routing.
-    /// Explicit session and in-turn selection set this false.
+    /// An explicit session override disables automatic routing.
     automatic_model_routing: bool,
+    /// A successful model switch beats defaults staged during this turn.
+    /// It is independent of both effort routing and persistent overrides.
+    switched_in_turn: bool,
+    /// The admitted turn owns this lifetime, including before first poll.
+    /// A dropped handler cannot pin settings for an unrelated future turn.
+    stream_generation_pin: std::sync::Weak<()>,
     /// The exact immutable route table used by `model_provider` for hint
     /// dispatch. It is replaced atomically with the provider on model switch.
     model_route_resolver: Arc<zeroclaw_providers::router::ModelRouteResolver>,
@@ -1497,6 +1503,8 @@ impl AgentBuilder {
             history_trim_generation: 0,
             classification_config: self.classification_config.unwrap_or_default(),
             automatic_model_routing: true,
+            switched_in_turn: false,
+            stream_generation_pin: std::sync::Weak::new(),
             model_route_resolver,
             response_cache: self.response_cache,
             security_summary: self.security_summary,
@@ -2241,7 +2249,34 @@ impl Agent {
         self.automatic_model_routing = false;
     }
 
+    /// RPC consumes this signal once, while holding both the canonical session
+    /// and its agent, before reconciling a queued profile with the last turn.
+    #[doc(hidden)]
+    pub fn take_turn_model_switch(&mut self) -> bool {
+        std::mem::take(&mut self.switched_in_turn)
+    }
+
+    /// RPC calls this with the admission gate and agent lock held, after it
+    /// confirms the session identity and before it reads attribution.
+    /// The prompt obtains attribution before handing the Agent to the stream
+    /// task. A config write in between must not move just the route limits or
+    /// switch source forward. Each RPC admission renews this pin, including
+    /// after cancellation before the previous task entered the stream.
+    #[doc(hidden)]
+    pub fn pin_stream_generation(&mut self, turn: &Arc<()>) {
+        // Admission has reconciled any pending edit from the previous turn,
+        // including a handler dropped before its normal finish boundary.
+        self.switched_in_turn = false;
+        self.pin_turn_config(turn);
+    }
+
+    fn pin_turn_config(&mut self, turn: &Arc<()>) {
+        self.sync_config_generation();
+        self.stream_generation_pin = Arc::downgrade(turn);
+    }
+
     pub fn set_model_provider(&mut self, model_provider: Box<dyn ModelProvider>) {
+        self.switched_in_turn = false;
         self.model_provider = model_provider;
     }
 
@@ -2295,6 +2330,22 @@ impl Agent {
                 });
             }
         }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn pause_stream_for_test(&mut self, pause: TestTurnEntryPause) {
+        self.turn_entry_pause = Some(pause);
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn switch_during_turn_for_test(&mut self, provider: &str, model: &str) {
+        let active = self.model_name.clone();
+        assert!(
+            self.try_apply_model_switch(&active, None, provider.into(), model.into())
+                .is_some()
+        );
     }
 
     /// Resolve a selector through the agent's CURRENT route resolver. Test-only
@@ -2703,6 +2754,7 @@ impl Agent {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &super::turn::TurnMeta {
                 agent_alias: Some(&self.agent_alias),
@@ -3316,6 +3368,7 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         capabilities: &crate::composition::RuntimeCapabilities,
+        principal_allowed_tools: Option<Vec<String>>,
         sop_engine: Option<SopEngineHandle>,
         sop_audit: Option<SopAuditHandle>,
         canvas: Option<tools::CanvasStore>,
@@ -3341,7 +3394,7 @@ impl Agent {
             store,
             live_config,
             None,
-            None,
+            principal_allowed_tools,
             execution,
         )
         .await
@@ -3768,6 +3821,9 @@ impl Agent {
                 // admits only the named ones.
                 caller_allowed: principal_allowed_tools.as_deref(),
                 connect_mcp: initialize_mcp,
+                // Streamed Agent sessions serve remote clients (dashboard /
+                // RPC), never a human at this process's terminal.
+                interactive: false,
                 connect_peripherals: false,
                 exclude_memory,
                 acp_delivery,
@@ -4361,13 +4417,27 @@ impl Agent {
         Ok(prompt)
     }
 
-    /// The budget for session prompts saved during the turn that follows.
-    /// Adopts the published limits first, as that turn will: a prompt admitted
-    /// under a cap that has since been lowered would fail every later turn.
+    /// Keep the budget and prompt on one generation. RPC already has a turn
+    /// lifetime. A bridge without one owns it only until its stream finishes.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn hold_prompt_generation(&mut self) -> Arc<()> {
+        self.stream_generation_pin.upgrade().unwrap_or_else(|| {
+            let turn = Arc::new(());
+            // A standalone budget has no authority to consume a model switch.
+            self.pin_turn_config(&turn);
+            turn
+        })
+    }
+
+    /// RPC computes this budget after admitting a turn. Keep its generation
+    /// through prompt rendering. Other callers use the latest published cap.
     pub fn session_prompt_budget(
         &mut self,
     ) -> Result<zeroclaw_infra::session_backend::SessionPromptBudget> {
-        self.sync_config_generation();
+        if self.stream_generation_pin.strong_count() == 0 {
+            self.sync_config_generation();
+        }
         // A streamed primary turn always prepares both native and XML tool
         // protocol prompts so a provider fallback can switch dispatcher without
         // rebuilding the turn context. Admission must reserve the largest host
@@ -4530,6 +4600,7 @@ impl Agent {
                 // Commit state only after the provider was built
                 // successfully.
                 self.model_provider = new_prov;
+                self.switched_in_turn = true;
                 self.model_route_resolver = new_route_resolver;
                 self.model_provider_name = new_model_provider;
                 self.model_name = new_model.clone();
@@ -5093,6 +5164,11 @@ impl Agent {
                                 tools_registry: &self.tools,
                                 observer: self.observer.as_ref(),
                                 silent: false,
+                                // Streamed Agent turns serve remote clients
+                                // (dashboard/RPC), never a human at this
+                                // process's terminal: unattended posture even
+                                // though output streams.
+                                live_sop_interactive: false,
                                 approval: self.approval_manager.as_deref(),
                                 multimodal_config: &self.multimodal_config,
                                 // Inlined `full_config()` (per-field borrow) so it coexists with
@@ -5545,6 +5621,8 @@ impl Agent {
         mut steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
         bridge_profile_effort: bool,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
+        // Consume the admission pin even if this stream is refused or cancelled.
+        let generation_pinned = std::mem::take(&mut self.stream_generation_pin).strong_count() > 0;
         // See `Agent::turn` for the rationale. Same guard: blank input would
         // push a timestamp-only user message into history and the model would
         // narrate the trailing prompt-template sentinel instead of replying.
@@ -5574,11 +5652,11 @@ impl Agent {
         }
 
         // ── Preamble (identical to turn) ───────────────────────────────
-        // Pin one config generation for this whole turn BEFORE building a
-        // missing system prompt or resolving a route, so a mid-turn
-        // `model_switch` rebuilds the provider from the same generation the
-        // prompt cap and the limits below are resolved from.
-        self.sync_config_generation();
+        // RPC pins the generation at admission. Other streams pin it here,
+        // before building the prompt, so the model and limits agree.
+        if !generation_pinned {
+            self.sync_config_generation();
+        }
         self.ensure_system_prompt()
             .map_err(|error| StreamedTurnError {
                 error,
@@ -5887,6 +5965,7 @@ impl Agent {
                                     tools_registry: &self.tools,
                                     observer: self.observer.as_ref(),
                                     silent: true,
+                                    live_sop_interactive: false,
                                     approval: self.approval_manager.as_deref(),
                                     multimodal_config: &self.multimodal_config,
                                     // Inlined `full_config()` (per-field borrow) so it coexists with
@@ -7440,6 +7519,7 @@ mod tests {
         )
         .unwrap();
         crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: "default",
             security: &security,
@@ -7767,6 +7847,7 @@ mod tests {
         .unwrap();
         let registry = crate::tools::scoped::ScopedToolRegistry::assemble(
             crate::tools::scoped::ScopedAssembly {
+                interactive: false,
                 config: &config,
                 agent_alias: "default",
                 security: &security,
@@ -7952,6 +8033,7 @@ mod tests {
         )
         .expect("the tool factory builds");
         crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
+            interactive: false,
             config,
             agent_alias: "alpha",
             security,
@@ -12717,6 +12799,7 @@ mod tests {
             );
             let security = Arc::new(crate::security::SecurityPolicy::default());
             let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+                interactive: false,
                 config: &config,
                 agent_alias: "default",
                 security: &security,
@@ -13307,6 +13390,122 @@ mod tests {
                 live: Some(live.handle()),
             });
             (agent, live, cfg)
+        }
+
+        #[tokio::test]
+        async fn rpc_prompt_cap_stays_pinned_through_admission_then_refreshes() {
+            let attachment = "## Session Prompts\n- id: \"task\"; content: \"retain task\"\n";
+            for (admitted, published, first_fits, already_admitted) in [
+                (100, 100_000, false, true),
+                (100_000, 100, true, true),
+                (100_000, 100, true, false),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let (provider, captured) = capturing_provider(true);
+                let (mut agent, live, mut cfg) =
+                    live_prompt_cap_agent(tmp.path(), provider, admitted);
+                let admission = already_admitted.then(|| Arc::new(()));
+                agent.switched_in_turn = true;
+                if let Some(turn) = &admission {
+                    agent.pin_stream_generation(turn);
+                }
+                let budget_turn = agent.hold_prompt_generation();
+                assert_eq!(agent.take_turn_model_switch(), !already_admitted);
+                if let Some(turn) = &admission {
+                    assert!(Arc::ptr_eq(&budget_turn, turn));
+                }
+                cfg.runtime_profiles
+                    .get_mut("default")
+                    .unwrap()
+                    .max_system_prompt_chars = Some(published);
+                live.publish(live.next_revision().unwrap(), cfg).unwrap();
+
+                // RPC computes the budget after admission but before polling the stream.
+                let budget = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+                    .sync_scope(true, || agent.session_prompt_budget())
+                    .unwrap();
+                assert_eq!(
+                    budget.permits(attachment),
+                    first_fits,
+                    "admitted cap {admitted}"
+                );
+                for (prompt, fits) in [("first", first_fits), ("next", !first_fits)] {
+                    agent.set_session_prompt_attachments(attachment.into());
+                    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+                    let outcome = agent.turn_streamed_for_bridge(prompt, tx, None, None).await;
+                    if fits {
+                        outcome.expect("the large cap must allow the attachment");
+                    } else {
+                        let err = outcome
+                            .expect_err("the small cap must refuse the attachment")
+                            .error;
+                        assert!(
+                            err.to_string()
+                                .contains("refusing to dispatch without them")
+                        );
+                    }
+                    assert!(agent.stream_generation_pin.upgrade().is_none());
+                }
+                let requests = captured.lock();
+                assert_eq!(requests.len(), 1);
+                let system = requests[0].iter().find(|m| m.role == "system").unwrap();
+                assert!(system.content.ends_with(attachment));
+            }
+        }
+
+        #[test]
+        fn dropped_rpc_admission_releases_the_prompt_budget_before_stream_entry() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (provider, _) = capturing_provider(true);
+            let (mut agent, live, mut cfg) = live_prompt_cap_agent(tmp.path(), provider, 100_000);
+            let admission = Arc::new(());
+            agent.pin_stream_generation(&admission);
+            cfg.runtime_profiles
+                .get_mut("default")
+                .unwrap()
+                .max_system_prompt_chars = Some(100);
+            live.publish(live.next_revision().unwrap(), cfg).unwrap();
+            let attachment = "## Session Prompts\n- keep this task\n";
+            assert!(agent.session_prompt_budget().unwrap().permits(attachment));
+            // A handler dropped before polling the stream cannot run its cleanup.
+            drop(admission);
+            assert!(!agent.session_prompt_budget().unwrap().permits(attachment));
+        }
+
+        #[tokio::test]
+        async fn rpc_prompt_refusal_or_cancel_cannot_leave_a_stale_pin() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (provider, captured) = capturing_provider(true);
+            let (mut agent, _, _) = live_prompt_cap_agent(tmp.path(), provider, 100);
+            let admission = Arc::new(());
+            agent.pin_stream_generation(&admission);
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            assert!(
+                agent
+                    .turn_streamed_for_bridge(" ", tx, None, None)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                agent.stream_generation_pin.upgrade().is_none(),
+                "blank bridge turn retained its pin"
+            );
+
+            let (pause, entered, _release) = TestTurnEntryPause::new();
+            agent.pause_stream_for_test(pause);
+            let admission = Arc::new(());
+            agent.pin_stream_generation(&admission);
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            tokio::select! {
+                _ = entered.notified() => {}
+                _ = agent.turn_streamed_for_bridge("cancel", tx, None, None) => panic!("stream escaped pause"),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("no stream entry"),
+            }
+            assert!(
+                agent.stream_generation_pin.upgrade().is_none(),
+                "cancelled bridge turn retained its pin"
+            );
+            assert!(captured.lock().is_empty());
         }
 
         #[tokio::test]

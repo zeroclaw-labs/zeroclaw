@@ -198,6 +198,8 @@ where
         }
         let sk = attribution.session_key.clone();
         let session_prompt_tools_allowed = session_prompts.is_some();
+        let _prompt_generation =
+            session_prompt_tools_allowed.then(|| guard.hold_prompt_generation());
         let session_prompt_budget = if session_prompt_tools_allowed {
             Some(
                 zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
