@@ -1600,6 +1600,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'agent.route_usage_spend': 'Est. spend',
     'agent.route_usage_unknown': 'Unknown',
     'agent.route_usage_unpriced': '{tokens} tokens have no price, so spend may be low.',
+    'agent.route_usage_rejected': 'Damaged ledger records skipped: {count}. Totals may be low.',
     'agent.route_usage_disclaimer': 'Estimated local spend — not provider billing balance.',
     'agent.codex_usage_heading': 'Codex subscription usage',
     'agent.codex_usage_check': 'Check Codex usage',

@@ -1466,15 +1466,18 @@ pub async fn handle_api_cost(
     }
 
     if let Some(id) = conversation {
-        // WebSocket turns record the gateway session key, RPC turns the bare id.
-        // Accept either form of the id without prefixing it twice.
-        let bare = id
-            .strip_prefix(GW_SESSION_PREFIX)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id);
-        let gateway_key = format!("{GW_SESSION_PREFIX}{bare}");
+        // `id` is the chat's session id, never its storage key, so a leading
+        // `gw_` is part of the id. WebSocket turns record `gw_<id>`; RPC and
+        // ACP turns record `<id>`.
+        let gateway_key = format!("{GW_SESSION_PREFIX}{id}");
+        let mut keys = vec![gateway_key.as_str()];
+        // A recorded `gw_x` also means WebSocket chat `x`, so never match a
+        // prefixed id bare.
+        if !id.starts_with(GW_SESSION_PREFIX) {
+            keys.push(id);
+        }
         let stats = match &state.cost_tracker {
-            Some(tracker) => match tracker.get_conversation_stats(&[&gateway_key, bare]) {
+            Some(tracker) => match tracker.get_conversation_stats(&keys) {
                 Ok(stats) => stats,
                 Err(e) => return summary_failed(e),
             },
@@ -3683,7 +3686,7 @@ pub(crate) mod tests {
         let config = zeroclaw_config::schema::Config::default();
         let ledger = temp.path().join("state").join("costs.jsonl");
         std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
-        let lines: String = ["gw_chat-1", "chat-1", "gw_chat-2", ""]
+        let lines: String = ["gw_chat-1", "chat-1", "gw_gw_chat-1", "gw_chat-2", ""]
             .into_iter()
             .map(|conversation| {
                 let usage = zeroclaw_config::cost::types::TokenUsage::new(
@@ -3719,7 +3722,8 @@ pub(crate) mod tests {
 
         let (status, prefixed) = conversation_cost_response(state.clone(), "gw_chat-1").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(prefixed["conversation"], with["conversation"]);
+        assert_eq!(prefixed["conversation"]["request_count"], 1);
+        assert_eq!(prefixed["conversation"]["input_tokens"], 1000);
 
         let (status, bare_prefix) = conversation_cost_response(state.clone(), "gw_").await;
         assert_eq!(status, StatusCode::OK);

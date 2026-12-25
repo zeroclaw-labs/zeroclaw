@@ -101,16 +101,33 @@ local CLI resolves it with 1Password’s `op read`.
 
 ### In the web dashboard
 
-Operators see **Codex usage** beside the chat model picker only when the chat
-route is a fixed, native Codex OAuth route. It is hidden on non-Codex routes,
-custom endpoints, and agents whose route depends on the prompt. It is also not
-shown to non-operators, on open gateways, or on dashboards that open one
-conversation per socket.
+Operators see **Usage** beside the chat model picker, whatever the chat route
+is. It is not shown to non-operators or on dashboards that open one conversation
+per socket. Opening it shows the **Primary route**, the route that turns start
+on, with a **Prompt-routed** mark when that depends on the prompt. After a turn
+served by a fallback or prompt-routed selection, it also names what served the
+last reply.
 
-The button updates when the chat connects and when a turn finishes, fails, or is
-stopped. Before the first message, the gateway also picks up configuration
-changes to the agent's route within a few seconds. After that, it follows the
-route installed for the chat.
+The **Codex subscription usage** section appears only when the chat route is a
+fixed, native Codex OAuth route. It is hidden on non-Codex routes, custom
+endpoints, agents whose route depends on the prompt, and open gateways.
+
+The **Estimated spend** section appears on every other route. After a turn on a
+native Codex route falls back to another provider, it appears below the Codex
+section as **Estimated fallback spend**. It is a local estimate, not a provider
+billing balance, and shows:
+
+- today's and this month's spend across all activity, not only this chat, with
+  the paid spend for each model (UTC day and month);
+- this conversation's tokens, cache hit rate, and estimated spend;
+- a warning when damaged cost ledger records were skipped, because the totals
+  may then be low.
+
+The route and the Codex section update when the chat connects and when a turn
+finishes, fails, or is stopped. Before the first message, the gateway also picks
+up configuration changes to the agent's route within a few seconds. After that,
+it follows the route installed for the chat. A change of primary route clears
+any Codex result on screen.
 
 **Check Codex
 usage** makes one read-only check on the current chat socket; nothing is polled

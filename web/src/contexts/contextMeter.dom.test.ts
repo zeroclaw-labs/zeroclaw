@@ -653,6 +653,57 @@ test('metered route fetches this conversation once on open and shows the estimat
   }
 });
 
+test('saved Codex usage is dropped when an idle chat moves to another Codex route', async () => {
+  const chat = await mountMeter();
+  try {
+    const route = (ref: string) => (
+      { primary_provider_ref: ref, primary_model: null, prompt_routed: false }
+    );
+    await chat.receive({
+      type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: true, active_route: route('openai.a'),
+    });
+    await chat.click('Usage');
+    chat.socket.usage = async () => usageFrame(42);
+    await chat.click('Check Codex usage');
+    const status: WsMessage = {
+      type: 'codex_usage_status', codex_usage_available: true, active_route: route('openai.a'),
+    };
+    await chat.receive(status);
+    assert.match(chat.text(), /42% used/, 'an unchanged route keeps the result');
+    await chat.receive({ ...status, active_route: route('openai.b') });
+    assert.match(chat.text(), /Primary route: openai\.b/);
+    assert.doesNotMatch(chat.text(), /42% used/);
+  } finally {
+    await chat.unmount();
+  }
+});
+
+test('the estimate warns when the ledger skipped damaged records', async () => {
+  const chat = await mountMeter();
+  const cost: Record<string, unknown> = costReply.cost;
+  try {
+    await chat.receive({
+      type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: false,
+    });
+    await chat.click('Usage');
+    await settle();
+    for (const [value, warns] of [
+      [undefined, false], [0, false], ['3', false], [1.5, false], [3, true],
+    ] as const) {
+      cost.rejected_records = value;
+      await chat.click('Refresh');
+      await settle();
+      assert.equal(/Damaged ledger records skipped: /.test(chat.text()), warns, String(value));
+    }
+    assert.match(chat.text(), /Damaged ledger records skipped: 3\. Totals may be low\./);
+  } finally {
+    delete cost.rejected_records;
+    await chat.unmount();
+  }
+});
+
 test('a fallback turn shows both routes and the metered block until a switch', async () => {
   const chat = await mountMeter();
   try {

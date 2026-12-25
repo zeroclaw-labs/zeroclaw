@@ -124,6 +124,7 @@ function MeteredUsage({ sessionId, modelInfoVersion, switching, connected, liveU
   }, [sessionId, modelInfoVersion, switching, connected, refresh]);
 
   const data = state.kind === 'ok' ? state.data : null;
+  const rejected = data?.cost.rejected_records ?? 0;
   const bars = data ? costOverviewBars(data.cost, data.budget) : null;
   // After a failed load, what this page saw itself is still worth showing.
   const usage = data || (state.kind === 'error' && liveUsage.turnCount > 0)
@@ -173,6 +174,11 @@ function MeteredUsage({ sessionId, modelInfoVersion, switching, connected, liveU
         ) : (
           <p className="text-pc-text-secondary">{t('agent.route_usage_tracking_off')}</p>
         ))}
+        {Number.isInteger(rejected) && rejected > 0 && (
+          <p className="text-status-warning">
+            {t('agent.route_usage_rejected').replace('{count}', () => rejected.toLocaleString())}
+          </p>
+        )}
         {usage && (
           <>
             <h3 className="font-medium text-pc-text">{t('agent.route_usage_conversation')}</h3>
@@ -313,6 +319,9 @@ export default function RouteUsage({
               busy={busy}
               sessionId={sessionId}
               fetchUsage={fetchUsage}
+              routeIdentity={JSON.stringify(
+                [activeRoute.primaryProviderRef, activeRoute.primaryModel],
+              )}
             />
           )}
           {awaitingRoute && (

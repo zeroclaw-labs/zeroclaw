@@ -65,6 +65,7 @@ export default function CodexUsage({
   busy,
   sessionId,
   fetchUsage,
+  routeIdentity,
 }: {
   agentAlias: string;
   modelInfoVersion: number;
@@ -73,6 +74,8 @@ export default function CodexUsage({
   busy: boolean;
   sessionId: string;
   fetchUsage: CodexUsageFetcher;
+  /** The confirmed primary route; a saved result belongs to this one only. */
+  routeIdentity: string;
 }) {
   const checker = useMemo(() => new CodexUsageChecker(fetchUsage), [fetchUsage]);
   const state = useSyncExternalStore(
@@ -84,7 +87,7 @@ export default function CodexUsage({
   // Before paint: an old result must not flicker under a new chat/route.
   useLayoutEffect(() => {
     checker.reset();
-  }, [checker, agentAlias, modelInfoVersion, sessionId, connected, busy, switching]);
+  }, [checker, agentAlias, modelInfoVersion, sessionId, connected, busy, switching, routeIdentity]);
 
   useLayoutEffect(() => {
     const clear = () => checker.reset();
