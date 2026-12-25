@@ -196,7 +196,7 @@ For non-streaming calls, retryable failures include:
 
 1. **Timeout**: provider did not respond within the configured timeout
 2. **Connection error**: network or DNS failure
-3. **Rate limit (429)**: places the provider profile on a temporary in-memory cooldown and advances when another entry exists
+3. **Rate limit (429)**: places the provider profile on a temporary in-memory cooldown and advances if a different, available provider profile can still be reached, or if the error states when the quota resets; otherwise retries in place without a cooldown
 4. **Service unavailable (503)**: temporary service issue
 
 Retries are NOT triggered by:
