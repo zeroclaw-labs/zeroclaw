@@ -57676,11 +57676,11 @@ api_key = "{code_ref}"
             (
                 // In the distinct case, only the longer hint changes.
                 input.replace(code_ref, "op://test/route/other"),
-                "model routes changed on disk, reload before editing",
+                crate::ModelEditError::RoutesDrift,
             ),
             (
                 input.replace(&token, &store.encrypt("rotated-fixture").unwrap()),
-                "provider settings changed on disk, reload before editing",
+                crate::ModelEditError::ProviderSettingsDrift,
             ),
         ] {
             std::fs::write(&path, &changed).unwrap();
@@ -57688,7 +57688,7 @@ api_key = "{code_ref}"
                 .check_model_edit_base("research", "qwen.selected")
                 .await
                 .unwrap_err();
-            assert_eq!(format!("{error:#}"), expected);
+            assert_eq!(error, expected);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
         }
         std::fs::write(&path, input).unwrap();

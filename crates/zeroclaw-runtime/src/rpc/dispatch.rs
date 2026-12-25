@@ -12362,7 +12362,12 @@ impl RpcDispatcher {
             })?;
             Box::pin(old_config.check_model_edit_base(alias, target))
                 .await
-                .map_err(|error| rpc_err(INVALID_PARAMS, error.to_string()))?;
+                .map_err(|error| {
+                    rpc_err(
+                        INVALID_PARAMS,
+                        crate::i18n::get_required_cli_string(error.fluent_key()),
+                    )
+                })?;
         }
         let channel_generation_revocation = self.prepare_channel_generation_revocation(
             is_channel_generation_prop(&req.prop),
@@ -48746,6 +48751,28 @@ mod tests {
             revision
         );
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn direct_agent_edit_localizes_model_edit_parse_errors() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_model_refresh_test_config(&tmp);
+        let path = config.config_path.clone();
+        std::fs::write(&path, "api_key = \"broken-fixture").unwrap();
+        let dispatcher = make_config_set_test_dispatcher(config);
+        let err = edit_agent(&dispatcher, "openai.test-provider")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert_eq!(
+            err.message,
+            crate::i18n::get_required_cli_string("rpc-model-edit-parse-disk")
+        );
+        assert!(!err.message.contains("broken-fixture"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "api_key = \"broken-fixture"
+        );
     }
 
     #[tokio::test]
