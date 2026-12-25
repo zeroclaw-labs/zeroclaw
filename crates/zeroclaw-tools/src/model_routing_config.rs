@@ -2249,6 +2249,63 @@ mod tests {
             zeroclaw_api::schema::SchemaCleanr::clean_for_openai((*spec.parameters).clone());
         let anthropic =
             zeroclaw_api::schema::SchemaCleanr::clean_for_anthropic((*spec.parameters).clone());
+        let gemini =
+            zeroclaw_api::schema::SchemaCleanr::clean_for_gemini((*spec.parameters).clone());
+
+        assert_eq!(gemini["type"], "object");
+        assert!(gemini.get("properties").is_some());
+        assert_eq!(
+            zeroclaw_api::schema::SchemaCleanr::clean_for_gemini(gemini.clone()),
+            gemini,
+            "cleaning for Gemini must be idempotent"
+        );
+        fn assert_no_unsupported_gemini_keywords(value: &serde_json::Value, path: &str) {
+            if let Some(obj) = value.as_object() {
+                for (key, child) in obj {
+                    assert!(
+                        ![
+                            "if",
+                            "then",
+                            "else",
+                            "dependentRequired",
+                            "dependentSchemas",
+                            "dependencies",
+                            "additionalProperties",
+                        ]
+                        .contains(&key.as_str()),
+                        "unexpected Gemini-unsupported keyword {key} at {path}"
+                    );
+                    if ["allOf", "anyOf", "oneOf"].contains(&key.as_str())
+                        && let Some(items) = child.as_array()
+                    {
+                        assert!(!items.is_empty(), "empty combinator {key} left at {path}");
+                        for (idx, item) in items.iter().enumerate() {
+                            assert!(
+                                item.as_object().is_none_or(|m| !m.is_empty()),
+                                "empty subschema left in {key}[{idx}] at {path}"
+                            );
+                        }
+                    }
+                    if key == "properties"
+                        && let Some(props) = child.as_object()
+                    {
+                        for (prop_name, prop_schema) in props {
+                            assert_no_unsupported_gemini_keywords(
+                                prop_schema,
+                                &format!("{path}.properties.{prop_name}"),
+                            );
+                        }
+                        continue;
+                    }
+                    assert_no_unsupported_gemini_keywords(child, &format!("{path}.{key}"));
+                }
+            } else if let Some(items) = value.as_array() {
+                for (idx, item) in items.iter().enumerate() {
+                    assert_no_unsupported_gemini_keywords(item, &format!("{path}[{idx}]"));
+                }
+            }
+        }
+        assert_no_unsupported_gemini_keywords(&gemini, "$");
 
         for schema in [spec.parameters.as_ref(), &openai, &anthropic] {
             assert_eq!(schema["type"], "object");
