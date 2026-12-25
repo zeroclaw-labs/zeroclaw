@@ -128,6 +128,7 @@ impl Instance {
         agent.model_provider = ModelProviderRef::new("custom.fixture");
         agent.memory = AgentMemoryConfig {
             backend: MemoryBackendKind::None,
+            ..AgentMemoryConfig::default()
         };
         agent.workspace = AgentWorkspaceConfig {
             path: Some(workspace),

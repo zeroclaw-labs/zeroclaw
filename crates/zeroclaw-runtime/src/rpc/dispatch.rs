@@ -1741,6 +1741,22 @@ fn credential_is_live(
     inbound.credential_is_live(auth)
 }
 
+fn declared_config_paths(config: &Config) -> std::collections::HashSet<String> {
+    config
+        .prop_fields()
+        .into_iter()
+        .map(|info| info.name)
+        .collect()
+}
+
+fn config_path_declared(declared: &std::collections::HashSet<String>, path: &str) -> bool {
+    declared.contains(path)
+        || declared.iter().any(|name| {
+            name.strip_prefix(path)
+                .is_some_and(|rest| rest.starts_with('.'))
+        })
+}
+
 /// The authority `auth` holds for `method` under the accepted policy in force
 /// now: a live credential, a fresh resolution, a generation that did not move
 /// underneath that resolution, and the method's coarse grant.
@@ -2010,6 +2026,51 @@ impl RpcDispatcher {
                     &[("path", path)],
                 ),
             )));
+        }
+        Ok(())
+    }
+
+    /// [`Self::refuse_ungranted_cascade`] plus the Config verb each dirty
+    /// path's effect needs. A channel or provider delete is admitted as
+    /// `config:delete`, but the cascade also rewrites retained entries such
+    /// as a permission profile's `allowed_channels` or an agent's channel
+    /// list. Those rewrites are updates, matching the gateway's
+    /// `ConfigWriteSet::by_effect` check. Path grants alone would let a
+    /// delete-only caller change those retained entries.
+    fn refuse_ungranted_cascade_by_effect(
+        &self,
+        method: Method,
+        dirty_paths: &[String],
+        before: &Config,
+        after: &Config,
+    ) -> Result<(), JsonRpcError> {
+        use crate::rpc::auth::AuthDenied;
+        use zeroclaw_api::grants::{Resource, Verb};
+
+        self.refuse_ungranted_cascade(method, dirty_paths)?;
+        let Some(grants) = self.recheck_authority_after_admission(method)? else {
+            return Ok(());
+        };
+        let before_paths = declared_config_paths(before);
+        let after_paths = declared_config_paths(after);
+        for path in dirty_paths {
+            let verb = match (
+                config_path_declared(&before_paths, path),
+                config_path_declared(&after_paths, path),
+            ) {
+                (false, true) => Verb::Create,
+                (true, false) => Verb::Delete,
+                _ => Verb::Update,
+            };
+            if grants.permits(Resource::Config, verb) {
+                continue;
+            }
+            let denied = AuthDenied::forbidden(format!(
+                "Principal is not granted config:{verb} (required by {} for {path})",
+                method.wire_name(),
+            ));
+            self.audit_auth_denial(method, &denied);
+            return Err(rpc_err(denied.code, denied.message));
         }
         Ok(())
     }
@@ -13678,6 +13739,7 @@ impl RpcDispatcher {
             // references refuse the delete, then run the live-session rebuild
             // transactionally so sessions observe one consistent generation.
             let mut working = self.ctx.config.read().clone();
+            let before = working.clone();
             let cascade = zeroclaw_config::alias_refs::delete_with_cascade(
                 &mut working,
                 &kind,
@@ -13688,7 +13750,12 @@ impl RpcDispatcher {
             let deleted = cascade.deleted_entry.is_some();
             if deleted {
                 let dirty = cascade.dirty_paths();
-                self.refuse_ungranted_cascade(Method::ConfigMapKeyDelete, &dirty)?;
+                self.refuse_ungranted_cascade_by_effect(
+                    Method::ConfigMapKeyDelete,
+                    &dirty,
+                    &before,
+                    &working,
+                )?;
                 for path in dirty {
                     working.mark_dirty(&path);
                 }
@@ -13710,6 +13777,7 @@ impl RpcDispatcher {
             }
             deleted
         } else if let Some(kind) = channel_alias_kind {
+            let before = old_config.clone();
             let mut working = old_config;
             match zeroclaw_config::alias_refs::delete_with_cascade(
                 &mut working,
@@ -13719,9 +13787,15 @@ impl RpcDispatcher {
             ) {
                 Ok(cascade) => {
                     // Every profile the cascade rewrites is part of the write
-                    // set, checked as the rename checks its own.
+                    // set, checked as the rename checks its own. Retained
+                    // rewrites need the update grant, not only delete.
                     let dirty = cascade.dirty_paths();
-                    self.refuse_ungranted_cascade(Method::ConfigMapKeyDelete, &dirty)?;
+                    self.refuse_ungranted_cascade_by_effect(
+                        Method::ConfigMapKeyDelete,
+                        &dirty,
+                        &before,
+                        &working,
+                    )?;
                     for path in &dirty {
                         self.recheck_config_write_authority(
                             Method::ConfigMapKeyDelete,
@@ -44296,13 +44370,22 @@ mod tests {
         );
 
         // Granted the profiles too, in the accepted policy and the live config.
+        // The cascade still rewrites those retained profiles, so the caller
+        // also needs `config:update` before the delete can save.
         let mut widened = ctx.config.read().clone();
-        widened
-            .permission_profiles
-            .get_mut("reader")
-            .expect("the roster profile exists")
-            .config_write_paths
-            .push("permission_profiles.*".into());
+        {
+            let writer = widened
+                .permission_profiles
+                .get_mut("reader")
+                .expect("the roster profile exists");
+            writer
+                .config_write_paths
+                .push("permission_profiles.*".into());
+            writer.grants.insert(
+                Resource::Config,
+                vec![Verb::Read, Verb::Delete, Verb::Update],
+            );
+        }
         ctx.auth
             .refresh_from_config(&widened)
             .expect("the widened policy compiles");
@@ -44315,6 +44398,68 @@ mod tests {
         assert!(
             tmp.path().join("config.toml").exists(),
             "the cascaded config was saved"
+        );
+    }
+
+    /// A delete-only caller whose write paths cover both the channel and the
+    /// permission profile it names still cannot save the cascade. Dropping
+    /// the grant from the retained profile is an update, and `config:delete`
+    /// does not authorize that change.
+    #[tokio::test]
+    async fn config_map_key_delete_refuses_a_delete_only_cascade_caller() {
+        use zeroclaw_api::grants::{Resource, Verb};
+        use zeroclaw_config::schema::{PermissionProfileConfig, PluginChannelConfig};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = roster_config_in(&tmp, 4242);
+        config.channels.plugin.insert(
+            "main".into(),
+            PluginChannelConfig {
+                package: "fixture-plugin".into(),
+                ..PluginChannelConfig::default()
+            },
+        );
+        config.permission_profiles.insert(
+            "ops".into(),
+            PermissionProfileConfig {
+                allowed_channels: vec!["plugin.main".into()],
+                ..PermissionProfileConfig::default()
+            },
+        );
+        let writer = config
+            .permission_profiles
+            .get_mut("reader")
+            .expect("the roster profile exists");
+        writer
+            .grants
+            .insert(Resource::Config, vec![Verb::Read, Verb::Delete]);
+        writer.config_write_paths = vec!["channels.*".into(), "permission_profiles.*".into()];
+        let (ctx, _clears) = make_supervised_generation_ctx(config);
+        let (mut alice, mut rx) = roster_peer(&ctx, 4242).await;
+
+        let refused = rpc(
+            &mut alice,
+            &mut rx,
+            1,
+            "config/map-key-delete",
+            json!({"path": "channels.plugin", "key": "main"}),
+        )
+        .await;
+        assert_eq!(refused["error"]["code"], json!(FORBIDDEN), "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("config:update"), "{message}");
+        assert!(message.contains("permission_profiles.ops"), "{message}");
+        {
+            let live = ctx.config.read();
+            assert!(live.channels.plugin.contains_key("main"));
+            assert_eq!(
+                live.permission_profiles["ops"].allowed_channels,
+                ["plugin.main"]
+            );
+        }
+        assert!(
+            !tmp.path().join("config.toml").exists(),
+            "nothing was saved"
         );
     }
 
