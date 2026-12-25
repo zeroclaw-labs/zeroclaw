@@ -88,7 +88,9 @@ import { isOptionTypeHint, parseNumberDraft } from "./numberInput.logic";
 import { isLocalModelProviderName, primeModelProviderCatalog } from "../../lib/modelProviders";
 import EntityEnabledToggle from "../EntityEnabledToggle";
 import ConfigSaveWarnings from "../ConfigSaveWarnings";
-import { captureConfigWarningAuthority, subscribeConfigWarningAuthority, subscribeConfigWarnings } from "../../lib/configWarningEvents";
+import { useConfigWarningTarget } from "../../hooks/useConfigWarningTarget";
+import { subscribeConfigWarningAuthority, subscribeConfigWarnings } from "../../lib/configWarningEvents";
+import AgentAvatarField from "./AgentAvatarField";
 
 function entryValue(entry: ListResponseEntry): unknown {
   return entry.populated ? entry.value : undefined;
@@ -890,6 +892,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     const [loadError, setLoadError] = useState<string | null>(null);
     const [savedAt, setSavedAt] = useState<string | null>(null);
     const [saveWarnings, setSaveWarnings] = useState<ValidationWarning[]>([]);
+    const warningTarget = useConfigWarningTarget(setSaveWarnings, prefix);
     useEffect(() => {
       const clear = () => setSaveWarnings([]);
       const unsubscribeAuthority = subscribeConfigWarningAuthority(clear);
@@ -1139,14 +1142,11 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
         return true;
       }
 
-      const authority = captureConfigWarningAuthority();
       const submittedAt = configDraft.nextSaveSequence();
       const refreshedPaths = new Set<string>();
       pendingSectionReadbacks.current.set(submittedAt, refreshedPaths);
       try {
-        const resp = await configDraft.saveOps(ops, (committed) => {
-          setSaveWarnings(authority.isCurrent() ? (committed.warnings ?? []) : []);
-        }, submittedAt);
+        const resp = await configDraft.saveOps(ops, warningTarget, submittedAt);
         if (!resp.saved) return false;
         setSavedAt(`${t("fieldform.saved_prefix")}${resp.results.length}${t("fieldform.saved_suffix")}`);
         onSaved?.();
@@ -1175,7 +1175,6 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
         return false;
       } finally {
         pendingSectionReadbacks.current.delete(submittedAt);
-        authority.dispose();
         setSaving(false);
       }
     };
@@ -2427,6 +2426,8 @@ function FieldRow({
             onChange={optionalNumber ? undefined : (e) => onChange(e.target.value)}
             className="input-electric w-full px-3 py-2 text-sm"
           />
+        ) : agentField === "avatar" ? (
+          <AgentAvatarField id={entry.path} value={value} onChange={onChange} />
         ) : showPicker ? (
           <div className="relative">
             <div className="flex items-center gap-2">

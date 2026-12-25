@@ -16,7 +16,7 @@ Use this page when a change touches `model_routes`, session or in-turn model sel
 | Provider stream termination | Concrete providers and `zeroclaw-providers/src/stream_guard.rs` | Translate each provider protocol's completion semantics into `StreamEvent::Final` or a truncation error. |
 | Stream replay and partial-output commitment | `zeroclaw-runtime/src/agent/turn/provider_call.rs` and `stream_consume.rs` | Retry a failed stream as non-streaming only before immutable event output is committed. Never replay a cancelled or visibly partial response. |
 | Per-call attribution | `ProviderDispatch` | Open attribution scopes around the provider call selected for each attempt. |
-| Successful recovery record | `ReliableModelProvider` | Expose one task-local requested-versus-served record after a successful recovery. In event-instrumented turn paths, the `usage_by_provider` ledger records billable attempts through `TurnEvent::Usage` with serving identity and an `accepted` flag. |
+| Successful recovery record | `ReliableModelProvider` | Expose one task-local requested-versus-served record after a successful recovery. In event-instrumented turn paths, `usage_by_provider` records usage-bearing attempts through `TurnEvent::Usage` with serving identity and an `accepted` flag. |
 | User-facing recovery notices | Runtime and channel consumers | Render the successful recovery record for their own output surface. Notice rules are not uniform across consumers. |
 
 ## Construction and selection
@@ -56,6 +56,29 @@ The global `reliability.api_keys` pool is not a working failover mechanism today
 
 Empty completions receive the same bounded retry treatment instead of immediately becoming a blank assistant turn.
 
+Callers that need a cumulative generation limit can pass one
+`GenerationAttemptBudget` through `ProviderDispatch::chat_with_attempt_budget`.
+The caller owns the allowance. Adapters spend it immediately before generation
+I/O, and repairs, internal retries and configured failover share the same
+handle. A budget of two can therefore be consumed by an initial request and its
+transport retry, leaving no slot for a repair or another provider. Request
+construction and authentication do not spend slots. Failed or cancelled sends
+retain their debit because the server may have received the request.
+
+This bounded non-streaming entry point disables hidden HTTP retries and
+automatic redirects and preserves the selected native or prompt tool protocol.
+Unsupported adapters decline before generation, allowing
+Reliable to try another eligible configured candidate. Exhaustion is terminal
+for the operation. The CLI adapters and the directly constructed native Ollama
+adapter currently decline this entry point. Configured Ollama and GLM use the
+supported Compatible adapter. Ordinary chat and streaming keep their existing
+recovery policies. No runtime consumer is switched to bounded execution by the
+provider API addition itself.
+
+The allowance counts client submissions. Anthropic server-side fallback and
+gateway-internal routing can perform additional remote work behind one
+submission, so this API does not promise an inference-execution or billing cap.
+
 Invalid fallback declarations have two different boundaries. Dangling references, cycles, over-depth edges, blank model IDs, and duplicate primary models are reported and pruned as described in [Provider configuration](../providers/configuration.md#misconfiguration). A fallback profile that resolves but cannot supply its required credential or cannot be constructed fails provider initialization rather than silently changing the route.
 
 ## Streaming and replay boundary
@@ -64,8 +87,8 @@ Streaming deliberately has a narrower retry contract than non-streaming calls:
 
 1. `ReliableModelProvider` chooses the first ordered entry that supports the requested stream capabilities and is not cooling down.
 2. It opens that stream once. It does not switch entries after the stream has started.
-3. The concrete provider parser translates its protocol's completion semantics into `Final` or an error. Most guarded SSE parsers require their configured completion signal. Anthropic currently also treats EOF after a non-empty `message_delta.stop_reason` as complete even if `message_stop` was not observed; [PR #9447](https://github.com/zeroclaw-labs/zeroclaw/pull/9447) proposes requiring `message_stop`, but that change is not landed.
-4. The runtime consumes and sanitizes stream events. If the stream fails before immutable event output is visible, the runtime retries the whole call through the non-streaming path, which re-enters the full reliability walk.
+3. The concrete provider parser translates its protocol's completion semantics into `Final` or an error. Guarded SSE parsers require their configured completion signal. For Anthropic, `message_stop` ends the stream but does not make a `max_tokens` response complete. A cap cannot authorize a tool call or replay after output or tool activity. Eligible pre-output recovery uses the selected Reliable entry; observing billable usage does not grant recovery permission or make a rejected result successful.
+4. The runtime consumes and sanitizes stream events. A recoverable failure before delivery may switch to non-streaming dispatch under the existing reliability policy. For an eligible Anthropic output limit, the retry continues from the verified nested route: it tries eligible inner alternatives before moving to outer alternatives. It can retry the same physical route only when every selected reliability layer has no other allowed candidate.
 5. If text, reasoning, or pre-executed tool events have already reached an immutable event sink, interruption becomes `StreamInterruptedAfterOutput`. The runtime does not replay the request. Only text already forwarded to the consumer becomes persisted partial assistant text.
 6. Cancellation never becomes an automatic provider retry. Cancellation before forwarded text aborts the turn. Cancellation after forwarded text preserves that partial assistant text; reasoning-only or pre-executed-tool output does not by itself become persisted partial assistant text on cancellation.
 
@@ -84,6 +107,8 @@ The record is only a family/model recovery hint. Production entries use the prov
 The channel orchestrator resolves this policy from the current live `Config` at outbound delivery rather than snapshotting it into a long-lived channel handle. Existing config publication and reload paths apply changes to a running daemon. The notice decorates outbound content after the assistant response enters history, so it does not become prompt history or change the serving-attempt record. Safeguard notices retain their separate behavior.
 
 In event-instrumented turn paths, per-attempt accounting lives in the `usage_by_provider` ledger, not in that record. Accepted attempts and rejected attempts with usable usage emit `TurnEvent::Usage` carrying their `provider_ref`, model label and an `accepted` flag; the gateway done frame derives `cost_usd` as the sum of the ledger. The recorded totals can be incomplete when usage is unavailable. A provider response can report multiple attempts within one dispatch. When an attempt's model cannot be established, its synthetic `(unattributed)` label represents unpriced usage; the label alone does not establish priceability. Standalone one-shot queries without an event sink, including skill reflection, may be cost-tracked without entering this ledger. This resolves [issue #9470](https://github.com/zeroclaw-labs/zeroclaw/issues/9470) (incorrect usage and cost attribution across rejected attempts and stale fallback notices after stream recovery). Do not infer per-attempt cost accuracy from the final fallback notice or requested provider identity alone; read the ledger.
+
+Reported tokens include usage from attempts the provider confirms were not billed. A missing aggregate `cost_usd` can mean a known zero cost or unavailable pricing; its absence alone does not distinguish them.
 
 Content refusal and safeguard fallback is also a separate proposed contract from transport reliability. [Tracker #9293](https://github.com/zeroclaw-labs/zeroclaw/issues/9293) coordinates that work across provider, configuration, channel, gateway, and web surfaces. The serving-identity and per-attempt ledger work in [PR #8966](https://github.com/zeroclaw-labs/zeroclaw/pull/8966) closes the Reliable cost-attribution gap; content-refusal fallback remains tracked separately.
 

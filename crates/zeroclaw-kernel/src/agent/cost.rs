@@ -17,7 +17,7 @@ pub type ModelProviderPricing = HashMap<String, HashMap<String, f64>>;
 /// Per-scope token/cost accumulator derived from the usage events emitted
 /// during a single task-local runtime invocation.
 ///
-/// `input_tokens`/`output_tokens`/`cost_usd` accumulate every billable
+/// `input_tokens`/`output_tokens`/`cost_usd` accumulate every usage-bearing
 /// attempt (accepted + rejected) for budgets, persistence, and peer scopes.
 /// `last_input_tokens` is the accepted-only context-window fill: only the
 /// accepted attempt may set it (see `settle_provider_attempts` and the
@@ -29,6 +29,25 @@ pub struct TurnUsage {
     pub output_tokens: u64,
     pub cost_usd: f64,
     pub last_input_tokens: u64,
+    /// Token subset that could not be priced. When non-zero, `cost_usd` is
+    /// an incomplete total and must not be published as a complete cost.
+    pub unpriced_tokens: u64,
+}
+
+impl TurnUsage {
+    /// True when no tokens were billed and no cost was recorded. Used to
+    /// skip emitting empty `AgentEnd` annotations when the turn produced
+    /// no observable usage (e.g. a turn that returned early on error).
+    pub fn is_zero(&self) -> bool {
+        self.input_tokens == 0 && self.output_tokens == 0 && self.cost_usd == 0.0
+    }
+
+    /// The turn's cost, or `None` when any token-bearing usage could not be
+    /// priced and `cost_usd` is therefore an incomplete total. Preserves
+    /// `Some(0.0)` for fully priced, genuinely free usage.
+    pub fn complete_cost(&self) -> Option<f64> {
+        (self.unpriced_tokens == 0).then_some(self.cost_usd)
+    }
 }
 
 pub fn build_model_provider_pricing(config: &Config) -> ModelProviderPricing {
@@ -241,6 +260,25 @@ pub(crate) fn goal_operation_accounting_is_scoped() -> bool {
         .unwrap_or(false)
 }
 
+/// Mark a Goal budget refusal only when accounting itself remains trustworthy.
+pub(crate) fn mark_goal_budget_refusal(
+    error: anyhow::Error,
+    clean_tool_phase: bool,
+) -> anyhow::Error {
+    use zeroclaw_goal::accounting::{
+        GoalAccountingFailure, GoalBudgetExhausted, GoalOrdinarySpendRefusal,
+    };
+    if error.chain().any(|cause| cause.is::<GoalBudgetExhausted>())
+        && !error
+            .chain()
+            .any(|cause| cause.is::<GoalAccountingFailure>())
+    {
+        GoalOrdinarySpendRefusal::new(error, clean_tool_phase).into()
+    } else {
+        error
+    }
+}
+
 /// Mark dispatch entry before a provider future can perform any work.
 pub(crate) fn mark_goal_dispatch_entered() {
     if let Some(accounting) = GOAL_OPERATION_ACCOUNTING
@@ -306,13 +344,15 @@ pub(crate) async fn begin_goal_dispatch_if_scoped()
 /// Poll the dispatch once under its guard, then release it. Cancellation and
 /// timeout wrappers must remain outside this future: they can yield before
 /// polling their inner future and therefore are not the dispatch boundary.
-pub(crate) async fn release_after_first_poll<F: std::future::Future>(
+/// Heap-pin at construction so the wrapper and enclosing timeout/select
+/// futures do not duplicate a large provider future on nested debug stacks.
+pub(crate) fn release_after_first_poll<F: std::future::Future>(
     mut start: Option<zeroclaw_goal::task::GoalDispatchStart>,
     future: F,
-) -> F::Output {
-    let mut future = std::pin::pin!(future);
+) -> impl std::future::Future<Output = F::Output> {
+    let mut future = Box::pin(future);
     let mut entered = false;
-    std::future::poll_fn(|cx| {
+    std::future::poll_fn(move |cx| {
         if !entered {
             mark_goal_dispatch_entered();
             entered = true;
@@ -321,7 +361,6 @@ pub(crate) async fn release_after_first_poll<F: std::future::Future>(
         drop(start.take());
         result
     })
-    .await
 }
 
 /// Release a Goal admission only when provider dispatch was never polled.
@@ -349,7 +388,7 @@ fn goal_operation_settlement(
         let (usage, state) = goal_usage_event_for_attempt(
             attempt.provider_ref(),
             attempt.model(),
-            attempt.is_model_attributed(),
+            AttemptPricing::for_attempt(Some(attempt)),
             attempt.outcome(),
         );
         accounting_state = combine_accounting_state(accounting_state, state);
@@ -372,7 +411,7 @@ fn goal_operation_settlement(
 fn goal_usage_event_for_attempt(
     provider_ref: &str,
     model: &str,
-    model_attributed: bool,
+    attempt_pricing: AttemptPricing,
     outcome: &zeroclaw_providers::dispatch::AttemptUsageOutcome,
 ) -> (
     Option<GoalUsageEvent>,
@@ -383,17 +422,17 @@ fn goal_usage_event_for_attempt(
 
     match outcome {
         AttemptUsageOutcome::Complete(usage) => (
-            lower_bound_usage_event(provider_ref, model, model_attributed, usage),
+            lower_bound_usage_event(provider_ref, model, attempt_pricing, usage),
             GoalAccountingState::Complete,
         ),
         AttemptUsageOutcome::Missing => (None, GoalAccountingState::Missing),
         AttemptUsageOutcome::Invalid { observed, .. } => (
-            lower_bound_usage_event(provider_ref, model, model_attributed, observed),
+            lower_bound_usage_event(provider_ref, model, attempt_pricing, observed),
             GoalAccountingState::Invalid,
         ),
         AttemptUsageOutcome::OutcomeUnknown { observed } => (
             observed.as_ref().and_then(|usage| {
-                lower_bound_usage_event(provider_ref, model, model_attributed, usage)
+                lower_bound_usage_event(provider_ref, model, attempt_pricing, usage)
             }),
             GoalAccountingState::OutcomeUnknown,
         ),
@@ -406,7 +445,7 @@ fn goal_usage_event_for_attempt(
 fn lower_bound_usage_event(
     provider_ref: &str,
     model: &str,
-    model_attributed: bool,
+    attempt_pricing: AttemptPricing,
     observed: &zeroclaw_providers::traits::TokenUsage,
 ) -> Option<GoalUsageEvent> {
     let cached = observed.cached_input_tokens.unwrap_or(0);
@@ -433,6 +472,17 @@ fn lower_bound_usage_event(
         (Some(0), Some(0))
     };
 
+    use zeroclaw_goal::accounting::GoalUsagePricing;
+    let pricing = if !cache_partition_is_valid {
+        GoalUsagePricing::Untrusted
+    } else {
+        match attempt_pricing {
+            AttemptPricing::RateSheet => GoalUsagePricing::RateSheet,
+            AttemptPricing::NotBilled => GoalUsagePricing::NotBilled,
+            AttemptPricing::ChargeUnknown => GoalUsagePricing::ChargeUnknown,
+            AttemptPricing::Unattributed => GoalUsagePricing::Untrusted,
+        }
+    };
     Some(GoalUsageEvent {
         provider_ref: provider_ref.to_string(),
         model: model.to_string(),
@@ -441,8 +491,11 @@ fn lower_bound_usage_event(
             output_tokens: Some(output),
             cached_input_tokens,
             cache_creation_input_tokens,
+            reasoning_tokens: observed.reasoning_tokens,
+            provider_total_tokens: observed.provider_total_tokens,
+            provider_cost_usd: observed.provider_cost_usd,
         },
-        priceable: cache_partition_is_valid && model_attributed,
+        pricing,
     })
 }
 
@@ -615,32 +668,52 @@ pub fn compute_cost_usd(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ModelAttribution {
-    Attributed,
+enum AttemptPricing {
+    RateSheet,
     Unattributed,
+    ChargeUnknown,
+    NotBilled,
 }
 
-impl ModelAttribution {
+impl AttemptPricing {
     fn for_attempt(attempt: Option<&zeroclaw_providers::dispatch::AccountedAttempt>) -> Self {
-        if attempt.is_some_and(|attempt| !attempt.is_model_attributed()) {
-            Self::Unattributed
-        } else {
-            Self::Attributed
+        match attempt {
+            Some(attempt) => {
+                Self::from_evidence(attempt.is_model_attributed(), attempt.chargeability())
+            }
+            None => Self::RateSheet,
+        }
+    }
+
+    fn from_evidence(
+        attributed: bool,
+        chargeability: zeroclaw_providers::dispatch::AttemptChargeability,
+    ) -> Self {
+        if !attributed {
+            return Self::Unattributed;
+        }
+        match chargeability {
+            zeroclaw_providers::dispatch::AttemptChargeability::Unknown => Self::ChargeUnknown,
+            zeroclaw_providers::dispatch::AttemptChargeability::NotBilled => Self::NotBilled,
+            zeroclaw_providers::dispatch::AttemptChargeability::Billable => Self::RateSheet,
         }
     }
 }
 
-/// Project an attempt's cost without pricing an unidentified model.
+/// Project an attempt's cost without assigning a price to unknown chargeability.
 pub(crate) fn compute_attempt_cost_usd(
     attempt: &zeroclaw_providers::dispatch::AccountedAttempt,
     usage: &zeroclaw_providers::traits::TokenUsage,
 ) -> Option<f64> {
+    if AttemptPricing::for_attempt(Some(attempt)) == AttemptPricing::ChargeUnknown {
+        return None;
+    }
     price_usage_with_attribution(
         attempt.provider_ref(),
         attempt.model(),
         usage,
         None,
-        ModelAttribution::for_attempt(Some(attempt)),
+        AttemptPricing::for_attempt(Some(attempt)),
     )
     .map(|(cost_usage, _)| cost_usage.cost_usd)
 }
@@ -661,7 +734,7 @@ pub(crate) fn record_accepted_attempt_cost_usage(
         usage,
         true,
         None,
-        ModelAttribution::for_attempt(attempt),
+        AttemptPricing::for_attempt(attempt),
     )
 }
 
@@ -682,7 +755,7 @@ fn price_usage(
         model,
         usage,
         live_override,
-        ModelAttribution::Attributed,
+        AttemptPricing::RateSheet,
     )
 }
 
@@ -691,7 +764,7 @@ fn price_usage_with_attribution(
     model: &str,
     usage: &zeroclaw_providers::traits::TokenUsage,
     live_override: Option<ModelRates>,
-    attribution: ModelAttribution,
+    disposition: AttemptPricing,
 ) -> Option<(CostTokenUsage, UnpricedUsage)> {
     let input_tokens = usage.input_tokens.unwrap_or(0);
     let output_tokens = usage.output_tokens.unwrap_or(0);
@@ -705,25 +778,33 @@ fn price_usage_with_attribution(
         .try_with(Clone::clone)
         .ok()
         .flatten()?;
-    if attribution == ModelAttribution::Unattributed {
+    if disposition != AttemptPricing::RateSheet {
         let cache_creation_input_tokens = usage
             .cache_creation_input_tokens
             .unwrap_or(0)
             .min(input_tokens.saturating_sub(cached_input_tokens));
+        let mut cost_usage = CostTokenUsage::new_with_cache_write(
+            model,
+            input_tokens,
+            cached_input_tokens,
+            cache_creation_input_tokens,
+            output_tokens,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        cost_usage.reasoning_tokens = usage.reasoning_tokens;
+        cost_usage.provider_total_tokens = usage.provider_total_tokens;
+        cost_usage.provider_cost_usd = usage.provider_cost_usd;
         return Some((
-            CostTokenUsage::new_with_cache_write(
-                model,
-                input_tokens,
-                cached_input_tokens,
-                cache_creation_input_tokens,
-                output_tokens,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-            ),
+            cost_usage,
             UnpricedUsage {
-                tokens: total_tokens,
+                tokens: if disposition == AttemptPricing::NotBilled {
+                    0
+                } else {
+                    total_tokens
+                },
                 dimensions: Vec::new(),
             },
         ));
@@ -732,7 +813,7 @@ fn price_usage_with_attribution(
         .cache_creation_input_tokens
         .unwrap_or(0)
         .min(input_tokens.saturating_sub(cached_input_tokens));
-    Some(cost_usage_with_pricing_and_live(
+    let (mut cost_usage, unpriced) = cost_usage_with_pricing_and_live(
         &ctx.model_provider_pricing,
         model_provider_name,
         model,
@@ -741,13 +822,19 @@ fn price_usage_with_attribution(
         cache_creation_input_tokens,
         output_tokens,
         live_override,
-    ))
+    );
+    // Preserve provider-reported totals without changing rate-sheet pricing or
+    // the recomputed `total_tokens = input + output` contract.
+    cost_usage.reasoning_tokens = usage.reasoning_tokens;
+    cost_usage.provider_total_tokens = usage.provider_total_tokens;
+    cost_usage.provider_cost_usd = usage.provider_cost_usd;
+    Some((cost_usage, unpriced))
 }
 
 /// Settle the immutable physical-attempt report exactly once.  Only complete
 /// usage (or a valid lower-bound observation preserved after interruption) is
-/// billable; accepted context-window fill remains a property of the selected
-/// final leaf rather than the aggregate.
+/// recorded, regardless of chargeability. Accepted context-window fill remains
+/// a property of the selected final leaf rather than the aggregate.
 pub(crate) struct BillableProviderAttempt<'a> {
     pub index: usize,
     pub attempt: &'a zeroclaw_providers::dispatch::AccountedAttempt,
@@ -755,8 +842,8 @@ pub(crate) struct BillableProviderAttempt<'a> {
 }
 
 /// Pure, ordered projection for current BestEffort settlement and the future
-/// task-attributed persistence caller. Invalid and missing observations never
-/// appear in this view.
+/// task-attributed persistence caller. An interrupted lower bound needs both
+/// reported counts and a representable total to enter this view.
 pub(crate) fn billable_provider_attempts(
     attempts: &[zeroclaw_providers::dispatch::AccountedAttempt],
 ) -> impl Iterator<Item = BillableProviderAttempt<'_>> {
@@ -767,7 +854,11 @@ pub(crate) fn billable_provider_attempts(
             AttemptUsageOutcome::Complete(usage) => Some(usage),
             AttemptUsageOutcome::OutcomeUnknown {
                 observed: Some(usage),
-            } => Some(usage),
+            } => usage
+                .input_tokens
+                .zip(usage.output_tokens)
+                .and_then(|(input, output)| input.checked_add(output))
+                .map(|_| usage),
             AttemptUsageOutcome::Missing
             | AttemptUsageOutcome::Invalid { .. }
             | AttemptUsageOutcome::OutcomeUnknown { observed: None } => None,
@@ -791,7 +882,7 @@ fn project_goal_attempts(
             event.usage,
             accepted_attempt == Some(event.index),
             None,
-            ModelAttribution::for_attempt(Some(event.attempt)),
+            AttemptPricing::for_attempt(Some(event.attempt)),
         );
     }
 }
@@ -812,7 +903,7 @@ pub(crate) async fn settle_provider_attempts(
     Ok(())
 }
 
-fn settle_ordinary_provider_attempts(
+pub(crate) fn settle_ordinary_provider_attempts(
     attempts: &[zeroclaw_providers::dispatch::AccountedAttempt],
     accepted_attempt: Option<usize>,
 ) {
@@ -824,7 +915,7 @@ fn settle_ordinary_provider_attempts(
             event.usage,
             updates_context_window_fill,
             None,
-            ModelAttribution::for_attempt(Some(event.attempt)),
+            AttemptPricing::for_attempt(Some(event.attempt)),
         );
     }
 }
@@ -862,6 +953,39 @@ pub(crate) fn with_settlement_failure(
         operation: operation_error,
         settlement: settlement_error,
     })
+}
+
+/// A failed unstarted release must not turn a budget refusal into a pause:
+/// the durable release may be uncertain even if a subsequent read sees no slot.
+pub(crate) fn with_goal_budget_release_failure(
+    operation_error: anyhow::Error,
+    release_error: anyhow::Error,
+) -> anyhow::Error {
+    use zeroclaw_goal::accounting::{
+        GoalAccountingFailure, GoalBudgetExhausted, GoalUnsettledOperation,
+    };
+    let is_budget = operation_error
+        .chain()
+        .any(|cause| cause.is::<GoalBudgetExhausted>());
+    let detail = format!("{release_error:#}");
+    let combined = with_settlement_failure(operation_error, release_error);
+    if is_budget {
+        combined.context(GoalAccountingFailure::unsettled(
+            GoalUnsettledOperation::NeverDispatched,
+            &detail,
+        ))
+    } else {
+        combined
+    }
+}
+
+/// Exercise release-failure classification across host boundary tests.
+#[cfg(feature = "test-util")]
+pub fn test_with_goal_budget_release_failure(
+    operation_error: anyhow::Error,
+    release_error: anyhow::Error,
+) -> anyhow::Error {
+    with_goal_budget_release_failure(operation_error, release_error)
 }
 
 /// Create a combined operation and settlement failure for host boundary tests.
@@ -1003,7 +1127,7 @@ fn record_tool_loop_cost_usage_inner_with_live(
         usage,
         updates_context_window_fill,
         live_override,
-        ModelAttribution::Attributed,
+        AttemptPricing::RateSheet,
     )
 }
 
@@ -1013,7 +1137,7 @@ fn record_tool_loop_cost_usage_with_attribution(
     usage: &zeroclaw_providers::traits::TokenUsage,
     updates_context_window_fill: bool,
     live_override: Option<ModelRates>,
-    attribution: ModelAttribution,
+    disposition: AttemptPricing,
 ) -> Option<(u64, f64)> {
     let (ctx, cost_usage, unpriced) = price_and_accumulate_tool_loop_cost_usage(
         model_provider_name,
@@ -1021,19 +1145,26 @@ fn record_tool_loop_cost_usage_with_attribution(
         usage,
         updates_context_window_fill,
         live_override,
-        attribution,
+        disposition,
     )?;
 
-    if attribution == ModelAttribution::Attributed && ctx.tracker.is_some() && unpriced.tokens > 0 {
+    if disposition == AttemptPricing::RateSheet && ctx.tracker.is_some() && unpriced.tokens > 0 {
         warn_once_missing_pricing(model_provider_name, model, &unpriced.dimensions);
     }
 
-    // The session key scoped around this turn is the chat conversation the
-    // spend belongs to; the tracker's own id is daemon-lifetime scoped.
-    let conversation_id = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+    // External attribution retains the caller-visible conversation ID even
+    // when persistence namespaces its key. Other surfaces keep their scoped
+    // key; the tracker's own id is daemon-lifetime scoped.
+    let conversation_id = zeroclaw_api::TOOL_LOOP_SESSION_ID
         .try_with(Clone::clone)
         .ok()
-        .flatten();
+        .flatten()
+        .or_else(|| {
+            zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                .try_with(Clone::clone)
+                .ok()
+                .flatten()
+        });
     if let Some(tracker) = &ctx.tracker
         && let Err(error) = tracker.record_usage_attributed(
             cost_usage.clone(),
@@ -1057,7 +1188,7 @@ fn price_and_accumulate_tool_loop_cost_usage(
     usage: &zeroclaw_providers::traits::TokenUsage,
     updates_context_window_fill: bool,
     live_override: Option<ModelRates>,
-    attribution: ModelAttribution,
+    disposition: AttemptPricing,
 ) -> Option<(ToolLoopCostTrackingContext, CostTokenUsage, UnpricedUsage)> {
     let input_tokens = usage.input_tokens.unwrap_or(0);
     let output_tokens = usage.output_tokens.unwrap_or(0);
@@ -1066,7 +1197,7 @@ fn price_and_accumulate_tool_loop_cost_usage(
         model,
         usage,
         live_override,
-        attribution,
+        disposition,
     )?;
     let ctx = TOOL_LOOP_COST_TRACKING_CONTEXT
         .try_with(Clone::clone)
@@ -1085,6 +1216,7 @@ fn price_and_accumulate_tool_loop_cost_usage(
             usage.input_tokens = usage.input_tokens.saturating_add(input_tokens);
             usage.output_tokens = usage.output_tokens.saturating_add(output_tokens);
             usage.cost_usd += cost_usage.cost_usd;
+            usage.unpriced_tokens = usage.unpriced_tokens.saturating_add(unpriced.tokens);
             if updates_context_window_fill {
                 // Replace (not accumulate) last_input_tokens with the absolute
                 // accepted provider-reported prompt size — this is the accurate
@@ -1101,6 +1233,7 @@ fn price_and_accumulate_tool_loop_cost_usage(
         turn_usage.input_tokens = turn_usage.input_tokens.saturating_add(input_tokens);
         turn_usage.output_tokens = turn_usage.output_tokens.saturating_add(output_tokens);
         turn_usage.cost_usd += cost_usage.cost_usd;
+        turn_usage.unpriced_tokens = turn_usage.unpriced_tokens.saturating_add(unpriced.tokens);
         if updates_context_window_fill {
             // Replace (not accumulate) last_input_tokens with the absolute
             // accepted provider-reported prompt size.
@@ -1284,6 +1417,246 @@ mod tests {
         AccountedChatScope, AttemptUsageOutcome, InvalidUsageReason, with_exact_dispatch_route,
     };
 
+    #[test]
+    fn dispatch_fence_wrapper_does_not_inline_the_provider_future() {
+        // Nested delegate turns must not copy a large provider future into the
+        // dispatch fence and each enclosing debug-mode poll frame.
+        let inner = async {
+            let buffer = [0_u8; 4096];
+            std::future::ready(()).await;
+            std::hint::black_box(&buffer);
+        };
+        let inner_size = std::mem::size_of_val(&inner);
+        let wrapped = release_after_first_poll(None, inner);
+        let wrapped_size = std::mem::size_of_val(&wrapped);
+        assert!(
+            wrapped_size < 256 && wrapped_size < inner_size,
+            "dispatch wrapper size {wrapped_size}, inner future size {inner_size}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_fence_wrapper_holds_gate_only_through_first_poll() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Poll;
+
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let polls = Arc::new(AtomicUsize::new(0));
+
+        // Dropping unpolled work releases the gate without entering dispatch.
+        let start = zeroclaw_goal::task::GoalDispatchStart::new(gate.clone().lock_owned().await);
+        let unpolled_count = Arc::clone(&polls);
+        let unpolled = release_after_first_poll(
+            Some(start),
+            std::future::poll_fn(move |_| {
+                unpolled_count.fetch_add(1, Ordering::SeqCst);
+                Poll::<()>::Ready(())
+            }),
+        );
+        drop(unpolled);
+        assert!(gate.try_lock().is_ok());
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+        // The gate covers the first poll, not a later response wait.
+        let start = zeroclaw_goal::task::GoalDispatchStart::new(gate.clone().lock_owned().await);
+        let inner_gate = Arc::clone(&gate);
+        let inner_count = Arc::clone(&polls);
+        let mut pending = Box::pin(release_after_first_poll(
+            Some(start),
+            std::future::poll_fn(move |_| {
+                if inner_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    assert!(inner_gate.try_lock().is_err());
+                    Poll::Pending
+                } else {
+                    assert!(inner_gate.try_lock().is_ok());
+                    Poll::Ready(42)
+                }
+            }),
+        ));
+        assert!(futures_util::poll!(pending.as_mut()).is_pending());
+        assert!(gate.try_lock().is_ok());
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert_eq!(futures_util::poll!(pending.as_mut()), Poll::Ready(42));
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+
+        // An immediately ready dispatch releases the gate too.
+        let start = zeroclaw_goal::task::GoalDispatchStart::new(gate.clone().lock_owned().await);
+        let ready_gate = Arc::clone(&gate);
+        let mut ready = Box::pin(release_after_first_poll(
+            Some(start),
+            std::future::poll_fn(move |_| {
+                assert!(ready_gate.try_lock().is_err());
+                Poll::Ready(7)
+            }),
+        ));
+        assert_eq!(futures_util::poll!(ready.as_mut()), Poll::Ready(7));
+        assert!(gate.try_lock().is_ok());
+    }
+
+    #[test]
+    fn turn_usage_is_zero_skips_empty_usage() {
+        assert!(TurnUsage::default().is_zero());
+
+        let token_only = TurnUsage {
+            input_tokens: 1,
+            ..TurnUsage::default()
+        };
+        assert!(!token_only.is_zero());
+
+        let cost_only = TurnUsage {
+            cost_usd: 0.001,
+            ..TurnUsage::default()
+        };
+        assert!(!cost_only.is_zero());
+    }
+
+    #[test]
+    fn turn_usage_complete_cost_preserves_pricing_completeness() {
+        // Fully priced, known non-zero cost.
+        let known = TurnUsage {
+            cost_usd: 0.042,
+            ..TurnUsage::default()
+        };
+        assert_eq!(known.complete_cost(), Some(0.042));
+
+        // Fully priced but genuinely free usage stays Some(0.0).
+        let free = TurnUsage::default();
+        assert_eq!(free.complete_cost(), Some(0.0));
+
+        // Missing pricing: tokens recorded but no price → None, not Some(0.0).
+        let missing = TurnUsage {
+            input_tokens: 100,
+            unpriced_tokens: 100,
+            ..TurnUsage::default()
+        };
+        assert_eq!(missing.complete_cost(), None);
+
+        // Mixed/partial pricing: some tokens priced, some not → None.
+        let partial = TurnUsage {
+            input_tokens: 200,
+            cost_usd: 0.01,
+            unpriced_tokens: 100,
+            ..TurnUsage::default()
+        };
+        assert_eq!(partial.complete_cost(), None);
+    }
+
+    #[derive(Default)]
+    struct CapturingObserver {
+        events: parking_lot::Mutex<Vec<zeroclaw_api::observability_traits::ObserverEvent>>,
+    }
+
+    impl zeroclaw_api::observability_traits::Observer for CapturingObserver {
+        fn record_event(&self, event: &zeroclaw_api::observability_traits::ObserverEvent) {
+            self.events.lock().push(event.clone());
+        }
+        fn record_metric(&self, _metric: &zeroclaw_api::observability_traits::ObserverMetric) {}
+        fn name(&self) -> &str {
+            "capturing"
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn agent_end_cost_reflects_pricing_completeness() {
+        // Drive usage through the production recorder, then emit AgentEnd the
+        // way the runtime/channel call sites do, and assert the emitted cost.
+        // Known pricing → Some(cost); fully priced free → Some(0.0); missing
+        // or partial pricing → None.
+        type Case = (
+            &'static str,
+            &'static str,
+            HashMap<String, f64>,
+            Option<f64>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "known",
+                "known-model",
+                pricing_with_cache("known-model", 2.0, 0.0, 5.0),
+                Some((100.0 * 2.0 + 20.0 * 5.0) / 1_000_000.0),
+            ),
+            (
+                "free",
+                "free-model",
+                pricing_with_cache("free-model", 0.0, 0.0, 0.0),
+                Some(0.0),
+            ),
+            ("missing", "missing-model", HashMap::new(), None),
+            (
+                "partial",
+                "partial-model",
+                HashMap::from([("partial-model.input".to_string(), 2.0)]),
+                None,
+            ),
+        ];
+
+        for (provider, model, pricing, expected_cost) in cases {
+            let workspace = tempfile::TempDir::new().unwrap();
+            let tracker = Arc::new(
+                CostTracker::new(
+                    zeroclaw_config::schema::CostConfig::default(),
+                    workspace.path(),
+                )
+                .unwrap(),
+            );
+            let ctx = ToolLoopCostTrackingContext::new(
+                Arc::clone(&tracker),
+                Arc::new(HashMap::from([(provider.to_string(), pricing)])),
+            );
+            let usage = zeroclaw_providers::traits::TokenUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(20),
+                cached_input_tokens: Some(0),
+                cache_creation_input_tokens: None,
+                ..Default::default()
+            };
+
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(
+                    TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(ctx.clone()), async {
+                        record_tool_loop_cost_usage(provider, model, &usage)
+                    }),
+                )
+                .expect("usage recorded");
+
+            // Emit AgentEnd exactly as the runtime/channel call sites do.
+            let observer = CapturingObserver::default();
+            let turn_usage = ctx.snapshot_turn_usage();
+            let tokens_used = (!turn_usage.is_zero()).then_some({
+                zeroclaw_api::observability_traits::TurnTokenUsage {
+                    input_tokens: turn_usage.input_tokens,
+                    output_tokens: turn_usage.output_tokens,
+                }
+            });
+            let mut guard = crate::observability::AgentTurnGuard::start(
+                &observer, provider, model, None, None, None,
+            );
+            guard.set_usage(tokens_used, turn_usage.complete_cost());
+            guard.finish();
+
+            let cost = observer.events.lock().iter().find_map(|event| match event {
+                zeroclaw_api::observability_traits::ObserverEvent::AgentEnd {
+                    cost_usd, ..
+                } => *cost_usd,
+                _ => None,
+            });
+            match (cost, expected_cost) {
+                (Some(actual), Some(expected)) => assert!(
+                    (actual - expected).abs() < 1e-12,
+                    "{provider}/{model}: {actual} != {expected}"
+                ),
+                (None, None) => {}
+                (actual, expected) => {
+                    panic!("{provider}/{model}: got {actual:?}, expected {expected:?}")
+                }
+            }
+        }
+    }
+
     struct ResetGlobalPricingCatalog;
 
     impl Drop for ResetGlobalPricingCatalog {
@@ -1335,6 +1708,7 @@ mod tests {
             output_tokens: Some(500),
             cached_input_tokens: Some(200),
             cache_creation_input_tokens: Some(300),
+            ..Default::default()
         };
         for (rates, expected_cost, expected_unpriced) in [
             (
@@ -1383,6 +1757,7 @@ mod tests {
             output_tokens: Some(500),
             cached_input_tokens: Some(200),
             cache_creation_input_tokens: Some(300),
+            ..Default::default()
         };
         for (rates, input_rate) in [
             (HashMap::new(), 1.0),
@@ -1427,6 +1802,7 @@ mod tests {
             output_tokens: Some(500),
             cached_input_tokens: Some(200),
             cache_creation_input_tokens: Some(300),
+            ..Default::default()
         };
         // Use the existing owned override, not a provider snapshot mutation
         // or network refresh: config wins input, live wins cache bands, and
@@ -1469,6 +1845,7 @@ mod tests {
             output_tokens: Some(20),
             cached_input_tokens: Some(20),
             cache_creation_input_tokens: Some(30),
+            ..Default::default()
         };
         assert!(compute_cost_usd("pricing-parity", model, &usage).is_none());
         let pricing = Arc::new(HashMap::from([(
@@ -1490,6 +1867,7 @@ mod tests {
                         output_tokens: Some(0),
                         cached_input_tokens: Some(100),
                         cache_creation_input_tokens: Some(100),
+                        ..Default::default()
                     },
                 ] {
                     assert!(compute_cost_usd("pricing-parity", model, &empty).is_none());
@@ -1640,6 +2018,7 @@ mod tests {
             output_tokens: Some(20),
             cached_input_tokens: Some(0),
             cache_creation_input_tokens: None,
+            ..Default::default()
         };
 
         let (_, cost_usd) = tokio::runtime::Runtime::new()
@@ -2003,13 +2382,14 @@ mod tests {
         let (event, state) = goal_usage_event_for_attempt(
             "provider.primary",
             "model-a",
-            true,
+            AttemptPricing::RateSheet,
             &AttemptUsageOutcome::Invalid {
                 observed: zeroclaw_providers::traits::TokenUsage {
                     input_tokens: Some(41),
                     output_tokens: None,
                     cached_input_tokens: Some(12),
                     cache_creation_input_tokens: Some(4),
+                    ..Default::default()
                 },
                 reason: InvalidUsageReason::MissingOutput,
             },
@@ -2023,19 +2403,448 @@ mod tests {
         assert_eq!(event.usage.output_tokens, Some(0));
         assert_eq!(event.usage.cached_input_tokens, Some(12));
         assert_eq!(event.usage.cache_creation_input_tokens, Some(4));
-        assert!(event.priceable);
+        assert_eq!(
+            event.pricing,
+            zeroclaw_goal::accounting::GoalUsagePricing::RateSheet
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_known_billable_missing_output_keeps_priced_lower_bound_and_fence() {
+        use zeroclaw_goal::accounting::{GoalOperationAccountingFactory, GoalOperationRequest};
+        use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry};
+
+        let (store, factory, tracker, scope, _directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        let (event, state) = goal_usage_event_for_attempt(
+            "fallback",
+            "model",
+            AttemptPricing::RateSheet,
+            &AttemptUsageOutcome::Invalid {
+                observed: zeroclaw_providers::traits::TokenUsage {
+                    input_tokens: Some(535),
+                    output_tokens: None,
+                    ..Default::default()
+                },
+                reason: InvalidUsageReason::MissingOutput,
+            },
+        );
+        accountant
+            .settle(GoalOperationSettlement {
+                accounting_state: state,
+                events: vec![event.expect("known input must be retained")],
+            })
+            .await
+            .unwrap();
+        let (tokens, cost, priced) = tracker
+            .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+            .unwrap();
+        assert_eq!(tokens, 535);
+        assert!((cost - 0.000535).abs() < 1e-12);
+        assert!(priced, "known billable input retains its price");
+        assert_eq!(
+            store
+                .get_goal_task(scope.task_id())
+                .await
+                .unwrap()
+                .unwrap()
+                .accounting_state,
+            GoalAccountingState::Invalid
+        );
+        assert!(
+            accountant
+                .admit(GoalOperationRequest::new("fallback", "model"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_unbilled_fallback_does_not_consult_its_failing_pricer() {
+        if crate::agent::turn::run_anthropic_test_in_fresh_process(
+            "agent::cost::tests::goal_unbilled_fallback_does_not_consult_its_failing_pricer",
+            "ZEROCLAW_GOAL_UNBILLED_PRICER_TEST_CHILD",
+        ) {
+            return;
+        }
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use zeroclaw_goal::GoalTaskRegistry;
+        use zeroclaw_goal::accounting::{
+            GoalOperationAccountingFactory, GoalOperationRequest, GoalUsagePrice, GoalUsagePricer,
+        };
+        use zeroclaw_providers::anthropic::AnthropicModelProvider;
+
+        struct RoutePricer(std::sync::atomic::AtomicUsize);
+        impl GoalUsagePricer for RoutePricer {
+            fn price(
+                &self,
+                _provider: &str,
+                model: &str,
+                usage: &zeroclaw_api::model_provider::TokenUsage,
+            ) -> anyhow::Result<GoalUsagePrice> {
+                if model == "model-a" {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    anyhow::bail!("model-a price must not be requested");
+                }
+                Ok(GoalUsagePrice {
+                    cost_usd: (usage.input_tokens.unwrap_or(0) as f64 * 3.0
+                        + usage.output_tokens.unwrap_or(0) as f64 * 4.0)
+                        / 1_000_000.0,
+                    unpriced_tokens: 0,
+                    pricing_available: true,
+                    timestamp: chrono::Utc::now(),
+                })
+            }
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "model-b",
+                "content": [
+                    {"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}, "trigger": {"type": "refusal", "category": "cyber"}},
+                    {"type": "text", "text": "done"}
+                ],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 412, "output_tokens": 264, "iterations": [
+                    {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": 0},
+                    {"type": "fallback_message", "model": "model-b", "input_tokens": 412, "output_tokens": 264}
+                ]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .base_url(&server.uri())
+            .server_fallback_models(vec!["model-b".into()])
+            .build();
+        let (store, _, tracker, scope, directory) = crate::goal_accounting::tests::fixture().await;
+        let pricer = Arc::new(RoutePricer(std::sync::atomic::AtomicUsize::new(0)));
+        let factory = crate::goal_accounting::RuntimeGoalOperationAccountingFactory::new(
+            store as Arc<dyn GoalTaskRegistry>,
+            tracker,
+            "main",
+            pricer.clone(),
+        )
+        .unwrap();
+        let accountant = factory.for_scope(scope);
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model-b"))
+            .await
+            .unwrap();
+        let attempts = AccountedChatScope::new();
+        let messages = [ChatMessage::user("hello")];
+        attempts
+            .scope(with_exact_dispatch_route(
+                "fallback".to_owned(),
+                "model-a".to_owned(),
+                ProviderDispatch::from_ref(&provider).chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    "model-a",
+                    None,
+                ),
+            ))
+            .await
+            .unwrap();
+        let report = attempts.take();
+        accountant
+            .settle(goal_operation_settlement(report.attempts()))
+            .await
+            .unwrap();
+        assert_eq!(pricer.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let contents = std::fs::read_to_string(directory.path().join("state/costs.jsonl")).unwrap();
+        let rows: Vec<zeroclaw_config::cost::types::CostRecord> = contents
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (
+                rows[0].usage.total_tokens,
+                rows[0].usage.cost_usd,
+                rows[0].usage.pricing_available
+            ),
+            (535, 0.0, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_provider_optional_usage_carriers_reach_the_durable_row() {
+        use zeroclaw_goal::accounting::{GoalOperationAccountingFactory, GoalOperationRequest};
+
+        let (_, factory, _, scope, directory) = crate::goal_accounting::tests::fixture().await;
+        let accountant = factory.for_scope(scope);
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        let provider = PricedLeaf {
+            alias: "direct",
+            usage: zeroclaw_providers::traits::TokenUsage {
+                input_tokens: Some(535),
+                output_tokens: Some(20),
+                reasoning_tokens: Some(7),
+                provider_total_tokens: Some(562),
+                provider_cost_usd: Some(0.005),
+                ..Default::default()
+            },
+        };
+        let attempts = AccountedChatScope::new();
+        let messages = [ChatMessage::user("hello")];
+        attempts
+            .scope(async {
+                with_exact_dispatch_route(
+                    "fallback".to_owned(),
+                    "model".to_owned(),
+                    ProviderDispatch::from_ref(&provider).chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                            thinking_level: None,
+                        },
+                        "model",
+                        None,
+                    ),
+                )
+                .await
+                .unwrap();
+            })
+            .await;
+        let report = attempts.take();
+        accountant
+            .settle(goal_operation_settlement(report.attempts()))
+            .await
+            .unwrap();
+        let contents = std::fs::read_to_string(directory.path().join("state/costs.jsonl")).unwrap();
+        let mut lines = contents.lines();
+        let row: zeroclaw_config::cost::types::CostRecord =
+            serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert!(lines.next().is_none());
+        assert_eq!(row.usage.reasoning_tokens, Some(7));
+        assert_eq!(row.usage.provider_total_tokens, Some(562));
+        assert_eq!(row.usage.provider_cost_usd, Some(0.005));
+        let legacy = r#"{"id":"legacy","usage":{"model":"model","input_tokens":10,"output_tokens":2,"total_tokens":12,"cost_usd":0.0,"timestamp":"2024-01-01T00:00:00Z"},"session_id":"s"}"#;
+        let old: zeroclaw_config::cost::types::CostRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(old.usage.reasoning_tokens, None);
+        assert_eq!(old.usage.provider_total_tokens, None);
+        assert_eq!(old.usage.provider_cost_usd, None);
+    }
+
+    #[tokio::test]
+    async fn goal_unknown_charge_is_unpriced_for_complete_and_incomplete_usage() {
+        use zeroclaw_goal::accounting::{
+            GoalOperationAccountingFactory, GoalOperationRequest, GoalUsagePricing,
+        };
+        use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry};
+
+        for missing_output in [true, false] {
+            let (store, factory, tracker, scope, _directory) =
+                crate::goal_accounting::tests::fixture().await;
+            let accountant = factory.for_scope(scope.clone());
+            accountant
+                .admit(GoalOperationRequest::new("fallback", "model"))
+                .await
+                .unwrap();
+            let usage = zeroclaw_providers::traits::TokenUsage {
+                input_tokens: Some(535),
+                output_tokens: (!missing_output).then_some(0),
+                ..Default::default()
+            };
+            let outcome = if missing_output {
+                AttemptUsageOutcome::Invalid {
+                    observed: usage,
+                    reason: InvalidUsageReason::MissingOutput,
+                }
+            } else {
+                AttemptUsageOutcome::Complete(usage)
+            };
+            let (event, state) = goal_usage_event_for_attempt(
+                "fallback",
+                "model",
+                AttemptPricing::ChargeUnknown,
+                &outcome,
+            );
+            let event = event.unwrap();
+            assert_eq!(event.pricing, GoalUsagePricing::ChargeUnknown);
+            accountant
+                .settle(GoalOperationSettlement {
+                    accounting_state: state,
+                    events: vec![event],
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .get_goal_task(scope.task_id())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .accounting_state,
+                if missing_output {
+                    GoalAccountingState::Invalid
+                } else {
+                    GoalAccountingState::Complete
+                }
+            );
+            let totals = tracker
+                .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                .unwrap();
+            assert_eq!(totals, (535, 0.0, false));
+        }
+    }
+
+    async fn check_goal_single_leaf_usage(
+        provider: &dyn ModelProvider,
+        expected_state: crate::control_plane::GoalAccountingState,
+        expected: Option<(u64, f64, bool)>,
+    ) {
+        use zeroclaw_goal::GoalTaskRegistry;
+        use zeroclaw_goal::accounting::{GoalOperationAccountingFactory, GoalOperationRequest};
+
+        let (store, factory, tracker, scope, directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        let attempts = AccountedChatScope::new();
+        let messages = [ChatMessage::user("hello")];
+        attempts
+            .scope(async {
+                with_exact_dispatch_route(
+                    "fallback".to_owned(),
+                    "model".to_owned(),
+                    ProviderDispatch::from_ref(provider).chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                            thinking_level: None,
+                        },
+                        "model",
+                        None,
+                    ),
+                )
+                .await
+                .unwrap();
+            })
+            .await;
+        let report = attempts.take();
+        let settlement = goal_operation_settlement(report.attempts());
+        assert_eq!(settlement.accounting_state, expected_state);
+        accountant.settle(settlement).await.unwrap();
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert_eq!(goal.accounting_state, expected_state);
+        if let Some((tokens, cost, priced)) = expected {
+            let totals = tracker
+                .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                .unwrap();
+            assert_eq!(totals.0, tokens);
+            assert!((totals.1 - cost).abs() < 1e-12);
+            assert_eq!(totals.2, priced);
+        } else {
+            let path = directory.path().join("state/costs.jsonl");
+            assert!(
+                !path.exists() || std::fs::read_to_string(path).unwrap().trim().is_empty(),
+                "missing usage must not create a fabricated row"
+            );
+            assert!(goal.pending_call_id.is_none());
+        }
+        assert!(
+            accountant
+                .admit(GoalOperationRequest::new("fallback", "model"))
+                .await
+                .is_err(),
+            "incomplete accounting must fence the next call"
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_direct_missing_output_preserves_priced_billable_lower_bound() {
+        let provider = PricedLeaf {
+            alias: "direct",
+            usage: zeroclaw_providers::traits::TokenUsage {
+                input_tokens: Some(535),
+                output_tokens: None,
+                ..Default::default()
+            },
+        };
+        check_goal_single_leaf_usage(
+            &provider,
+            crate::control_plane::GoalAccountingState::Invalid,
+            Some((535, 0.000535, true)),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_direct_missing_usage_stays_terminal_without_an_invented_row() {
+        let provider = NoUsageLeaf { alias: "direct" };
+        check_goal_single_leaf_usage(
+            &provider,
+            crate::control_plane::GoalAccountingState::Missing,
+            None,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_direct_invalid_cache_partition_retains_unpriced_lower_bound() {
+        let provider = PricedLeaf {
+            alias: "direct",
+            usage: zeroclaw_providers::traits::TokenUsage {
+                input_tokens: Some(41),
+                output_tokens: Some(2),
+                cached_input_tokens: Some(30),
+                cache_creation_input_tokens: Some(12),
+                ..Default::default()
+            },
+        };
+        check_goal_single_leaf_usage(
+            &provider,
+            crate::control_plane::GoalAccountingState::Invalid,
+            Some((44, 0.0, false)),
+        )
+        .await;
     }
 
     #[test]
     fn goal_settlement_uses_attempt_attribution_not_model_label_for_priceability() {
         let outcome = AttemptUsageOutcome::Complete(reported_usage(50, 5));
-        let (unattributed, _) =
-            goal_usage_event_for_attempt("provider.primary", "(unattributed)", false, &outcome);
-        let (attributed, _) =
-            goal_usage_event_for_attempt("provider.primary", "(unattributed)", true, &outcome);
+        let (unattributed, _) = goal_usage_event_for_attempt(
+            "provider.primary",
+            "(unattributed)",
+            AttemptPricing::Unattributed,
+            &outcome,
+        );
+        let (attributed, _) = goal_usage_event_for_attempt(
+            "provider.primary",
+            "(unattributed)",
+            AttemptPricing::RateSheet,
+            &outcome,
+        );
 
-        assert!(!unattributed.expect("known usage").priceable);
-        assert!(attributed.expect("known usage").priceable);
+        assert_eq!(
+            unattributed.expect("known usage").pricing,
+            zeroclaw_goal::accounting::GoalUsagePricing::Untrusted
+        );
+        assert_eq!(
+            attributed.expect("known usage").pricing,
+            zeroclaw_goal::accounting::GoalUsagePricing::RateSheet
+        );
     }
 
     #[test]
@@ -2043,7 +2852,7 @@ mod tests {
         let primary = goal_usage_event_for_attempt(
             "openai.primary",
             "model-a",
-            true,
+            AttemptPricing::RateSheet,
             &AttemptUsageOutcome::OutcomeUnknown {
                 observed: Some(reported_usage(10, 2)),
             },
@@ -2051,7 +2860,7 @@ mod tests {
         let fallback = goal_usage_event_for_attempt(
             "anthropic.fallback",
             "model-b",
-            true,
+            AttemptPricing::RateSheet,
             &AttemptUsageOutcome::Complete(reported_usage(15, 3)),
         );
         let events = [primary.0.clone(), fallback.0.clone()]
@@ -2077,13 +2886,14 @@ mod tests {
         let (event, state) = goal_usage_event_for_attempt(
             "provider.primary",
             "model-a",
-            true,
+            AttemptPricing::RateSheet,
             &AttemptUsageOutcome::Invalid {
                 observed: zeroclaw_providers::traits::TokenUsage {
                     input_tokens: Some(u64::MAX),
                     output_tokens: Some(1),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 },
                 reason: InvalidUsageReason::TotalOverflow,
             },
@@ -2098,13 +2908,14 @@ mod tests {
         let (event, state) = goal_usage_event_for_attempt(
             "provider.primary",
             "model-a",
-            true,
+            AttemptPricing::RateSheet,
             &AttemptUsageOutcome::Invalid {
                 observed: zeroclaw_providers::traits::TokenUsage {
                     input_tokens: Some(41),
                     output_tokens: Some(2),
                     cached_input_tokens: Some(u64::MAX),
                     cache_creation_input_tokens: Some(1),
+                    ..Default::default()
                 },
                 reason: InvalidUsageReason::CachedInputExceedsInput,
             },
@@ -2116,7 +2927,10 @@ mod tests {
         assert_eq!(event.usage.output_tokens, Some(2));
         assert_eq!(event.usage.cached_input_tokens, Some(0));
         assert_eq!(event.usage.cache_creation_input_tokens, Some(0));
-        assert!(!event.priceable);
+        assert_eq!(
+            event.pricing,
+            zeroclaw_goal::accounting::GoalUsagePricing::Untrusted
+        );
     }
 
     #[test]
@@ -2124,13 +2938,14 @@ mod tests {
         let (event, state) = goal_usage_event_for_attempt(
             "provider.primary",
             "model-a",
-            true,
+            AttemptPricing::RateSheet,
             &AttemptUsageOutcome::Invalid {
                 observed: zeroclaw_providers::traits::TokenUsage {
                     input_tokens: Some(41),
                     output_tokens: Some(2),
                     cached_input_tokens: Some(50),
                     cache_creation_input_tokens: Some(0),
+                    ..Default::default()
                 },
                 reason: InvalidUsageReason::CachedInputExceedsInput,
             },
@@ -2142,7 +2957,10 @@ mod tests {
         assert_eq!(event.usage.output_tokens, Some(2));
         assert_eq!(event.usage.cached_input_tokens, Some(0));
         assert_eq!(event.usage.cache_creation_input_tokens, Some(0));
-        assert!(!event.priceable);
+        assert_eq!(
+            event.pricing,
+            zeroclaw_goal::accounting::GoalUsagePricing::Untrusted
+        );
     }
 
     #[tokio::test]
@@ -2167,6 +2985,7 @@ mod tests {
             output_tokens: Some(output_tokens),
             cached_input_tokens: None,
             cache_creation_input_tokens: None,
+            ..Default::default()
         }
     }
 
@@ -2357,7 +3176,21 @@ mod tests {
         ) {
             return;
         }
+        check_goal_anthropic_abandoned_fallback(false).await;
+    }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn goal_abandoned_unbilled_fallback_retains_zero_cost_once() {
+        if crate::agent::turn::run_anthropic_test_in_fresh_process(
+            "agent::cost::tests::goal_abandoned_unbilled_fallback_retains_zero_cost_once",
+            "ZEROCLAW_GOAL_ABANDONED_UNBILLED_CHILD",
+        ) {
+            return;
+        }
+        check_goal_anthropic_abandoned_fallback(true).await;
+    }
+
+    async fn check_goal_anthropic_abandoned_fallback(unbilled: bool) {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
         use zeroclaw_goal::{
             GoalAccountingState, GoalTaskRegistry,
@@ -2368,16 +3201,32 @@ mod tests {
         use zeroclaw_providers::anthropic::AnthropicModelProvider;
 
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/messages"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        let body = if unbilled {
+            serde_json::json!({
+                "model": "model-b",
+                "content": [
+                    {"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}, "trigger": {"type": "refusal", "category": "cyber"}},
+                    {"type": "text", "text": "done"}
+                ],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 412, "output_tokens": 264, "iterations": [
+                    {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": 0},
+                    {"type": "fallback_message", "model": "model-b", "input_tokens": 412, "output_tokens": 264}
+                ]}
+            })
+        } else {
+            serde_json::json!({
                 "content": [{"type": "text", "text": "done"}],
                 "stop_reason": "end_turn",
                 "usage": {"input_tokens": 50, "output_tokens": 5, "iterations": [
                     {"type": "message", "model": "model-a", "input_tokens": 100, "output_tokens": 10},
                     {"type": "fallback_message"}
                 ]}
-            })))
+            })
+        };
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
             .expect(1)
             .mount(&server)
             .await;
@@ -2393,6 +3242,8 @@ mod tests {
             HashMap::from([
                 ("model-a.input".to_string(), 1.0),
                 ("model-a.output".to_string(), 2.0),
+                ("model-b.input".to_string(), 3.0),
+                ("model-b.output".to_string(), 4.0),
                 ("(unattributed).input".to_string(), 99.0),
                 ("(unattributed).output".to_string(), 99.0),
             ]),
@@ -2463,6 +3314,14 @@ mod tests {
         assert_eq!(goal.accounting_state, GoalAccountingState::OutcomeUnknown);
         assert!(goal.pending_call_id.is_none());
         let ledger = std::fs::read_to_string(directory.path().join("state/costs.jsonl")).unwrap();
+        if unbilled {
+            accountant.quiesce().await;
+            accountant.quiesce().await;
+            assert_eq!(
+                std::fs::read_to_string(directory.path().join("state/costs.jsonl")).unwrap(),
+                ledger
+            );
+        }
         let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -2472,6 +3331,20 @@ mod tests {
             rows.iter()
                 .all(|row| row.task_id.as_deref() == Some(goal_scope.task_id()))
         );
+        if unbilled {
+            assert_eq!(
+                (rows[0].usage.total_tokens, rows[0].usage.cost_usd),
+                (535, 0.0)
+            );
+            assert!(rows[0].usage.pricing_available);
+            assert_eq!(rows[0].usage.unpriced_tokens, 0);
+            assert_eq!(
+                (rows[1].usage.model.as_str(), rows[1].usage.total_tokens),
+                ("model-b", 676)
+            );
+            assert!((rows[1].usage.cost_usd - 0.002292).abs() < 1e-12);
+            return;
+        }
         assert_eq!(
             (rows[0].usage.model.as_str(), rows[0].usage.total_tokens),
             ("model-a", 110)
@@ -2687,6 +3560,7 @@ mod tests {
                     output_tokens: Some(0),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -3062,6 +3936,9 @@ mod tests {
             output_tokens: Some(10),
             cached_input_tokens: Some(20),
             cache_creation_input_tokens: None,
+            reasoning_tokens: Some(0),
+            provider_total_tokens: Some(110),
+            provider_cost_usd: Some(0.0123),
         };
         let live = ModelRates {
             input_per_mtok: Some(4.0),
@@ -3077,10 +3954,13 @@ mod tests {
                         model,
                         &usage,
                         Some(live),
-                        ModelAttribution::Unattributed,
+                        AttemptPricing::Unattributed,
                     )
                     .expect("scoped usage");
                     assert_eq!(record.cost_usd, 0.0);
+                    assert_eq!(record.reasoning_tokens, Some(0));
+                    assert_eq!(record.provider_total_tokens, Some(110));
+                    assert_eq!(record.provider_cost_usd, Some(0.0123));
                     assert_eq!(unpriced.tokens, 110);
                     assert!(unpriced.dimensions.is_empty());
                     let (priced, priced_gap) = price_usage_with_attribution(
@@ -3088,12 +3968,109 @@ mod tests {
                         model,
                         &usage,
                         Some(live),
-                        ModelAttribution::Attributed,
+                        AttemptPricing::RateSheet,
                     )
                     .expect("attributed usage");
                     assert!(priced.cost_usd > 0.0);
                     assert_eq!(priced_gap.tokens, 0);
                 }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn chargeability_without_rates_keeps_all_usage_and_cost_provenance() {
+        use zeroclaw_providers::dispatch::AttemptChargeability;
+        assert!(matches!(
+            AttemptPricing::from_evidence(false, AttemptChargeability::NotBilled),
+            AttemptPricing::Unattributed
+        ));
+        assert!(matches!(
+            AttemptPricing::from_evidence(true, AttemptChargeability::NotBilled),
+            AttemptPricing::NotBilled
+        ));
+        let usage = zeroclaw_providers::traits::TokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(10),
+            cached_input_tokens: Some(20),
+            cache_creation_input_tokens: Some(30),
+            ..Default::default()
+        };
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ToolLoopCostTrackingContext::usage_only()), async {
+                for (disposition, expected_unpriced) in [
+                    (AttemptPricing::NotBilled, 0),
+                    (AttemptPricing::ChargeUnknown, 110),
+                    (AttemptPricing::Unattributed, 110),
+                ] {
+                    let (priced, gap) = price_usage_with_attribution(
+                        "provider.test",
+                        "uncatalogued-model",
+                        &usage,
+                        None,
+                        disposition,
+                    )
+                    .expect("scoped usage");
+                    assert_eq!(priced.total_tokens, 110);
+                    assert_eq!(priced.cached_input_tokens, 20);
+                    assert_eq!(priced.cache_creation_input_tokens, 30);
+                    assert_eq!(priced.cost_usd, 0.0);
+                    assert_eq!(gap.tokens, expected_unpriced);
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn chargeability_prices_billed_cache_bands_and_keeps_unbilled_usage() {
+        let usage = zeroclaw_providers::traits::TokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(10),
+            cached_input_tokens: Some(20),
+            cache_creation_input_tokens: Some(30),
+            ..Default::default()
+        };
+        let rates = ModelRates {
+            input_per_mtok: Some(2.0),
+            cached_input_per_mtok: Some(1.0),
+            cache_write_per_mtok: Some(3.0),
+            output_per_mtok: Some(4.0),
+        };
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ToolLoopCostTrackingContext::usage_only()), async {
+                let (billed, billed_gap) = price_usage_with_attribution(
+                    "provider.test",
+                    "uncatalogued-model",
+                    &usage,
+                    Some(rates),
+                    AttemptPricing::RateSheet,
+                )
+                .unwrap();
+                let (unbilled, unbilled_gap) = price_usage_with_attribution(
+                    "provider.test",
+                    "uncatalogued-model",
+                    &usage,
+                    Some(rates),
+                    AttemptPricing::NotBilled,
+                )
+                .unwrap();
+                assert!((billed.cost_usd - 0.000250).abs() < 1e-12);
+                assert_eq!(unbilled.cost_usd, 0.0);
+                assert_eq!(
+                    (
+                        billed.cached_input_tokens,
+                        billed.cache_creation_input_tokens
+                    ),
+                    (20, 30)
+                );
+                assert_eq!(
+                    (
+                        unbilled.cached_input_tokens,
+                        unbilled.cache_creation_input_tokens
+                    ),
+                    (20, 30)
+                );
+                assert_eq!((billed_gap.tokens, unbilled_gap.tokens), (0, 0));
             })
             .await;
     }
@@ -3294,6 +4271,7 @@ mod tests {
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
             cache_creation_input_tokens: Some(1_000),
+            ..Default::default()
         };
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -3315,6 +4293,265 @@ mod tests {
             serde_json::from_str(stored.lines().next().expect("one record")).unwrap();
         assert_eq!(record.usage.cached_input_tokens, 4_000);
         assert_eq!(record.usage.billable_input_tokens(), 1_000);
+    }
+
+    #[tokio::test]
+    async fn unattributed_ledger_preserves_optional_carriers_without_pricing() {
+        // The logging subscriber and warning deduplication are process-global.
+        // Isolate this test so parallel tests cannot hide or create a warning.
+        const CHILD: &str = "ZEROCLAW_TEST_UNATTRIBUTED_COST_WARNING";
+        const TEST: &str =
+            "agent::cost::tests::unattributed_ledger_preserves_optional_carriers_without_pricing";
+        if std::env::var_os(CHILD).is_none() {
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .kill_on_drop(true)
+                .output()
+                .await
+                .expect("run isolated cost-warning test");
+            assert!(
+                output.status.success(),
+                "isolated cost-warning test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "isolated cost-warning test did not run exactly one test"
+            );
+            return;
+        }
+        zeroclaw_log::try_install_capture_subscriber();
+        assert!(zeroclaw_log::__private_test_capture_layer_active());
+        let mut events = zeroclaw_log::subscribe_or_install();
+        let catalog = serde_json::from_str(
+            r#"{"models":{"(unattributed)":{"input_usd_per_mtok":1.0,"output_usd_per_mtok":1.0}}}"#,
+        )
+        .expect("pricing catalog");
+        crate::agent::pricing_catalog::set_global_pricing_catalog(catalog);
+        let workspace = tempfile::TempDir::new().unwrap();
+        let tracker = Arc::new(
+            CostTracker::new(
+                zeroclaw_config::schema::CostConfig::default(),
+                workspace.path(),
+            )
+            .unwrap(),
+        );
+        let ctx = ToolLoopCostTrackingContext::new(
+            Arc::clone(&tracker),
+            Arc::new(HashMap::from([(
+                "provider".to_string(),
+                pricing_with_cache("(unattributed)", 1.0, 1.0, 1.0),
+            )])),
+        );
+        let usage = zeroclaw_providers::traits::TokenUsage {
+            input_tokens: Some(5_000),
+            output_tokens: Some(200),
+            cached_input_tokens: Some(4_000),
+            cache_creation_input_tokens: Some(1_000),
+            reasoning_tokens: Some(0),
+            provider_total_tokens: Some(5_350),
+            provider_cost_usd: Some(0.0123),
+        };
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ctx), async {
+                record_tool_loop_cost_usage_with_attribution(
+                    "provider",
+                    "(unattributed)",
+                    &usage,
+                    true,
+                    Some(ModelRates {
+                        input_per_mtok: Some(1.0),
+                        output_per_mtok: Some(1.0),
+                        cached_input_per_mtok: Some(1.0),
+                        cache_write_per_mtok: Some(1.0),
+                    }),
+                    AttemptPricing::Unattributed,
+                )
+                .expect("recorded usage");
+            })
+            .await;
+        let is_pricing_warning = |event: &serde_json::Value| {
+            event["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("Cost tracking: pricing is incomplete"))
+        };
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_pricing_warning(&event)),
+            "unattributed usage must not emit a missing-pricing warning"
+        );
+        let stored = std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
+            .expect("cost ledger");
+        let mut lines = stored.lines();
+        let record: zeroclaw_config::cost::types::CostRecord =
+            serde_json::from_str(lines.next().expect("one record")).unwrap();
+        assert!(lines.next().is_none());
+        assert_eq!(record.usage.cost_usd, 0.0);
+        assert!(!record.usage.pricing_available);
+        assert_eq!(record.usage.unpriced_tokens, 5_200);
+        assert_eq!(record.usage.reasoning_tokens, Some(0));
+        assert_eq!(record.usage.provider_total_tokens, Some(5_350));
+        assert_eq!(record.usage.provider_cost_usd, Some(0.0123));
+
+        // A matching attributed, unpriced attempt must still warn. This also
+        // proves the negative assertion above observed a working log pipeline.
+        crate::agent::pricing_catalog::set_global_pricing_catalog(
+            crate::agent::pricing_catalog::GlobalPricingCatalog::default(),
+        );
+        let unpriced_ctx = ToolLoopCostTrackingContext::new(tracker, Arc::new(HashMap::new()));
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(unpriced_ctx), async {
+                record_tool_loop_cost_usage_with_attribution(
+                    "provider",
+                    "(unattributed)",
+                    &usage,
+                    true,
+                    None,
+                    AttemptPricing::RateSheet,
+                )
+                .expect("recorded attributed usage");
+            })
+            .await;
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_pricing_warning(&event)),
+            "attributed unpriced usage must emit a missing-pricing warning"
+        );
+    }
+
+    #[tokio::test]
+    async fn unbilled_usage_without_rates_does_not_warn() {
+        const CHILD: &str = "ZEROCLAW_TEST_UNBILLED_COST_WARNING";
+        const TEST: &str = "agent::cost::tests::unbilled_usage_without_rates_does_not_warn";
+        if std::env::var_os(CHILD).is_none() {
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .kill_on_drop(true)
+                .output()
+                .await
+                .expect("run isolated warning test");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        zeroclaw_log::try_install_capture_subscriber();
+        assert!(zeroclaw_log::__private_test_capture_layer_active());
+        let mut events = zeroclaw_log::subscribe_or_install();
+        crate::agent::pricing_catalog::set_global_pricing_catalog(
+            crate::agent::pricing_catalog::GlobalPricingCatalog::default(),
+        );
+        let workspace = tempfile::TempDir::new().unwrap();
+        let tracker = Arc::new(CostTracker::new(Default::default(), workspace.path()).unwrap());
+        let usage = zeroclaw_providers::traits::TokenUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(0),
+            ..Default::default()
+        };
+        let ctx = ToolLoopCostTrackingContext::new(tracker.clone(), Arc::new(HashMap::new()));
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ctx), async {
+                record_tool_loop_cost_usage_with_attribution(
+                    "provider",
+                    "unpriced-model",
+                    &usage,
+                    true,
+                    None,
+                    AttemptPricing::NotBilled,
+                )
+                .expect("record unbilled usage");
+            })
+            .await;
+        let is_warning = |event: &serde_json::Value| {
+            event["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("Cost tracking: pricing is incomplete"))
+        };
+        assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_warning(&event)));
+        let ledger = std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
+        let row: zeroclaw_config::cost::types::CostRecord =
+            serde_json::from_str(ledger.lines().next().unwrap()).unwrap();
+        assert!(row.usage.pricing_available);
+        assert_eq!((row.usage.cost_usd, row.usage.unpriced_tokens), (0.0, 0));
+        let ctx = ToolLoopCostTrackingContext::new(tracker, Arc::new(HashMap::new()));
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ctx), async {
+                record_tool_loop_cost_usage_with_attribution(
+                    "provider",
+                    "unpriced-model",
+                    &usage,
+                    true,
+                    None,
+                    AttemptPricing::RateSheet,
+                )
+                .expect("record billed usage");
+            })
+            .await;
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_warning(&event)));
+    }
+
+    #[test]
+    fn record_tool_loop_cost_usage_preserves_provider_optional_carriers() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let tracker = Arc::new(
+            CostTracker::new(
+                zeroclaw_config::schema::CostConfig::default(),
+                workspace.path(),
+            )
+            .unwrap(),
+        );
+        let ctx = ToolLoopCostTrackingContext::new(
+            Arc::clone(&tracker),
+            Arc::new(HashMap::from([(
+                "deepseek".to_string(),
+                pricing_with_cache("deepseek-chat", 0.27, 0.027, 1.10),
+            )])),
+        );
+        let usage = zeroclaw_providers::traits::TokenUsage {
+            input_tokens: Some(5_000),
+            output_tokens: Some(200),
+            cached_input_tokens: Some(4_000),
+            cache_creation_input_tokens: Some(1_000),
+            reasoning_tokens: Some(0),
+            provider_total_tokens: Some(5_350),
+            provider_cost_usd: Some(0.0123),
+        };
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (total_tokens, cost_usd) = runtime
+            .block_on(TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(ctx), async {
+                record_tool_loop_cost_usage("deepseek", "deepseek-chat", &usage)
+            }))
+            .expect("cost usage");
+
+        let expected = (1_000.0 * 0.27 / 1_000_000.0)
+            + (4_000.0 * 0.027 / 1_000_000.0)
+            + (200.0 * 1.10 / 1_000_000.0);
+        assert_eq!(total_tokens, 5_200);
+        assert!((cost_usd - expected).abs() < 1e-12);
+
+        let stored = std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
+            .expect("costs.jsonl should be written");
+        let record: zeroclaw_config::cost::types::CostRecord =
+            serde_json::from_str(stored.lines().next().expect("one record")).unwrap();
+        assert_eq!(record.usage.total_tokens, 5_200);
+        assert!((record.usage.cost_usd - expected).abs() < 1e-12);
+        assert_eq!(record.usage.reasoning_tokens, Some(0));
+        assert_eq!(record.usage.provider_total_tokens, Some(5_350));
+        assert_eq!(record.usage.provider_cost_usd, Some(0.0123));
+
+        // Older ledger rows without the new optional fields remain readable.
+        let legacy = r#"{"id":"legacy","usage":{"model":"deepseek-chat","input_tokens":10,"output_tokens":2,"total_tokens":12,"cost_usd":0.0,"timestamp":"2024-01-01T00:00:00Z"},"session_id":"s"}"#;
+        let legacy_record: zeroclaw_config::cost::types::CostRecord =
+            serde_json::from_str(legacy).unwrap();
+        assert_eq!(legacy_record.usage.reasoning_tokens, None);
+        assert_eq!(legacy_record.usage.provider_total_tokens, None);
+        assert_eq!(legacy_record.usage.provider_cost_usd, None);
     }
 
     #[test]
@@ -3339,19 +4576,27 @@ mod tests {
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
             cache_creation_input_tokens: None,
+            ..Default::default()
         };
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        for session in ["chat-session-a", "chat-session-b"] {
+        for (storage_key, caller_id) in [
+            ("chat-session-a", None),
+            ("chat-session-b", None),
+            ("rpc_chat-session-a", Some("chat-session-a")),
+            ("rpc_rpc_alpha", Some("rpc_alpha")),
+        ] {
             let ctx = ctx.clone();
             let usage = usage.clone();
-            let session = session.to_string();
-            runtime.block_on(zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
-                Some(session),
-                TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(ctx), async {
-                    record_tool_loop_cost_usage("deepseek", "deepseek-chat", &usage)
-                        .expect("cost usage")
-                }),
+            runtime.block_on(zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(
+                caller_id.map(str::to_owned),
+                zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
+                    Some(storage_key.to_owned()),
+                    TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(ctx), async {
+                        record_tool_loop_cost_usage("deepseek", "deepseek-chat", &usage)
+                            .expect("cost usage")
+                    }),
+                ),
             ));
         }
 
@@ -3367,8 +4612,13 @@ mod tests {
         conversation_ids.sort();
         assert_eq!(
             conversation_ids,
-            vec!["chat-session-a".to_string(), "chat-session-b".to_string()],
-            "two chat sessions on one daemon must stay separable in the ledger"
+            vec![
+                "chat-session-a".to_string(),
+                "chat-session-a".to_string(),
+                "chat-session-b".to_string(),
+                "rpc_alpha".to_string(),
+            ],
+            "conversation attribution must preserve public IDs across storage namespacing"
         );
     }
 
@@ -3394,6 +4644,7 @@ mod tests {
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
             cache_creation_input_tokens: Some(1_000),
+            ..Default::default()
         };
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -3440,6 +4691,7 @@ mod tests {
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
             cache_creation_input_tokens: Some(1_000),
+            ..Default::default()
         };
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -3510,6 +4762,7 @@ mod tests {
             output_tokens: Some(500),
             cached_input_tokens: Some(200),
             cache_creation_input_tokens: Some(300),
+            ..Default::default()
         };
 
         let (_, cost_usd) = tokio::runtime::Runtime::new()
@@ -3553,6 +4806,7 @@ mod tests {
             output_tokens: Some(500),
             cached_input_tokens: Some(200),
             cache_creation_input_tokens: Some(300),
+            ..Default::default()
         };
         let live = ModelRates {
             cache_write_per_mtok: Some(12.5),
@@ -3604,6 +4858,7 @@ mod tests {
             output_tokens: Some(50),
             cached_input_tokens: Some(0),
             cache_creation_input_tokens: None,
+            ..Default::default()
         };
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -3680,6 +4935,7 @@ mod tests {
             output_tokens: Some(20),
             cached_input_tokens: Some(0),
             cache_creation_input_tokens: None,
+            ..Default::default()
         };
 
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -3734,6 +4990,7 @@ mod tests {
             output_tokens: Some(0),
             cached_input_tokens: Some(0),
             cache_creation_input_tokens: None,
+            ..Default::default()
         };
 
         let result = tokio::runtime::Runtime::new()
@@ -3784,6 +5041,7 @@ mod tests {
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
             cache_creation_input_tokens: Some(1_000),
+            ..Default::default()
         };
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -3816,12 +5074,14 @@ mod tests {
             output_tokens: Some(5),
             cached_input_tokens: Some(0),
             cache_creation_input_tokens: None,
+            ..Default::default()
         };
         let accepted = zeroclaw_providers::traits::TokenUsage {
             input_tokens: Some(80),
             output_tokens: Some(7),
             cached_input_tokens: Some(0),
             cache_creation_input_tokens: None,
+            ..Default::default()
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(TOOL_LOOP_TURN_USAGE.scope(

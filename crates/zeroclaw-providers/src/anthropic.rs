@@ -1,3 +1,4 @@
+use crate::dispatch::AttemptChargeability;
 use crate::dispatch::accounting::{IterationRecord, TerminalRecord, UsageChain};
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
@@ -12,9 +13,13 @@ use futures_util::stream::{self, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 pub use zeroclaw_api::model_provider::ModelRefusalError as AnthropicRefusalError;
-use zeroclaw_api::model_provider::{ThinkingDisplay, ThinkingLevel};
+use zeroclaw_api::model_provider::{
+    AnthropicIncompleteError, AnthropicIncompleteReason, ThinkingDisplay, ThinkingLevel,
+    strip_think_tags,
+};
 use zeroclaw_api::tool::ToolSpec;
 use zeroclaw_config::schema::CacheTtl;
+use zeroclaw_tool_call_parser::strip_trailing_terminal_markers;
 
 fn supports_bridge_profile_effort(model: &str) -> bool {
     matches!(
@@ -25,8 +30,57 @@ fn supports_bridge_profile_effort(model: &str) -> bool {
 
 /// Anthropic's API documentation lists 1.0 as the default sampling temperature.
 const TEMPERATURE_DEFAULT: f64 = 1.0;
+/// Output-token cap sent to Anthropic's own endpoint when the config sets no
+/// `max_tokens`. The Messages API requires one, and thinking tokens count
+/// against it. On models where adaptive thinking is always on, the shared 4096
+/// baseline can be spent on thinking before any text or tool call is written,
+/// so the reply ends with `stop_reason: "max_tokens"` and only a thinking block.
+/// 32,000 is at or below the max output Anthropic publishes for every model in
+/// its models table (64K or 128K), and for the retired Opus 4 and 4.1 (32K).
+/// A custom endpoint keeps the baseline (see [`unset_max_tokens`]).
+const MAX_TOKENS_DEFAULT: u32 = 32_000;
+/// Whole-request timeout for a non-streamed call to Anthropic's own endpoint
+/// when the config sets no `timeout_secs`. A reply that may run to
+/// `MAX_TOKENS_DEFAULT` tokens can take minutes, and the shared 120-second
+/// baseline cuts it off before it arrives. 600 seconds is the default that
+/// Anthropic's own SDKs give a non-streaming request; Anthropic recommends
+/// streaming for anything longer. Streamed calls have no whole-request
+/// deadline, and their header wait keeps the baseline. A custom endpoint keeps
+/// the baseline (see [`unset_timeout_secs`]).
+const TIMEOUT_SECS_DEFAULT: u64 = 600;
 /// Anthropic's public API endpoint. Overrideable via `model_providers.<name>.base_url`.
 pub(crate) const BASE_URL: &str = "https://api.anthropic.com";
+
+/// Whether `base_url` is Anthropic's own API rather than a custom `uri` such
+/// as another vendor's Messages-compatible endpoint (MiniMax, Z.AI) or a
+/// gateway. Anthropic's published model limits only hold for its own API.
+pub(crate) fn is_first_party_endpoint(base_url: &str) -> bool {
+    base_url.trim_end_matches('/') == BASE_URL
+}
+
+/// Output-token cap for a request to `base_url` when the config sets no
+/// `max_tokens`. A custom endpoint keeps the shared baseline, because its
+/// output limit is unknown and may be lower than 32,000.
+fn unset_max_tokens(base_url: &str) -> u32 {
+    if is_first_party_endpoint(base_url) {
+        MAX_TOKENS_DEFAULT
+    } else {
+        zeroclaw_api::model_provider::BASELINE_MAX_TOKENS
+    }
+}
+
+/// Whole-request timeout for a non-streamed request to `base_url` when the
+/// config sets no `timeout_secs`. It follows [`unset_max_tokens`]: a custom
+/// endpoint, which keeps the smaller token cap, keeps the shared baseline.
+fn unset_timeout_secs(base_url: &str) -> u64 {
+    if is_first_party_endpoint(base_url) {
+        TIMEOUT_SECS_DEFAULT
+    } else {
+        zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS
+    }
+}
+
+use crate::dispatch::accounting::NativeIncompleteObserver;
 /// Per-image ceiling for base64-encoded payloads, shared with the multimodal
 /// structural check so this adapter and the pre-dispatch resolvability count
 /// cannot drift apart on what an image may weigh (see
@@ -99,7 +153,14 @@ pub struct AnthropicModelProvider {
     base_url: String,
     single_tool_rounds_supported: bool,
     max_tokens: u32,
+    /// Whole-request deadline for a non-streamed call: the configured
+    /// `timeout_secs`, or [`unset_timeout_secs`] for this endpoint.
     timeout_secs: u64,
+    /// Deadline for a request that doesn't wait on a model's reply: the
+    /// connection warmup, and a streamed call's response headers and error
+    /// body (a stream has no whole-request deadline). The configured
+    /// `timeout_secs`, or the shared 120-second baseline.
+    setup_timeout_secs: u64,
     /// Opt-in Anthropic server-side fallback targets, sent as the native
     /// `fallbacks` parameter (plus the server-side-fallback beta) on
     /// non-streaming requests only. Empty means requests are byte-identical to
@@ -294,6 +355,20 @@ const ANTHROPIC_OAUTH_BETA_FEATURES: &str =
 /// (`thinking.display` controls omitted/updates/summarized thinking blocks).
 const ANTHROPIC_THINKING_DISPLAY_BETA: &str = "thinking-display-updates-2026-08-18";
 
+/// Beta feature for `thinking.display = "titles"`. The API rejects that value
+/// with HTTP 400 when this beta is missing.
+const ANTHROPIC_THINKING_TITLES_BETA: &str = "thinking-display-titles-2026-12-01";
+
+/// The beta a `thinking.display` value needs.
+fn thinking_display_beta_for(display: ThinkingDisplay) -> &'static str {
+    match display {
+        ThinkingDisplay::Titles => ANTHROPIC_THINKING_TITLES_BETA,
+        ThinkingDisplay::Omitted | ThinkingDisplay::Updates | ThinkingDisplay::Summarized => {
+            ANTHROPIC_THINKING_DISPLAY_BETA
+        }
+    }
+}
+
 /// Flush an in-flight streaming thinking block as a durable reasoning chunk.
 ///
 /// Emits the accumulated `{"thinking":..,"signature":..}` JSON object in the
@@ -342,16 +417,14 @@ async fn flush_streaming_thinking_block(
 /// separate headers.
 fn anthropic_beta_features(
     is_oauth: bool,
-    thinking_display_beta: bool,
+    thinking_display_beta: Option<&str>,
     extra_betas: &[&str],
 ) -> Option<String> {
     let mut features: Vec<&str> = Vec::new();
     if is_oauth {
         features.push(ANTHROPIC_OAUTH_BETA_FEATURES);
     }
-    if thinking_display_beta {
-        features.push(ANTHROPIC_THINKING_DISPLAY_BETA);
-    }
+    features.extend(thinking_display_beta);
     features.extend_from_slice(extra_betas);
     if features.is_empty() {
         None
@@ -693,8 +766,8 @@ struct SystemBlock {
 
 #[derive(Debug, Deserialize)]
 struct NativeChatResponse {
-    #[serde(default)]
-    content: Vec<NativeContentIn>,
+    #[serde(default, deserialize_with = "present_native_content")]
+    content: Option<Vec<NativeContentIn>>,
     #[serde(default)]
     usage: Option<AnthropicUsage>,
     #[serde(default)]
@@ -712,19 +785,37 @@ struct NativeChatResponse {
     input_transformations: Vec<serde_json::Value>,
 }
 
+fn present_native_content<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<NativeContentIn>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::deserialize(deserializer).map(Some)
+}
+
 /// `stop_details` on a refusal response. `explanation` is deliberately not
 /// deserialized: it is unstable and may describe flagged content.
 #[derive(Debug, Deserialize)]
 struct NativeStopDetails {
-    #[serde(default)]
-    category: Option<String>,
+    #[serde(default, deserialize_with = "present_refusal_category")]
+    category: Option<Option<String>>,
+}
+
+fn present_refusal_category<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[cfg(test)]
 const ANTHROPIC_REFUSAL_MESSAGE: &str =
     "anthropic refusal: model declined this request (safety classifiers)";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct AnthropicUsage {
     /// Tokens *after* the last cache breakpoint — NOT the total prompt.
     /// Per Anthropic prompt-caching docs:
@@ -743,6 +834,135 @@ struct AnthropicUsage {
     /// Per-attempt breakdown used for accounting and fallback notices.
     #[serde(default)]
     iterations: Option<Vec<AnthropicUsageIteration>>,
+}
+
+impl AnthropicUsage {
+    // A delta supplies snapshots, not increments. Missing fields do not
+    // erase snapshots from the opening event or an earlier delta.
+    // Return whether a supplied snapshot is malformed. Omitted fields and
+    // nullable input/cache fields retain earlier values; invalid counters must
+    // never make older values appear to be a trustworthy final snapshot.
+    fn observe_sse(&mut self, usage: Option<&serde_json::Value>) -> bool {
+        let Some(usage) = usage else { return false };
+        let malformed = !usage.is_object()
+            || [
+                "input_tokens",
+                "output_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+            ]
+            .iter()
+            .any(|name| {
+                usage.get(name).is_some_and(|value| {
+                    value.as_u64().is_none() && (!value.is_null() || *name == "output_tokens")
+                })
+            });
+        let observed = |name| usage.get(name).and_then(serde_json::Value::as_u64);
+        self.input_tokens = observed("input_tokens").or(self.input_tokens);
+        self.output_tokens = observed("output_tokens").or(self.output_tokens);
+        self.cache_read_input_tokens =
+            observed("cache_read_input_tokens").or(self.cache_read_input_tokens);
+        self.cache_creation_input_tokens =
+            observed("cache_creation_input_tokens").or(self.cache_creation_input_tokens);
+        malformed
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SseControl {
+    Start,
+    Delta,
+    Stop,
+    BlockStart,
+    BlockDelta,
+    BlockStop,
+    Error,
+    Ping,
+    Other,
+}
+
+impl SseControl {
+    fn of(name: &str) -> Self {
+        match name {
+            "message_start" => Self::Start,
+            "message_delta" => Self::Delta,
+            "message_stop" => Self::Stop,
+            "content_block_start" => Self::BlockStart,
+            "content_block_delta" => Self::BlockDelta,
+            "content_block_stop" => Self::BlockStop,
+            "error" => Self::Error,
+            "ping" => Self::Ping,
+            _ => Self::Other,
+        }
+    }
+
+    fn is_terminal(self) -> bool {
+        matches!(self, Self::Delta | Self::Stop)
+    }
+}
+
+/// Affirmative replay evidence for a capped request, not the ordinary SSE
+/// decoder. The legacy line parser also accepts some unframed input; it cannot
+/// establish that a complete event contained no other data.
+#[derive(Default)]
+struct SseCapEvidence {
+    named: Option<SseControl>,
+    data_fields: u8,
+    text_block: Option<u64>,
+    pending_stop: bool,
+}
+
+impl SseCapEvidence {
+    /// Record exact SSE fields before the legacy parser normalizes whitespace.
+    /// A second data field is ambiguous even if it carries no JSON.
+    fn observe_field(&mut self, line: &str) -> bool {
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        match field {
+            "event" => {
+                let kind = SseControl::of(value.strip_prefix(' ').unwrap_or(value));
+                self.data_fields != 0 || self.named.replace(kind).is_some()
+            }
+            "data" => {
+                self.data_fields = (self.data_fields + 1).min(2);
+                self.data_fields > 1 || !line.starts_with("data: ")
+            }
+            _ => false,
+        }
+    }
+
+    fn reset_event(&mut self) -> bool {
+        let missing_known_data =
+            self.data_fields == 0 && self.named.is_some_and(|kind| kind != SseControl::Other);
+        self.named = None;
+        self.data_fields = 0;
+        missing_known_data
+    }
+
+    fn trusts_payload(&self, line: &str, kind: SseControl, event: &serde_json::Value) -> bool {
+        line.starts_with("data: ")
+            && self.data_fields == 1
+            && self.named.is_none_or(|name| name == kind)
+            && event.get("type").and_then(|kind| kind.as_str()).is_some()
+            && match kind {
+                SseControl::BlockStart => event.get("delta").is_none(),
+                SseControl::BlockDelta | SseControl::Delta => event.get("content_block").is_none(),
+                _ => event.get("content_block").is_none() && event.get("delta").is_none(),
+            }
+    }
+
+    /// Only one properly matched text block can substantiate absence of work.
+    /// A stop with another index cannot close it for replay purposes.
+    fn observe_text_block(&mut self, kind: SseControl, event: &serde_json::Value) -> bool {
+        let index = event.get("index").and_then(|index| index.as_u64());
+        match kind {
+            SseControl::BlockStart => {
+                index.is_none_or(|index| self.text_block.replace(index).is_some())
+            }
+            SseControl::BlockDelta => index.is_none() || index != self.text_block,
+            SseControl::BlockStop => index.is_none() || index != self.text_block.take(),
+            _ => false,
+        }
+    }
 }
 
 /// One provider-reported iteration. The value fields are validated separately
@@ -774,6 +994,12 @@ struct NativeContentIn {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
+    from: Option<serde_json::Value>,
+    #[serde(default)]
+    to: Option<serde_json::Value>,
+    #[serde(default)]
+    trigger: Option<serde_json::Value>,
+    #[serde(default)]
     text: Option<String>,
     #[serde(default)]
     thinking: Option<String>,
@@ -788,12 +1014,37 @@ struct NativeContentIn {
     input: Option<serde_json::Value>,
 }
 
+fn refusal_chargeability(category: Option<&serde_json::Value>) -> AttemptChargeability {
+    match category {
+        Some(serde_json::Value::Null) => AttemptChargeability::NotBilled,
+        Some(serde_json::Value::String(value)) => match value.as_str() {
+            "bio" | "frontier_llm" | "reasoning_extraction" => AttemptChargeability::Billable,
+            "cyber" | "cryptanalysis" | "general_harms" => AttemptChargeability::NotBilled,
+            _ => AttemptChargeability::Unknown,
+        },
+        _ => AttemptChargeability::Unknown,
+    }
+}
+
+fn content_has_output(block: &NativeContentIn) -> bool {
+    block.kind != "fallback" && !(block.kind == "text" && block.text.as_deref() == Some(""))
+}
+
+fn fallback_category(block: &NativeContentIn) -> Option<&serde_json::Value> {
+    let trigger = block.trigger.as_ref()?.as_object()?;
+    (trigger.get("type")?.as_str()? == "refusal")
+        .then(|| trigger.get("category"))
+        .flatten()
+}
+
 /// Typed builder for [`AnthropicModelProvider`].
 ///
 /// `alias` is the only positional argument. Everything else has a
 /// sensible default: the base URL falls back to Anthropic's published
 /// endpoint, no credential leaves the provider unauthenticated (fine
-/// for local mocks), and token/timeout limits use the workspace baselines.
+/// for local mocks), and token and timeout limits follow the endpoint:
+/// Anthropic's own API gets this family's defaults and any other base URL
+/// the workspace baselines.
 #[must_use]
 pub struct AnthropicBuilder {
     alias: String,
@@ -833,15 +1084,19 @@ impl AnthropicBuilder {
         self
     }
 
-    /// Override the maximum output tokens for API requests. Defaults to
-    /// [`zeroclaw_api::model_provider::BASELINE_MAX_TOKENS`] when unset.
+    /// Override the maximum output tokens for API requests. When unset,
+    /// Anthropic's own endpoint gets 32,000 (`MAX_TOKENS_DEFAULT`) and a custom
+    /// base URL gets [`zeroclaw_api::model_provider::BASELINE_MAX_TOKENS`].
     pub fn max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = Some(max_tokens);
         self
     }
 
-    /// Override the HTTP request timeout for LLM API calls. Defaults to
-    /// [`zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS`] when unset.
+    /// Override the HTTP request timeout for LLM API calls. When unset, a
+    /// non-streamed call to Anthropic's own endpoint gets 600 seconds
+    /// (`TIMEOUT_SECS_DEFAULT`), one to a custom base URL gets
+    /// [`zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS`], and the
+    /// warmup and a streamed call's response headers wait the baseline.
     pub fn timeout_secs(mut self, timeout_secs: u64) -> Self {
         self.timeout_secs = Some(timeout_secs);
         self
@@ -879,15 +1134,19 @@ impl AnthropicBuilder {
     }
 
     pub fn build(self) -> AnthropicModelProvider {
+        let base_url = self.base_url.unwrap_or_else(|| BASE_URL.to_string());
         AnthropicModelProvider {
             alias: self.alias,
             credential: self.credential,
-            base_url: self.base_url.unwrap_or_else(|| BASE_URL.to_string()),
             single_tool_rounds_supported: self.single_tool_rounds_supported,
             max_tokens: self
                 .max_tokens
-                .unwrap_or(zeroclaw_api::model_provider::BASELINE_MAX_TOKENS),
+                .unwrap_or_else(|| unset_max_tokens(&base_url)),
             timeout_secs: self
+                .timeout_secs
+                .unwrap_or_else(|| unset_timeout_secs(&base_url)),
+            base_url,
+            setup_timeout_secs: self
                 .timeout_secs
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS),
             server_fallback_models: self.server_fallback_models,
@@ -981,7 +1240,7 @@ impl AnthropicModelProvider {
         &self,
         request: reqwest::RequestBuilder,
         credential: &str,
-        thinking_display_beta: bool,
+        thinking_display_beta: Option<&str>,
         extra_betas: &[&str],
     ) -> reqwest::RequestBuilder {
         let is_setup = Self::is_setup_token(credential);
@@ -2404,6 +2663,7 @@ impl AnthropicModelProvider {
             output_tokens: output,
             cached_input_tokens: cache_read,
             cache_creation_input_tokens: cache_create,
+            ..Default::default()
         }
     }
 
@@ -2423,6 +2683,9 @@ impl AnthropicModelProvider {
         let output = counter(&iteration.output_tokens);
         let cache_read = counter(&iteration.cache_read_input_tokens);
         let cache_create = counter(&iteration.cache_creation_input_tokens);
+        // Cache counts are disjoint from uncached input, not a substitute
+        // for a missing input measurement. Keep them as a lower bound.
+        well_formed &= input.is_some();
         if input
             .unwrap_or(0)
             .checked_add(cache_read.unwrap_or(0))
@@ -2446,6 +2709,7 @@ impl AnthropicModelProvider {
                 cache_create,
             )),
             well_formed,
+            chargeability: AttemptChargeability::Billable,
         }
     }
 
@@ -2454,8 +2718,10 @@ impl AnthropicModelProvider {
             (Some(left), Some(right)) => {
                 left.input_tokens == right.input_tokens
                     && left.output_tokens == right.output_tokens
-                    && left.cached_input_tokens == right.cached_input_tokens
-                    && left.cache_creation_input_tokens == right.cache_creation_input_tokens
+                    && left.cached_input_tokens.unwrap_or(0)
+                        == right.cached_input_tokens.unwrap_or(0)
+                    && left.cache_creation_input_tokens.unwrap_or(0)
+                        == right.cache_creation_input_tokens.unwrap_or(0)
             }
             _ => false,
         }
@@ -2466,8 +2732,51 @@ impl AnthropicModelProvider {
         top: Option<&TokenUsage>,
         entry: Option<&TokenUsage>,
     ) -> Option<TokenUsage> {
+        let complete_and_coherent = |usage: &TokenUsage| {
+            usage.input_tokens.is_some_and(|input| {
+                let cached = usage.cached_input_tokens.unwrap_or(0);
+                let written = usage.cache_creation_input_tokens.unwrap_or(0);
+                cached <= input && written <= input.saturating_sub(cached)
+            }) && usage.output_tokens.is_some()
+        };
         if top.is_none() && entry.is_none() {
             return None;
+        }
+        // Keep a complete top-level observation coherent: cache fields from
+        // a conflicting iteration can otherwise exceed its input total and
+        // discard a usable lower bound during downstream validation.
+        if let Some(top) = top
+            && complete_and_coherent(top)
+        {
+            let mut observation = top.clone();
+            observation.reasoning_tokens = observation
+                .reasoning_tokens
+                .or_else(|| entry.and_then(|u| u.reasoning_tokens));
+            observation.provider_total_tokens = observation
+                .provider_total_tokens
+                .or_else(|| entry.and_then(|u| u.provider_total_tokens));
+            observation.provider_cost_usd = observation
+                .provider_cost_usd
+                .or_else(|| entry.and_then(|u| u.provider_cost_usd));
+            return Some(observation);
+        }
+        // Prefer a coherent complete observation over a field-wise merge
+        // that could pair one input total with another attempt view's cache
+        // partition. These observations describe the same physical attempt.
+        if let Some(entry) = entry
+            && complete_and_coherent(entry)
+        {
+            let mut observation = entry.clone();
+            observation.reasoning_tokens = observation
+                .reasoning_tokens
+                .or_else(|| top.and_then(|u| u.reasoning_tokens));
+            observation.provider_total_tokens = observation
+                .provider_total_tokens
+                .or_else(|| top.and_then(|u| u.provider_total_tokens));
+            observation.provider_cost_usd = observation
+                .provider_cost_usd
+                .or_else(|| top.and_then(|u| u.provider_cost_usd));
+            return Some(observation);
         }
         Some(TokenUsage {
             input_tokens: top
@@ -2482,6 +2791,56 @@ impl AnthropicModelProvider {
             cache_creation_input_tokens: top
                 .and_then(|u| u.cache_creation_input_tokens)
                 .or_else(|| entry.and_then(|u| u.cache_creation_input_tokens)),
+            reasoning_tokens: top
+                .and_then(|u| u.reasoning_tokens)
+                .or_else(|| entry.and_then(|u| u.reasoning_tokens)),
+            provider_total_tokens: top
+                .and_then(|u| u.provider_total_tokens)
+                .or_else(|| entry.and_then(|u| u.provider_total_tokens)),
+            provider_cost_usd: top
+                .and_then(|u| u.provider_cost_usd)
+                .or_else(|| entry.and_then(|u| u.provider_cost_usd)),
+        })
+    }
+
+    /// Keep the larger usable lower bounds for an incomplete terminal view.
+    /// Cache counters stay together with their corresponding input total.
+    fn merge_partial_terminal_usage(
+        top: Option<&TokenUsage>,
+        entry: Option<&TokenUsage>,
+    ) -> Option<TokenUsage> {
+        let output = top
+            .and_then(|usage| usage.output_tokens)
+            .max(entry.and_then(|usage| usage.output_tokens));
+        let eligible_input = |usage: &TokenUsage| {
+            let input = usage.input_tokens?;
+            input
+                .checked_sub(usage.cached_input_tokens.unwrap_or(0))?
+                .checked_sub(usage.cache_creation_input_tokens.unwrap_or(0))?;
+            input.checked_add(output.unwrap_or(0))?;
+            Some(input)
+        };
+        let input_record = match (top.and_then(eligible_input), entry.and_then(eligible_input)) {
+            (Some(top_input), Some(entry_input)) if entry_input > top_input => entry,
+            (Some(_), _) => top,
+            (None, Some(_)) => entry,
+            (None, None) => return Self::merge_terminal_usage(top, entry),
+        }?;
+
+        Some(TokenUsage {
+            input_tokens: input_record.input_tokens,
+            output_tokens: output,
+            cached_input_tokens: input_record.cached_input_tokens,
+            cache_creation_input_tokens: input_record.cache_creation_input_tokens,
+            reasoning_tokens: top
+                .and_then(|usage| usage.reasoning_tokens)
+                .or_else(|| entry.and_then(|usage| usage.reasoning_tokens)),
+            provider_total_tokens: top
+                .and_then(|usage| usage.provider_total_tokens)
+                .or_else(|| entry.and_then(|usage| usage.provider_total_tokens)),
+            provider_cost_usd: top
+                .and_then(|usage| usage.provider_cost_usd)
+                .or_else(|| entry.and_then(|usage| usage.provider_cost_usd)),
         })
     }
 
@@ -2516,6 +2875,7 @@ impl AnthropicModelProvider {
                 output_tokens: sum_field(entries, |u| u.output_tokens)?,
                 cached_input_tokens: sum_field(entries, |u| u.cached_input_tokens)?,
                 cache_creation_input_tokens: sum_field(entries, |u| u.cache_creation_input_tokens)?,
+                ..Default::default()
             })
         })() else {
             return false;
@@ -2525,7 +2885,7 @@ impl AnthropicModelProvider {
 
     /// Project a decoded response into physical usage observations without
     /// inferring a missing attempt or adding the returned attempt twice.
-    fn usage_chain(response: &NativeChatResponse) -> Option<UsageChain> {
+    fn usage_chain(response: &NativeChatResponse, requested_model: &str) -> Option<UsageChain> {
         let top = Self::normalize_usage(response.usage.as_ref());
         let top_model = response
             .model
@@ -2536,18 +2896,71 @@ impl AnthropicModelProvider {
             .as_ref()
             .and_then(|usage| usage.iterations.as_ref());
         let Some(iterations) = iterations else {
-            return response
+            let handoff = response
                 .content
+                .as_deref()
+                .unwrap_or_default()
                 .iter()
-                .any(|block| block.kind == "fallback")
-                .then(|| UsageChain {
-                    prior: Vec::new(),
-                    terminal: TerminalRecord {
-                        model: top_model.map(str::to_string),
-                        settled: false,
-                        observation: top,
+                .any(|block| block.kind == "fallback");
+            // The normalized observation is still useful as a lower bound,
+            // but cache counts cannot fill in missing uncached input and an
+            // overflowing sum is not an exact measurement.
+            let incomplete_input = response.usage.as_ref().is_some_and(|usage| {
+                usage
+                    .input_tokens
+                    .and_then(|input| {
+                        input
+                            .checked_add(usage.cache_read_input_tokens.unwrap_or(0))
+                            .and_then(|sum| {
+                                sum.checked_add(usage.cache_creation_input_tokens.unwrap_or(0))
+                            })
+                    })
+                    .is_none()
+            });
+            let chargeability = if handoff && response.stop_reason.as_deref() == Some("refusal") {
+                let blocks = response.content.as_deref().unwrap_or_default();
+                let after_handoff = blocks.iter().rposition(|block| block.kind == "fallback");
+                let has_output = after_handoff
+                    .is_some_and(|index| blocks[index + 1..].iter().any(content_has_output));
+                match (
+                    response
+                        .usage
+                        .as_ref()
+                        .and_then(|usage| usage.output_tokens),
+                    has_output,
+                ) {
+                    (Some(output), _) if output > 0 => AttemptChargeability::Billable,
+                    (_, true) => AttemptChargeability::Billable,
+                    (None, false) => AttemptChargeability::Unknown,
+                    (Some(_), false) => {
+                        let category = response
+                            .stop_details
+                            .as_ref()
+                            .and_then(|details| details.category.as_ref())
+                            .map(|value| {
+                                value.as_ref().map_or(serde_json::Value::Null, |s| {
+                                    serde_json::Value::String(s.clone())
+                                })
+                            });
+                        refusal_chargeability(category.as_ref())
+                    }
+                }
+            } else {
+                AttemptChargeability::Billable
+            };
+            return (handoff || incomplete_input).then(|| UsageChain {
+                prior: Vec::new(),
+                terminal: TerminalRecord {
+                    model: if handoff {
+                        top_model.map(str::to_string)
+                    } else {
+                        Some(requested_model.to_owned())
                     },
-                });
+                    settled: false,
+                    observation: top,
+                    chargeability,
+                },
+            });
         };
 
         let foreign = iterations.is_empty()
@@ -2570,6 +2983,7 @@ impl AnthropicModelProvider {
                     model: None,
                     settled: false,
                     observation: top,
+                    chargeability: AttemptChargeability::Billable,
                 },
             });
         }
@@ -2581,18 +2995,129 @@ impl AnthropicModelProvider {
             (None, Some(top)) => Some(top.to_string()),
             (None, None) => None,
         };
+        let blocks = response.content.as_deref().unwrap_or_default();
+        let single_unidentified_message = iterations.len() == 1
+            && iterations[0].kind.as_deref() == Some("message")
+            && iterations[0].model.is_none()
+            && top_model.is_some()
+            && !blocks.iter().any(|block| block.kind == "fallback");
+        let top_has_both_counters = response
+            .usage
+            .as_ref()
+            .is_some_and(|usage| usage.input_tokens.is_some() && usage.output_tokens.is_some());
         let settled = terminal.well_formed
-            && terminal
-                .model
-                .as_deref()
-                .is_some_and(|entry| Some(entry) == top_model)
+            && top_has_both_counters
+            && (single_unidentified_message
+                || terminal
+                    .model
+                    .as_deref()
+                    .is_some_and(|entry| Some(entry) == top_model))
             && Self::usage_equal(terminal.usage.as_ref(), top.as_ref());
+        let fallback_positions: Vec<_> = blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| (block.kind == "fallback").then_some(index))
+            .collect();
+        let aligned = fallback_positions.len() == entries.len()
+            && entries.iter().enumerate().all(|(index, entry)| {
+                let Some(prior_model) = entry.model.as_deref() else {
+                    return false;
+                };
+                let block = &blocks[fallback_positions[index]];
+                let from = block
+                    .from
+                    .as_ref()
+                    .and_then(|v| v.get("model"))
+                    .and_then(|v| v.as_str());
+                let to = block
+                    .to
+                    .as_ref()
+                    .and_then(|v| v.get("model"))
+                    .and_then(|v| v.as_str());
+                let next = entries
+                    .get(index + 1)
+                    .and_then(|entry| entry.model.as_deref())
+                    .or_else(|| {
+                        (index + 1 == entries.len())
+                            .then_some(model.as_deref())
+                            .flatten()
+                    });
+                (from == Some(prior_model) || (index == 0 && from == Some(requested_model)))
+                    && to == next
+                    && next.is_some()
+            });
+        for (index, entry) in entries.iter_mut().enumerate() {
+            let output = entry.usage.as_ref().and_then(|usage| usage.output_tokens);
+            entry.chargeability = match output {
+                Some(n) if n > 0 => AttemptChargeability::Billable,
+                None => AttemptChargeability::Unknown,
+                _ if !aligned => AttemptChargeability::Unknown,
+                _ => {
+                    let start = index
+                        .checked_sub(1)
+                        .map_or(0, |previous| fallback_positions[previous] + 1);
+                    let position = fallback_positions[index];
+                    if blocks[start..position].iter().any(content_has_output) {
+                        AttemptChargeability::Billable
+                    } else {
+                        refusal_chargeability(fallback_category(&blocks[position]))
+                    }
+                }
+            };
+        }
+        let observation = if top_has_both_counters {
+            Self::merge_terminal_usage(top.as_ref(), terminal.usage.as_ref())
+        } else {
+            Self::merge_partial_terminal_usage(top.as_ref(), terminal.usage.as_ref())
+        };
+        let terminal_chargeability = if response.stop_reason.as_deref() != Some("refusal")
+            || top
+                .as_ref()
+                .and_then(|u| u.output_tokens)
+                .is_some_and(|n| n > 0)
+            || terminal
+                .usage
+                .as_ref()
+                .and_then(|u| u.output_tokens)
+                .is_some_and(|n| n > 0)
+        {
+            AttemptChargeability::Billable
+        } else if observation.as_ref().and_then(|u| u.output_tokens).is_none() {
+            AttemptChargeability::Unknown
+        } else {
+            let after_last = fallback_positions.last().map_or(0, |position| position + 1);
+            if blocks[after_last..].iter().any(content_has_output) {
+                if entries.iter().skip(1).any(|entry| {
+                    entry
+                        .usage
+                        .as_ref()
+                        .and_then(|usage| usage.output_tokens)
+                        .is_some_and(|n| n > 0)
+                }) {
+                    AttemptChargeability::Unknown
+                } else {
+                    AttemptChargeability::Billable
+                }
+            } else {
+                let category = response
+                    .stop_details
+                    .as_ref()
+                    .and_then(|details| details.category.as_ref())
+                    .map(|value| {
+                        value.as_ref().map_or(serde_json::Value::Null, |s| {
+                            serde_json::Value::String(s.clone())
+                        })
+                    });
+                refusal_chargeability(category.as_ref())
+            }
+        };
         Some(UsageChain {
             prior: entries,
             terminal: TerminalRecord {
                 model,
                 settled,
-                observation: Self::merge_terminal_usage(top.as_ref(), terminal.usage.as_ref()),
+                observation,
+                chargeability: terminal_chargeability,
             },
         })
     }
@@ -2609,6 +3134,8 @@ impl AnthropicModelProvider {
             .and_then(|usage| usage.iterations.as_ref());
         let fallback_blocks = response
             .content
+            .as_deref()
+            .unwrap_or_default()
             .iter()
             .filter(|block| block.kind == "fallback")
             .count();
@@ -2625,10 +3152,13 @@ impl AnthropicModelProvider {
                         "fallback_blocks": fallback_blocks,
                         "fallbacks_sent": fallbacks_sent,
                     })),
-                "anthropic usage chain is incomplete"
+                "anthropic usage chain diagnostic"
             );
         };
         for (index, entry) in chain.prior.iter().enumerate() {
+            if entry.chargeability == AttemptChargeability::Unknown {
+                log("undetermined_chargeability", Some(index));
+            }
             let incomplete = entry.usage.as_ref().is_none_or(|usage| {
                 usage.input_tokens.is_none()
                     || usage.output_tokens.is_none()
@@ -2643,6 +3173,7 @@ impl AnthropicModelProvider {
         }
         if !chain.terminal.settled {
             let reason = match iterations {
+                None if fallback_blocks == 0 => "incomplete_top_level_usage",
                 None => "handoff_without_iterations",
                 Some(iterations)
                     if iterations.is_empty()
@@ -2663,6 +3194,36 @@ impl AnthropicModelProvider {
             };
             log(reason, count.checked_sub(1));
         }
+        if chain.terminal.chargeability == AttemptChargeability::Unknown {
+            log("undetermined_chargeability", count.checked_sub(1));
+        }
+    }
+
+    fn incomplete_usage(usage: Option<&AnthropicUsage>) -> Option<TokenUsage> {
+        let usage = usage?;
+        let has_input = usage.input_tokens.is_some()
+            || usage.cache_read_input_tokens.is_some()
+            || usage.cache_creation_input_tokens.is_some();
+        if !has_input && usage.output_tokens.is_none() {
+            return None;
+        }
+        // An overflowing disjoint sum is not a usable input measurement.
+        let input_tokens = if has_input {
+            usage
+                .input_tokens
+                .unwrap_or(0)
+                .checked_add(usage.cache_read_input_tokens.unwrap_or(0))
+                .and_then(|total| total.checked_add(usage.cache_creation_input_tokens.unwrap_or(0)))
+        } else {
+            None
+        };
+        Some(TokenUsage {
+            input_tokens,
+            output_tokens: usage.output_tokens,
+            cached_input_tokens: usage.cache_read_input_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            ..TokenUsage::default()
+        })
     }
 
     /// Record the response's `input_transformations`. Called where each
@@ -2675,9 +3236,81 @@ impl AnthropicModelProvider {
         );
     }
 
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(
+            clippy::result_large_err,
+            reason = "callers downcast the concrete error to recover usage and retry eligibility"
+        )
+    )]
+    fn check_output_limit(
+        response: &NativeChatResponse,
+        native_thinking: bool,
+    ) -> Result<(), AnthropicIncompleteError> {
+        if response.stop_reason.as_deref() != Some("max_tokens") {
+            return Ok(());
+        }
+        let content = response.content.as_deref();
+        let text = content
+            .unwrap_or_default()
+            .iter()
+            .filter(|block| block.kind == "text")
+            .filter_map(|block| block.text.as_deref())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text = strip_trailing_terminal_markers(&strip_think_tags(&text));
+        let preview = (!text.trim().is_empty()).then_some(text);
+        let no_work = !native_thinking
+            && content.is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .all(|block| block.kind == "text" && block.text.is_some())
+            })
+            && response
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.iterations.as_ref())
+                .is_none_or(Vec::is_empty);
+        let usage = response
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.iterations.as_ref())
+            .and_then(|_| Self::usage_chain(response, ""))
+            .and_then(|chain| chain.terminal.observation)
+            .or_else(|| Self::incomplete_usage(response.usage.as_ref()));
+        Err(AnthropicIncompleteError::new(
+            AnthropicIncompleteReason::OutputLimit,
+            usage,
+            preview.is_none() && no_work,
+            preview,
+        ))
+    }
+
+    /// Settle a decoded output limit when the reply itself proves one unchained
+    /// attempt with both counters. Otherwise its usage stays a lower bound.
+    fn record_decoded_output_limit_usage(
+        response: &NativeChatResponse,
+        requested_model: &str,
+        error: &AnthropicIncompleteError,
+    ) {
+        if response
+            .usage
+            .as_ref()
+            .is_some_and(|usage| usage.input_tokens.is_some() && usage.output_tokens.is_some())
+            && Self::usage_chain(response, requested_model).is_none()
+        {
+            crate::dispatch::accounting::record_current_final_output_limit_usage(
+                error.output_limit_usage().cloned(),
+            );
+        }
+    }
+
     fn parse_native_response(response: NativeChatResponse) -> ProviderChatResponse {
         let stop_reason = response.stop_reason.as_deref().unwrap_or("unknown");
-        let content_block_count = response.content.len();
+        let content = response.content.unwrap_or_default();
+        let content_block_count = content.len();
         let mut content_block_types = Vec::with_capacity(content_block_count);
         let mut text_parts = Vec::new();
         let mut thinking_parts = Vec::new();
@@ -2685,7 +3318,7 @@ impl AnthropicModelProvider {
 
         let usage = Self::normalize_usage(response.usage.as_ref());
 
-        for block in response.content {
+        for block in content {
             let kind = block.kind;
             match kind.as_str() {
                 "text" => {
@@ -2806,7 +3439,7 @@ impl AnthropicModelProvider {
         let category = response
             .stop_details
             .as_ref()
-            .and_then(|details| details.category.clone());
+            .and_then(|details| details.category.clone().flatten());
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
@@ -2993,7 +3626,7 @@ impl AnthropicModelProvider {
         if let Some(forced) = self.block_binding_override {
             return forced;
         }
-        self.base_url.trim_end_matches('/') == BASE_URL
+        is_first_party_endpoint(&self.base_url)
     }
 
     fn http_client(&self) -> Client {
@@ -3029,6 +3662,8 @@ impl AnthropicModelProvider {
         response: reqwest::Response,
         tx: &tokio::sync::mpsc::Sender<StreamResult<StreamEvent>>,
         requested_model: &str,
+        observation: Option<NativeIncompleteObserver>,
+        native_thinking: bool,
     ) {
         use tokio_util::io::StreamReader;
 
@@ -3036,15 +3671,26 @@ impl AnthropicModelProvider {
             .bytes_stream()
             .map(|result| result.map_err(std::io::Error::other));
         let reader = StreamReader::new(byte_stream);
-        Self::parse_anthropic_sse_from_reader(reader, tx, requested_model).await;
+        Self::read_anthropic_sse(reader, tx, requested_model, observation, native_thinking).await;
     }
 
-    /// Inner loop split out of `parse_anthropic_sse` so unit tests can feed a
-    /// `Cursor<&[u8]>` directly without spinning up a mock HTTP server.
+    #[cfg(test)]
     async fn parse_anthropic_sse_from_reader<R>(
         reader: R,
         tx: &tokio::sync::mpsc::Sender<StreamResult<StreamEvent>>,
         requested_model: &str,
+    ) where
+        R: tokio::io::AsyncBufRead + Unpin,
+    {
+        Self::read_anthropic_sse(reader, tx, requested_model, None, false).await;
+    }
+
+    async fn read_anthropic_sse<R>(
+        reader: R,
+        tx: &tokio::sync::mpsc::Sender<StreamResult<StreamEvent>>,
+        requested_model: &str,
+        observation: Option<NativeIncompleteObserver>,
+        native_thinking: bool,
     ) where
         R: tokio::io::AsyncBufRead + Unpin,
     {
@@ -3071,6 +3717,20 @@ impl AnthropicModelProvider {
         let mut cached_input_tokens: Option<u64> = None;
         let mut cache_creation_input_tokens: Option<u64> = None;
 
+        let mut incomplete_usage = AnthropicUsage::default();
+        let mut incomplete = None;
+        let mut received_opening = false;
+        let mut recovery_veto = native_thinking;
+        let mut usage_untrusted = false;
+        let mut final_output_seen = false;
+        let mut final_input_seen = false;
+        let mut server_work_seen = false;
+        let mut cap_evidence = SseCapEvidence::default();
+        let mut received_stop = false;
+        let mut sse_control: Option<SseControl> = None;
+        let mut data_seen = false;
+        let mut declared_stop = false;
+
         // The block summary only feeds the DEBUG `message_stop` event. Avoid
         // per-block String and map allocations when that event is disabled.
         let collect_debug_metadata = ::zeroclaw_log::debug_enabled();
@@ -3083,6 +3743,10 @@ impl AnthropicModelProvider {
                 Ok(Some(line)) => line,
                 Ok(None) => break,
                 Err(err) => {
+                    if incomplete.is_some() || sse_control.is_some_and(SseControl::is_terminal) {
+                        incomplete.get_or_insert(AnthropicIncompleteReason::InvalidTerminal);
+                        break;
+                    }
                     ::zeroclaw_log::record!(
                         WARN,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -3099,14 +3763,67 @@ impl AnthropicModelProvider {
                     return;
                 }
             };
-            let line = line.trim().to_string();
+            let raw_line = line.as_str();
+            let line = raw_line.trim();
+            if raw_line.is_empty() {
+                if cap_evidence.pending_stop {
+                    received_stop = true;
+                    break;
+                }
+                let ambiguous_event = cap_evidence.reset_event();
+                recovery_veto |= ambiguous_event;
+                usage_untrusted |= ambiguous_event;
+            } else {
+                let ambiguous_field = cap_evidence.observe_field(raw_line)
+                    || line.starts_with("event:") && !raw_line.starts_with("event:");
+                recovery_veto |= ambiguous_field;
+                usage_untrusted |= ambiguous_field;
+                if cap_evidence.pending_stop {
+                    // Do not run another line through JSON/usage handling in
+                    // this stop envelope. An extra data/name is decisive; an
+                    // ignored field or comment is not a separator.
+                    if ambiguous_field {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if line.is_empty() || line.starts_with("event:") {
+                if !data_seen && sse_control.is_some_and(SseControl::is_terminal) {
+                    incomplete.get_or_insert(AnthropicIncompleteReason::InvalidTerminal);
+                    break;
+                }
+                let missing_start = !data_seen && sse_control == Some(SseControl::Start);
+                recovery_veto |= missing_start;
+                usage_untrusted |= missing_start;
+                sse_control = line
+                    .strip_prefix("event:")
+                    .map(|name| SseControl::of(name.trim()));
+                data_seen = false;
+                continue;
+            }
             let Some(json_str) = line.strip_prefix("data: ") else {
+                // Do not turn a frame the previous parser ignored into refusal/work
+                // admission, or let its contents provide evidence of a clean cap.
+                let malformed_data = line.starts_with("data:");
+                recovery_veto |= malformed_data;
+                usage_untrusted |= malformed_data;
                 continue;
             };
 
             let event: serde_json::Value = match serde_json::from_str(json_str) {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(_)
+                    if incomplete.is_some() || sse_control.is_some_and(SseControl::is_terminal) =>
+                {
+                    incomplete.get_or_insert(AnthropicIncompleteReason::InvalidTerminal);
+                    break;
+                }
+                Err(_) => {
+                    recovery_veto = true;
+                    usage_untrusted = true;
+                    continue;
+                }
             };
 
             let event_type = event
@@ -3114,14 +3831,76 @@ impl AnthropicModelProvider {
                 .and_then(|t| t.as_str())
                 .unwrap_or_default();
 
+            let actual_control = SseControl::of(event_type);
+            let trusted_payload = cap_evidence.trusts_payload(raw_line, actual_control, &event);
+            recovery_veto |= !trusted_payload;
+            usage_untrusted |= !trusted_payload;
+            if let Some(named) = sse_control
+                && (named.is_terminal() || actual_control.is_terminal())
+                && (named != actual_control || data_seen)
+            {
+                incomplete.get_or_insert(AnthropicIncompleteReason::InvalidTerminal);
+                break;
+            }
+            if sse_control.is_some_and(|named| {
+                named != actual_control
+                    && (named == SseControl::Start || actual_control == SseControl::Start)
+            }) {
+                recovery_veto = true;
+                usage_untrusted = true;
+            }
+            data_seen = true;
+
+            if incomplete.is_some() {
+                match event_type {
+                    "message_stop" => {
+                        if !trusted_payload {
+                            break;
+                        }
+                        cap_evidence.pending_stop = true;
+                        continue;
+                    }
+                    "message_delta" if trusted_payload => {}
+                    "ping" => continue,
+                    "error" => break,
+                    _ => {
+                        // No content from after a terminal declaration can
+                        // become output or enable another physical request.
+                        recovery_veto = true;
+                        usage_untrusted = true;
+                        continue;
+                    }
+                }
+            }
+            recovery_veto |= cap_evidence.observe_text_block(actual_control, &event);
             match event_type {
                 "message_start" => {
+                    let opening = event.get("message");
+                    let duplicate_opening = received_opening;
+                    let bad_opening = duplicate_opening
+                        || !opening.is_some_and(|message| {
+                            message.get("id").and_then(|id| id.as_str()).is_some()
+                                && message.get("role").and_then(|role| role.as_str())
+                                    == Some("assistant")
+                                && message
+                                    .get("content")
+                                    .and_then(|blocks| blocks.as_array())
+                                    .is_some_and(Vec::is_empty)
+                        });
+                    recovery_veto |= bad_opening;
+                    usage_untrusted |= bad_opening;
+                    received_opening = true;
                     let model = event
                         .get("message")
                         .and_then(|m| m.get("model"))
                         .and_then(|m| m.as_str())
                         .unwrap_or("unknown");
                     let usage = event.get("message").and_then(|m| m.get("usage"));
+                    // A duplicate opening is not an authoritative replacement
+                    // for the earlier usage snapshot.
+                    if !duplicate_opening {
+                        usage_untrusted |= incomplete_usage.observe_sse(usage);
+                    }
                     let observed_input = usage
                         .and_then(|u| u.get("input_tokens"))
                         .and_then(|t| t.as_u64());
@@ -3131,13 +3910,13 @@ impl AnthropicModelProvider {
                     let observed_cache_create = usage
                         .and_then(|u| u.get("cache_creation_input_tokens"))
                         .and_then(|t| t.as_u64());
-                    if let Some(v) = observed_input {
+                    if !duplicate_opening && let Some(v) = observed_input {
                         input_tokens = Some(v);
                     }
-                    if let Some(v) = observed_cached {
+                    if !duplicate_opening && let Some(v) = observed_cached {
                         cached_input_tokens = Some(v);
                     }
-                    if let Some(v) = observed_cache_create {
+                    if !duplicate_opening && let Some(v) = observed_cache_create {
                         cache_creation_input_tokens = Some(v);
                     }
                     ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"model": model, "input_tokens": observed_input, "cached_input_tokens": observed_cached, "cache_creation_input_tokens": observed_cache_create})), "stream: message_start");
@@ -3150,11 +3929,26 @@ impl AnthropicModelProvider {
                     }
                 }
                 "content_block_start" => {
+                    let missing_opening = !received_opening;
+                    usage_untrusted |= missing_opening;
+                    recovery_veto |= missing_opening
+                        || event
+                            .pointer("/content_block/type")
+                            .and_then(|v| v.as_str())
+                            != Some("text")
+                        // This adapter emits text from deltas, not starts.
+                        // Neither absent nor unprojected text proves emptiness.
+                        || event.pointer("/content_block/text").and_then(|v| v.as_str())
+                            != Some("");
                     if let Some(block) = event.get("content_block") {
                         let block_type = block
                             .get("type")
                             .and_then(|t| t.as_str())
                             .unwrap_or_default();
+                        server_work_seen |= !matches!(
+                            block_type,
+                            "text" | "thinking" | "redacted_thinking" | "tool_use"
+                        );
                         if let Some(content_block_types) = content_block_types.as_mut() {
                             content_block_count = content_block_count.saturating_add(1);
                             *content_block_types
@@ -3205,6 +3999,15 @@ impl AnthropicModelProvider {
                     }
                 }
                 "content_block_delta" => {
+                    let missing_opening = !received_opening;
+                    usage_untrusted |= missing_opening;
+                    recovery_veto |= missing_opening
+                        || event.pointer("/delta/type").and_then(|v| v.as_str())
+                            != Some("text_delta")
+                        || event
+                            .pointer("/delta/text")
+                            .and_then(|v| v.as_str())
+                            .is_none();
                     if let Some(delta) = event.get("delta") {
                         let delta_type = delta
                             .get("type")
@@ -3283,13 +4086,67 @@ impl AnthropicModelProvider {
                     }
                 }
                 "message_delta" => {
-                    let stop_reason = event
-                        .get("delta")
-                        .and_then(|d| d.get("stop_reason"))
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("none");
-                    if stop_reason != "none" && collect_debug_metadata {
-                        last_stop_reason = Some(stop_reason.to_string());
+                    usage_untrusted |= incomplete_usage.observe_sse(event.get("usage"));
+                    let delta_output = event
+                        .pointer("/usage/output_tokens")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some();
+                    let delta_input = event
+                        .pointer("/usage/input_tokens")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some();
+                    if incomplete == Some(AnthropicIncompleteReason::OutputLimit)
+                        && let Some(observer) = &observation
+                    {
+                        observer.record(Self::incomplete_usage(Some(&incomplete_usage)));
+                    }
+                    let delta = event.get("delta").and_then(serde_json::Value::as_object);
+                    let reason = delta.and_then(|delta| delta.get("stop_reason"));
+                    // A well-formed delta can update usage without declaring another stop.
+                    if delta.is_none()
+                        || reason.is_some_and(|reason| !reason.is_null() && !reason.is_string())
+                    {
+                        recovery_veto = true;
+                        usage_untrusted = true;
+                        if sse_control == Some(SseControl::Delta) || incomplete.is_some() {
+                            incomplete.get_or_insert(AnthropicIncompleteReason::InvalidTerminal);
+                            break;
+                        }
+                    }
+                    let stop_reason = reason.and_then(|s| s.as_str());
+                    if incomplete.is_some() {
+                        let conflicting_stop =
+                            stop_reason.is_some_and(|reason| reason != "max_tokens");
+                        recovery_veto |= conflicting_stop;
+                        usage_untrusted |= conflicting_stop;
+                        if trusted_payload
+                            && incomplete == Some(AnthropicIncompleteReason::OutputLimit)
+                        {
+                            final_output_seen |= delta_output;
+                            final_input_seen |= delta_input;
+                        }
+                        continue;
+                    }
+                    if stop_reason == Some("max_tokens") {
+                        incomplete = Some(if declared_stop {
+                            AnthropicIncompleteReason::InvalidTerminal
+                        } else {
+                            AnthropicIncompleteReason::OutputLimit
+                        });
+                        if !declared_stop && trusted_payload {
+                            final_output_seen = delta_output;
+                            final_input_seen = delta_input;
+                        }
+                        if !declared_stop && let Some(observer) = &observation {
+                            observer.record(Self::incomplete_usage(Some(&incomplete_usage)));
+                        }
+                        continue;
+                    }
+                    if let Some(stop_reason) = stop_reason {
+                        declared_stop = true;
+                        if collect_debug_metadata && stop_reason != "none" {
+                            last_stop_reason = Some(stop_reason.to_string());
+                        }
                     }
                     // Anthropic's running-total: each `message_delta`
                     // supersedes the previous one, so we always overwrite.
@@ -3300,7 +4157,7 @@ impl AnthropicModelProvider {
                     if let Some(v) = observed_output {
                         output_tokens = Some(v);
                     }
-                    if stop_reason == "refusal" {
+                    if stop_reason == Some("refusal") {
                         // Carry billed partial tokens on the typed cause. The
                         // recovery owner accounts them once and can skip the
                         // already-refused candidate instead of replaying it.
@@ -3322,6 +4179,7 @@ impl AnthropicModelProvider {
                                 output_tokens,
                                 cached_input_tokens,
                                 cache_creation_input_tokens,
+                                ..Default::default()
                             })
                         } else {
                             None
@@ -3342,20 +4200,7 @@ impl AnthropicModelProvider {
                             .await;
                         return;
                     }
-                    if stop_reason == "max_tokens" {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"output_tokens": observed_output})),
-                            "response truncated: hit max_tokens limit. Increase provider_max_tokens in config."
-                        );
-                    } else {
-                        ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"stop_reason": stop_reason, "output_tokens": observed_output})), "stream: message_delta");
-                    }
+                    ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"stop_reason": stop_reason.unwrap_or("none"), "output_tokens": observed_output})), "stream: message_delta");
                 }
                 "message_stop" => {
                     // A thinking block still active at message_stop never got
@@ -3387,27 +4232,19 @@ impl AnthropicModelProvider {
                             "stream: message_stop"
                         );
                     }
-                    if input_tokens.is_some()
-                        || output_tokens.is_some()
-                        || cached_input_tokens.is_some()
-                        || cache_creation_input_tokens.is_some()
-                    {
-                        let uncached = input_tokens.unwrap_or(0);
-                        let cache_read = cached_input_tokens.unwrap_or(0);
-                        let cache_create = cache_creation_input_tokens.unwrap_or(0);
-                        let normalized_input = Some(
-                            uncached
-                                .saturating_add(cache_read)
-                                .saturating_add(cache_create),
-                        );
-                        let _ = tx
-                            .send(Ok(StreamEvent::Usage(TokenUsage {
-                                input_tokens: normalized_input,
-                                output_tokens,
-                                cached_input_tokens,
-                                cache_creation_input_tokens,
-                            })))
-                            .await;
+                    if let Some(mut usage) = Self::incomplete_usage(Some(&incomplete_usage)) {
+                        let lower_bound = Self::normalize_usage(Some(&incomplete_usage));
+                        // Only a delta establishes the final output count.
+                        usage.output_tokens = output_tokens;
+                        if (usage_untrusted
+                            || incomplete_usage.input_tokens.is_none()
+                            || usage.input_tokens.is_none()
+                            || output_tokens.is_none())
+                            && let Some(observer) = &observation
+                        {
+                            observer.record_untrusted_stream_usage(lower_bound);
+                        }
+                        let _ = tx.send(Ok(StreamEvent::Usage(usage))).await;
                     }
                     let _ = tx.send(Ok(StreamEvent::Final)).await;
                     return;
@@ -3432,12 +4269,229 @@ impl AnthropicModelProvider {
             }
         }
 
-        crate::stream_guard::finish_sse_stream(tx, false, "message_stop").await;
+        if !data_seen && sse_control.is_some_and(SseControl::is_terminal) {
+            incomplete.get_or_insert(AnthropicIncompleteReason::InvalidTerminal);
+        }
+        if let Some(reason) = incomplete {
+            let usage = Self::incomplete_usage(Some(&incomplete_usage));
+            if reason == AnthropicIncompleteReason::OutputLimit
+                && let Some(observer) = &observation
+            {
+                if received_opening
+                    && received_stop
+                    && !usage_untrusted
+                    && incomplete_usage.input_tokens.is_some()
+                    && final_output_seen
+                    && (!server_work_seen || final_input_seen)
+                {
+                    observer.record_final(usage.clone());
+                } else {
+                    observer.record(usage.clone());
+                }
+            }
+            let error = AnthropicIncompleteError::new(
+                reason,
+                usage,
+                reason == AnthropicIncompleteReason::OutputLimit
+                    && received_opening
+                    && received_stop
+                    && cap_evidence.text_block.is_none()
+                    && !recovery_veto,
+                None,
+            );
+            let _ = tx.send(Err(Box::new(error).into())).await;
+        } else {
+            crate::stream_guard::finish_sse_stream(tx, false, "message_stop").await;
+        }
+    }
+}
+
+impl AnthropicModelProvider {
+    async fn chat_inner(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
+        commit_safeguard_fallback(None);
+        if let Some(refusal) = crate::reliable::take_stream_refusal_recovery() {
+            crate::dispatch::accounting::suppress_current_attempt();
+            return Err(anyhow::Error::new(refusal));
+        }
+        let credential = self.credential.as_ref().ok_or_else(|| {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"missing": "credentials"})),
+                "anthropic: no credentials configured"
+            );
+            anyhow::Error::msg(
+                "Anthropic credentials not set. Run `zeroclaw quickstart` or `zeroclaw config set` to configure.",
+            )
+        })?;
+
+        let (system_prompt, mut messages) =
+            Self::convert_messages(request.messages, self.cache_ttl);
+
+        // Auto-cache last message if conversation is long
+        if Self::should_cache_conversation(request.messages) {
+            Self::apply_cache_to_last_message(&mut messages, self.cache_ttl);
+        }
+
+        // Check for tool_choice override from the agent loop (e.g. "any"
+        // to force tool use for hardware requests).
+        let tool_choice_override = zeroclaw_api::TOOL_CHOICE_OVERRIDE
+            .try_with(Clone::clone)
+            .ok()
+            .flatten();
+        let native_tools = self.convert_tools(request.tools);
+        let tools_count = native_tools.as_ref().map_or(0, Vec::len);
+        let tool_choice = if tools_count > 0
+            && policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
+            && self.supports_single_tool_rounds(model)
+        {
+            Some(serde_json::json!({
+                "type": tool_choice_override.as_deref().unwrap_or("auto"),
+                "disable_parallel_tool_use": true,
+            }))
+        } else if native_tools.is_some() {
+            tool_choice_override.map(|tc| serde_json::json!({ "type": tc }))
+        } else {
+            None
+        };
+
+        // For OAuth tokens, prepend Claude Code identity to system prompt
+        let system_prompt = if Self::is_setup_token(credential) {
+            Self::apply_oauth_system_prompt(system_prompt, self.cache_ttl)
+        } else {
+            system_prompt
+        };
+
+        let (effective_temperature, thinking_config, effective_max_tokens) =
+            self.resolve_thinking(request.thinking, temperature, model);
+        let thinking_display_beta = thinking_config
+            .as_ref()
+            .and_then(|config| config.display)
+            .map(thinking_display_beta_for);
+
+        if ::zeroclaw_log::debug_enabled() {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({
+                        "provider": "anthropic",
+                        "alias": &self.alias,
+                        "request_api": "messages",
+                        "model": model,
+                        "stream": false,
+                        "max_tokens": effective_max_tokens,
+                        "tools_count": tools_count,
+                        "tool_choice": tool_choice.as_ref().and_then(|value| value.get("type")).and_then(|value| value.as_str()),
+                        "thinking_enabled": thinking_config.as_ref().is_some_and(|config| !config.implicit),
+                    })),
+                "anthropic provider request prepared"
+            );
+        }
+        // Non-streaming: opt into server-side fallback when configured, unless
+        // native thinking is active on this request.
+        let fallbacks = self.server_fallbacks_for(model, thinking_config.as_ref());
+        let fallbacks_sent = fallbacks.is_some();
+        // A request that opts into server-side fallback keeps its pre-binding
+        // shape: a fallback target need not think by default.
+        let thinking_config = if fallbacks_sent {
+            thinking_config.filter(|config| !config.implicit)
+        } else {
+            thinking_config
+        };
+        let mut extra_betas: Vec<&str> = thinking_binding_betas(thinking_config.as_ref()).to_vec();
+        if fallbacks_sent {
+            extra_betas.push(ANTHROPIC_SERVER_FALLBACK_BETA);
+        }
+        let output_config =
+            self.request_output_config(request.thinking_level, model, fallbacks.as_deref());
+        let native_request = NativeChatRequest {
+            model: model.to_string(),
+            max_tokens: effective_max_tokens,
+            system: system_prompt,
+            messages,
+            temperature: effective_temperature,
+            tools: native_tools,
+            tool_choice,
+            stream: None,
+            thinking: thinking_config,
+            fallbacks,
+            output_config,
+        };
+
+        let client = match budget {
+            Some(_) => {
+                crate::bounded::timeout_client("model_provider.anthropic", self.timeout_secs)?
+            }
+            None => self.http_client(),
+        };
+        let req = client
+            .post(format!("{}/v1/messages", self.base_url))
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .json(&native_request);
+
+        let req = self.apply_auth(req, credential, thinking_display_beta, &extra_betas);
+        let response = crate::bounded::send(req, budget, None).await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let error = super::api_error("Anthropic", response).await;
+            return Err(anyhow::Error::new(crate::reliable::ProviderHttpError::new(
+                status,
+                error.to_string(),
+            )));
+        }
+
+        let native_response: NativeChatResponse = response.json().await?;
+        if let Some(chain) = Self::usage_chain(&native_response, model) {
+            Self::log_usage_chain_diagnostics(&native_response, &chain, fallbacks_sent);
+            crate::dispatch::accounting::attach_current_attempt_usage_chain(chain);
+        }
+        commit_safeguard_fallback(None);
+        Self::record_response_transformations(&native_response);
+        if let Err(refusal) = Self::check_refusal(&native_response, model) {
+            crate::dispatch::accounting::finish_current_attempt_after_completed_response(
+                refusal.usage.as_deref().cloned(),
+            );
+            return Err(anyhow::Error::new(refusal));
+        }
+        Self::check_output_limit(&native_response, request.thinking.is_some()).inspect_err(
+            |error| Self::record_decoded_output_limit_usage(&native_response, model, error),
+        )?;
+        let safeguard_notice = Self::server_fallback_notice(&native_response, model);
+        let parsed = Self::parse_native_response(native_response);
+        if !parsed.is_semantically_empty_terminal() {
+            commit_safeguard_fallback(safeguard_notice);
+        }
+        Ok(parsed)
     }
 }
 
 #[async_trait]
 impl ModelProvider for AnthropicModelProvider {
+    fn supports_forced_tool_choice(&self, model: &str) -> bool {
+        // These Claude generations reject `any` and named tool choices even
+        // when the request omits native thinking.
+        let rejects_forcing = match claude_model_family_version(model) {
+            Some(("fable" | "mythos", version)) => version >= (5, 1),
+            Some(("opus" | "sonnet", version)) => version >= (5, 5),
+            _ => false,
+        };
+        self.single_tool_rounds_supported
+            && !rejects_forcing
+            && self.server_fallbacks_for(model, None).is_none()
+    }
+
     fn supports_single_tool_rounds(&self, _model: &str) -> bool {
         self.single_tool_rounds_supported
     }
@@ -3452,6 +4506,14 @@ impl ModelProvider for AnthropicModelProvider {
 
     fn default_temperature(&self) -> f64 {
         TEMPERATURE_DEFAULT
+    }
+
+    fn default_max_tokens(&self) -> u32 {
+        unset_max_tokens(&self.base_url)
+    }
+
+    fn default_timeout_secs(&self) -> u64 {
+        unset_timeout_secs(&self.base_url)
     }
 
     fn default_base_url(&self) -> Option<&str> {
@@ -3527,7 +4589,7 @@ impl ModelProvider for AnthropicModelProvider {
             .header("content-type", "application/json")
             .json(&request);
 
-        request = self.apply_auth(request, credential, false, extra_betas);
+        request = self.apply_auth(request, credential, None, extra_betas);
 
         let response = request.send().await?;
 
@@ -3544,6 +4606,9 @@ impl ModelProvider for AnthropicModelProvider {
         commit_safeguard_fallback(None);
         Self::record_response_transformations(&chat_response);
         Self::check_refusal(&chat_response, model)?;
+        Self::check_output_limit(&chat_response, false).inspect_err(|error| {
+            Self::record_decoded_output_limit_usage(&chat_response, model, error);
+        })?;
         let safeguard_notice = Self::server_fallback_notice(&chat_response, model);
         let parsed = Self::parse_native_response(chat_response);
         let result = Self::require_terminal_text(parsed);
@@ -3575,155 +4640,20 @@ impl ModelProvider for AnthropicModelProvider {
         temperature: Option<f64>,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> anyhow::Result<ProviderChatResponse> {
-        commit_safeguard_fallback(None);
-        if let Some(refusal) = crate::reliable::take_stream_refusal_recovery() {
-            crate::dispatch::accounting::suppress_current_attempt();
-            return Err(anyhow::Error::new(refusal));
-        }
-        let credential = self.credential.as_ref().ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({"missing": "credentials"})),
-                "anthropic: no credentials configured"
-            );
-            anyhow::Error::msg(
-                "Anthropic credentials not set. Run `zeroclaw quickstart` or `zeroclaw config set` to configure.",
-            )
-        })?;
+        self.chat_inner(request, model, temperature, policy, None)
+            .await
+    }
 
-        let (system_prompt, mut messages) =
-            Self::convert_messages(request.messages, self.cache_ttl);
-
-        // Auto-cache last message if conversation is long
-        if Self::should_cache_conversation(request.messages) {
-            Self::apply_cache_to_last_message(&mut messages, self.cache_ttl);
-        }
-
-        // Check for tool_choice override from the agent loop (e.g. "any"
-        // to force tool use for hardware requests).
-        let tool_choice_override = zeroclaw_api::TOOL_CHOICE_OVERRIDE
-            .try_with(Clone::clone)
-            .ok()
-            .flatten();
-        let native_tools = self.convert_tools(request.tools);
-        let tools_count = native_tools.as_ref().map_or(0, Vec::len);
-        let tool_choice = if tools_count > 0
-            && policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
-            && self.supports_single_tool_rounds(model)
-        {
-            Some(serde_json::json!({
-                "type": tool_choice_override.as_deref().unwrap_or("auto"),
-                "disable_parallel_tool_use": true,
-            }))
-        } else if native_tools.is_some() {
-            tool_choice_override.map(|tc| serde_json::json!({ "type": tc }))
-        } else {
-            None
-        };
-
-        // For OAuth tokens, prepend Claude Code identity to system prompt
-        let system_prompt = if Self::is_setup_token(credential) {
-            Self::apply_oauth_system_prompt(system_prompt, self.cache_ttl)
-        } else {
-            system_prompt
-        };
-
-        let (effective_temperature, thinking_config, effective_max_tokens) =
-            self.resolve_thinking(request.thinking, temperature, model);
-        let thinking_display_beta = thinking_config
-            .as_ref()
-            .is_some_and(|config| config.display.is_some());
-
-        if ::zeroclaw_log::debug_enabled() {
-            ::zeroclaw_log::record!(
-                DEBUG,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_attrs(::serde_json::json!({
-                        "provider": "anthropic",
-                        "alias": &self.alias,
-                        "request_api": "messages",
-                        "model": model,
-                        "stream": false,
-                        "max_tokens": effective_max_tokens,
-                        "tools_count": tools_count,
-                        "tool_choice": tool_choice.as_ref().and_then(|value| value.get("type")).and_then(|value| value.as_str()),
-                        "thinking_enabled": thinking_config.as_ref().is_some_and(|config| !config.implicit),
-                    })),
-                "anthropic provider request prepared"
-            );
-        }
-        // Non-streaming: opt into server-side fallback when configured, unless
-        // native thinking is active on this request.
-        let fallbacks = self.server_fallbacks_for(model, thinking_config.as_ref());
-        let fallbacks_sent = fallbacks.is_some();
-        // A request that opts into server-side fallback keeps its pre-binding
-        // shape: a fallback target need not think by default.
-        let thinking_config = if fallbacks_sent {
-            thinking_config.filter(|config| !config.implicit)
-        } else {
-            thinking_config
-        };
-        let mut extra_betas: Vec<&str> = thinking_binding_betas(thinking_config.as_ref()).to_vec();
-        if fallbacks_sent {
-            extra_betas.push(ANTHROPIC_SERVER_FALLBACK_BETA);
-        }
-        let output_config =
-            self.request_output_config(request.thinking_level, model, fallbacks.as_deref());
-        let native_request = NativeChatRequest {
-            model: model.to_string(),
-            max_tokens: effective_max_tokens,
-            system: system_prompt,
-            messages,
-            temperature: effective_temperature,
-            tools: native_tools,
-            tool_choice,
-            stream: None,
-            thinking: thinking_config,
-            fallbacks,
-            output_config,
-        };
-
-        let req = self
-            .http_client()
-            .post(format!("{}/v1/messages", self.base_url))
-            .header("anthropic-version", "2023-06-01")
-            .header("content-type", "application/json")
-            .json(&native_request);
-
-        let response = self
-            .apply_auth(req, credential, thinking_display_beta, &extra_betas)
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let error = super::api_error("Anthropic", response).await;
-            return Err(anyhow::Error::new(crate::reliable::ProviderHttpError::new(
-                status,
-                error.to_string(),
-            )));
-        }
-
-        let native_response: NativeChatResponse = response.json().await?;
-        if let Some(chain) = Self::usage_chain(&native_response) {
-            Self::log_usage_chain_diagnostics(&native_response, &chain, fallbacks_sent);
-            crate::dispatch::accounting::attach_current_attempt_usage_chain(chain);
-        }
-        commit_safeguard_fallback(None);
-        Self::record_response_transformations(&native_response);
-        if let Err(refusal) = Self::check_refusal(&native_response, model) {
-            crate::dispatch::accounting::finish_current_attempt_after_completed_response(
-                refusal.usage.as_deref().cloned(),
-            );
-            return Err(anyhow::Error::new(refusal));
-        }
-        let safeguard_notice = Self::server_fallback_notice(&native_response, model);
-        let parsed = Self::parse_native_response(native_response);
-        if !parsed.is_semantically_empty_terminal() {
-            commit_safeguard_fallback(safeguard_notice);
-        }
-        Ok(parsed)
+    async fn chat_with_attempt_budget(
+        &self,
+        request: crate::traits::ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<crate::traits::ChatResponse> {
+        self.chat_inner(request, model, temperature, policy, Some(budget))
+            .await
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
@@ -3798,11 +4728,15 @@ impl ModelProvider for AnthropicModelProvider {
 
     async fn warmup(&self) -> anyhow::Result<()> {
         if let Some(credential) = self.credential.as_ref() {
+            // A warmup waits on no model reply, so the request gets the setup
+            // deadline. It stays on the reply client, whose pool is keyed by
+            // its timeout, so later calls reuse the connection it opens.
             let mut request = self
                 .http_client()
                 .post(format!("{}/v1/messages", self.base_url))
+                .timeout(std::time::Duration::from_secs(self.setup_timeout_secs))
                 .header("anthropic-version", "2023-06-01");
-            request = self.apply_auth(request, credential, false, &[]);
+            request = self.apply_auth(request, credential, None, &[]);
             // Send a minimal request; the goal is TLS + HTTP/2 setup, not a valid response.
             // Anthropic has no lightweight GET endpoint, so we accept any non-network error.
             let _ = request.send().await?;
@@ -3903,13 +4837,14 @@ impl ModelProvider for AnthropicModelProvider {
         let output_config = self.request_output_config(request.thinking_level, model, None);
         let thinking_display_beta = thinking_config
             .as_ref()
-            .is_some_and(|config| config.display.is_some());
+            .and_then(|config| config.display)
+            .map(thinking_display_beta_for);
         let thinking_betas = thinking_binding_betas(thinking_config.as_ref());
 
         let native_thinking = thinking_config
             .as_ref()
             .is_some_and(|config| !config.implicit);
-        if native_thinking && !thinking_display_beta {
+        if native_thinking && thinking_display_beta.is_none() {
             ::zeroclaw_log::record!(
                 INFO,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -3951,6 +4886,7 @@ impl ModelProvider for AnthropicModelProvider {
             let requested_model = model.to_string();
 
             return stream::once(async move {
+                let observation = NativeIncompleteObserver::current();
                 let mut req = client
                     .post(&url)
                     .header("anthropic-version", "2023-06-01")
@@ -3998,6 +4934,28 @@ impl ModelProvider for AnthropicModelProvider {
                 Self::record_response_transformations(&parsed);
                 Self::check_refusal(&parsed, &requested_model)
                     .map_err(|refusal| StreamError::ModelRefusal(Box::new(refusal)))?;
+                Self::check_output_limit(&parsed, true)
+                    .inspect_err(|error| {
+                        Self::record_decoded_output_limit_usage(&parsed, &requested_model, error);
+                    })
+                    .map_err(|incomplete| StreamError::AnthropicIncomplete(Box::new(incomplete)))?;
+                if let Some(usage) = parsed.usage.as_ref() {
+                    let complete_input = usage
+                        .input_tokens
+                        .and_then(|input| {
+                            input
+                                .checked_add(usage.cache_read_input_tokens.unwrap_or(0))
+                                .and_then(|sum| {
+                                    sum.checked_add(usage.cache_creation_input_tokens.unwrap_or(0))
+                                })
+                        })
+                        .is_some();
+                    if (!complete_input || usage.output_tokens.is_none())
+                        && let Some(observer) = &observation
+                    {
+                        observer.record_untrusted_stream_usage(Self::normalize_usage(Some(usage)));
+                    }
+                }
                 let safeguard_notice = Self::server_fallback_notice(&parsed, &requested_model);
                 let response = Self::parse_native_response(parsed);
                 if !response.is_semantically_empty_terminal() {
@@ -4053,7 +5011,7 @@ impl ModelProvider for AnthropicModelProvider {
                         "tools_count": tools_count,
                         "tool_choice": tool_choice.as_ref().and_then(|value| value.get("type")).and_then(|value| value.as_str()),
                         "thinking_enabled": thinking_config.as_ref().is_some_and(|config| !config.implicit),
-                        "thinking_display_beta": thinking_display_beta,
+                        "thinking_display_beta": thinking_display_beta.is_some(),
                     })),
                 "anthropic streaming provider request prepared"
             );
@@ -4083,23 +5041,11 @@ impl ModelProvider for AnthropicModelProvider {
         let client = self.streaming_http_client();
         let url = format!("{}/v1/messages", self.base_url);
         let is_oauth = Self::is_setup_token(&credential);
-        let phase_timeout = std::time::Duration::from_secs(self.timeout_secs);
+        let phase_timeout = std::time::Duration::from_secs(self.setup_timeout_secs);
         let requested_model = model.to_string();
+        let native_thinking = request.thinking.is_some();
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(64);
-
-        ::zeroclaw_log::record!(
-            DEBUG,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Spawn)
-                .with_category(::zeroclaw_log::EventCategory::Provider)
-                .with_attrs(::serde_json::json!({
-                    "idle_timeout_secs": STREAM_IDLE_TIMEOUT.as_secs(),
-                    "channel_capacity": 64,
-                })),
-            "stream: spawning detached Anthropic SSE parser task"
-        );
-
-        let parser_handle = ::zeroclaw_spawn::spawn!(async move {
+        let parse = move |observation, tx: tokio::sync::mpsc::Sender<_>| async move {
             let mut req = client
                 .post(&url)
                 .header("anthropic-version", "2023-06-01")
@@ -4165,17 +5111,29 @@ impl ModelProvider for AnthropicModelProvider {
                 return;
             }
 
-            Self::parse_anthropic_sse(response, &tx, &requested_model).await;
-        });
+            Self::parse_anthropic_sse(
+                response,
+                &tx,
+                &requested_model,
+                observation,
+                native_thinking,
+            )
+            .await;
+        };
 
-        // The guard travels inside the unfold state so it is dropped at the
-        // exact moment the consumer drops the stream — turning a turn cancel
-        // (or normal completion) into an immediate parser-task abort instead
-        // of a leaked socket that lingers until STREAM_IDLE_TIMEOUT.
-        let guard = AbortOnDrop::new(parser_handle.abort_handle());
-        stream::unfold((rx, guard), |(mut rx, guard)| async move {
-            rx.recv().await.map(|event| (event, (rx, guard)))
+        // Bind the observer while the exact physical attempt is on the poll
+        // stack. The detached reader can then record a limit before yielding
+        // its terminal event, even if the consumer never polls that event.
+        stream::once(async move {
+            let observation = NativeIncompleteObserver::current();
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
+            let handle = ::zeroclaw_spawn::spawn!(parse(observation, tx));
+            let guard = AbortOnDrop::new(handle.abort_handle());
+            stream::unfold((rx, guard), |(mut rx, guard)| async move {
+                rx.recv().await.map(|event| (event, (rx, guard)))
+            })
         })
+        .flatten()
         .boxed()
     }
 }
@@ -4998,7 +5956,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                     .http_client()
                     .get("https://api.anthropic.com/v1/models"),
                 "sk-ant-oat01-test-token",
-                false,
+                None,
                 &[],
             )
             .build()
@@ -5037,7 +5995,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                     .http_client()
                     .get("https://api.anthropic.com/v1/models"),
                 "sk-ant-api-key",
-                false,
+                None,
                 &[],
             )
             .build()
@@ -5073,7 +6031,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                         .http_client()
                         .get("https://api.anthropic.com/v1/models"),
                     credential,
-                    false,
+                    None,
                     &[],
                 )
                 .build()
@@ -6403,6 +7361,57 @@ data: {\"type\":\"message_stop\"}\n\n";
         );
     }
 
+    /// The warmup waits on no model reply, so it gives up at the setup
+    /// deadline, not the longer reply deadline.
+    #[tokio::test]
+    async fn warmup_uses_setup_deadline_not_reply_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        let received = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let received_srv = std::sync::Arc::clone(&received);
+        let server = zeroclaw_spawn::spawn!(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0_u8; 4096];
+                if stream.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                    received_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let mut provider = AnthropicModelProvider::builder("warmup")
+            .credential(Some("sk-ant-test"))
+            .base_url(&format!("http://{addr}"))
+            .build();
+        provider.timeout_secs = 30;
+        provider.setup_timeout_secs = 1;
+
+        // With the 30 s reply deadline the warmup would wait out the 5 s
+        // delay and accept the 400 as success.
+        let result = provider.warmup().await;
+        server.abort();
+
+        assert!(
+            received.load(std::sync::atomic::Ordering::SeqCst),
+            "stand-in never received the warmup request"
+        );
+        let error = result.expect_err("warmup should time out at the setup deadline");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected a timeout, got {error:?}"
+        );
+    }
+
     #[tokio::test]
     async fn warmup_without_key_is_noop() {
         let model_provider = AnthropicModelProvider::builder("test").build();
@@ -7361,6 +8370,152 @@ data: {\"type\":\"message_stop\"}\n\n";
             elapsed < Duration::from_secs(3),
             "request waited for the server response instead of using configured timeout: {elapsed:?}"
         );
+    }
+
+    /// An `anthropic` entry whose `uri` points somewhere other than Anthropic's
+    /// own API (here a local mock) posts the shared 4096 baseline when no
+    /// `max_tokens` is configured, as it did before the 32,000 default; a
+    /// configured value wins in either direction.
+    #[tokio::test]
+    async fn anthropic_factory_custom_uri_sends_baseline_max_tokens_unless_configured() {
+        use crate::ModelProviderRuntimeOptions;
+        use crate::factory::FamilyProviderFactory;
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+        use zeroclaw_api::model_provider::BASELINE_MAX_TOKENS;
+        use zeroclaw_config::schema::AnthropicModelProviderConfig;
+
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let cap = Arc::clone(&captured_clone);
+                async move {
+                    cap.lock().expect("capture lock").push(body);
+                    Json(serde_json::json!({
+                        "id": "msg_test",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "model": "claude-opus-5-5",
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 1, "output_tokens": 1}
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.expect("serve test server");
+        });
+        let base_url = format!("http://{addr}");
+
+        for (configured, expected) in [
+            (None, BASELINE_MAX_TOKENS),
+            (Some(2048), 2048),
+            (Some(64_000), 64_000),
+        ] {
+            let opts = ModelProviderRuntimeOptions {
+                provider_max_tokens: configured,
+                ..Default::default()
+            };
+            let provider = AnthropicModelProviderConfig::default()
+                .create_provider("gateway", Some("test-key"), Some(&base_url), &opts)
+                .expect("anthropic provider should build");
+            assert_eq!(provider.default_max_tokens(), BASELINE_MAX_TOKENS);
+
+            provider
+                .chat_with_system(None, "hello", "claude-opus-5-5", None)
+                .await
+                .expect("mock server answers");
+            let body = captured
+                .lock()
+                .expect("capture lock")
+                .pop()
+                .expect("request body captured");
+            assert_eq!(
+                body["max_tokens"],
+                serde_json::json!(expected),
+                "configured max_tokens {configured:?}"
+            );
+        }
+
+        server.abort();
+    }
+
+    /// The factory gives an entry with no `uri`, or with Anthropic's own URL,
+    /// the family defaults, and an entry with any other `uri` the shared
+    /// baselines, when `max_tokens` and `timeout_secs` are unset.
+    #[test]
+    fn anthropic_factory_unset_defaults_follow_the_endpoint() {
+        use crate::ModelProviderRuntimeOptions;
+        use crate::factory::FamilyProviderFactory;
+        use zeroclaw_api::model_provider::{BASELINE_MAX_TOKENS, BASELINE_TIMEOUT_SECS};
+        use zeroclaw_config::schema::AnthropicModelProviderConfig;
+
+        let first_party = (32_000, 600);
+        let baseline = (BASELINE_MAX_TOKENS, BASELINE_TIMEOUT_SECS);
+        for (uri, expected) in [
+            (None, first_party),
+            (Some("https://api.anthropic.com"), first_party),
+            (Some("https://api.anthropic.com/"), first_party),
+            (Some("https://api.minimax.io/anthropic"), baseline),
+            (Some("https://api.z.ai/api/anthropic"), baseline),
+            (Some("https://your-gateway.example.com"), baseline),
+        ] {
+            let provider = AnthropicModelProviderConfig::default()
+                .create_provider(
+                    "entry",
+                    Some("test-key"),
+                    uri,
+                    &ModelProviderRuntimeOptions::default(),
+                )
+                .expect("anthropic provider should build");
+            assert_eq!(
+                (
+                    provider.default_max_tokens(),
+                    provider.default_timeout_secs()
+                ),
+                expected,
+                "uri {uri:?}"
+            );
+        }
+    }
+
+    /// With nothing configured, a non-streamed call to Anthropic's own API
+    /// gets 32,000 tokens and 600 seconds, and one to a custom base URL keeps
+    /// the baselines; a streamed call's header wait keeps the baseline on both.
+    /// Configured values set all three on both.
+    #[test]
+    fn anthropic_builder_defaults_follow_the_endpoint_unless_configured() {
+        use zeroclaw_api::model_provider::{BASELINE_MAX_TOKENS, BASELINE_TIMEOUT_SECS};
+
+        let first_party = AnthropicModelProvider::builder("first-party").build();
+        assert_eq!(first_party.max_tokens, 32_000);
+        assert_eq!(first_party.timeout_secs, 600);
+        assert_eq!(first_party.setup_timeout_secs, BASELINE_TIMEOUT_SECS);
+
+        let custom = AnthropicModelProvider::builder("custom")
+            .base_url("https://api.minimax.io/anthropic")
+            .build();
+        assert_eq!(custom.max_tokens, BASELINE_MAX_TOKENS);
+        assert_eq!(custom.timeout_secs, BASELINE_TIMEOUT_SECS);
+        assert_eq!(custom.setup_timeout_secs, BASELINE_TIMEOUT_SECS);
+
+        for base_url in [BASE_URL, "https://api.minimax.io/anthropic"] {
+            let configured = AnthropicModelProvider::builder("configured")
+                .base_url(base_url)
+                .max_tokens(2048)
+                .timeout_secs(45)
+                .build();
+            assert_eq!(configured.max_tokens, 2048, "{base_url}");
+            assert_eq!(configured.timeout_secs, 45, "{base_url}");
+            assert_eq!(configured.setup_timeout_secs, 45, "{base_url}");
+        }
     }
 
     /// The issue's exact repro, through the mock server so the assertion is on
@@ -10088,6 +11243,504 @@ data: {\"type\":\"message_stop\"}\n\n";
         outcome
     }
 
+    #[test]
+    fn usage_chain_accepts_responses_with_absent_content() {
+        let single: NativeChatResponse = serde_json::from_value(serde_json::json!({
+            "model": "model-b",
+            "usage": {"input_tokens": 10, "output_tokens": 2}
+        }))
+        .unwrap();
+        assert!(AnthropicModelProvider::usage_chain(&single, "model-a").is_none());
+
+        let chain: NativeChatResponse = serde_json::from_value(serde_json::json!({
+            "model": "model-b",
+            "usage": {"input_tokens": 10, "output_tokens": 2, "iterations": [
+                {"type": "message", "model": "model-a", "input_tokens": 3, "output_tokens": 1},
+                {"type": "fallback_message", "model": "model-b", "input_tokens": 10, "output_tokens": 2}
+            ]}
+        }))
+        .unwrap();
+        let usage = AnthropicModelProvider::usage_chain(&chain, "model-a").expect("fallback chain");
+        assert_eq!(usage.prior.len(), 1);
+        assert_eq!(usage.terminal.model.as_deref(), Some("model-b"));
+        assert!(usage.terminal.settled);
+    }
+
+    fn refusal_chain_fixture(trigger: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "model": "model-b", "stop_reason": "end_turn",
+            "content": [
+                {"type": "fallback", "from": {"model": "model-a"},
+                 "to": {"model": "model-b"}, "trigger": trigger},
+                {"type": "text", "text": "done"}
+            ],
+            "usage": {"input_tokens": 412, "output_tokens": 264, "iterations": [
+                {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": 0},
+                {"type": "fallback_message", "model": "model-b", "input_tokens": 412, "output_tokens": 264}
+            ]}
+        })
+    }
+
+    fn fixture_chain(value: serde_json::Value, requested: &str) -> UsageChain {
+        let response = serde_json::from_value(value).expect("fixture decodes");
+        AnthropicModelProvider::usage_chain(&response, requested).expect("chain")
+    }
+
+    #[test]
+    fn fallback_chargeability_classifies_categories_without_losing_usage() {
+        for (category, expected) in [
+            (serde_json::json!("bio"), AttemptChargeability::Billable),
+            (
+                serde_json::json!("frontier_llm"),
+                AttemptChargeability::Billable,
+            ),
+            (
+                serde_json::json!("reasoning_extraction"),
+                AttemptChargeability::Billable,
+            ),
+            (serde_json::json!("cyber"), AttemptChargeability::NotBilled),
+            (
+                serde_json::json!("cryptanalysis"),
+                AttemptChargeability::NotBilled,
+            ),
+            (
+                serde_json::json!("general_harms"),
+                AttemptChargeability::NotBilled,
+            ),
+            (serde_json::Value::Null, AttemptChargeability::NotBilled),
+            (
+                serde_json::json!("unrecognized"),
+                AttemptChargeability::Unknown,
+            ),
+            (serde_json::json!(123), AttemptChargeability::Unknown),
+        ] {
+            let chain = fixture_chain(
+                refusal_chain_fixture(serde_json::json!({
+                    "type": "refusal", "category": category
+                })),
+                "model-a",
+            );
+            assert_eq!(chain.prior[0].chargeability, expected);
+            assert_eq!(
+                chain.prior[0].usage.as_ref().unwrap().input_tokens,
+                Some(535)
+            );
+            assert_eq!(chain.terminal.chargeability, AttemptChargeability::Billable);
+        }
+        for trigger in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({"type": "other", "category": "cyber"}),
+            serde_json::json!({"type": "refusal"}),
+            serde_json::json!(42),
+        ] {
+            assert_eq!(
+                fixture_chain(refusal_chain_fixture(trigger), "model-a").prior[0].chargeability,
+                AttemptChargeability::Unknown
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_chargeability_requires_matching_hops_but_preserves_output_evidence() {
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        body["content"][0]["from"]["model"] = serde_json::json!("alias-a");
+        assert_eq!(
+            fixture_chain(body.clone(), "alias-a").prior[0].chargeability,
+            AttemptChargeability::NotBilled
+        );
+        assert_eq!(
+            fixture_chain(body.clone(), "different").prior[0].chargeability,
+            AttemptChargeability::Unknown
+        );
+        body["content"][0]["to"]["model"] = serde_json::json!("wrong");
+        assert_eq!(
+            fixture_chain(body.clone(), "alias-a").prior[0].chargeability,
+            AttemptChargeability::Unknown
+        );
+        body["usage"]["iterations"][0]["output_tokens"] = serde_json::json!(10);
+        assert_eq!(
+            fixture_chain(body, "alias-a").prior[0].chargeability,
+            AttemptChargeability::Billable
+        );
+    }
+
+    #[test]
+    fn fallback_output_before_handoff_is_billable_despite_zero_counter() {
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        body["content"].as_array_mut().unwrap().insert(
+            0,
+            serde_json::json!({"type": "text", "text": "partial output"}),
+        );
+        assert_eq!(
+            fixture_chain(body, "model-a").prior[0].chargeability,
+            AttemptChargeability::Billable
+        );
+    }
+
+    #[test]
+    fn fallback_terminal_refusal_distinguishes_absent_and_null_category() {
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        body["stop_reason"] = serde_json::json!("refusal");
+        body["content"] = serde_json::json!([body["content"][0].clone()]);
+        body["usage"]["output_tokens"] = serde_json::json!(0);
+        body["usage"]["iterations"][1]["output_tokens"] = serde_json::json!(0);
+        for (details, expected) in [
+            (
+                serde_json::json!({"category": null}),
+                AttemptChargeability::NotBilled,
+            ),
+            (
+                serde_json::json!({"category": "cyber"}),
+                AttemptChargeability::NotBilled,
+            ),
+            (
+                serde_json::json!({"category": "bio"}),
+                AttemptChargeability::Billable,
+            ),
+            (serde_json::json!({}), AttemptChargeability::Unknown),
+            (serde_json::Value::Null, AttemptChargeability::Unknown),
+        ] {
+            body["stop_details"] = details;
+            assert_eq!(
+                fixture_chain(body.clone(), "model-a")
+                    .terminal
+                    .chargeability,
+                expected
+            );
+        }
+        body["usage"]["output_tokens"] = serde_json::json!(1);
+        assert_eq!(
+            fixture_chain(body, "model-a").terminal.chargeability,
+            AttemptChargeability::Billable
+        );
+    }
+
+    #[test]
+    fn handoff_without_iterations_uses_terminal_refusal_chargeability() {
+        let mut body = serde_json::json!({
+            "model":"model-b", "stop_reason":"refusal",
+            "content":[{"type":"fallback"}],
+            "usage":{"input_tokens":4,"output_tokens":0}
+        });
+        for (details, expected) in [
+            (
+                serde_json::json!({"category":null}),
+                AttemptChargeability::NotBilled,
+            ),
+            (
+                serde_json::json!({"category":"cyber"}),
+                AttemptChargeability::NotBilled,
+            ),
+            (
+                serde_json::json!({"category":"bio"}),
+                AttemptChargeability::Billable,
+            ),
+            (serde_json::json!({}), AttemptChargeability::Unknown),
+        ] {
+            body["stop_details"] = details;
+            let terminal = fixture_chain(body.clone(), "model-a").terminal;
+            assert!(!terminal.settled);
+            assert_eq!(terminal.chargeability, expected);
+        }
+        body["stop_details"] = serde_json::json!({"category":"cyber"});
+        body["usage"]["output_tokens"] = serde_json::json!(1);
+        assert_eq!(
+            fixture_chain(body, "model-a").terminal.chargeability,
+            AttemptChargeability::Billable
+        );
+    }
+
+    #[test]
+    fn single_iteration_refusal_uses_terminal_chargeability() {
+        for kind in ["message", "fallback_message"] {
+            let mut body = serde_json::json!({
+                "model": "model-b", "stop_reason": "refusal", "content": [],
+                "stop_details": {"category": "cyber"},
+                "usage": {"input_tokens": 412, "output_tokens": 0, "iterations": [
+                    {"type": kind, "model": "model-b", "input_tokens": 412, "output_tokens": 0}
+                ]}
+            });
+            assert_eq!(
+                fixture_chain(body.clone(), "model-b")
+                    .terminal
+                    .chargeability,
+                AttemptChargeability::NotBilled
+            );
+            body["stop_details"] = serde_json::json!({});
+            assert_eq!(
+                fixture_chain(body.clone(), "model-b")
+                    .terminal
+                    .chargeability,
+                AttemptChargeability::Unknown
+            );
+            body["stop_details"] = serde_json::json!({"category": "bio"});
+            assert_eq!(
+                fixture_chain(body.clone(), "model-b")
+                    .terminal
+                    .chargeability,
+                AttemptChargeability::Billable
+            );
+            body["stop_details"] = serde_json::json!({"category": "cyber"});
+            body["content"] = serde_json::json!([{"type": "text", "text": "output"}]);
+            assert_eq!(
+                fixture_chain(body, "model-b").terminal.chargeability,
+                AttemptChargeability::Billable
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_refusal_content_with_earlier_output_has_unknown_chargeability() {
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        body["model"] = serde_json::json!("model-c");
+        body["stop_reason"] = serde_json::json!("refusal");
+        body["stop_details"] = serde_json::json!({"category": "cyber"});
+        body["content"] = serde_json::json!([
+            {"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}, "trigger": {"type": "refusal", "category": "cyber"}},
+            {"type": "fallback", "from": {"model": "model-b"}, "to": {"model": "model-c"}, "trigger": {"type": "refusal", "category": "cyber"}},
+            {"type": "text", "text": "ambiguous output"}
+        ]);
+        body["usage"] = serde_json::json!({"input_tokens": 412, "output_tokens": 0, "iterations": [
+            {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": 0},
+            {"type": "message", "model": "model-b", "input_tokens": 100, "output_tokens": 1},
+            {"type": "fallback_message", "model": "model-c", "input_tokens": 412, "output_tokens": 0}
+        ]});
+        assert_eq!(
+            fixture_chain(body, "model-a").terminal.chargeability,
+            AttemptChargeability::Unknown
+        );
+    }
+
+    #[test]
+    fn fallback_chargeability_requires_every_hop_to_align() {
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        body["model"] = serde_json::json!("model-c");
+        body["content"] = serde_json::json!([
+            {"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"},
+             "trigger": {"type": "refusal", "category": "cyber"}},
+            {"type": "fallback", "from": {"model": "model-b"}, "to": {"model": "model-c"},
+             "trigger": {"type": "refusal", "category": "bio"}},
+            {"type": "text", "text": "done"}
+        ]);
+        body["usage"]["iterations"] = serde_json::json!([
+            {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": 0},
+            {"type": "message", "model": "model-b", "input_tokens": 100, "output_tokens": 0},
+            {"type": "fallback_message", "model": "model-c", "input_tokens": 412, "output_tokens": 264}
+        ]);
+        let valid = fixture_chain(body.clone(), "model-a");
+        assert_eq!(
+            valid
+                .prior
+                .iter()
+                .map(|entry| entry.chargeability)
+                .collect::<Vec<_>>(),
+            vec![
+                AttemptChargeability::NotBilled,
+                AttemptChargeability::Billable
+            ]
+        );
+        let mut missing = body.clone();
+        missing["content"].as_array_mut().unwrap().remove(1);
+        assert!(
+            fixture_chain(missing, "model-a")
+                .prior
+                .iter()
+                .all(|entry| entry.chargeability == AttemptChargeability::Unknown)
+        );
+        // The requested alias may identify only the first hop, not a later one.
+        let mut later_alias = body.clone();
+        later_alias["content"][1]["from"]["model"] = serde_json::json!("alias-a");
+        assert!(
+            fixture_chain(later_alias, "alias-a")
+                .prior
+                .iter()
+                .all(|entry| entry.chargeability == AttemptChargeability::Unknown)
+        );
+        body["content"][1]["from"]["model"] = serde_json::json!("wrong");
+        let invalid = fixture_chain(body.clone(), "model-a");
+        assert!(
+            invalid
+                .prior
+                .iter()
+                .all(|entry| entry.chargeability == AttemptChargeability::Unknown)
+        );
+        body["usage"]["iterations"][0]["output_tokens"] = serde_json::json!(1);
+        let partial = fixture_chain(body, "model-a");
+        assert_eq!(
+            partial.prior[0].chargeability,
+            AttemptChargeability::Billable
+        );
+        assert_eq!(
+            partial.prior[1].chargeability,
+            AttemptChargeability::Unknown
+        );
+    }
+
+    #[test]
+    fn swapped_fallback_blocks_leave_chargeability_unknown() {
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        body["model"] = serde_json::json!("model-c");
+        body["content"] = serde_json::json!([
+            {"type": "fallback", "from": {"model": "model-b"}, "to": {"model": "model-c"}, "trigger": {"type": "refusal", "category": "bio"}},
+            {"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}, "trigger": {"type": "refusal", "category": "cyber"}},
+            {"type": "text", "text": "done"}
+        ]);
+        body["usage"]["iterations"] = serde_json::json!([
+            {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": 0},
+            {"type": "message", "model": "model-b", "input_tokens": 100, "output_tokens": 0},
+            {"type": "fallback_message", "model": "model-c", "input_tokens": 412, "output_tokens": 264}
+        ]);
+        assert!(
+            fixture_chain(body, "model-a")
+                .prior
+                .iter()
+                .all(|attempt| attempt.chargeability == AttemptChargeability::Unknown)
+        );
+    }
+
+    #[tokio::test]
+    async fn accounted_fallback_preserves_refusal_chargeability() {
+        let body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        let outcome = accounted_messages_response(body, true).await;
+        assert!(outcome.result.is_ok());
+        let attempts = outcome.accounting.attempts();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].chargeability(), AttemptChargeability::NotBilled);
+        assert_eq!(attempts[1].chargeability(), AttemptChargeability::Billable);
+        assert_eq!(
+            outcome.accounting.rejected_attempts()[0].chargeability(),
+            AttemptChargeability::NotBilled
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_chargeability_missing_output_remains_invalid() {
+        use crate::dispatch::{AttemptUsageOutcome, InvalidUsageReason};
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        body["usage"]["iterations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("output_tokens");
+        let outcome = accounted_messages_response(body, true).await;
+        assert!(outcome.result.is_ok());
+        let first = &outcome.accounting.attempts()[0];
+        assert_eq!(first.chargeability(), AttemptChargeability::Unknown);
+        assert!(matches!(
+            first.outcome(),
+            AttemptUsageOutcome::Invalid {
+                reason: InvalidUsageReason::MissingOutput,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn abandoned_fallback_chargeability_is_drained_once() {
+        use crate::dispatch::{AccountedChatScope, ProviderDispatch};
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        body["stop_reason"] = serde_json::json!("max_tokens");
+        let (addr, server) = spawn_messages_server(body).await;
+        let provider = refusal_test_provider(addr);
+        let scope = AccountedChatScope::new();
+        let messages = [ChatMessage::user("hello")];
+        let result = scope
+            .scope(ProviderDispatch::from_ref(&provider).chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                "model-a",
+                None,
+            ))
+            .await;
+        assert!(result.is_err());
+        let attempts = scope.take_abandoned_anthropic_incomplete();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].chargeability(), AttemptChargeability::NotBilled);
+        assert_eq!(attempts[1].chargeability(), AttemptChargeability::Billable);
+        assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
+        server.abort();
+    }
+
+    #[test]
+    fn terminal_usage_carriers_prefer_top_without_affecting_counter_equality() {
+        let top = TokenUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(2),
+            reasoning_tokens: Some(0),
+            provider_total_tokens: Some(12),
+            provider_cost_usd: Some(0.0),
+            ..TokenUsage::default()
+        };
+        let entry = TokenUsage {
+            reasoning_tokens: Some(9),
+            provider_total_tokens: Some(99),
+            provider_cost_usd: Some(0.5),
+            ..top.clone()
+        };
+        let merged = AnthropicModelProvider::merge_terminal_usage(Some(&top), Some(&entry))
+            .expect("terminal observation");
+        assert_eq!(merged.reasoning_tokens, Some(0));
+        assert_eq!(merged.provider_total_tokens, Some(12));
+        assert_eq!(merged.provider_cost_usd, Some(0.0));
+        assert!(AnthropicModelProvider::usage_equal(
+            Some(&top),
+            Some(&entry)
+        ));
+        for (read, creation) in [(Some(1), None), (None, Some(1))] {
+            let different = TokenUsage {
+                cached_input_tokens: read,
+                cache_creation_input_tokens: creation,
+                ..top.clone()
+            };
+            assert!(!AnthropicModelProvider::usage_equal(
+                Some(&top),
+                Some(&different)
+            ));
+        }
+        let empty = TokenUsage::default();
+        let merged = AnthropicModelProvider::merge_terminal_usage(Some(&top), Some(&empty))
+            .expect("terminal observation");
+        assert_eq!(merged.reasoning_tokens, Some(0));
+        assert_eq!(merged.provider_total_tokens, Some(12));
+        assert_eq!(merged.provider_cost_usd, Some(0.0));
+    }
+
+    #[test]
+    fn terminal_usage_prefers_a_coherent_complete_observation() {
+        let invalid = TokenUsage {
+            input_tokens: Some(4),
+            output_tokens: Some(2),
+            cached_input_tokens: Some(5),
+            ..TokenUsage::default()
+        };
+        let valid = TokenUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(3),
+            cached_input_tokens: Some(5),
+            ..TokenUsage::default()
+        };
+        for (first, second) in [(&invalid, &valid), (&valid, &invalid)] {
+            let observed = AnthropicModelProvider::merge_terminal_usage(Some(first), Some(second))
+                .expect("coherent observation");
+            assert_eq!(observed.input_tokens, Some(10));
+            assert_eq!(observed.output_tokens, Some(3));
+            assert_eq!(observed.cached_input_tokens, Some(5));
+        }
+    }
+
     fn accounted_body(iterations: serde_json::Value) -> serde_json::Value {
         serde_json::json!({
             "model": "model-b",
@@ -10128,6 +11781,313 @@ data: {\"type\":\"message_stop\"}\n\n";
         };
         assert_eq!(observed.and_then(|usage| usage.input_tokens), input);
         assert_eq!(observed.and_then(|usage| usage.output_tokens), output);
+    }
+
+    #[tokio::test]
+    async fn fallback_chain_spends_one_generation_attempt() {
+        use crate::dispatch::{AccountedChatScope, ProviderDispatch};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use zeroclaw_api::model_provider::{GenerationAttemptBudget, ToolRoundPolicy};
+
+        let server = MockServer::start().await;
+        let body = accounted_body(serde_json::json!([
+            {"type": "message", "model": "model-a", "input_tokens": 7, "output_tokens": 2},
+            {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
+        ]));
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .base_url(&server.uri())
+            .server_fallback_models(vec!["model-b".into()])
+            .build();
+        let budget = GenerationAttemptBudget::new(1);
+        let scope = AccountedChatScope::new();
+        let messages = [ChatMessage::user("hello")];
+        scope
+            .scope(
+                ProviderDispatch::from_ref(&provider).chat_with_attempt_budget(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    "model-a",
+                    None,
+                    ToolRoundPolicy::Single,
+                    &budget,
+                ),
+            )
+            .await
+            .expect("fallback response");
+        assert_eq!(budget.remaining(), 0);
+        assert_eq!(scope.take().attempts().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn accounted_incomplete_fallback_keeps_both_attempts_as_lower_bounds() {
+        use crate::dispatch::ProviderDispatch;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+
+        let mut body = accounted_body(serde_json::json!([
+            {"type": "message", "model": "model-a", "input_tokens": 7, "output_tokens": 2},
+            {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
+        ]));
+        body["stop_reason"] = serde_json::json!("max_tokens");
+        body["content"] = serde_json::json!([
+            {"type": "fallback"}, {"type": "text", "text": "partial"}
+        ]);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .base_url(&server.uri())
+            .server_fallback_models(vec!["model-b".to_string()])
+            .build();
+        let messages = [ChatMessage::user("hello")];
+        let outcome = ProviderDispatch::from_ref(&provider)
+            .chat_accounted_outcome(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking_level: None,
+                    thinking: None,
+                },
+                "model-a",
+                None,
+            )
+            .await;
+        let Err(error) = outcome.result else {
+            panic!("expected an incomplete response");
+        };
+        let incomplete = error
+            .downcast_ref::<AnthropicIncompleteError>()
+            .expect("typed incomplete response");
+        assert_eq!(incomplete.reason, AnthropicIncompleteReason::OutputLimit);
+        assert!(!incomplete.recovery_eligible);
+        let attempts = outcome.accounting.attempts();
+        assert_eq!(attempts.len(), 2);
+        assert_accounted_attempt(&attempts[0], "model-a", true, "unknown", Some(7), Some(2));
+        assert_accounted_attempt(&attempts[1], "model-b", true, "unknown", Some(50), Some(5));
+    }
+
+    #[tokio::test]
+    async fn accounted_incomplete_fallback_keeps_invalid_prior_observation() {
+        use crate::dispatch::{AttemptUsageOutcome, ProviderDispatch};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+
+        for prior in [
+            serde_json::json!({"type": "message", "model": "model-a", "input_tokens": 7}),
+            serde_json::json!({"type": "message", "model": "model-a", "cache_creation_input_tokens": 4}),
+        ] {
+            let expected_input = if prior.get("input_tokens").is_some() {
+                7
+            } else {
+                4
+            };
+            let mut body = accounted_body(serde_json::json!([
+                prior,
+                {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
+            ]));
+            body["stop_reason"] = serde_json::json!("max_tokens");
+            body["content"] = serde_json::json!([
+                {"type": "fallback"}, {"type": "text", "text": "partial"}
+            ]);
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/messages"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let provider = AnthropicModelProvider::builder("test")
+                .credential(Some("test-key"))
+                .base_url(&server.uri())
+                .server_fallback_models(vec!["model-b".to_string()])
+                .build();
+            let messages = [ChatMessage::user("hello")];
+            let outcome = ProviderDispatch::from_ref(&provider)
+                .chat_accounted_outcome(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking_level: None,
+                        thinking: None,
+                    },
+                    "model-a",
+                    None,
+                )
+                .await;
+            let Err(error) = outcome.result else {
+                panic!("expected incomplete response");
+            };
+            let incomplete = error.downcast_ref::<AnthropicIncompleteError>().unwrap();
+            assert_eq!(incomplete.reason, AnthropicIncompleteReason::OutputLimit);
+            assert!(!incomplete.recovery_eligible);
+            let attempts = outcome.accounting.attempts();
+            assert_eq!(attempts.len(), 2);
+            assert_accounted_attempt(
+                &attempts[0],
+                "model-a",
+                true,
+                "invalid",
+                Some(expected_input),
+                None,
+            );
+            assert_accounted_attempt(&attempts[1], "model-b", true, "unknown", Some(50), Some(5));
+            if expected_input == 4 {
+                assert!(matches!(
+                    attempts[0].outcome(),
+                    AttemptUsageOutcome::Invalid {
+                        observed: TokenUsage {
+                            cache_creation_input_tokens: Some(4),
+                            ..
+                        },
+                        ..
+                    }
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn abandoned_incomplete_fallback_keeps_invalid_prior_once() {
+        use crate::dispatch::{AccountedChatScope, ProviderDispatch};
+
+        let mut body = accounted_body(serde_json::json!([
+            {"type": "message", "model": "model-a", "input_tokens": 7},
+            {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
+        ]));
+        body["stop_reason"] = serde_json::json!("max_tokens");
+        body["content"] = serde_json::json!([
+            {"type": "fallback"}, {"type": "text", "text": "partial"}
+        ]);
+        let (addr, server) = spawn_messages_server(body).await;
+        let provider = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .base_url(&format!("http://{addr}"))
+            .server_fallback_models(vec!["model-b".to_string()])
+            .build();
+        let scope = AccountedChatScope::new();
+        let messages = [ChatMessage::user("hello")];
+        let result = scope
+            .scope(ProviderDispatch::from_ref(&provider).chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                "model-a",
+                None,
+            ))
+            .await;
+        assert!(result.is_err());
+        let attempts = scope.take_abandoned_anthropic_incomplete();
+        assert_eq!(attempts.len(), 2);
+        assert_accounted_attempt(&attempts[0], "model-a", true, "invalid", Some(7), None);
+        assert_accounted_attempt(&attempts[1], "model-b", true, "unknown", Some(50), Some(5));
+        assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn empty_iterations_in_incomplete_response_stay_unattributed() {
+        use crate::dispatch::CallAccountingState;
+        use serde_json::json;
+
+        let mut limited = accounted_body(json!([]));
+        limited["model"] = json!("model-a");
+        limited["stop_reason"] = json!("max_tokens");
+        limited["content"] = json!([{"type": "text", "text": "   "}]);
+
+        // Without a breakdown or a handoff, the counters settle one attempt. A
+        // breakdown that names no recognized attempt leaves them a lower bound.
+        // Replay permission is a separate fact.
+        for (iterations, settled, recovery_eligible) in [
+            (None, true, true),
+            (Some(json!(null)), true, true),
+            (Some(json!([])), false, true),
+            (Some(json!([{"type": "weird"}])), false, false),
+        ] {
+            let mut body = limited.clone();
+            let usage = body["usage"].as_object_mut().unwrap();
+            usage.remove("iterations");
+            if let Some(iterations) = &iterations {
+                usage.insert("iterations".to_string(), iterations.clone());
+            }
+            let outcome = accounted_messages_response(body, true).await;
+            let Err(error) = outcome.result else {
+                panic!("expected an incomplete response: {iterations:?}");
+            };
+            let cap = error.downcast_ref::<AnthropicIncompleteError>().unwrap();
+            assert_eq!(cap.reason, AnthropicIncompleteReason::OutputLimit);
+            assert_eq!(cap.recovery_eligible, recovery_eligible, "{iterations:?}");
+
+            let (model, expected, state) = if settled {
+                ("model-a", "complete", CallAccountingState::Complete)
+            } else {
+                (
+                    "(unattributed)",
+                    "unknown",
+                    CallAccountingState::OutcomeUnknown,
+                )
+            };
+            assert_eq!(
+                outcome.accounting.accounting_state(),
+                state,
+                "{iterations:?}"
+            );
+            let attempts = outcome.accounting.attempts();
+            assert_eq!(attempts.len(), 1, "{iterations:?}");
+            assert_eq!(attempts[0].chargeability(), AttemptChargeability::Billable);
+            assert_accounted_attempt(&attempts[0], model, settled, expected, Some(50), Some(5));
+        }
+    }
+
+    #[tokio::test]
+    async fn abandoned_incomplete_fallback_drains_expanded_attempts_once() {
+        use crate::dispatch::{AccountedChatScope, ProviderDispatch};
+
+        let mut body = accounted_body(serde_json::json!([
+            {"type": "message", "model": "model-a", "input_tokens": 7, "output_tokens": 2},
+            {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
+        ]));
+        body["stop_reason"] = serde_json::json!("max_tokens");
+        body["content"] = serde_json::json!([{"type": "text", "text": "partial"}]);
+        let (addr, server) = spawn_messages_server(body).await;
+        let provider = refusal_test_provider(addr);
+        let scope = AccountedChatScope::new();
+        let messages = [ChatMessage::user("hello")];
+        let result = scope
+            .scope(ProviderDispatch::from_ref(&provider).chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                "model-a",
+                None,
+            ))
+            .await;
+        assert!(result.is_err());
+        let attempts = scope.take_abandoned_anthropic_incomplete();
+        assert_eq!(attempts.len(), 2);
+        assert_accounted_attempt(&attempts[0], "model-a", true, "unknown", Some(7), Some(2));
+        assert_accounted_attempt(&attempts[1], "model-b", true, "unknown", Some(50), Some(5));
+        assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
+        server.abort();
     }
 
     #[tokio::test]
@@ -10177,6 +12137,489 @@ data: {\"type\":\"message_stop\"}\n\n";
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn fallback_requires_uncached_input_even_with_cache_counts() {
+        for cache_key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
+            for null_input in [false, true] {
+                let mut prior = serde_json::json!({
+                    "type": "message", "model": "model-a", "output_tokens": 2
+                });
+                prior[cache_key] = serde_json::json!(4);
+                if null_input {
+                    prior["input_tokens"] = serde_json::Value::Null;
+                }
+                let body = accounted_body(serde_json::json!([
+                    prior,
+                    {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
+                ]));
+                let outcome = accounted_messages_response(body, true).await;
+                assert!(outcome.result.is_ok());
+                let attempts = outcome.accounting.attempts();
+                assert_eq!(attempts.len(), 2);
+                assert_accounted_attempt(
+                    &attempts[0],
+                    "model-a",
+                    true,
+                    "unknown",
+                    Some(4),
+                    Some(2),
+                );
+                assert_accounted_attempt(
+                    &attempts[1],
+                    "model-b",
+                    true,
+                    "complete",
+                    Some(50),
+                    Some(5),
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_response_requires_complete_native_input() {
+        for refusal in [false, true] {
+            for cache_key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
+                for null_input in [false, true] {
+                    let mut usage = serde_json::json!({"output_tokens": 2});
+                    usage[cache_key] = serde_json::json!(4);
+                    if null_input {
+                        usage["input_tokens"] = serde_json::Value::Null;
+                    }
+                    let body = serde_json::json!({
+                        "model": "wire-model-version", "content": [{"type":"text", "text":"done"}],
+                        "stop_reason": if refusal {"refusal"} else {"end_turn"}, "usage": usage
+                    });
+                    let outcome = accounted_messages_response(body, false).await;
+                    assert_eq!(outcome.result.is_err(), refusal);
+                    assert_accounted_attempt(
+                        &outcome.accounting.attempts()[0],
+                        "model-a",
+                        true,
+                        "unknown",
+                        Some(4),
+                        Some(2),
+                    );
+                }
+            }
+            let body = serde_json::json!({
+                "model":"model-a", "content":[{"type":"text", "text":"done"}],
+                "stop_reason": if refusal {"refusal"} else {"end_turn"},
+                "usage":{"input_tokens":u64::MAX, "cache_read_input_tokens":1, "output_tokens":0}
+            });
+            let outcome = accounted_messages_response(body, false).await;
+            assert_accounted_attempt(
+                &outcome.accounting.attempts()[0],
+                "model-a",
+                true,
+                "unknown",
+                Some(u64::MAX),
+                Some(0),
+            );
+            let body = serde_json::json!({
+                "model":"model-a", "content":[{"type":"text", "text":"done"}],
+                "stop_reason": if refusal {"refusal"} else {"end_turn"},
+                "usage":{"input_tokens":0, "cache_read_input_tokens":4, "output_tokens":2}
+            });
+            let outcome = accounted_messages_response(body, false).await;
+            assert_accounted_attempt(
+                &outcome.accounting.attempts()[0],
+                "model-a",
+                true,
+                "complete",
+                Some(4),
+                Some(2),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_refusal_keeps_coherent_top_level_usage_on_cache_mismatch() {
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type":"refusal", "category":"cyber"}));
+        body["stop_reason"] = serde_json::json!("refusal");
+        body["usage"]["output_tokens"] = serde_json::json!(0);
+        body["usage"]["iterations"][1]["output_tokens"] = serde_json::json!(0);
+        body["usage"]["iterations"][1]["cache_read_input_tokens"] = serde_json::json!(5000);
+        let outcome = accounted_messages_response(body, true).await;
+        assert!(outcome.result.is_err());
+        let attempts = outcome.accounting.attempts();
+        assert_eq!(attempts.len(), 2);
+        assert_accounted_attempt(&attempts[1], "model-b", true, "unknown", Some(412), Some(0));
+        assert!(matches!(
+            attempts[1].outcome(),
+            crate::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                if usage.cached_input_tokens.is_none()
+        ));
+    }
+
+    #[tokio::test]
+    async fn partial_top_input_keeps_larger_terminal_iteration_lower_bound() {
+        for stop in ["refusal", "max_tokens"] {
+            let body = serde_json::json!({
+                "model":"model-b", "stop_reason":stop, "content":[],
+                "usage":{"cache_read_input_tokens":4,"output_tokens":5,"iterations":[
+                    {"type":"fallback_message", "model":"model-b", "input_tokens":50,
+                     "cache_read_input_tokens":4, "output_tokens":5}
+                ]}
+            });
+            let outcome = accounted_messages_response(body, true).await;
+            assert!(outcome.result.is_err());
+            assert_accounted_attempt(
+                &outcome.accounting.attempts()[0],
+                "model-b",
+                true,
+                "unknown",
+                Some(54),
+                Some(5),
+            );
+        }
+        let overflow = serde_json::json!({
+            "model":"model-b", "stop_reason":"refusal", "content":[],
+            "usage":{"input_tokens":u64::MAX,"cache_read_input_tokens":1,"output_tokens":0,"iterations":[
+                {"type":"fallback_message", "model":"model-b", "input_tokens":50,
+                 "cache_read_input_tokens":1, "output_tokens":0}
+            ]}
+        });
+        let outcome = accounted_messages_response(overflow, true).await;
+        assert_accounted_attempt(
+            &outcome.accounting.attempts()[0],
+            "model-b",
+            true,
+            "unknown",
+            Some(u64::MAX),
+            Some(0),
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_terminal_views_keep_a_coherent_lower_bound() {
+        for stop in ["refusal", "max_tokens"] {
+            for (top, iteration, input, output) in [
+                (
+                    serde_json::json!({"input_tokens":412}),
+                    serde_json::json!({"type":"fallback_message","model":"model-b","input_tokens":412,"cache_read_input_tokens":5000,"output_tokens":0}),
+                    5412,
+                    0,
+                ),
+                (
+                    serde_json::json!({"cache_read_input_tokens":5000,"output_tokens":5}),
+                    serde_json::json!({"type":"fallback_message","model":"model-b","input_tokens":412}),
+                    5000,
+                    5,
+                ),
+                (
+                    serde_json::json!({"cache_read_input_tokens":4,"output_tokens":5}),
+                    serde_json::json!({"type":"fallback_message","model":"model-b","input_tokens":50,"cache_read_input_tokens":"bad","output_tokens":5}),
+                    50,
+                    5,
+                ),
+            ] {
+                let mut usage = top;
+                usage["iterations"] = serde_json::json!([iteration]);
+                let outcome = accounted_messages_response(
+                    serde_json::json!({
+                        "model":"model-b", "stop_reason":stop, "content":[], "usage":usage
+                    }),
+                    true,
+                )
+                .await;
+                assert!(outcome.result.is_err());
+                assert_accounted_attempt(
+                    &outcome.accounting.attempts()[0],
+                    "model-b",
+                    true,
+                    "unknown",
+                    Some(input),
+                    Some(output),
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_terminal_usage_keeps_larger_counts_without_mixing_cache() {
+        use crate::dispatch::AttemptUsageOutcome;
+        use serde_json::json;
+
+        let cases = [
+            (
+                "top input, iteration cache and output",
+                json!({"input_tokens": 10}),
+                json!({"cache_read_input_tokens": 4, "output_tokens": 2}),
+                ("unknown", Some(10), Some(2), None),
+            ),
+            (
+                "top cache and output, iteration input",
+                json!({"cache_read_input_tokens": 4, "output_tokens": 5}),
+                json!({"input_tokens": 50}),
+                ("unknown", Some(50), Some(5), None),
+            ),
+            (
+                "iteration has larger input but neither reports output",
+                json!({"input_tokens": 10}),
+                json!({"input_tokens": 2, "cache_read_input_tokens": 40}),
+                ("invalid", Some(42), None, Some(40)),
+            ),
+            (
+                "iteration has larger cache, top has larger output",
+                json!({"cache_read_input_tokens": 4, "output_tokens": 5}),
+                json!({"cache_read_input_tokens": 50, "output_tokens": 3}),
+                ("unknown", Some(50), Some(5), Some(50)),
+            ),
+            (
+                "top input exceeds the complete iteration",
+                json!({"input_tokens": 100}),
+                json!({"input_tokens": 50, "output_tokens": 2}),
+                ("unknown", Some(100), Some(2), None),
+            ),
+            (
+                "top output exceeds the complete iteration",
+                json!({"cache_read_input_tokens": 4, "output_tokens": 5}),
+                json!({"input_tokens": 50, "output_tokens": 2}),
+                ("unknown", Some(50), Some(5), None),
+            ),
+            (
+                "iteration input overflows with known output",
+                json!({"cache_read_input_tokens": 4, "output_tokens": 5}),
+                json!({"input_tokens": u64::MAX}),
+                ("unknown", Some(4), Some(5), Some(4)),
+            ),
+        ];
+
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for stop in ["refusal", "max_tokens"] {
+            for (case, top, iteration, wanted) in &cases {
+                let mut iteration = iteration.clone();
+                iteration["type"] = json!("fallback_message");
+                iteration["model"] = json!("model-b");
+                let mut usage = top.clone();
+                usage["iterations"] = json!([iteration]);
+                let outcome = accounted_messages_response(
+                    json!({"model": "model-b", "stop_reason": stop, "content": [], "usage": usage}),
+                    true,
+                )
+                .await;
+                assert!(outcome.result.is_err(), "{stop}: {case}");
+                let [attempt] = outcome.accounting.attempts() else {
+                    panic!("expected one attempt for {stop}: {case}");
+                };
+                assert_eq!(attempt.provider_ref(), "test");
+                assert_eq!(attempt.model(), "model-b");
+                assert!(attempt.is_model_attributed());
+                let (kind, usage) = match attempt.outcome() {
+                    AttemptUsageOutcome::OutcomeUnknown {
+                        observed: Some(usage),
+                    } => ("unknown", usage),
+                    AttemptUsageOutcome::Invalid { observed, .. } => ("invalid", observed),
+                    other => panic!("expected an incomplete attempt for {stop}: {case}: {other:?}"),
+                };
+                actual.push((
+                    stop,
+                    *case,
+                    (
+                        kind,
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cached_input_tokens,
+                    ),
+                ));
+                expected.push((stop, *case, *wanted));
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn single_message_without_iteration_model_uses_top_model_when_usage_matches() {
+        let body = serde_json::json!({
+            "model":"model-b", "stop_reason":"end_turn",
+            "content":[{"type":"text", "text":"done"}],
+            "usage":{"input_tokens":10,"output_tokens":2,"iterations":[
+                {"type":"message", "input_tokens":10,"output_tokens":2}
+            ]}
+        });
+        let outcome = accounted_messages_response(body.clone(), false).await;
+        assert!(outcome.result.is_ok());
+        assert_accounted_attempt(
+            &outcome.accounting.attempts()[0],
+            "model-b",
+            true,
+            "complete",
+            Some(10),
+            Some(2),
+        );
+        let mut mismatch = body.clone();
+        mismatch["usage"]["iterations"][0]["input_tokens"] = serde_json::json!(11);
+        let mut missing_top_model = body.clone();
+        missing_top_model.as_object_mut().unwrap().remove("model");
+        let mut invalid_model = body.clone();
+        invalid_model["usage"]["iterations"][0]["model"] = serde_json::json!(7);
+        let mut with_handoff = body;
+        with_handoff["content"] = serde_json::json!([{"type":"fallback"}]);
+        for inconsistent in [mismatch, missing_top_model, invalid_model, with_handoff] {
+            let chain = fixture_chain(inconsistent, "model-a");
+            assert!(!chain.terminal.settled);
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_streams_keep_incomplete_native_input_unsettled() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, ProviderDispatch};
+        use futures_util::StreamExt;
+
+        let cases: [(&str, serde_json::Value, bool, Option<u64>, u64); 5] = [
+            (
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"cache_read_input_tokens\":4}}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                serde_json::json!({"cache_read_input_tokens":4,"output_tokens":2}),
+                false,
+                Some(4),
+                2,
+            ),
+            (
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":null,\"cache_creation_input_tokens\":4}}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                serde_json::json!({"input_tokens":null,"cache_creation_input_tokens":4,"output_tokens":2}),
+                false,
+                Some(4),
+                2,
+            ),
+            (
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{}}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                serde_json::json!({"output_tokens":2}),
+                false,
+                None,
+                2,
+            ),
+            (
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":18446744073709551615,\"cache_read_input_tokens\":1}}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                serde_json::json!({"input_tokens":u64::MAX,"cache_read_input_tokens":1,"output_tokens":0}),
+                false,
+                Some(u64::MAX),
+                0,
+            ),
+            (
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":0,\"cache_read_input_tokens\":4}}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                serde_json::json!({"input_tokens":0,"cache_read_input_tokens":4,"output_tokens":2}),
+                true,
+                Some(4),
+                2,
+            ),
+        ];
+        for (sse, usage, complete, input, output) in cases {
+            for thinking in [false, true] {
+                let (addr, server) = if thinking {
+                    spawn_messages_server(serde_json::json!({"model":"model-a", "content":[{"type":"text", "text":"done"}], "stop_reason":"end_turn", "usage": usage.clone()})).await
+                } else {
+                    spawn_messages_sse_server(sse).await
+                };
+                let provider = refusal_test_provider(addr);
+                let scope = AccountedChatScope::new();
+                let messages = [ChatMessage::user("hello")];
+                let events: Vec<_> = scope
+                    .scope(async {
+                        ProviderDispatch::from_ref(&provider)
+                            .stream_chat(
+                                ProviderChatRequest {
+                                    messages: &messages,
+                                    tools: None,
+                                    thinking: thinking.then_some(
+                                        zeroclaw_api::model_provider::NativeThinkingParams {
+                                            budget_tokens: 1024,
+                                            display: None,
+                                        },
+                                    ),
+                                    thinking_level: None,
+                                },
+                                "model-a",
+                                None,
+                                StreamOptions::new(true),
+                            )
+                            .collect()
+                            .await
+                    })
+                    .await;
+                assert!(
+                    matches!(events.last(), Some(Ok(StreamEvent::Final))),
+                    "{events:?}"
+                );
+                let report = scope.take();
+                let [attempt] = report.attempts() else {
+                    panic!("expected one attempt")
+                };
+                match attempt.outcome() {
+                    AttemptUsageOutcome::Complete(observed) if complete => {
+                        assert_eq!(
+                            (observed.input_tokens, observed.output_tokens),
+                            (input, Some(output))
+                        );
+                    }
+                    AttemptUsageOutcome::OutcomeUnknown {
+                        observed: Some(observed),
+                    } if !complete => {
+                        assert_eq!(
+                            (observed.input_tokens, observed.output_tokens),
+                            (input, Some(output))
+                        );
+                    }
+                    other => panic!("unexpected stream accounting: {other:?}"),
+                }
+                server.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_terminal_requires_uncached_input_but_accepts_explicit_zero_cache() {
+        let prior = serde_json::json!({
+            "type": "message", "model": "model-a", "input_tokens": 7, "output_tokens": 2
+        });
+        let terminal = serde_json::json!({
+            "type": "fallback_message", "model": "model-b", "input_tokens": 50,
+            "output_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0
+        });
+        let body = accounted_body(serde_json::json!([prior.clone(), terminal.clone()]));
+        let outcome = accounted_messages_response(body, true).await;
+        let attempts = outcome.accounting.attempts();
+        assert_eq!(attempts.len(), 2);
+        assert_accounted_attempt(&attempts[1], "model-b", true, "complete", Some(50), Some(5));
+
+        for null_input in [false, true] {
+            let mut missing = terminal.clone();
+            if null_input {
+                missing["input_tokens"] = serde_json::Value::Null;
+            } else {
+                missing.as_object_mut().unwrap().remove("input_tokens");
+            }
+            missing["cache_read_input_tokens"] = serde_json::json!(4);
+            let mut body = accounted_body(serde_json::json!([prior.clone(), missing]));
+            body["usage"]
+                .as_object_mut()
+                .unwrap()
+                .remove("input_tokens");
+            body["usage"]["cache_read_input_tokens"] = serde_json::json!(4);
+            let outcome = accounted_messages_response(body, true).await;
+            let attempts = outcome.accounting.attempts();
+            assert_eq!(attempts.len(), 2);
+            assert_accounted_attempt(&attempts[1], "model-b", true, "unknown", Some(4), Some(5));
+        }
+
+        let body = accounted_body(serde_json::json!([
+            {"type":"message", "model":"model-a", "input_tokens":0,
+             "cache_read_input_tokens":4, "output_tokens":2},
+            terminal
+        ]));
+        let outcome = accounted_messages_response(body, true).await;
+        assert_accounted_attempt(
+            &outcome.accounting.attempts()[0],
+            "model-a",
+            true,
+            "complete",
+            Some(4),
+            Some(2),
+        );
     }
 
     #[tokio::test]
@@ -11495,6 +13938,1181 @@ data: {\"type\":\"message_stop\"}\n\n";
     }
 
     #[tokio::test]
+    async fn native_output_limit_json_is_not_a_completed_answer() {
+        let messages = [ChatMessage::user("hello")];
+        for stop_reason in ["end_turn", "max_tokens"] {
+            let (addr, server) = spawn_messages_server(serde_json::json!({
+                "content": [{"type": "text", "text": "Unfinished sentence"}],
+                "stop_reason": stop_reason,
+                "usage": {"input_tokens": 6, "cache_read_input_tokens": 4,
+                          "cache_creation_input_tokens": 2, "output_tokens": 3},
+            }))
+            .await;
+            let _server = AbortOnDrop::new(server.abort_handle());
+            let provider = refusal_test_provider(addr);
+            let model = "claude-sonnet-4-6";
+            let request = ProviderChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
+                    budget_tokens: 10_000,
+                    display: None,
+                }),
+                thinking_level: None,
+            };
+            let text = provider.chat_with_system(None, "hello", model, None).await;
+            let chat = provider.chat(request, model, None).await;
+            let stream: Vec<_> = provider
+                .stream_chat(request, model, None, StreamOptions::new(true))
+                .collect()
+                .await;
+            if stop_reason == "end_turn" {
+                assert_eq!(text.unwrap(), "Unfinished sentence");
+                assert_eq!(chat.unwrap().text.as_deref(), Some("Unfinished sentence"));
+                assert!(matches!(stream.last(), Some(Ok(StreamEvent::Final))));
+            } else {
+                let text = text.expect_err("string projection must reject a limit");
+                let chat = chat.expect_err("structured projection must reject a limit");
+                let [Err(StreamError::AnthropicIncomplete(stream_error))] = stream.as_slice()
+                else {
+                    panic!("synthetic stream must contain only the typed error: {stream:?}");
+                };
+                let wrapped =
+                    anyhow::Error::new(StreamError::AnthropicIncomplete(stream_error.clone()))
+                        .context("caller response wrapper");
+                assert!(crate::anthropic_incomplete_from_error(&wrapped).is_some());
+                for error in [
+                    text.downcast_ref::<AnthropicIncompleteError>().unwrap(),
+                    chat.downcast_ref::<AnthropicIncompleteError>().unwrap(),
+                    stream_error.as_ref(),
+                ] {
+                    assert_eq!(error.reason, AnthropicIncompleteReason::OutputLimit);
+                    assert_eq!(error.buffered_text(), Some("Unfinished sentence"));
+                    assert!(!error.recovery_eligible);
+                    assert!(!format!("{error:?} {error}").contains("Unfinished sentence"));
+                    let usage = error.usage.as_ref().unwrap();
+                    assert_eq!(usage.input_tokens, Some(12));
+                    assert_eq!(usage.output_tokens, Some(3));
+                    assert_eq!(usage.cached_input_tokens, Some(4));
+                    assert_eq!(usage.cache_creation_input_tokens, Some(2));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_json_is_retained_for_abandoned_dispatch() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, ProviderDispatch};
+
+        let (addr, server) = spawn_messages_server(serde_json::json!({
+            "content": [{"type": "text", "text": "Unfinished sentence"}],
+            "stop_reason": "max_tokens",
+            "usage": {"input_tokens": 6, "cache_read_input_tokens": 4,
+                      "cache_creation_input_tokens": 2, "output_tokens": 3},
+        }))
+        .await;
+        let _server = AbortOnDrop::new(server.abort_handle());
+        let provider = refusal_test_provider(addr);
+        let dispatch = ProviderDispatch::from_ref(&provider);
+        let model = "claude-sonnet-4-6";
+        let messages = [ChatMessage::user("hello")];
+
+        for structured in [false, true] {
+            let scope = AccountedChatScope::new();
+            let error = scope
+                .scope(async {
+                    if structured {
+                        dispatch
+                            .chat(
+                                ProviderChatRequest {
+                                    messages: &messages,
+                                    tools: None,
+                                    thinking: None,
+                                    thinking_level: None,
+                                },
+                                model,
+                                None,
+                            )
+                            .await
+                            .expect_err("structured response was capped")
+                    } else {
+                        dispatch
+                            .chat_with_system(None, "hello", model, None)
+                            .await
+                            .expect_err("string response was capped")
+                    }
+                })
+                .await;
+            let cap = crate::anthropic_incomplete_from_error(&error).expect("typed cap error");
+            assert_eq!(cap.reason, AnthropicIncompleteReason::OutputLimit);
+
+            // The caller has not taken the ordinary call report.
+            let abandoned = scope.take_abandoned_anthropic_incomplete();
+            let [attempt] = abandoned.as_slice() else {
+                panic!("expected exactly one retained cap attempt: {abandoned:?}");
+            };
+            assert_eq!(attempt.model(), model);
+            assert!(matches!(
+                attempt.outcome(),
+                AttemptUsageOutcome::Complete(usage)
+                if usage.input_tokens == Some(12) && usage.output_tokens == Some(3)
+                    && usage.cached_input_tokens == Some(4)
+                    && usage.cache_creation_input_tokens == Some(2)
+            ));
+            assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_json_final_usage_requires_one_unchained_attempt() {
+        use crate::dispatch::{
+            AccountedChatScope, AttemptUsageOutcome, InvalidUsageReason, ProviderDispatch,
+        };
+
+        for (usage, expected) in [
+            (
+                serde_json::json!({"input_tokens":6,"cache_read_input_tokens":4,
+                                "cache_creation_input_tokens":2,"output_tokens":3}),
+                "final",
+            ),
+            (
+                serde_json::json!({"input_tokens":0,"cache_read_input_tokens":4,
+                                "cache_creation_input_tokens":2,"output_tokens":3}),
+                "cached",
+            ),
+            (serde_json::json!({"output_tokens":3}), "missing input"),
+            (serde_json::Value::Null, "absent"),
+            (
+                serde_json::json!({"input_tokens":6,"output_tokens":null}),
+                "missing output",
+            ),
+            (
+                serde_json::json!({"input_tokens":20,"output_tokens":3,"iterations":[
+                    {"type":"message","model":"model-a","input_tokens":10,"output_tokens":2},
+                    {"type":"fallback_message","model":"model-b","input_tokens":20,"output_tokens":3}
+                ]}),
+                "chain",
+            ),
+        ] {
+            let (addr, server) = spawn_messages_server(serde_json::json!({
+                "content": [{"type":"text","text":"unfinished"}],
+                "model": "model-b",
+                "stop_reason": "max_tokens",
+                "usage": usage,
+            }))
+            .await;
+            let _server = AbortOnDrop::new(server.abort_handle());
+            let provider = refusal_test_provider(addr);
+            let dispatch = ProviderDispatch::from_ref(&provider);
+            let messages = [ChatMessage::user("hello")];
+            let model = "claude-sonnet-4-6";
+            let paths = if expected == "final" { 3 } else { 1 };
+            for path in 0..paths {
+                let scope = AccountedChatScope::new();
+                scope
+                    .scope(async {
+                        let mut request = ProviderChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                            thinking_level: None,
+                        };
+                        match path {
+                            0 => {
+                                let error = dispatch.chat(request, model, None).await.unwrap_err();
+                                assert!(crate::anthropic_incomplete_from_error(&error).is_some());
+                            }
+                            1 => {
+                                let error = dispatch
+                                    .chat_with_system(None, "hello", model, None)
+                                    .await
+                                    .unwrap_err();
+                                assert!(crate::anthropic_incomplete_from_error(&error).is_some());
+                            }
+                            _ => {
+                                request.thinking =
+                                    Some(zeroclaw_api::model_provider::NativeThinkingParams {
+                                        budget_tokens: 10_000,
+                                        display: None,
+                                    });
+                                let events: Vec<_> = dispatch
+                                    .stream_chat(request, model, None, StreamOptions::new(true))
+                                    .collect()
+                                    .await;
+                                assert!(matches!(
+                                    events.as_slice(),
+                                    [Err(StreamError::AnthropicIncomplete(_))]
+                                ));
+                            }
+                        }
+                    })
+                    .await;
+                let report = scope.take();
+                assert!(report.accepted_route().is_none());
+                let attempts = report.attempts();
+                match expected {
+                    "final" | "cached" => assert!(
+                        matches!(
+                            attempts,
+                            [attempt] if matches!(attempt.outcome(), AttemptUsageOutcome::Complete(u)
+                                if u.input_tokens == Some(if expected == "final" { 12 } else { 6 })
+                                    && u.output_tokens == Some(3)
+                                    && u.cached_input_tokens == Some(4)
+                                    && u.cache_creation_input_tokens == Some(2))
+                        ),
+                        "{expected}, path {path}: {attempts:?}"
+                    ),
+                    "chain" => {
+                        assert_eq!(attempts.len(), 2);
+                        for (attempt, (model, input, output)) in attempts
+                            .iter()
+                            .zip([("model-a", 10, 2), ("model-b", 20, 3)])
+                        {
+                            assert_eq!(attempt.model(), model);
+                            assert!(
+                                matches!(attempt.outcome(), AttemptUsageOutcome::OutcomeUnknown {
+                                observed: Some(u)
+                            } if u.input_tokens == Some(input) && u.output_tokens == Some(output))
+                            );
+                        }
+                    }
+                    _ => {
+                        let [attempt] = attempts else {
+                            panic!("{expected}: {attempts:?}")
+                        };
+                        match expected {
+                            "missing input" => assert!(matches!(
+                                attempt.outcome(),
+                                AttemptUsageOutcome::Invalid {
+                                    reason: InvalidUsageReason::MissingInput,
+                                    ..
+                                }
+                            )),
+                            "missing output" => assert!(matches!(
+                                attempt.outcome(),
+                                AttemptUsageOutcome::Invalid {
+                                    reason: InvalidUsageReason::MissingOutput,
+                                    ..
+                                }
+                            )),
+                            "absent" => assert!(matches!(
+                                attempt.outcome(),
+                                AttemptUsageOutcome::OutcomeUnknown { observed: None }
+                            )),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_sse_final_usage_requires_trusted_stop_and_final_counters() {
+        use crate::dispatch::accounting::AttemptLease;
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome};
+        use serde_json::json;
+
+        let opening = |input| {
+            let mut usage = json!({"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":1});
+            if let Some(input) = input {
+                usage["input_tokens"] = json!(input);
+            }
+            json!({"type":"message_start","message":{"id":"m","role":"assistant","content":[],"usage":usage}})
+        };
+        let delta = |reason, usage: Option<serde_json::Value>| {
+            let mut event = json!({"type":"message_delta","delta":{"stop_reason":reason}});
+            if let Some(usage) = usage {
+                event["usage"] = usage;
+            }
+            event
+        };
+        let frame = |event: serde_json::Value| format!("data: {event}\n\n");
+        let open = frame(opening(Some(6)));
+        let limit = frame(delta("max_tokens", Some(json!({"output_tokens":3}))));
+        let stop = "data: {\"type\":\"message_stop\"}\n\n";
+        let open_stop = "data: {\"type\":\"message_stop\"}\n";
+        let work = frame(json!({"type":"content_block_start","index":0,
+            "content_block":{"type":"server_tool_use","id":"srvtoolu_test","name":"web_search"}}));
+        let tool = frame(json!({"type":"content_block_start","index":0,
+            "content_block":{"type":"tool_use","id":"toolu_test","name":"example","input":{}}}));
+        // The nonempty start vetoes provider replay; the delta also reaches
+        // the consumer, whose delivery fence is exercised by the kernel test.
+        let text = [
+            frame(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"prefix"}})),
+            frame(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}})),
+            frame(json!({"type":"content_block_stop","index":0})),
+        ].concat();
+        let cases = [
+            (
+                "final",
+                format!("{open}{limit}{stop}"),
+                false,
+                false,
+                Some((true, 12, 3)),
+            ),
+            (
+                "malformed final input",
+                format!(
+                    "{open}{}{stop}",
+                    frame(delta(
+                        "max_tokens",
+                        Some(json!({"input_tokens":"20","output_tokens":3}))
+                    ))
+                ),
+                false,
+                false,
+                Some((false, 12, 3)),
+            ),
+            (
+                "malformed final cache count",
+                format!(
+                    "{open}{}{stop}",
+                    frame(delta(
+                        "max_tokens",
+                        Some(json!({"cache_read_input_tokens":-1,"output_tokens":3}))
+                    ))
+                ),
+                false,
+                false,
+                Some((false, 12, 3)),
+            ),
+            (
+                "fractional cache creation count",
+                format!(
+                    "{open}{}{stop}",
+                    frame(delta(
+                        "max_tokens",
+                        Some(json!({"cache_creation_input_tokens":1.5,"output_tokens":3}))
+                    ))
+                ),
+                false,
+                false,
+                Some((false, 12, 3)),
+            ),
+            (
+                "malformed usage object after cap",
+                format!(
+                    "{open}{limit}{}{stop}",
+                    frame(delta("max_tokens", Some(json!("invalid"))))
+                ),
+                false,
+                false,
+                Some((false, 12, 3)),
+            ),
+            (
+                "nullable later delta",
+                format!(
+                    "{open}{limit}{}{stop}",
+                    frame(delta("max_tokens", Some(json!({"input_tokens":null}))))
+                ),
+                false,
+                false,
+                Some((true, 12, 3)),
+            ),
+            (
+                "malformed later delta",
+                format!(
+                    "{open}{limit}{}{stop}",
+                    frame(delta("max_tokens", Some(json!({"input_tokens":"invalid"}))))
+                ),
+                false,
+                false,
+                Some((false, 12, 3)),
+            ),
+            (
+                "null required output",
+                format!(
+                    "{open}{limit}{}{stop}",
+                    frame(delta("max_tokens", Some(json!({"output_tokens":null}))))
+                ),
+                false,
+                false,
+                Some((false, 12, 3)),
+            ),
+            (
+                "cached",
+                format!("{}{limit}{stop}", frame(opening(Some(0)))),
+                false,
+                false,
+                Some((true, 6, 3)),
+            ),
+            (
+                "zero output",
+                format!(
+                    "{open}{}{stop}",
+                    frame(delta("max_tokens", Some(json!({"output_tokens":0}))))
+                ),
+                false,
+                false,
+                Some((true, 12, 0)),
+            ),
+            (
+                "text",
+                format!("{open}{text}{limit}{stop}"),
+                false,
+                false,
+                Some((true, 12, 3)),
+            ),
+            (
+                "thinking",
+                format!("{open}{limit}{stop}"),
+                true,
+                false,
+                Some((true, 12, 3)),
+            ),
+            (
+                "eof",
+                format!("{open}{limit}"),
+                false,
+                false,
+                Some((false, 12, 3)),
+            ),
+            (
+                "open stop",
+                format!("{open}{limit}{open_stop}"),
+                false,
+                false,
+                Some((false, 12, 3)),
+            ),
+            (
+                "duplicate stop data",
+                format!("{open}{limit}{open_stop}{stop}"),
+                false,
+                false,
+                Some((false, 12, 3)),
+            ),
+            (
+                "missing final output",
+                format!("{open}{}{stop}", frame(delta("max_tokens", None))),
+                false,
+                false,
+                Some((false, 12, 1)),
+            ),
+            (
+                "missing uncached input",
+                format!("{}{limit}{stop}", frame(opening(None))),
+                false,
+                false,
+                Some((false, 6, 3)),
+            ),
+            (
+                "conflicting terminal",
+                format!("{open}{limit}{}{stop}", frame(delta("none", None))),
+                false,
+                false,
+                Some((false, 12, 3)),
+            ),
+            (
+                "late tool",
+                format!("{open}{limit}{tool}{stop}"),
+                false,
+                false,
+                Some((false, 12, 3)),
+            ),
+            (
+                "bad terminal",
+                format!("{open}{}{limit}{stop}", frame(delta("end_turn", None))),
+                false,
+                false,
+                None,
+            ),
+            (
+                "transport reset",
+                format!("{open}{limit}{open_stop}"),
+                false,
+                true,
+                Some((false, 12, 3)),
+            ),
+            (
+                "server tool without final input",
+                format!("{open}{work}{limit}{stop}"),
+                false,
+                false,
+                Some((false, 12, 3)),
+            ),
+            (
+                "server tool with final input",
+                format!(
+                    "{open}{work}{}{stop}",
+                    frame(delta(
+                        "max_tokens",
+                        Some(json!({"input_tokens":20,"output_tokens":3}))
+                    ))
+                ),
+                false,
+                false,
+                Some((true, 26, 3)),
+            ),
+        ];
+        for (label, wire, thinking, reset, expected) in cases {
+            let scope = AccountedChatScope::new();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            scope
+                .scope(async {
+                    let lease =
+                        AttemptLease::begin("anthropic.primary".into(), "model-a".into()).unwrap();
+                    let observer = lease.poll_scope(NativeIncompleteObserver::current).unwrap();
+                    let chunks = [
+                        Some(Ok(wire.as_bytes())),
+                        reset.then(|| {
+                            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                        }),
+                    ];
+                    let transport = futures_util::stream::iter(chunks.into_iter().flatten());
+                    AnthropicModelProvider::read_anthropic_sse(
+                        tokio_util::io::StreamReader::new(transport),
+                        &tx,
+                        "model-a",
+                        Some(observer),
+                        thinking,
+                    )
+                    .await;
+                })
+                .await;
+            drop(tx);
+            let mut cap = None;
+            while let Some(event) = rx.recv().await {
+                match event {
+                    Err(StreamError::AnthropicIncomplete(error)) => {
+                        assert!(cap.replace(error).is_none(), "{label}")
+                    }
+                    Ok(StreamEvent::Final) => panic!("accepted cap: {label}"),
+                    _ => {}
+                }
+            }
+            let cap = cap.unwrap_or_else(|| panic!("missing cap: {label}"));
+            let attempts = scope.take_abandoned_anthropic_incomplete();
+            match expected {
+                None => {
+                    assert_eq!(cap.reason, AnthropicIncompleteReason::InvalidTerminal);
+                    assert!(attempts.is_empty(), "{label}: {attempts:?}");
+                }
+                Some((final_usage, input, output)) => {
+                    assert_eq!(cap.reason, AnthropicIncompleteReason::OutputLimit);
+                    if matches!(label, "text" | "thinking") {
+                        assert!(!cap.recovery_eligible, "{label}");
+                    }
+                    let [attempt] = attempts.as_slice() else {
+                        panic!("{label}: {attempts:?}")
+                    };
+                    let usage = match (attempt.outcome(), final_usage) {
+                        (AttemptUsageOutcome::Complete(usage), true)
+                        | (
+                            AttemptUsageOutcome::OutcomeUnknown {
+                                observed: Some(usage),
+                            },
+                            false,
+                        ) => usage,
+                        other => panic!("{label}: {other:?}"),
+                    };
+                    assert_eq!(
+                        (
+                            usage.input_tokens,
+                            usage.output_tokens,
+                            usage.cached_input_tokens,
+                            usage.cache_creation_input_tokens
+                        ),
+                        (Some(input), Some(output), Some(4), Some(2)),
+                        "{label}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_stream_requires_trustworthy_sse_framing_for_accounting() {
+        use crate::dispatch::accounting::AttemptLease;
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome};
+        const OPEN: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":20,\"output_tokens\":1,\"cache_read_input_tokens\":null,\"cache_creation_input_tokens\":null}}}\n\n";
+        const DUPLICATE: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":6,\"output_tokens\":1}}}\n\n";
+        const CONTENT: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
+        const DELTA: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":null,\"output_tokens\":5}}\n\n";
+        const BAD: &str = "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":50\n\n";
+        const STOP: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        for (label, duplicate, bad, data_only, complete) in [
+            ("named valid", false, false, false, true),
+            ("data-only valid", false, false, true, true),
+            ("skipped delta", false, true, true, false),
+            ("duplicate opening", true, false, false, false),
+        ] {
+            let wire = [
+                OPEN,
+                if duplicate { DUPLICATE } else { "" },
+                CONTENT,
+                DELTA,
+                if bad { BAD } else { "" },
+                STOP,
+            ]
+            .concat();
+            let wire = if data_only {
+                wire.lines()
+                    .filter(|line| !line.starts_with("event:"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n"
+            } else {
+                wire
+            };
+            let scope = AccountedChatScope::new();
+            scope
+                .scope(async {
+                    let lease =
+                        AttemptLease::begin("anthropic.primary".into(), "model".into()).unwrap();
+                    let observer = lease.poll_scope(NativeIncompleteObserver::current).unwrap();
+                    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+                    AnthropicModelProvider::read_anthropic_sse(
+                        wire.as_bytes(),
+                        &tx,
+                        "model",
+                        Some(observer),
+                        false,
+                    )
+                    .await;
+                    drop(tx);
+                    let mut text = String::new();
+                    while let Some(event) = rx.recv().await {
+                        match event.unwrap() {
+                            StreamEvent::TextDelta(chunk) => text.push_str(&chunk.delta),
+                            StreamEvent::Usage(usage) => lease.observe_stream_usage(usage),
+                            StreamEvent::Final => lease.finish_stream(),
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(text, "done", "{label}");
+                })
+                .await;
+            let report = scope.take();
+            let [attempt] = report.attempts() else {
+                panic!("{label}: {:?}", report.attempts())
+            };
+            let usage = match (attempt.outcome(), complete) {
+                (AttemptUsageOutcome::Complete(usage), true)
+                | (
+                    AttemptUsageOutcome::OutcomeUnknown {
+                        observed: Some(usage),
+                    },
+                    false,
+                ) => usage,
+                other => panic!("{label}: {other:?}"),
+            };
+            assert_eq!(
+                (usage.input_tokens, usage.output_tokens),
+                (Some(20), Some(5)),
+                "{label}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_sse_is_not_a_completed_answer() {
+        const OPEN: &str = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",",
+            "\"model\":\"test-model\",\"content\":[],\"stop_reason\":null,",
+            "\"usage\":{\"input_tokens\":6,\"cache_read_input_tokens\":4,",
+            "\"cache_creation_input_tokens\":2,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,",
+            "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,",
+            "\"delta\":{\"type\":\"text_delta\",\"text\":\"Unfinished sentence\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        const STOP: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        const CLEAN: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n";
+        const LIMIT: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":3}}\n\n";
+        const MASKED: &str =
+            "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n";
+        const USAGE_ONLY: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":2}}\n\n";
+        const LATE_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":7}}\n\n";
+        const NULL_REASON: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null},\"usage\":{\"output_tokens\":3}}\n\n";
+        const NO_DELTA: &str = "event: message_delta\ndata: {\"type\":\"message_delta\"}\n\n";
+        const BAD_DELTA: &str =
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":null}\n\n";
+        const BAD_REASON: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":42}}\n\n";
+        const NO_DATA: &str = "event: message_delta\n\n";
+        const BAD_DATA: &str = "event: message_delta\ndata: {\n\n";
+        const LATE_TOOL: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"input\":{}}}\n\n";
+        use AnthropicIncompleteReason::{InvalidTerminal, OutputLimit};
+        for (expected, frames, stop, expected_output) in [
+            (None, vec![CLEAN], STOP, 3),
+            (None, vec![USAGE_ONLY, CLEAN], STOP, 3),
+            (None, vec![CLEAN, LATE_USAGE], STOP, 7),
+            (None, vec![CLEAN, NULL_REASON], STOP, 3),
+            (Some((OutputLimit, true)), vec![LIMIT], STOP, 3),
+            (Some((OutputLimit, true)), vec![USAGE_ONLY, LIMIT], STOP, 3),
+            (Some((OutputLimit, true)), vec![LIMIT, LATE_USAGE], STOP, 7),
+            (Some((OutputLimit, true)), vec![LIMIT, NULL_REASON], STOP, 3),
+            (
+                Some((InvalidTerminal, false)),
+                vec![CLEAN, NO_DELTA],
+                STOP,
+                3,
+            ),
+            (
+                Some((InvalidTerminal, false)),
+                vec![CLEAN, BAD_DELTA],
+                STOP,
+                3,
+            ),
+            (
+                Some((InvalidTerminal, false)),
+                vec![CLEAN, BAD_REASON],
+                STOP,
+                3,
+            ),
+            (
+                Some((InvalidTerminal, false)),
+                vec![CLEAN, NO_DATA],
+                STOP,
+                3,
+            ),
+            (
+                Some((InvalidTerminal, false)),
+                vec![CLEAN, BAD_DATA],
+                STOP,
+                3,
+            ),
+            (Some((InvalidTerminal, false)), vec![CLEAN, MASKED], STOP, 3),
+            (Some((InvalidTerminal, false)), vec![CLEAN, LIMIT], STOP, 3),
+            (Some((OutputLimit, false)), vec![LIMIT, LATE_TOOL], STOP, 3),
+            (Some((OutputLimit, false)), vec![LIMIT, MASKED], STOP, 3),
+            (Some((OutputLimit, false)), vec![LIMIT], "", 3),
+        ] {
+            let body = [OPEN, &frames.concat(), stop].concat();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            AnthropicModelProvider::parse_anthropic_sse_from_reader(
+                body.as_bytes(),
+                &tx,
+                "test-model",
+            )
+            .await;
+            drop(tx);
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+            assert!(events.iter().any(|event| matches!(event,
+                Ok(StreamEvent::TextDelta(chunk)) if chunk.delta == "Unfinished sentence")));
+            assert_eq!(
+                events.len(),
+                if expected.is_some() { 2 } else { 3 },
+                "{events:?}"
+            );
+            match (expected, events.last()) {
+                (None, Some(Ok(StreamEvent::Final))) => {
+                    assert!(
+                        matches!(
+                            &events[1],
+                            Ok(StreamEvent::Usage(usage)) if usage.output_tokens == Some(expected_output)
+                        ),
+                        "{events:?}"
+                    );
+                }
+                (Some((reason, eligible)), Some(Err(StreamError::AnthropicIncomplete(error)))) => {
+                    assert_eq!(error.reason, reason);
+                    assert_eq!(error.recovery_eligible, eligible);
+                    let usage = error.usage.as_ref().unwrap();
+                    assert_eq!(usage.input_tokens, Some(12));
+                    assert_eq!(usage.output_tokens, Some(expected_output));
+                    assert_eq!(usage.cached_input_tokens, Some(4));
+                    assert_eq!(usage.cache_creation_input_tokens, Some(2));
+                }
+                other => panic!("unexpected terminal event: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn native_output_limit_requires_content_evidence_and_priceable_usage() {
+        let missing: NativeChatResponse =
+            serde_json::from_str(r#"{"stop_reason":"max_tokens"}"#).unwrap();
+        let empty: NativeChatResponse =
+            serde_json::from_str(r#"{"stop_reason":"max_tokens","content":[]}"#).unwrap();
+        assert!(
+            !AnthropicModelProvider::check_output_limit(&missing, false)
+                .unwrap_err()
+                .recovery_eligible
+        );
+        assert!(
+            AnthropicModelProvider::check_output_limit(&empty, false)
+                .unwrap_err()
+                .recovery_eligible
+        );
+        assert!(
+            serde_json::from_str::<NativeChatResponse>(
+                r#"{"stop_reason":"max_tokens","content":null}"#
+            )
+            .is_err()
+        );
+        // The established strict decoder still rejects a malformed usage
+        // value before interpretation; independent JSON repair is out of scope.
+        assert!(
+            serde_json::from_str::<NativeChatResponse>(
+                r#"{"stop_reason":"max_tokens","content":[],"usage":{"output_tokens":-1}}"#
+            )
+            .is_err()
+        );
+
+        let response: NativeChatResponse = serde_json::from_value(serde_json::json!({
+            "stop_reason": "max_tokens", "content": [],
+            "usage": {"input_tokens": u64::MAX, "cache_read_input_tokens": 1, "output_tokens": 0}
+        }))
+        .unwrap();
+        let error = AnthropicModelProvider::check_output_limit(&response, false).unwrap_err();
+        let usage = error.output_limit_usage().unwrap();
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.output_tokens, Some(0));
+        assert_eq!(usage.cached_input_tokens, Some(1));
+    }
+
+    #[test]
+    fn native_output_limit_retains_terminal_iteration_lower_bound() {
+        let response: NativeChatResponse = serde_json::from_value(serde_json::json!({
+            "model":"model-b", "stop_reason":"max_tokens", "content":[],
+            "usage":{"iterations":[
+                {"type":"fallback_message", "model":"model-b", "input_tokens":12,
+                 "cache_read_input_tokens":4, "output_tokens":3}
+            ]}
+        }))
+        .unwrap();
+        let error = AnthropicModelProvider::check_output_limit(&response, false).unwrap_err();
+        let usage = error
+            .output_limit_usage()
+            .expect("known terminal lower bound");
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (Some(16), Some(3))
+        );
+        assert_eq!(usage.cached_input_tokens, Some(4));
+    }
+
+    #[tokio::test]
+    async fn accounted_output_limit_retains_terminal_iteration_lower_bound() {
+        let body = serde_json::json!({
+            "model":"model-b", "stop_reason":"max_tokens", "content":[],
+            "usage":{"iterations":[
+                {"type":"fallback_message", "model":"model-b", "input_tokens":12,
+                 "cache_read_input_tokens":4, "output_tokens":3}
+            ]}
+        });
+        let outcome = accounted_messages_response(body, true).await;
+        assert!(outcome.result.is_err());
+        assert_accounted_attempt(
+            &outcome.accounting.attempts()[0],
+            "model-b",
+            true,
+            "unknown",
+            Some(16),
+            Some(3),
+        );
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_waits_for_the_stop_event_boundary() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        const HEAD: &str = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":6,\"cache_read_input_tokens\":4,\"cache_creation_input_tokens\":2}}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":3}}\n\n",
+        );
+        const STOP: &str = "data: {\"type\":\"message_stop\"}\n";
+        for (label, name, suffix, crlf, eof, eligible) in [
+            (
+                "named open",
+                "event: message_stop\n",
+                "\n",
+                false,
+                false,
+                true,
+            ),
+            ("unnamed CRLF", "", ": keepalive\n \n\n", true, false, true),
+            (
+                "duplicate",
+                "event: message_stop\n",
+                STOP,
+                false,
+                false,
+                false,
+            ),
+            ("bare data", "", "data\n\n", false, false, false),
+            ("empty data", "", "data:\n\n", false, false, false),
+            ("compact data", "", "data:{}\n\n", false, false, false),
+            ("later frame", "", "\ndata: {}\n\n", false, false, true),
+            (
+                "whitespace before data",
+                "",
+                " \ndata: {}\n\n",
+                false,
+                false,
+                false,
+            ),
+            (
+                "second name before data",
+                "event: message_stop\n",
+                "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                false,
+                false,
+                false,
+            ),
+            ("EOF", "event: message_stop\n", "", false, true, false),
+        ] {
+            let encode = |s: &str| {
+                if crlf {
+                    s.replace('\n', "\r\n")
+                } else {
+                    s.to_owned()
+                }
+            };
+            let (writer, reader) = tokio::io::duplex(4096);
+            let mut writer = Some(writer);
+            writer
+                .as_mut()
+                .unwrap()
+                .write_all(encode(&[HEAD, name, STOP].concat()).as_bytes())
+                .await
+                .unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let mut parse = Box::pin(AnthropicModelProvider::parse_anthropic_sse_from_reader(
+                BufReader::new(reader),
+                &tx,
+                "model-a",
+            ));
+            assert!(
+                poll_fn(|cx| Poll::Ready(parse.as_mut().poll(cx).is_pending())).await,
+                "{label}"
+            );
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+            writer
+                .as_mut()
+                .unwrap()
+                .write_all(encode(suffix).as_bytes())
+                .await
+                .unwrap();
+            if eof {
+                drop(writer.take());
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(1), parse)
+                .await
+                .expect(label);
+            // The positive controls must settle while the transport is still open.
+            drop(writer);
+            drop(tx);
+            let Some(Err(StreamError::AnthropicIncomplete(error))) = rx.recv().await else {
+                panic!("{label}: expected only the retained cap");
+            };
+            assert_eq!(
+                error.reason,
+                AnthropicIncompleteReason::OutputLimit,
+                "{label}"
+            );
+            assert_eq!(error.recovery_eligible, eligible, "{label}");
+            let usage = error.output_limit_usage().unwrap();
+            assert_eq!(
+                (
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cached_input_tokens,
+                    usage.cache_creation_input_tokens
+                ),
+                (Some(12), Some(3), Some(4), Some(2)),
+                "{label}",
+            );
+            assert!(rx.recv().await.is_none(), "{label}");
+        }
+
+        let wire = [HEAD, STOP].concat();
+        let transport = futures_util::stream::iter([
+            Ok(wire.as_bytes()),
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ]);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        AnthropicModelProvider::parse_anthropic_sse_from_reader(
+            tokio_util::io::StreamReader::new(transport),
+            &tx,
+            "model-a",
+        )
+        .await;
+        drop(tx);
+        let Some(Err(StreamError::AnthropicIncomplete(error))) = rx.recv().await else {
+            panic!("reader failure: expected only the retained cap");
+        };
+        assert_eq!(error.reason, AnthropicIncompleteReason::OutputLimit);
+        assert!(!error.recovery_eligible);
+        let usage = error.output_limit_usage().unwrap();
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cached_input_tokens,
+                usage.cache_creation_input_tokens
+            ),
+            (Some(12), Some(3), Some(4), Some(2)),
+        );
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_later_bad_reason_does_not_erase_cumulative_usage() {
+        use crate::dispatch::accounting::AttemptLease;
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome};
+
+        let scope = AccountedChatScope::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let frames = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":6,\"cache_read_input_tokens\":4,\"cache_creation_input_tokens\":2}}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":3}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":42},\"usage\":{\"output_tokens\":7}}\n\n",
+        );
+        scope
+            .scope(async {
+                let lease =
+                    AttemptLease::begin("anthropic.primary".into(), "model-a".into()).unwrap();
+                let observer = lease.poll_scope(NativeIncompleteObserver::current).unwrap();
+                AnthropicModelProvider::read_anthropic_sse(
+                    frames.as_bytes(),
+                    &tx,
+                    "model-a",
+                    Some(observer),
+                    false,
+                )
+                .await;
+            })
+            .await;
+        drop(tx);
+        let Some(Err(StreamError::AnthropicIncomplete(error))) = rx.recv().await else {
+            panic!("expected the retained cap, with no successful events");
+        };
+        assert_eq!(error.reason, AnthropicIncompleteReason::OutputLimit);
+        assert!(!error.recovery_eligible);
+        assert_eq!(error.output_limit_usage().unwrap().output_tokens, Some(7));
+        assert!(rx.recv().await.is_none());
+        let report = scope.take_abandoned_anthropic_incomplete();
+        assert!(matches!(
+            report.as_slice(),
+            [attempt] if matches!(attempt.outcome(),
+                AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                if usage.input_tokens == Some(12) && usage.output_tokens == Some(7)
+                    && usage.cached_input_tokens == Some(4)
+                    && usage.cache_creation_input_tokens == Some(2))
+        ));
+        assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_keeps_compact_data_out_of_refusal_admission() {
+        let spaced = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":8}}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"category\":null}},\"usage\":{\"output_tokens\":0}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        for (body, expect_refusal) in [
+            (spaced.to_owned(), true),
+            (spaced.replace("data: ", "data:"), false),
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            AnthropicModelProvider::parse_anthropic_sse_from_reader(body.as_bytes(), &tx, "m")
+                .await;
+            drop(tx);
+            let mut saw_refusal = false;
+            while let Some(event) = rx.recv().await {
+                saw_refusal |= matches!(event, Err(StreamError::ModelRefusal(_)));
+                assert!(expect_refusal || !matches!(event, Ok(StreamEvent::Usage(_))));
+            }
+            assert_eq!(saw_refusal, expect_refusal);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_is_observed_on_exact_attempt_before_delivery() {
+        use crate::dispatch::accounting::AttemptLease;
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome};
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        for (usage, input) in [
+            (
+                r#""input_tokens":6,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":1"#,
+                Some(12),
+            ),
+            (r#""output_tokens":1"#, None),
+            (
+                r#""input_tokens":18446744073709551615,"cache_read_input_tokens":1"#,
+                None,
+            ),
+        ] {
+            let scope = AccountedChatScope::new();
+            scope.scope(async {
+                let first = AttemptLease::begin("anthropic.primary".into(), "model-a".into()).unwrap();
+                let observer = first.poll_scope(NativeIncompleteObserver::current).unwrap();
+                let other = AttemptLease::begin("other.provider".into(), "model-b".into()).unwrap();
+                let (mut writer, reader) = tokio::io::duplex(4096);
+                let frames = format!(
+                    "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{{{usage}}}}}}}\n\n{}",
+                    concat!(
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":0}}\n\n",
+                        "data: {\"type\":\"message_stop\"}\n",
+                    ),
+                );
+                writer.write_all(frames.as_bytes()).await.unwrap();
+                let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+                let mut parser = Box::pin(AnthropicModelProvider::read_anthropic_sse(
+                    BufReader::new(reader), &tx, "model-a", Some(observer), false,
+                ));
+                // The cap is observed and the stop data has arrived, but the
+                // envelope is still open. No event has reached a consumer.
+                let awaiting_stop = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(
+                        std::future::Future::poll(parser.as_mut(), cx).is_pending(),
+                    )
+                })
+                .await;
+                assert!(awaiting_stop);
+                assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+                drop(parser);
+                drop(first);
+                drop(other);
+            }).await;
+
+            let report = scope.take_abandoned_anthropic_incomplete();
+            let [attempt] = report.as_slice() else {
+                panic!("only the native attempt was observed: {report:?}");
+            };
+            assert_eq!(
+                (attempt.provider_ref(), attempt.model()),
+                ("anthropic.primary", "model-a")
+            );
+            match (input, attempt.outcome()) {
+                (
+                    Some(input),
+                    AttemptUsageOutcome::OutcomeUnknown {
+                        observed: Some(usage),
+                    },
+                ) => {
+                    assert_eq!(usage.input_tokens, Some(input));
+                    assert_eq!(usage.output_tokens, Some(0));
+                    assert_eq!(usage.cached_input_tokens, Some(4));
+                    assert_eq!(usage.cache_creation_input_tokens, Some(2));
+                }
+                (None, AttemptUsageOutcome::Invalid { observed, .. }) => {
+                    assert_eq!(observed.input_tokens, None);
+                    assert_eq!(observed.output_tokens, Some(0));
+                }
+                other => panic!("unexpected measurement: {other:?}"),
+            }
+            assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn chat_with_system_detects_refusal() {
         let body = serde_json::json!({
             "content": [],
@@ -12033,6 +15651,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                     output_tokens: Some(0),
                     cached_input_tokens: Some(100),
                     cache_creation_input_tokens: Some(50),
+                    ..
                 })
             }
         ));
@@ -12040,22 +15659,27 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
 
     #[test]
     fn beta_features_matrix_matches_oauth_and_display_flags() {
-        assert_eq!(anthropic_beta_features(false, false, &[]), None);
+        assert_eq!(anthropic_beta_features(false, None, &[]), None);
         assert_eq!(
-            anthropic_beta_features(true, false, &[]).as_deref(),
+            anthropic_beta_features(true, None, &[]).as_deref(),
             Some(ANTHROPIC_OAUTH_BETA_FEATURES)
         );
         assert_eq!(
-            anthropic_beta_features(false, true, &[]).as_deref(),
+            anthropic_beta_features(false, Some(ANTHROPIC_THINKING_DISPLAY_BETA), &[]).as_deref(),
             Some(ANTHROPIC_THINKING_DISPLAY_BETA)
         );
         assert_eq!(
-            anthropic_beta_features(false, false, &["extra-beta-1"]).as_deref(),
+            anthropic_beta_features(false, None, &["extra-beta-1"]).as_deref(),
             Some("extra-beta-1"),
             "an extra beta alone becomes the whole header value"
         );
         assert_eq!(
-            anthropic_beta_features(true, true, &["extra-beta-1", "extra-beta-2"]).as_deref(),
+            anthropic_beta_features(
+                true,
+                Some(ANTHROPIC_THINKING_DISPLAY_BETA),
+                &["extra-beta-1", "extra-beta-2"]
+            )
+            .as_deref(),
             Some(concat!(
                 "claude-code-20250219,oauth-2025-04-20,",
                 "interleaved-thinking-2025-05-14,",
@@ -12065,7 +15689,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
             "oauth, display and extras merge into one comma-joined header"
         );
         assert_eq!(
-            anthropic_beta_features(true, true, &[]).as_deref(),
+            anthropic_beta_features(true, Some(ANTHROPIC_THINKING_DISPLAY_BETA), &[]).as_deref(),
             Some(concat!(
                 "claude-code-20250219,oauth-2025-04-20,",
                 "interleaved-thinking-2025-05-14,",
@@ -12083,7 +15707,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                     .http_client()
                     .get("https://api.anthropic.com/v1/models"),
                 "sk-ant-api-key",
-                true,
+                Some(ANTHROPIC_THINKING_DISPLAY_BETA),
                 &[],
             )
             .build()
@@ -12108,7 +15732,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                     .http_client()
                     .get("https://api.anthropic.com/v1/models"),
                 "sk-ant-oat01-test-token",
-                true,
+                Some(ANTHROPIC_THINKING_DISPLAY_BETA),
                 &[],
             )
             .build()
@@ -12480,6 +16104,140 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(body["stream"], serde_json::json!(true));
         assert_eq!(body["thinking"]["display"], serde_json::json!("updates"));
         assert_eq!(body["thinking"]["budget_tokens"], serde_json::json!(2_048));
+    }
+
+    #[test]
+    fn titles_display_selects_its_own_beta() {
+        assert_eq!(
+            thinking_display_beta_for(ThinkingDisplay::Titles),
+            "thinking-display-titles-2026-12-01"
+        );
+        for display in [
+            ThinkingDisplay::Omitted,
+            ThinkingDisplay::Updates,
+            ThinkingDisplay::Summarized,
+        ] {
+            assert_eq!(
+                thinking_display_beta_for(display),
+                "thinking-display-updates-2026-08-18"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn titles_display_streams_each_title_and_sends_titles_beta() {
+        use axum::{Router, response::IntoResponse, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        type Captured = Arc<Mutex<Option<(Option<String>, serde_json::Value)>>>;
+        let captured: Captured = Arc::new(Mutex::new(None));
+        let captured_for_route = captured.clone();
+        let app = Router::new().route(
+            "/v1/messages",
+            post(
+                move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                    let captured = captured_for_route.clone();
+                    async move {
+                        let beta = headers
+                            .get("anthropic-beta")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let parsed = serde_json::from_slice(&body).expect("request body is JSON");
+                        *captured.lock().unwrap() = Some((beta, parsed));
+                        let sse = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude\"}}\n\n\
+event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Outlining the replication step.\\n\"}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"\"}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Outlining the bulk copy step.\\n\"}}\n\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sigT\"}}\n\n\
+event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n\n";
+                        ([("content-type", "text/event-stream")], sse).into_response()
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind Anthropic SSE test server");
+        let addr = listener.local_addr().expect("Anthropic SSE test address");
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve Anthropic SSE test");
+        });
+        let provider = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .base_url(&format!("http://{addr}"))
+            .build();
+        let messages = vec![ChatMessage::user("hi")];
+        let mut stream = provider.stream_chat(
+            ProviderChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking_level: None,
+                thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
+                    budget_tokens: 2_048,
+                    display: Some(ThinkingDisplay::Titles),
+                }),
+            },
+            "claude-opus-5-6",
+            None,
+            StreamOptions {
+                enabled: true,
+                count_tokens: false,
+            },
+        );
+
+        let mut titles = Vec::new();
+        let mut replay = Vec::new();
+        while let Some(event) = stream.next().await {
+            match event.expect("titles stream must not fail") {
+                StreamEvent::ThinkingDelta(delta) => titles.push(delta),
+                StreamEvent::ReasoningFinalized(payload) => replay.push(payload),
+                StreamEvent::Final => break,
+                _ => {}
+            }
+        }
+        server.abort();
+
+        assert_eq!(
+            titles,
+            [
+                "Outlining the replication step.\n",
+                "Outlining the bulk copy step.\n"
+            ]
+        );
+        assert_eq!(replay.len(), 1);
+        let block: serde_json::Value =
+            serde_json::from_str(&replay[0]).expect("replay payload is JSON");
+        assert_eq!(
+            block,
+            serde_json::json!({
+                "thinking": "Outlining the replication step.\nOutlining the bulk copy step.\n",
+                "signature": "sigT"
+            }),
+            "the block must go back exactly as it arrived"
+        );
+        let (beta, body) = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("streaming request must be captured");
+        assert_eq!(body["stream"], serde_json::json!(true));
+        assert_eq!(body["thinking"]["type"], serde_json::json!("adaptive"));
+        assert_eq!(body["thinking"]["display"], serde_json::json!("titles"));
+        let betas: Vec<_> = beta.as_deref().unwrap_or_default().split(',').collect();
+        assert!(betas.contains(&"thinking-display-titles-2026-12-01"));
+        assert!(!betas.contains(&"thinking-display-updates-2026-08-18"));
     }
 
     #[test]
@@ -13531,5 +17289,141 @@ data: {\"type\":\"message_stop\"}\n\n";
             reused_single_conn,
             "consecutive streaming_http_client() calls must reuse a pooled TCP connection"
         );
+    }
+}
+
+#[cfg(test)]
+mod attempt_budget_tests {
+    use super::*;
+    use crate::bounded::tests as fixture;
+
+    #[tokio::test]
+    async fn bounded_server_fallback_counts_one_send_and_each_model_usage() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, CallAccountingState};
+
+        let body = serde_json::json!({
+            "model": "model-b",
+            "content": [{"type": "text", "text": "done"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 50,
+                "output_tokens": 5,
+                "iterations": [
+                    {"type": "message", "model": "model-a", "input_tokens": 10, "output_tokens": 2},
+                    {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
+                ]
+            }
+        });
+        let server = fixture::server(vec![fixture::Reply::json(200, &body.to_string())]).await;
+        let provider = AnthropicModelProvider::builder("fixture")
+            .credential(Some("fixture-key"))
+            .base_url(&server.url)
+            .server_fallback_models(vec!["model-b".to_string()])
+            .build();
+        let messages = [ChatMessage::user("fixture")];
+        let request = ProviderChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking: None,
+            thinking_level: None,
+        };
+        let budget = zeroclaw_api::model_provider::GenerationAttemptBudget::new(1);
+        let scope = AccountedChatScope::new();
+        let dispatch = crate::dispatch::ProviderDispatch::from_ref(&provider);
+        scope
+            .scope(dispatch.chat_with_attempt_budget(
+                request,
+                "model-a",
+                None,
+                zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                &budget,
+            ))
+            .await
+            .expect("server fallback succeeds");
+        scope.mark_logical_success();
+        let report = scope.take();
+        assert_eq!(budget.remaining(), 0);
+        assert_eq!(server.requests.lock().len(), 1);
+        assert_eq!(report.accounting_state(), CallAccountingState::Complete);
+        assert_eq!(report.attempts().len(), 2);
+        for (attempt, model, input, output) in [
+            (&report.attempts()[0], "model-a", 10, 2),
+            (&report.attempts()[1], "model-b", 50, 5),
+        ] {
+            assert_eq!(attempt.model(), model);
+            assert!(matches!(
+                attempt.outcome(),
+                AttemptUsageOutcome::Complete(usage)
+                    if usage.input_tokens == Some(input) && usage.output_tokens == Some(output)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn effort_is_preserved_in_ordinary_and_bounded_chat() {
+        for effort in [Some("medium"), None] {
+            let server = fixture::server(vec![
+                fixture::Reply::json(200, fixture::ANTHROPIC_OK),
+                fixture::Reply::json(200, fixture::ANTHROPIC_OK),
+            ])
+            .await;
+            let provider = AnthropicModelProvider::builder("fixture")
+                .credential(Some("fixture-key"))
+                .base_url(&server.url)
+                .effort(effort)
+                .build();
+            let messages = [ChatMessage::user("fixture")];
+            let request = || ProviderChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+                thinking_level: None,
+            };
+            provider
+                .chat(request(), "claude-opus-5-5", None)
+                .await
+                .unwrap();
+            let budget = zeroclaw_api::model_provider::GenerationAttemptBudget::new(1);
+            for expected_success in [true, false] {
+                let result = provider
+                    .chat_with_attempt_budget(
+                        request(),
+                        "claude-opus-5-5",
+                        None,
+                        zeroclaw_api::model_provider::ToolRoundPolicy::Single,
+                        &budget,
+                    )
+                    .await;
+                if expected_success {
+                    result.unwrap();
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .is::<zeroclaw_api::model_provider::GenerationAttemptBudgetExhausted>()
+                    );
+                }
+            }
+            assert_eq!(budget.remaining(), 0);
+            let requests = server.requests.lock();
+            assert_eq!(requests.len(), 2);
+            let expected = effort.map(|value| serde_json::json!({"effort": value}));
+            for (_, body) in requests.iter() {
+                assert_eq!(body.get("output_config"), expected.as_ref());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_shares_budget_across_calls() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(200, fixture::ANTHROPIC_OK),
+            fixture::Reply::json(200, fixture::ANTHROPIC_OK),
+        ])
+        .await;
+        let provider = AnthropicModelProvider::builder("fixture")
+            .credential(Some("fixture-key"))
+            .build();
+        fixture::assert_two_requests(&provider, &server).await;
     }
 }

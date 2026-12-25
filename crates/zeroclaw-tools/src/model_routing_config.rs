@@ -12,8 +12,8 @@ use zeroclaw_config::schema::{
 };
 use zeroclaw_providers::ProviderDispatch;
 
-const DEFAULT_AGENT_MAX_DEPTH: u32 = 3;
-const DEFAULT_AGENT_MAX_ITERATIONS: usize = 10;
+const DEFAULT_AGENT_MAX_DEPTH: u32 = zeroclaw_config::runtime_defaults::MAX_DELEGATION_DEPTH;
+const DEFAULT_AGENT_MAX_ITERATIONS: usize = zeroclaw_config::runtime_defaults::MAX_TOOL_ITERATIONS;
 const SCENARIO_REQUIRED_STRING_FIELDS: [&str; 3] = ["hint", "model_provider", "model"];
 
 /// Why a model probe failed.
@@ -1031,6 +1031,16 @@ impl ModelRoutingConfigTool {
                     })?;
                 let reverted_to = rolled_back.describe(&provider_name);
 
+                if zeroclaw_providers::dispatch::is_unaccounted_goal_tool_call(probe_err.error()) {
+                    let message = crate::i18n::get_required_tool_string(
+                        "tool-model-call-gate-goal-probe-unsupported",
+                    );
+                    return Ok(ToolResult {
+                        success: false,
+                        output: format!("{message} {reverted_to}").into(),
+                        error: Some(message),
+                    });
+                }
                 let safe_probe_err = zeroclaw_providers::sanitize_api_error(&probe_err.to_string());
 
                 return Ok(ToolResult {
@@ -1325,6 +1335,14 @@ impl ModelRoutingConfigTool {
         // rejects any temperature but serves the alias's turns fine.
         let probe_temperature = probe_entry.and_then(|e| e.temperature);
 
+        // Provider construction can refresh credentials, so refuse an
+        // unaccounted Goal probe before building the provider as well.
+        zeroclaw_providers::dispatch::require_goal_tool_collector().map_err(|error| {
+            ProbeFailure::Request {
+                model: probe_model_name.clone(),
+                error,
+            }
+        })?;
         let effective_for_build = effective.clone();
         let provider_name_for_build = provider_name.to_string();
         let model_provider = tokio::task::spawn_blocking(move || {
@@ -4500,6 +4518,33 @@ mod tests {
         Arc::new(saved)
     }
 
+    #[tokio::test]
+    async fn goal_model_probe_rolls_back_without_sending_a_request() {
+        let _env_guard = env_override_test_lock().await;
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        let server = wiremock::MockServer::start().await;
+        let saved = seed_probed_alias(&*test_config(&tmp).await, &server, "goal_probe").await;
+        let tool = ModelRoutingConfigTool::new(saved, test_security());
+        let result = zeroclaw_providers::dispatch::scope_goal_tool_usage(tool.execute(json!({
+            "action": "set_default", "model_provider": "openai.goal_probe", "model": "new-model"
+        })))
+        .await
+        .unwrap();
+        assert!(!result.success);
+        assert!(result.output.contains("not checked"), "{result:?}");
+        assert!(result.output.contains("No request was sent"), "{result:?}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(
+            read_saved_provider_entry(&cfg_path, "openai", "goal_probe")
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("gpt-known")
+        );
+    }
+
     /// Wait until the probe reaches `server`. Bounded, so a probe that went
     /// elsewhere fails the test instead of hanging it.
     async fn wait_for_probe_request(server: &wiremock::MockServer) {
@@ -4553,7 +4598,8 @@ mod tests {
         let saved = seed_probed_alias(&*test_config(&tmp).await, &server, ALIAS).await;
         let tool = ModelRoutingConfigTool::new(saved, test_security());
 
-        let other_writer = async {
+        // Keep the config-loading writer out of join!'s inline future state.
+        let other_writer = Box::pin(async {
             wait_for_probe_request(&server).await;
             set_prop_as_another_writer(&tmp, "runtime.docker.cpu_limit", "2.5").await;
             let written = std::fs::read_to_string(&cfg_path).unwrap();
@@ -4561,7 +4607,7 @@ mod tests {
                 written.contains("cpu_limit") && written.contains("gpt-missing"),
                 "precondition: the other write landed while the probe was pending:\n{written}"
             );
-        };
+        });
         let (result, ()) = tokio::join!(
             tool.execute(json!({
                 "action": "set_default",
@@ -4607,7 +4653,8 @@ mod tests {
         let saved = seed_probed_alias(&*test_config(&tmp).await, &server, ALIAS).await;
         let tool = ModelRoutingConfigTool::new(saved, test_security());
 
-        let other_writer = async {
+        // Keep the config-loading writer out of join!'s inline future state.
+        let other_writer = Box::pin(async {
             wait_for_probe_request(&server).await;
             set_prop_as_another_writer(
                 &tmp,
@@ -4615,7 +4662,7 @@ mod tests {
                 "gpt-operator",
             )
             .await;
-        };
+        });
         let (result, ()) = tokio::join!(
             tool.execute(json!({
                 "action": "set_default",

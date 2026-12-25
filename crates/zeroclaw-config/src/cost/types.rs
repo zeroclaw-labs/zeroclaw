@@ -23,6 +23,20 @@ pub struct TokenUsage {
     pub cache_creation_input_tokens: u64,
     /// Total tokens (input + output, ignoring the cached subset).
     pub total_tokens: u64,
+    /// Provider-reported reasoning / thinking tokens when captured from the
+    /// wire. Optional so older ledger rows remain readable; never folded into
+    /// `output_tokens` or re-priced here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    /// Provider-reported `total_tokens` when captured from the wire. May
+    /// exceed `input_tokens + output_tokens` for hidden reasoning. Distinct
+    /// from recomputed `total_tokens` above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_total_tokens: Option<u64>,
+    /// Provider-reported spend in USD when captured from the wire. Distinct
+    /// from rate-sheet `cost_usd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_cost_usd: Option<f64>,
     /// Calculated cost in USD
     pub cost_usd: f64,
     /// Token-bearing dimensions that had no valid resolved price when this
@@ -165,6 +179,9 @@ impl TokenUsage {
             cached_input_tokens,
             cache_creation_input_tokens,
             total_tokens,
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             cost_usd,
             unpriced_tokens: 0,
             pricing_available: true,
@@ -200,8 +217,8 @@ pub struct CostRecord {
     pub session_id: String,
     /// Chat-session identifier (the runtime session key scoped around the
     /// turn), so per-conversation spend can be separated across the sessions
-    /// one daemon serves. `None` for records persisted before the field
-    /// existed or turns without a chat-session scope.
+    /// one daemon serves. Goal rows use the public ID bound to their admitted
+    /// session. `None` for older records or turns without a chat-session scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
     /// Alias of the agent that incurred this cost (HashMap key in

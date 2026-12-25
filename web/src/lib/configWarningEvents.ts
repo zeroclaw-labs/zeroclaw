@@ -5,14 +5,33 @@ import {
 
 const CONFIG_WARNINGS_EVENT = 'zeroclaw-config-warnings';
 
-/** A delayed write response must not reveal warnings to a changed session. */
-export function captureConfigWarningAuthority(): { isCurrent: () => boolean; dispose: () => void } {
+/** Resolve the original editor's warning receiver, or fall back to the banner. */
+export type ConfigWarningTarget = () => ((warnings: ValidationWarning[]) => void) | undefined;
+
+// Submission order is shared by every warning-bearing write in this tab.
+// Write replies carry no revision, so this does not prove server commit order.
+let lastSubmitted = 0;
+let newestReported = 0;
+
+/** A delayed reply cannot publish warnings for a changed session or an older save. */
+export function captureConfigWarningAuthority(): {
+  isCurrent: () => boolean;
+  claimReport: () => boolean;
+  dispose: () => void;
+} {
+  const submittedAt = ++lastSubmitted;
   const session = getOidcSession();
   const token = session ? null : getToken();
   let unchanged = true;
   const dispose = subscribeConfigWarningAuthority(() => { unchanged = false; });
+  const isCurrent = () => unchanged && getOidcSession() === session && (session !== null || getToken() === token);
   return {
-    isCurrent: () => unchanged && getOidcSession() === session && (session !== null || getToken() === token),
+    isCurrent,
+    claimReport: () => {
+      if (!isCurrent() || submittedAt < newestReported) return false;
+      newestReported = submittedAt;
+      return true;
+    },
     dispose,
   };
 }

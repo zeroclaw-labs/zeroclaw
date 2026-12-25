@@ -10,9 +10,7 @@ use crate::task::GoalDispatchStart;
 
 /// A Goal operation was refused because its exact execution scope is no longer
 /// running. The committed lifecycle transition, not this refusal, decides the
-/// execution outcome. This includes a budget-exhaustion pause committed by the
-/// accountant itself. Failed pause transitions and other admission failures
-/// must not use this marker.
+/// execution outcome. Budget refusals do not themselves commit a transition.
 #[derive(Clone, Copy, Debug)]
 pub struct GoalOperationFenced {
     message: &'static str,
@@ -43,11 +41,6 @@ impl GoalOperationFenced {
     pub const ADMISSION_FENCE_LOST: Self = Self {
         message: "Goal operation admission lost its execution fence",
     };
-
-    /// The accountant committed a budget-exhaustion pause before refusing work.
-    pub const BUDGET_EXHAUSTED: Self = Self {
-        message: "Goal budget is exhausted",
-    };
 }
 
 impl std::fmt::Display for GoalOperationFenced {
@@ -57,6 +50,71 @@ impl std::fmt::Display for GoalOperationFenced {
 }
 
 impl std::error::Error for GoalOperationFenced {}
+
+/// The Goal's own budget refused an operation without changing its lifecycle.
+#[derive(Debug)]
+pub struct GoalBudgetExhausted {
+    source: zeroclaw_api::turn_stop::TurnStop,
+}
+
+impl Default for GoalBudgetExhausted {
+    fn default() -> Self {
+        Self {
+            source: zeroclaw_api::turn_stop::TurnStop::fatal(
+                zeroclaw_api::turn_stop::TurnStopCode::BudgetExhausted,
+                "Goal usage has reached its effective budget",
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for GoalBudgetExhausted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Goal budget is exhausted")
+    }
+}
+
+impl std::error::Error for GoalBudgetExhausted {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Evidence that a spend gate refused a Goal operation before
+/// dispatch. A clean tool phase means no tool batch has started in this turn.
+#[derive(Debug)]
+pub struct GoalOrdinarySpendRefusal {
+    source: anyhow::Error,
+    clean_tool_phase: bool,
+}
+
+impl GoalOrdinarySpendRefusal {
+    /// Retain the original refusal and whether this turn's tool phase is clean.
+    pub fn new(source: anyhow::Error, clean_tool_phase: bool) -> Self {
+        Self {
+            source,
+            clean_tool_phase,
+        }
+    }
+
+    /// Whether no tool batch had started before this refusal.
+    #[must_use]
+    pub fn clean_tool_phase(&self) -> bool {
+        self.clean_tool_phase
+    }
+}
+
+impl std::fmt::Display for GoalOrdinarySpendRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.source, formatter)
+    }
+}
+
+impl std::error::Error for GoalOrdinarySpendRefusal {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
 
 /// Goal accounting made incomplete by an observed condition, closing admission
 /// to every further Goal-owned model call. Delivered errors retain their original
@@ -208,15 +266,28 @@ impl GoalOperationRequest {
     }
 }
 
+/// How an observed attempt's known token counts may be priced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoalUsagePricing {
+    /// Apply the ordinary rate sheet to known counts; this does not imply
+    /// that the attempt's usage is complete.
+    RateSheet,
+    /// The provider establishes that the attempt was not billed.
+    NotBilled,
+    /// Usage is known but the provider charge cannot be determined.
+    ChargeUnknown,
+    /// Attribution or token partitioning cannot be trusted for pricing.
+    Untrusted,
+}
+
 /// One observed usage event attributed to the actual provider route.
 #[derive(Clone, Debug)]
 pub struct GoalUsageEvent {
     pub provider_ref: String,
     pub model: String,
     pub usage: TokenUsage,
-    /// False when retained token dimensions cannot be priced reliably because
-    /// cache metadata is malformed or the model identity is unattributed.
-    pub priceable: bool,
+    /// Pricing disposition, independent of usage-accounting completeness.
+    pub pricing: GoalUsagePricing,
 }
 
 /// Full accounting projection for one admitted logical Goal operation.
@@ -234,7 +305,7 @@ impl GoalOperationSettlement {
         use crate::task::GoalAccountingState;
 
         let invalid_event = self.events.iter().any(|event| {
-            if !event.priceable
+            if event.pricing == GoalUsagePricing::Untrusted
                 || event.provider_ref.trim().is_empty()
                 || event.model.trim().is_empty()
             {
@@ -328,6 +399,7 @@ pub trait GoalOperationAccounting: Send + Sync {
     /// Once the durable admission starts, dropping the future does not cancel it.
     /// An undelivered applied admission is released, a definite refusal is left
     /// unchanged, and an uncertain failure is retained with scrubbed detail.
+    /// May refuse an exhausted Goal budget without committing a pause.
     async fn admit(&self, request: GoalOperationRequest) -> anyhow::Result<()>;
     /// Obtain the witness immediately after admission, before yielding. Hold it
     /// through settlement or release, including if the caller is cancelled.
@@ -348,7 +420,8 @@ pub trait GoalOperationAccounting: Send + Sync {
     /// additional operation permit. On error the caller must not dispatch and
     /// must release the unstarted admission. The guard orders dispatch entry,
     /// not physical transmission, against fences using the same registry
-    /// instance. Retries and fallback within an entered operation are not gated.
+    /// instance. Budget exhaustion refuses without changing lifecycle state.
+    /// Retries and fallback within an entered operation are not gated.
     async fn begin_dispatch(&self) -> anyhow::Result<GoalDispatchStart>;
     /// Persist known usage and its accounting classification before reopening
     /// admission. `Ok` means settlement is durable and no accounting error was
@@ -519,8 +592,9 @@ mod tests {
                     output_tokens: Some(2),
                     cached_input_tokens: Some(0),
                     cache_creation_input_tokens: Some(0),
+                    ..Default::default()
                 },
-                priceable: false,
+                pricing: GoalUsagePricing::Untrusted,
             }],
         };
 

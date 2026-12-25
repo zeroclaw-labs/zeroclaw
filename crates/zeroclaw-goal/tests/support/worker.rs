@@ -152,6 +152,10 @@ impl GoalSessionExecutionLease for WorkerLease {
         Ok("The bounded fixture is complete.".into())
     }
 
+    async fn checkpoint_refused_parent_turn(&mut self, _scope: &GoalExecutionScope) -> Result<()> {
+        anyhow::bail!("worker fixture does not exercise spend refusals")
+    }
+
     async fn append_parent_candidate(&mut self, _candidate: String) -> Result<()> {
         self.script.published.fetch_add(1, Ordering::SeqCst);
         Ok(())
