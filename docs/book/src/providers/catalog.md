@@ -893,6 +893,25 @@ model = "deepseek/deepseek-v4-flash"
 api_key = "..."
 ```
 
+**GMI Cloud**: slot `gmicloud`. GMI Cloud's serverless inference API, with
+open-weight and proprietary models behind one OpenAI-compatible endpoint. The
+endpoint is `https://api.gmi-serving.com/v1` with bearer-token auth. Model IDs
+carry the publisher prefix, for example `deepseek-ai/DeepSeek-V4-Flash`,
+`zai-org/GLM-5.2-FP8` or `MiniMaxAI/MiniMax-M3`. `GET /v1/models` requires a
+key, so the model picker stays empty until you paste a credential. Once a key
+is set, ZeroClaw lists models from GMI Cloud's live `/models` endpoint. Key
+from [console.gmicloud.ai](https://console.gmicloud.ai).
+
+```toml
+[providers.models.gmicloud.default]
+model = "deepseek-ai/DeepSeek-V4-Flash"
+api_key = "..."
+```
+
+To bridge an existing `GMI_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__gmicloud__default__api_key="$GMI_API_KEY"`.
+
 > Credentials come only from config (`api_key`) or the `--credential` override at run
 > time, these slots do **not** read a per-provider `*_API_KEY` environment variable.
 

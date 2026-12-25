@@ -11,7 +11,8 @@ tokio::task_local! {
 ///
 /// The token is a handle to the owner's cancellation state. The optional
 /// agent alias identifies the agent executing this call, not the agent that
-/// constructed the tool or the principal that initiated the turn. Spawned
+/// constructed the tool or the principal that initiated the turn. Interactive
+/// authorization is an explicit per-call permission from the host. Spawned
 /// tasks do not inherit the task-local scope; pass the context explicitly
 /// when continuing the same call.
 #[derive(Debug, Clone, Default)]
@@ -19,6 +20,7 @@ pub struct ToolExecutionContext {
     cancellation_token: Option<CancellationToken>,
     agent_alias: Option<std::sync::Arc<str>>,
     native_file_read: bool,
+    interactive_authorization: bool,
 }
 
 /// The execution future was dropped because its owner cancelled the call.
@@ -32,6 +34,7 @@ impl ToolExecutionContext {
             cancellation_token,
             agent_alias: None,
             native_file_read: false,
+            interactive_authorization: false,
         }
     }
 
@@ -57,6 +60,19 @@ impl ToolExecutionContext {
         self.native_file_read
     }
 
+    /// Permit interactive authorization only when the host establishes that
+    /// the effective caller owns a human interaction. Defaults to false;
+    /// never derive this from tool arguments or inherited tool handles.
+    #[must_use]
+    pub fn with_interactive_authorization(mut self, interactive: bool) -> Self {
+        self.interactive_authorization = interactive;
+        self
+    }
+
+    pub fn allows_interactive_authorization(&self) -> bool {
+        self.interactive_authorization
+    }
+
     pub fn agent_alias(&self) -> Option<&str> {
         self.agent_alias.as_deref()
     }
@@ -72,9 +88,9 @@ impl ToolExecutionContext {
 
     /// Scope the future and drop it when the token is cancelled.
     ///
-    /// An empty context masks any outer token and agent. Cancellation wins
-    /// when both branches are ready, and a pre-cancelled token never polls
-    /// the future.
+    /// An empty context masks any outer token, agent and authorization
+    /// permission. Cancellation wins when both branches are ready, and a
+    /// pre-cancelled token never polls the future.
     /// Dropping a future does not undo side effects or await child cleanup.
     pub async fn run<T>(
         &self,
@@ -792,6 +808,64 @@ mod tests {
         assert!(ToolExecutionContext::current().is_none());
         token.cancel();
         assert!(observed.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn tool_context_permissions_are_independent() {
+        for context in [
+            ToolExecutionContext::default(),
+            ToolExecutionContext::new(None),
+        ] {
+            assert!(!context.native_file_read());
+            assert!(!context.allows_interactive_authorization());
+        }
+        let permissions = |context: &ToolExecutionContext| {
+            (
+                context.native_file_read(),
+                context.allows_interactive_authorization(),
+            )
+        };
+        for (native_read, interactive) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let expected = (native_read, interactive);
+            let context = ToolExecutionContext::new(None)
+                .with_native_file_read(native_read)
+                .with_interactive_authorization(interactive);
+            assert_eq!(permissions(&context), expected);
+            assert_eq!(
+                permissions(
+                    &ToolExecutionContext::default()
+                        .with_interactive_authorization(interactive)
+                        .with_native_file_read(native_read)
+                ),
+                expected
+            );
+            context
+                .run(async {
+                    assert_eq!(
+                        permissions(&ToolExecutionContext::current().unwrap()),
+                        expected
+                    );
+                    ToolExecutionContext::default()
+                        .run(async {
+                            assert_eq!(
+                                permissions(&ToolExecutionContext::current().unwrap()),
+                                (false, false)
+                            );
+                            Ok(())
+                        })
+                        .await?;
+                    assert_eq!(
+                        permissions(&ToolExecutionContext::current().unwrap()),
+                        expected
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert!(ToolExecutionContext::current().is_none());
+        }
     }
 
     #[tokio::test]
