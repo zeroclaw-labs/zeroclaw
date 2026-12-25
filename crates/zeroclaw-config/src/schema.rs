@@ -19260,6 +19260,7 @@ impl ChannelsConfig {
             "mqtt" => excluded!(mqtt),
             "amqp" => excluded!(amqp),
             "filesystem" => excluded!(filesystem),
+            "speech_to_speech" => excluded!(speech_to_speech),
             // Plugin channels have no `excluded_tools` setting.
             "plugin" => Vec::new(),
             _ => return None,
@@ -20228,6 +20229,11 @@ pub struct SpeechToSpeechConfig {
     #[tab(Advanced)]
     #[serde(default)]
     pub temperature: Option<f32>,
+    /// Tools excluded from this channel's tool spec. When set, these tools
+    /// are not exposed to the model when responding via this channel.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub excluded_tools: Vec<String>,
 }
 
 impl ChannelConfig for SpeechToSpeechConfig {

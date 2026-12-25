@@ -956,7 +956,10 @@ mod tests {
     // attribution-span propagation `zeroclaw_spawn::spawn!` provides in
     // production, so `tokio::spawn` is allowed in this test module
     // (clippy.toml sanctions a local allow for exempt cases).
-    #![allow(clippy::disallowed_methods)]
+    #![allow(
+        clippy::disallowed_methods,
+        reason = "tests spawn detached driver tasks directly and do not need the attribution-span propagation `zeroclaw_spawn::spawn!` provides in production"
+    )]
 
     use super::*;
     use zeroclaw_api::channel::Channel;
