@@ -14316,6 +14316,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "shell-words",
  "similar",
  "syn 2.0.117",
  "tar",
@@ -14388,6 +14389,7 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "strum",
  "strum_macros",
  "thiserror 2.0.21",
@@ -14616,6 +14618,15 @@ dependencies = [
  "tauri-plugin-store",
  "tauri-utils",
  "tokio",
+]
+
+[[package]]
+name = "zeroclaw-desktop-proto"
+version = "0.9.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -14917,6 +14928,7 @@ dependencies = [
  "uuid",
  "zeroclaw-api",
  "zeroclaw-config",
+ "zeroclaw-infra",
  "zeroclaw-log",
  "zeroclaw-providers",
  "zeroclaw-spawn",
@@ -15373,6 +15385,7 @@ dependencies = [
  "nanohtml2text",
  "parking_lot",
  "probe-rs",
+ "rand 0.10.4",
  "rcgen",
  "regex",
  "reqwest 0.12.28",
@@ -15397,6 +15410,7 @@ dependencies = [
  "tokio-tungstenite 0.29.0",
  "tokio-util",
  "toml 1.1.2+spec-1.1.0",
+ "url",
  "urlencoding",
  "uuid",
  "webpki-roots 1.0.10",

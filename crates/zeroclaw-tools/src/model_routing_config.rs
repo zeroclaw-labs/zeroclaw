@@ -2249,6 +2249,63 @@ mod tests {
             zeroclaw_api::schema::SchemaCleanr::clean_for_openai((*spec.parameters).clone());
         let anthropic =
             zeroclaw_api::schema::SchemaCleanr::clean_for_anthropic((*spec.parameters).clone());
+        let gemini =
+            zeroclaw_api::schema::SchemaCleanr::clean_for_gemini((*spec.parameters).clone());
+
+        assert_eq!(gemini["type"], "object");
+        assert!(gemini.get("properties").is_some());
+        assert_eq!(
+            zeroclaw_api::schema::SchemaCleanr::clean_for_gemini(gemini.clone()),
+            gemini,
+            "cleaning for Gemini must be idempotent"
+        );
+        fn assert_no_unsupported_gemini_keywords(value: &serde_json::Value, path: &str) {
+            if let Some(obj) = value.as_object() {
+                for (key, child) in obj {
+                    assert!(
+                        ![
+                            "if",
+                            "then",
+                            "else",
+                            "dependentRequired",
+                            "dependentSchemas",
+                            "dependencies",
+                            "additionalProperties",
+                        ]
+                        .contains(&key.as_str()),
+                        "unexpected Gemini-unsupported keyword {key} at {path}"
+                    );
+                    if ["allOf", "anyOf", "oneOf"].contains(&key.as_str())
+                        && let Some(items) = child.as_array()
+                    {
+                        assert!(!items.is_empty(), "empty combinator {key} left at {path}");
+                        for (idx, item) in items.iter().enumerate() {
+                            assert!(
+                                item.as_object().is_none_or(|m| !m.is_empty()),
+                                "empty subschema left in {key}[{idx}] at {path}"
+                            );
+                        }
+                    }
+                    if key == "properties"
+                        && let Some(props) = child.as_object()
+                    {
+                        for (prop_name, prop_schema) in props {
+                            assert_no_unsupported_gemini_keywords(
+                                prop_schema,
+                                &format!("{path}.properties.{prop_name}"),
+                            );
+                        }
+                        continue;
+                    }
+                    assert_no_unsupported_gemini_keywords(child, &format!("{path}.{key}"));
+                }
+            } else if let Some(items) = value.as_array() {
+                for (idx, item) in items.iter().enumerate() {
+                    assert_no_unsupported_gemini_keywords(item, &format!("{path}[{idx}]"));
+                }
+            }
+        }
+        assert_no_unsupported_gemini_keywords(&gemini, "$");
 
         for schema in [spec.parameters.as_ref(), &openai, &anthropic] {
             assert_eq!(schema["type"], "object");
@@ -4550,13 +4607,23 @@ mod tests {
         const ALIAS: &str = "rollback_concurrent_write_case";
         let server = wiremock::MockServer::start().await;
         mount_slow_model_not_found(&server, std::time::Duration::from_millis(1000)).await;
-        let saved = seed_probed_alias(&*test_config(&tmp).await, &server, ALIAS).await;
+        let saved = Box::pin(seed_probed_alias(
+            &*Box::pin(test_config(&tmp)).await,
+            &server,
+            ALIAS,
+        ))
+        .await;
         let tool = ModelRoutingConfigTool::new(saved, test_security());
 
         // Keep the config-loading writer out of join!'s inline future state.
         let other_writer = Box::pin(async {
             wait_for_probe_request(&server).await;
-            set_prop_as_another_writer(&tmp, "runtime.docker.cpu_limit", "2.5").await;
+            Box::pin(set_prop_as_another_writer(
+                &tmp,
+                "runtime.docker.cpu_limit",
+                "2.5",
+            ))
+            .await;
             let written = std::fs::read_to_string(&cfg_path).unwrap();
             assert!(
                 written.contains("cpu_limit") && written.contains("gpt-missing"),
@@ -4605,17 +4672,22 @@ mod tests {
         const ALIAS: &str = "rollback_same_key_case";
         let server = wiremock::MockServer::start().await;
         mount_slow_model_not_found(&server, std::time::Duration::from_millis(1000)).await;
-        let saved = seed_probed_alias(&*test_config(&tmp).await, &server, ALIAS).await;
+        let saved = Box::pin(seed_probed_alias(
+            &*Box::pin(test_config(&tmp)).await,
+            &server,
+            ALIAS,
+        ))
+        .await;
         let tool = ModelRoutingConfigTool::new(saved, test_security());
 
         // Keep the config-loading writer out of join!'s inline future state.
         let other_writer = Box::pin(async {
             wait_for_probe_request(&server).await;
-            set_prop_as_another_writer(
+            Box::pin(set_prop_as_another_writer(
                 &tmp,
                 &format!("providers.models.openai.{ALIAS}.model"),
                 "gpt-operator",
-            )
+            ))
             .await;
         });
         let (result, ()) = tokio::join!(
