@@ -4,6 +4,29 @@ pub use zeroclaw_runtime::sop::*;
 use anyhow::Result;
 use zeroclaw_runtime::i18n::{get_required_cli_string, get_required_cli_string_with_args};
 
+/// Name each SOP directory that did not load, with the loader's reason.
+fn print_load_failures<'a>(failures: impl IntoIterator<Item = &'a (String, String)>) {
+    for (dir, error) in failures {
+        println!(
+            "  {}",
+            get_required_cli_string_with_args(
+                "cli-sop-load-failed",
+                &[("name", dir.as_str()), ("error", error.as_str())],
+            )
+        );
+    }
+}
+
+fn fail_on_load_failures(count: usize) -> Result<()> {
+    if count > 0 {
+        anyhow::bail!(get_required_cli_string_with_args(
+            "cli-sop-load-failed-summary",
+            &[("count", &count.to_string())],
+        ));
+    }
+    Ok(())
+}
+
 pub fn handle_command(command: crate::SopCommands, config: &crate::config::Config) -> Result<()> {
     // SOP definitions resolve against the install root, so the documented
     // `shared/sops` lands at `<install>/shared/sops` — the same root the web/RPC
@@ -16,12 +39,12 @@ pub fn handle_command(command: crate::SopCommands, config: &crate::config::Confi
 
     match command {
         crate::SopCommands::List => {
-            if sops.is_empty() {
+            if sops.is_empty() && load_failures.is_empty() {
                 println!("{}", get_required_cli_string("cli-sop-none"));
                 println!();
                 println!("{}", get_required_cli_string("cli-sop-create-hint"));
                 println!("{}", get_required_cli_string("cli-sop-create-hint-2"));
-            } else {
+            } else if !sops.is_empty() {
                 println!(
                     "{}",
                     get_required_cli_string_with_args(
@@ -51,7 +74,8 @@ pub fn handle_command(command: crate::SopCommands, config: &crate::config::Confi
                 }
             }
             println!();
-            Ok(())
+            print_load_failures(&load_failures);
+            fail_on_load_failures(load_failures.len())
         }
         crate::SopCommands::Validate { name } => {
             let targets: Vec<_> = match &name {
@@ -65,23 +89,10 @@ pub fn handle_command(command: crate::SopCommands, config: &crate::config::Confi
                 .iter()
                 .filter(|(dir, _)| name.as_ref().is_none_or(|n| n == dir))
                 .collect();
-            for (dir, error) in &failed {
-                println!(
-                    "  {}",
-                    get_required_cli_string_with_args(
-                        "cli-sop-load-failed",
-                        &[("name", dir.as_str()), ("error", error.as_str())],
-                    )
-                );
-            }
+            print_load_failures(failed.iter().copied());
 
             if targets.is_empty() {
-                if !failed.is_empty() {
-                    anyhow::bail!(get_required_cli_string_with_args(
-                        "cli-sop-load-failed-summary",
-                        &[("count", &failed.len().to_string())],
-                    ));
-                }
+                fail_on_load_failures(failed.len())?;
                 if let Some(n) = &name {
                     anyhow::bail!("SOP not found: {n}");
                 }
@@ -120,12 +131,7 @@ pub fn handle_command(command: crate::SopCommands, config: &crate::config::Confi
                     }
                 }
             }
-            if !failed.is_empty() {
-                anyhow::bail!(get_required_cli_string_with_args(
-                    "cli-sop-load-failed-summary",
-                    &[("count", &failed.len().to_string())],
-                ));
-            }
+            fail_on_load_failures(failed.len())?;
             if !any_warnings {
                 println!();
                 println!("{}", get_required_cli_string("cli-sop-all-passed"));
@@ -359,7 +365,7 @@ Some conditions here.
     #[test]
     fn parse_steps_empty_md() {
         let steps = parse_steps("# Nothing here\n\nNo steps section.");
-        assert!(steps.is_empty());
+        assert!(steps.is_empty(), "{steps:?}");
     }
 
     #[test]
@@ -477,7 +483,7 @@ type = "manual"
 
         let sops = load_sops_from_directory(dir.path(), SopExecutionMode::Supervised);
         assert_eq!(sops.len(), 1);
-        assert!(sops[0].steps.is_empty());
+        assert!(sops[0].steps.is_empty(), "{:?}", sops[0].steps);
     }
 
     #[test]
@@ -561,7 +567,7 @@ type = "manual"
         };
 
         let warnings = validate_sop(&sop);
-        assert!(warnings.is_empty());
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

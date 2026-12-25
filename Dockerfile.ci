@@ -9,7 +9,7 @@
 ARG VARIANT=distroless
 
 # ── Base variants ────────────────────────────────────────────
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:e792ab3d241a468a4fd7519ddbbebe66b49b5f365771716ea688ad40b6c6f1c2 AS base-distroless
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd AS base-distroless
 
 FROM debian:bookworm-slim AS base-debian
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -17,6 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         git \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge '20250419~deb12u2' \
     && rm -rf /var/lib/apt/lists/*
 
 # ── Runtime ──────────────────────────────────────────────────

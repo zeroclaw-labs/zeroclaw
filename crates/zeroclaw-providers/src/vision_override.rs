@@ -44,6 +44,10 @@ impl VisionOverrideProvider {
 
 #[async_trait]
 impl ModelProvider for VisionOverrideProvider {
+    fn supports_forced_tool_choice(&self, model: &str) -> bool {
+        self.inner.supports_forced_tool_choice(model)
+    }
+
     fn supports_exact_request_replay(&self, request: ChatRequest<'_>, model: &str) -> bool {
         self.inner.supports_exact_request_replay(request, model)
     }
@@ -51,6 +55,10 @@ impl ModelProvider for VisionOverrideProvider {
     fn has_stable_request_identity(&self, model: &str) -> bool {
         self.stable_request_identity
             .unwrap_or_else(|| self.inner.has_stable_request_identity(model))
+    }
+
+    fn supports_single_tool_rounds(&self, model: &str) -> bool {
+        self.inner.supports_single_tool_rounds(model)
     }
 
     fn capabilities(&self) -> super::traits::ProviderCapabilities {
@@ -190,9 +198,39 @@ impl ModelProvider for VisionOverrideProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ChatResponse> {
+        self.chat_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+        .await
+    }
+
+    async fn chat_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> anyhow::Result<ChatResponse> {
         mark_current_dispatch_composite();
         ProviderDispatch::from_ref(&*self.inner)
-            .chat(request, model, temperature)
+            .chat_with_tool_round_policy(request, model, temperature, policy)
+            .await
+    }
+
+    async fn chat_with_attempt_budget(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        mark_current_dispatch_composite();
+        ProviderDispatch::from_ref(&*self.inner)
+            .chat_with_attempt_budget(request, model, temperature, policy, budget)
             .await
     }
 
@@ -252,12 +290,32 @@ impl ModelProvider for VisionOverrideProvider {
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> BoxStream<'static, StreamResult<StreamEvent>> {
-        stream_as_dispatch_composite(ProviderDispatch::from_ref(&*self.inner).stream_chat(
+        self.stream_chat_with_tool_round_policy(
             request,
             model,
             temperature,
             options,
-        ))
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+    }
+
+    fn stream_chat_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        options: StreamOptions,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> BoxStream<'static, StreamResult<StreamEvent>> {
+        stream_as_dispatch_composite(
+            ProviderDispatch::from_ref(&*self.inner).stream_chat_with_tool_round_policy(
+                request,
+                model,
+                temperature,
+                options,
+                policy,
+            ),
+        )
     }
 }
 
@@ -358,6 +416,9 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for ModelAwareCapabilityFake {
+        fn supports_forced_tool_choice(&self, model: &str) -> bool {
+            model == "routed-model"
+        }
         fn supports_exact_request_replay(&self, request: ChatRequest<'_>, model: &str) -> bool {
             model == "routed-model" && request.tools.is_none()
         }
@@ -388,6 +449,9 @@ mod tests {
     #[test]
     fn vision_override_preserves_model_aware_tool_capabilities() {
         let wrapped = VisionOverrideProvider::new(Box::new(ModelAwareCapabilityFake), false);
+
+        assert!(wrapped.supports_forced_tool_choice("routed-model"));
+        assert!(!wrapped.supports_forced_tool_choice("other-model"));
 
         let capabilities = wrapped.capabilities_for_model("routed-model");
         assert!(
@@ -421,6 +485,7 @@ mod tests {
         let request = ChatRequest {
             messages: &[],
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         for vision in [None, Some(false), Some(true)] {
@@ -513,6 +578,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "served-model",
