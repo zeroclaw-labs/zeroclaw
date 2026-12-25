@@ -96,6 +96,7 @@ const SUPPORTED_PROXY_SERVICE_KEYS: &[&str] = &[
     "tool.composio",
     "tool.file_download",
     "tool.http_request",
+    "tool.mcp",
     "tool.pushover",
     "tool.web_search",
     "memory.embeddings",
@@ -5137,6 +5138,11 @@ pub struct AliasedAgentConfig {
     #[tab(General)]
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Optional operator dashboard avatar. Use a workspace-relative PNG, JPEG or
+    /// WebP path (up to 256 KiB), or leave empty for the default robot icon.
+    #[tab(General)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     /// Channel aliases this agent handles (e.g. `["telegram.<alias>", "discord.<alias>"]`).
     /// Each entry is a `ChannelRef` resolving through `[channels.<type>.<alias>]`;
     /// `Config::validate()` fails loud on dangling references.
@@ -5337,6 +5343,7 @@ impl Default for AliasedAgentConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            avatar: None,
             channels: Vec::new(),
             model_provider: crate::providers::ModelProviderRef::default(),
             risk_profile: crate::providers::RiskProfileRef::default(),
@@ -6954,7 +6961,7 @@ fn mcp_required_by_transport() -> serde_json::Value {
 }
 
 /// Configuration for a single external MCP server.
-#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(
     feature = "schema-export",
@@ -6994,6 +7001,27 @@ pub struct McpServerConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub headers: HashMap<String, String>,
+    /// Enable OAuth (authorization-code + PKCE) for this server's HTTP/SSE
+    /// transport: discovery via RFC 9728/8414, dynamic public-client
+    /// registration via RFC 7591 when `oauth_client_id` is unset, and a
+    /// loopback browser callback. Mutually exclusive with a configured
+    /// `authorization` header. Access/refresh tokens are persisted in the
+    /// encrypted auth-profile store and never appear in this file. Ignored
+    /// by stdio (validated as an error).
+    #[serde(default)]
+    pub oauth: bool,
+    /// Pre-registered public client id for `oauth = true`. Public metadata
+    /// under RFC 8252/9728, not a secret; ZeroClaw never manages a client
+    /// secret. When unset, dynamic registration is used if the
+    /// authorization server advertises it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[credential_class = "public_value"]
+    pub oauth_client_id: Option<String>,
+    /// OAuth scopes to request with `oauth = true` (RFC 6749 scope-token
+    /// grammar each). Sent as one space-joined `scope` parameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[credential_class = "public_value"]
+    pub oauth_scopes: Option<Vec<String>>,
     /// Optional per-call timeout in seconds (hard capped in validation).
     #[serde(default)]
     pub tool_timeout_secs: Option<u64>,
@@ -7064,6 +7092,9 @@ impl Default for McpServerConfig {
             args: Vec::new(),
             env: HashMap::new(),
             headers: HashMap::new(),
+            oauth: false,
+            oauth_client_id: None,
+            oauth_scopes: None,
             tool_timeout_secs: None,
             max_response_bytes: None,
             deny_delegate_inheritance: false,
@@ -9095,6 +9126,14 @@ pub struct GatewayConfig {
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub paired_tokens: Vec<String>,
 
+    /// Paired bearer tokens bound to a `[users.<name>]` roster entry
+    /// (managed automatically, not user-edited): each token's SHA-256 hash
+    /// mapped to the entry's durable principal id. A token listed here
+    /// authenticates as that roster user and is never also listed in
+    /// `paired_tokens`. Written with `paired_tokens` in one save.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub paired_token_users: HashMap<String, String>,
+
     /// Max `/pair` requests per minute per client key.
     #[serde(default = "default_pair_rate_limit")]
     pub pair_rate_limit_per_minute: u32,
@@ -9141,6 +9180,12 @@ pub struct GatewayConfig {
     /// Persist gateway WebSocket chat sessions to SQLite. Default: true.
     #[serde(default = "default_true")]
     pub session_persistence: bool,
+
+    /// At gateway startup, import legacy WebChat sessions and disable legacy chat writes.
+    /// Requires session persistence and a restart after older gateway processes have stopped.
+    /// Enable only when clients are ready to use `/acp` for WebChat.
+    #[serde(default)]
+    pub acp_webchat_cutover: bool,
 
     /// Auto-archive stale gateway sessions older than N hours. 0 = disabled. Default: 0.
     #[serde(default)]
@@ -9320,6 +9365,7 @@ impl Default for GatewayConfig {
             allow_public_bind: false,
             allow_remote_admin: false,
             paired_tokens: Vec::new(),
+            paired_token_users: HashMap::new(),
             pair_rate_limit_per_minute: default_pair_rate_limit(),
             webhook_rate_limit_per_minute: default_webhook_rate_limit(),
             webhook_secret: None,
@@ -9329,6 +9375,7 @@ impl Default for GatewayConfig {
             idempotency_ttl_secs: default_idempotency_ttl_secs(),
             idempotency_max_keys: default_gateway_idempotency_max_keys(),
             session_persistence: true,
+            acp_webchat_cutover: false,
             session_ttl_hours: 0,
             session_titles: true,
             websocket_ping_interval_secs: default_gateway_websocket_ping_interval_secs(),
@@ -12093,6 +12140,55 @@ impl Default for FileUploadBundleConfig {
     }
 }
 
+// ── send_via attachments ────────────────────────────────────────
+
+/// Limits on the workspace files the `send_via` tool attaches to one immediate
+/// send (`[tools.send_via]`).
+///
+/// Attachments are refused unless the recipient's peer group sets
+/// `attachments_enabled = true` and the target channel can deliver files. A call
+/// that exceeds any limit sends nothing.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[prefix = "tools.send_via"]
+pub struct SendViaToolConfig {
+    /// Maximum number of files attached to one `send_via` call. Default: 10.
+    #[serde(default = "default_send_via_max_attachments")]
+    pub max_attachments: u32,
+
+    /// Maximum size in bytes of each attached file. Default: 10 MiB.
+    #[serde(default = "default_send_via_max_attachment_bytes")]
+    pub max_attachment_bytes: u64,
+
+    /// Maximum combined size in bytes of all files attached to one `send_via`
+    /// call. Default: 20 MiB.
+    #[serde(default = "default_send_via_max_total_attachment_bytes")]
+    pub max_total_attachment_bytes: u64,
+}
+
+fn default_send_via_max_attachments() -> u32 {
+    10
+}
+
+fn default_send_via_max_attachment_bytes() -> u64 {
+    10 * 1024 * 1024
+}
+
+fn default_send_via_max_total_attachment_bytes() -> u64 {
+    20 * 1024 * 1024
+}
+
+impl Default for SendViaToolConfig {
+    fn default() -> Self {
+        Self {
+            max_attachments: default_send_via_max_attachments(),
+            max_attachment_bytes: default_send_via_max_attachment_bytes(),
+            max_total_attachment_bytes: default_send_via_max_total_attachment_bytes(),
+        }
+    }
+}
+
 // ── File Download ───────────────────────────────────────────────
 
 /// Standalone file download tool configuration (`[file_download]`).
@@ -13160,6 +13256,12 @@ fn validate_mcp_config(config: &McpConfig) -> Result<()> {
                         );
                     }
                 }
+                if server.oauth || server.oauth_client_id.is_some() || server.oauth_scopes.is_some()
+                {
+                    anyhow::bail!(
+                        "mcp.servers[{i}] oauth settings require transport=http or transport=sse"
+                    );
+                }
             }
             McpTransport::Http | McpTransport::Sse => {
                 let url = server
@@ -13208,9 +13310,76 @@ fn validate_mcp_config(config: &McpConfig) -> Result<()> {
                         );
                     }
                 }
+
+                validate_mcp_oauth_fields(server, i)?;
             }
         }
     }
+    Ok(())
+}
+
+/// OAuth contract for one MCP server entry: opt-in, remote transports only,
+/// never alongside a configured `authorization` header (two bearer credentials
+/// would be ambiguous), and oauth sub-fields require `oauth = true`.
+fn validate_mcp_oauth_fields(server: &McpServerConfig, i: usize) -> Result<()> {
+    if server.oauth {
+        if server
+            .headers
+            .keys()
+            .any(|key| key.trim().eq_ignore_ascii_case("authorization"))
+        {
+            anyhow::bail!(
+                "mcp.servers[{i}] cannot combine oauth = true with a configured authorization header; remove the header or set oauth = false"
+            );
+        }
+    } else if server.oauth_client_id.is_some() || server.oauth_scopes.is_some() {
+        anyhow::bail!("mcp.servers[{i}].oauth_client_id and oauth_scopes require oauth = true");
+    }
+
+    if let Some(client_id) = server.oauth_client_id.as_deref() {
+        if client_id.trim().is_empty() {
+            validation_bail!(
+                RequiredFieldEmpty,
+                format!("mcp.servers[{i}].oauth_client_id"),
+                "mcp.servers[{i}].oauth_client_id must not be empty when set"
+            );
+        }
+        // Deliberately stricter than RFC 6749's *VSCHAR client-id (Appendix
+        // A.1, which technically permits spaces, '"', and '\\'): control
+        // characters and whitespace in a client id would be percent-encoded
+        // into the authorization URL and rejected by real ASes anyway, so
+        // ZeroClaw requires the RFC 6749 scope-token alphabet
+        // ( %x21 / %x23-5B / %x5D-7E ) fail-closed at config validation.
+        if !client_id
+            .bytes()
+            .all(|b| matches!(b, 0x21 | 0x23..=0x5B | 0x5D..=0x7E))
+        {
+            anyhow::bail!(
+                "mcp.servers[{i}].oauth_client_id contains characters outside the accepted client-id alphabet (printable ASCII except space, \", and '\\')"
+            );
+        }
+    }
+
+    if let Some(scopes) = server.oauth_scopes.as_ref() {
+        if scopes.is_empty() {
+            anyhow::bail!("mcp.servers[{i}].oauth_scopes must not be empty when set");
+        }
+        for scope in scopes {
+            // RFC 6749 section 3.3: scope-token = 1*( %x21 / %x23-5B / %x5D-7E ).
+            // Rejects empty tokens and embedded whitespace, which would corrupt
+            // the single space-joined `scope` parameter.
+            let valid = !scope.is_empty()
+                && scope
+                    .bytes()
+                    .all(|b| matches!(b, 0x21 | 0x23..=0x5B | 0x5D..=0x7E));
+            if !valid {
+                anyhow::bail!(
+                    "mcp.servers[{i}].oauth_scopes contains an invalid scope token (RFC 6749 scope-token grammar required, no whitespace): {scope:?}"
+                );
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -14609,7 +14778,10 @@ pub struct MemoryConfig {
     /// Minimum candidate count to trigger the advanced rerank strategy.
     #[serde(default = "default_rerank_threshold")]
     pub rerank_threshold: usize,
-    /// Advanced rerank strategy. Valid: "none", "mmr".
+    /// Advanced rerank strategy. Valid: "none", "mmr", "external".
+    /// `"external"` orders the candidate pool with the endpoint in
+    /// `[memory.external_rerank]`, and keeps the local order whenever that
+    /// endpoint fails.
     #[serde(default = "default_rerank_strategy")]
     pub rerank_strategy: String,
     /// MMR relevance-vs-diversity weight, where 1.0 means relevance-only.
@@ -14631,6 +14803,15 @@ pub struct MemoryConfig {
     /// live turn it is prepended to.
     #[serde(default = "default_true")]
     pub recall_date_stamp: bool,
+    /// Inject a recalled memory into a turn only if the timestamp its backend
+    /// returns is fewer than this many days before the turn. Unset (the
+    /// default) injects memories of any age. What the timestamp means depends
+    /// on the backend: SQLite keeps the first-stored time when a key is saved
+    /// again, Qdrant replaces it, and Markdown daily notes carry their date.
+    /// A memory whose timestamp cannot be read as a date is not injected
+    /// while this is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inject_max_age_days: Option<u32>,
 
     // ── Namespace Isolation ─────────────────────────────────────
     /// Default namespace for memory entries.
@@ -14692,6 +14873,12 @@ pub struct MemoryConfig {
     #[serde(default)]
     #[nested]
     pub types: MemoryTypesConfig,
+
+    /// Rerank endpoint for `rerank_strategy = "external"`
+    /// (`[memory.external_rerank]` section).
+    #[serde(default)]
+    #[nested]
+    pub external_rerank: MemoryExternalRerankConfig,
     // Backend-specific config fields (sqlite_open_timeout_secs, qdrant.*,
     // postgres.*) live on `[storage.<backend>.<alias>]`. The `backend` field
     // carries a dotted alias reference and the runtime looks up the typed
@@ -14711,6 +14898,81 @@ pub struct MemoryTypesConfig {
     /// Assign a first-class MemoryKind to new consolidation writes.
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// Rerank endpoint for the memory recall stage (`[memory.external_rerank]`
+/// section), used when `rerank_enabled = true` and
+/// `rerank_strategy = "external"`.
+///
+/// The recall query and the text of each candidate memory are sent to this
+/// endpoint. Point it at a service you trust with that content, such as a
+/// local llama.cpp server started with `--reranking`. When the endpoint times
+/// out, errors or answers in an unexpected shape, recall keeps the order it
+/// would have used without it.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "memory.external_rerank"]
+pub struct MemoryExternalRerankConfig {
+    /// Base URL of the rerank service, such as `http://127.0.0.1:8098`; the
+    /// request goes to `/v1/rerank` under it. A URL whose path already ends in
+    /// `/rerank` is used as given. Required with the external strategy.
+    #[serde(default)]
+    pub endpoint: String,
+    /// Model name passed through in the request. Empty omits it.
+    #[serde(default)]
+    pub model: String,
+    /// Request timeout in milliseconds (1..=60000). On expiry recall keeps
+    /// its local order.
+    #[serde(default = "default_external_rerank_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Most candidates sent per turn (1..=256), taken from the head of the
+    /// prepared pool after the relevance floor. The pool itself stays bounded
+    /// by the recall limit times `candidate_multiplier`.
+    #[serde(default = "default_external_rerank_max_candidates")]
+    pub max_candidates: usize,
+    /// Allow an endpoint on a private, loopback or local host (`127.0.0.1`,
+    /// `192.168.x.x`, `localhost`, a `.local` name), such as a reranker on
+    /// this machine or the home network. Off by default: memory text then goes
+    /// only to globally routable addresses. Cloud metadata addresses are
+    /// refused either way, including through a configured
+    /// `security.nat64_prefixes` translation.
+    #[serde(default)]
+    pub allow_private_endpoint: bool,
+    /// Keep only candidates the endpoint scores at or above this, in the
+    /// endpoint's own score units (a bge reranker returns raw logits, so
+    /// `-4.0` is a plausible floor there). When set, the endpoint is asked
+    /// even about a single candidate, and when it fails or answers in an
+    /// unexpected shape nothing is injected for that turn. Unset (the default)
+    /// keeps every candidate in the endpoint's order and falls back to the
+    /// local order on failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_score: Option<f64>,
+}
+
+impl Default for MemoryExternalRerankConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            model: String::new(),
+            timeout_ms: default_external_rerank_timeout_ms(),
+            max_candidates: default_external_rerank_max_candidates(),
+            allow_private_endpoint: false,
+            min_score: None,
+        }
+    }
+}
+
+/// Upper bound for `memory.external_rerank.timeout_ms`.
+pub const MAX_EXTERNAL_RERANK_TIMEOUT_MS: u64 = 60_000;
+/// Upper bound for `memory.external_rerank.max_candidates`.
+pub const MAX_EXTERNAL_RERANK_CANDIDATES: usize = 256;
+
+fn default_external_rerank_timeout_ms() -> u64 {
+    1_500
+}
+
+fn default_external_rerank_max_candidates() -> usize {
+    16
 }
 
 /// Memory policy configuration (`[memory.policy]` section).
@@ -14811,7 +15073,7 @@ fn default_fts_early_return_score() -> f64 {
     0.85
 }
 
-fn validate_memory_rerank_config(memory: &MemoryConfig) -> Result<()> {
+fn validate_memory_rerank_config(memory: &MemoryConfig, nat64_prefixes: &[String]) -> Result<()> {
     if !(1..=MAX_MEMORY_RERANK_CANDIDATE_MULTIPLIER).contains(&memory.candidate_multiplier) {
         anyhow::bail!(
             "memory.candidate_multiplier must be in 1..={MAX_MEMORY_RERANK_CANDIDATE_MULTIPLIER} (got {})",
@@ -14830,6 +15092,101 @@ fn validate_memory_rerank_config(memory: &MemoryConfig) -> Result<()> {
         }
     }
 
+    // Same condition the runtime uses to build the endpoint client: with the
+    // stage off, the section is never read, so it must not block loading.
+    if memory.rerank_enabled
+        && memory
+            .rerank_strategy
+            .trim()
+            .eq_ignore_ascii_case("external")
+    {
+        validate_external_rerank_config(&memory.external_rerank, nat64_prefixes)?;
+    }
+
+    Ok(())
+}
+
+/// `nat64_prefixes` is the deployment's `security.nat64_prefixes`: the rerank
+/// client hands it to the network guard on every call and refuses every call
+/// when it does not parse, so a typo is reported here, once, with the key to
+/// fix, instead of as a quiet fallback to the local order on every turn.
+fn validate_external_rerank_config(
+    external: &MemoryExternalRerankConfig,
+    nat64_prefixes: &[String],
+) -> Result<()> {
+    let endpoint = external.endpoint.trim();
+    if endpoint.is_empty() {
+        anyhow::bail!(
+            "memory.external_rerank.endpoint is required when memory.rerank_enabled = true \
+             and memory.rerank_strategy = \"external\""
+        );
+    }
+    let parsed = url::Url::parse(endpoint).map_err(|error| {
+        anyhow::Error::msg(format!(
+            "memory.external_rerank.endpoint is not a valid URL ({error}): {endpoint}"
+        ))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        anyhow::bail!(
+            "memory.external_rerank.endpoint must be an http or https URL with a host (got {endpoint})"
+        );
+    }
+    let host = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            validate_external_rerank_ip(ip.into(), endpoint)?;
+            ip.to_string()
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            validate_external_rerank_ip(ip.into(), endpoint)?;
+            ip.to_string()
+        }
+        Some(url::Host::Domain(domain)) => domain.to_string(),
+        None => String::new(),
+    };
+    if zeroclaw_infra::net_guard::is_private_or_local_host(&host)
+        && !external.allow_private_endpoint
+    {
+        anyhow::bail!(
+            "memory.external_rerank.endpoint {endpoint} is a private or local host; set \
+             memory.external_rerank.allow_private_endpoint = true to send memory text to it"
+        );
+    }
+    if !(1..=MAX_EXTERNAL_RERANK_TIMEOUT_MS).contains(&external.timeout_ms) {
+        anyhow::bail!(
+            "memory.external_rerank.timeout_ms must be in 1..={MAX_EXTERNAL_RERANK_TIMEOUT_MS} (got {})",
+            external.timeout_ms
+        );
+    }
+    if !(1..=MAX_EXTERNAL_RERANK_CANDIDATES).contains(&external.max_candidates) {
+        anyhow::bail!(
+            "memory.external_rerank.max_candidates must be in 1..={MAX_EXTERNAL_RERANK_CANDIDATES} (got {})",
+            external.max_candidates
+        );
+    }
+    if let Some(min_score) = external.min_score
+        && !min_score.is_finite()
+    {
+        anyhow::bail!("memory.external_rerank.min_score must be a finite number (got {min_score})");
+    }
+    zeroclaw_infra::net_guard::parse_nat64_prefixes(nat64_prefixes, "security.nat64_prefixes")
+        .map_err(|error| {
+            anyhow::Error::msg(format!(
+                "{error} With memory.rerank_strategy = \"external\", every rerank call is \
+                 refused until this is fixed."
+            ))
+        })?;
+    Ok(())
+}
+
+/// Cloud metadata addresses, and the link-local range that holds them, are
+/// never a rerank endpoint, whatever `allow_private_endpoint` says.
+fn validate_external_rerank_ip(ip: std::net::IpAddr, endpoint: &str) -> Result<()> {
+    if zeroclaw_infra::net_guard::is_cloud_metadata_ip(ip) {
+        anyhow::bail!(
+            "memory.external_rerank.endpoint {endpoint} is a cloud metadata or link-local \
+             address, which is never allowed"
+        );
+    }
     Ok(())
 }
 fn default_namespace() -> String {
@@ -15159,6 +15516,7 @@ impl Default for MemoryConfig {
             recency_weight: default_recency_weight(),
             fts_early_return_score: default_fts_early_return_score(),
             recall_date_stamp: true,
+            inject_max_age_days: None,
             default_namespace: default_namespace(),
             conflict_threshold: default_conflict_threshold(),
             conflict_supersede_enabled: default_conflict_supersede_enabled(),
@@ -15175,6 +15533,7 @@ impl Default for MemoryConfig {
             audit_retention_days: default_audit_retention_days(),
             policy: MemoryPolicyConfig::default(),
             types: MemoryTypesConfig::default(),
+            external_rerank: MemoryExternalRerankConfig::default(),
         }
     }
 }
@@ -15797,7 +16156,7 @@ fn is_valid_env_var_name(name: &str) -> bool {
 /// aliases (which become the `oidc.<alias>` provider selection key) and
 /// roster entry names / durable principal ids. Conservative charset so the
 /// composed keys stay unambiguous in logs, TOML paths, and principal ids.
-fn is_valid_auth_section_name(name: &str) -> bool {
+pub(crate) fn is_valid_auth_section_name(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
         Some(first) if first.is_ascii_alphanumeric() => {}
@@ -16686,7 +17045,8 @@ fn is_scope_token(scope: &str) -> bool {
 }
 
 /// One local roster identity (`[users.<name>]`) for the local auth
-/// providers (peer credentials today; SSH keys and passwords are
+/// providers: peer credentials, and gateway pairing tokens the operator
+/// bound to the entry when minting their code (SSH keys and passwords are
 /// separately tracked extensions).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -16702,8 +17062,9 @@ pub struct UserConfig {
     /// new principal.
     pub principal_id: Option<String>,
     /// Unix uid accepted for this user over the local socket (peer
-    /// credential). Required today: it is the only roster credential the
-    /// accepted provider set supports.
+    /// credential). Required today, also for a user who only connects
+    /// remotely with a bound pairing token: give such a user a uid no
+    /// account on the daemon host holds.
     pub uid: Option<u32>,
     /// The `[permission_profiles.<alias>]` entries granting this user's
     /// permissions, merged by deterministic union. Required; a user with
@@ -16739,9 +17100,9 @@ impl UserConfig {
         }
         if self.uid.is_none() {
             anyhow::bail!(
-                "users.{name}.uid is required: the peer-credential provider is the only \
-                 supported roster credential today, and an entry with no credential can \
-                 never authenticate"
+                "users.{name}.uid is required: every roster entry needs a local peer \
+                 credential today, even one that only connects remotely with a bound \
+                 pairing token (give that user a uid no account on the daemon host holds)"
             );
         }
         if self.permission_profiles.iter().all(|p| p.trim().is_empty()) {
@@ -20947,6 +21308,21 @@ pub struct MatrixConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub interrupt_on_new_message: bool,
+    /// Optional Matrix user ID of the operator to notify when an inbound
+    /// message is turned away by the sender allowlist (e.g.
+    /// `"@operator:example.org"`). When set, the channel delivers a short
+    /// heads-up DM naming the sender, the source room, and a bounded preview
+    /// of the turned-away message, plus an authorization hint. The sender
+    /// allowlist runs before room and mention filtering. Blank values behave
+    /// as unset. Restart or rebuild the Matrix listener to apply changes.
+    /// Unlike the Telegram owner notice there is no sender-echo guard:
+    /// Matrix sends no public stub to the turned-away sender, so the notice
+    /// is the only signal: an operator testing from an unauthorized MXID
+    /// still receives it. Notices are limited to one per (sender, room) pair
+    /// and one in total per alias every five minutes.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub owner_user_id: Option<String>,
     /// Streaming mode for progressive response delivery.
     /// `"off"` (default): single final message. `"partial"`: edit-in-place draft.
     /// `"single_message"`: progress draft plus separate final message.
@@ -28086,6 +28462,33 @@ impl Config {
                 format!("peer_groups.{group_name}.channel"),
             ));
         }
+
+        // A route for a peer the same group ignores can never be used: an
+        // ignored peer is not routable. Keep it loadable but say so.
+        let mut group_names: Vec<&String> = self.peer_groups.keys().collect();
+        group_names.sort();
+        for group_name in group_names {
+            let group = &self.peer_groups[group_name];
+            let ignored: std::collections::HashSet<String> = group
+                .ignore
+                .iter()
+                .map(|entry| entry.as_str().trim().trim_start_matches('@').to_lowercase())
+                .collect();
+            let mut route_keys: Vec<&String> = group.routes.keys().collect();
+            route_keys.sort();
+            for key in route_keys {
+                let peer = key.trim().trim_start_matches('@').to_lowercase();
+                if ignored.contains("*") || ignored.contains(&peer) {
+                    warnings.push(crate::validation_warnings::ValidationWarning::new(
+                        "peer_group_route_ignored",
+                        format!(
+                            "peer_groups.{group_name}.routes.{key} is unused: peer_groups.{group_name}.ignore covers {key:?}, and an ignored peer is not routable"
+                        ),
+                        format!("peer_groups.{group_name}.routes.{key}"),
+                    ));
+                }
+            }
+        }
     }
 
     /// Report an enabled section for a tool ZeroClaw no longer ships.
@@ -28135,7 +28538,7 @@ impl Config {
     /// Called after TOML deserialization and env-override application to catch
     /// obviously invalid values early instead of failing at arbitrary runtime points.
     pub fn validate(&self) -> Result<()> {
-        validate_memory_rerank_config(&self.memory)?;
+        validate_memory_rerank_config(&self.memory, &self.security.nat64_prefixes)?;
         self.cost.rates.validate()?;
 
         if self.channels.session_prompts_enabled && self.channels.session_backend != "sqlite" {
@@ -28747,6 +29150,22 @@ impl Config {
             }
         }
         for (alias, agent) in &self.agents {
+            if let Some(path) = agent.avatar.as_deref().filter(|p| !p.is_empty())
+                && (path.contains([':', '\\', '\0'])
+                    || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+                    || !matches!(
+                        zeroclaw_api::media::image_mime_from_extension(
+                            path.rsplit_once('.').map_or("", |(_, ext)| ext)
+                        ),
+                        Some("image/png" | "image/jpeg" | "image/webp")
+                    ))
+            {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("agents.{alias}.avatar"),
+                    "agents.{alias}.avatar must be a workspace-relative PNG, JPEG or WebP path"
+                );
+            }
             if agent.precheck.timeout_secs == 0 {
                 validation_bail!(
                     InvalidNumericRange,
@@ -28967,6 +29386,7 @@ impl Config {
         if self.wss.enabled
             && self.oidc.is_empty()
             && self.gateway.paired_tokens.is_empty()
+            && self.gateway.paired_token_users.is_empty()
             && !self.gateway.require_pairing
         {
             validation_bail!(
@@ -30229,6 +30649,50 @@ impl Config {
                         InvalidFormat,
                         format!("peer_groups.{group_name}.agents[{i}]"),
                         "peer_groups.{group_name}.agents[{i}] = {member_str:?} but agents.{member_str}.channels has no {needs_msg}",
+                    );
+                }
+            }
+            // Routes give an external peer an explicit delivery address. A
+            // route never grants admission: its key must already be one of the
+            // group's `external_peers`. Whether the group's channel takes routes
+            // is the channel's own declaration, which config cannot see; a send
+            // on a channel without peer routes refuses the route instead.
+            let mut route_keys: Vec<&String> = group.routes.keys().collect();
+            route_keys.sort();
+            let mut routed_peers = std::collections::HashSet::new();
+            for key in route_keys {
+                let route_path = format!("peer_groups.{group_name}.routes.{key}");
+                let peer = key.trim().trim_start_matches('@').to_lowercase();
+                if peer.is_empty() || peer == "*" {
+                    validation_bail!(
+                        InvalidFormat,
+                        route_path,
+                        "{route_path} must be keyed by one external peer, not {key:?}",
+                    );
+                }
+                if !routed_peers.insert(peer.clone()) {
+                    validation_bail!(
+                        InvalidFormat,
+                        route_path,
+                        "{route_path} routes a peer that another key of peer_groups.{group_name}.routes already routes",
+                    );
+                }
+                let listed = group.external_peers.iter().any(|entry| {
+                    entry.as_str().trim().trim_start_matches('@').to_lowercase() == peer
+                });
+                if !listed {
+                    validation_bail!(
+                        DanglingReference,
+                        route_path,
+                        "{route_path} is keyed by {key:?}, which is not in peer_groups.{group_name}.external_peers; a route does not admit a peer",
+                    );
+                }
+                let destination = group.routes[key].destination.trim();
+                if destination.is_empty() {
+                    validation_bail!(
+                        RequiredFieldEmpty,
+                        format!("{route_path}.destination"),
+                        "{route_path}.destination must name where messages to this peer are posted",
                     );
                 }
             }
@@ -34933,6 +35397,220 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn memory_external_rerank_defaults_are_off_and_bounded() {
+        let cfg: super::MemoryConfig = serde_json::from_str("{}").unwrap();
+        assert!(cfg.external_rerank.endpoint.is_empty());
+        assert!(cfg.external_rerank.model.is_empty());
+        assert_eq!(cfg.external_rerank.timeout_ms, 1_500);
+        assert_eq!(cfg.external_rerank.max_candidates, 16);
+        assert!(!cfg.external_rerank.allow_private_endpoint);
+
+        let def = super::MemoryConfig::default();
+        assert_eq!(
+            def.external_rerank.timeout_ms,
+            cfg.external_rerank.timeout_ms
+        );
+        assert_eq!(
+            def.external_rerank.max_candidates,
+            cfg.external_rerank.max_candidates
+        );
+        super::Config::default()
+            .validate()
+            .expect("the default config validates");
+    }
+
+    #[::core::prelude::v1::test]
+    fn memory_external_rerank_section_parses_from_toml() {
+        let cfg: super::MemoryConfig = toml::from_str(
+            r#"
+rerank_enabled = true
+rerank_strategy = "external"
+
+[external_rerank]
+endpoint = "http://127.0.0.1:8098"
+model = "bge-reranker-v2-m3"
+timeout_ms = 900
+max_candidates = 12
+allow_private_endpoint = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.external_rerank.endpoint, "http://127.0.0.1:8098");
+        assert_eq!(cfg.external_rerank.model, "bge-reranker-v2-m3");
+        assert_eq!(cfg.external_rerank.timeout_ms, 900);
+        assert_eq!(cfg.external_rerank.max_candidates, 12);
+        assert!(cfg.external_rerank.allow_private_endpoint);
+    }
+
+    #[::core::prelude::v1::test]
+    fn config_validate_guards_the_external_rerank_endpoint_host() {
+        let external = |endpoint: &str, allow_private: bool| {
+            let mut config = super::Config::default();
+            config.memory.rerank_enabled = true;
+            config.memory.rerank_strategy = "external".into();
+            config.memory.external_rerank.endpoint = endpoint.into();
+            config.memory.external_rerank.allow_private_endpoint = allow_private;
+            config.validate()
+        };
+
+        // A metadata or link-local literal is refused before any client is
+        // built, with or without the private opt-in.
+        for endpoint in [
+            "http://169.254.169.254/",
+            "http://169.254.169.254:8080/latest",
+            "http://169.254.10.20:8091",
+            "http://[fd00:ec2::254]/",
+            "http://100.100.100.200/",
+        ] {
+            for allow_private in [false, true] {
+                let err = external(endpoint, allow_private)
+                    .expect_err("a metadata endpoint must fail validation");
+                assert!(
+                    err.to_string().contains("never allowed"),
+                    "{endpoint} (allow_private {allow_private}): {err}"
+                );
+            }
+        }
+
+        // Private, loopback and local hosts need the opt-in.
+        for endpoint in [
+            "http://127.0.0.1:8098",
+            "http://[::1]:8098",
+            "http://localhost:8098",
+            "http://192.168.5.65:8091",
+            "http://reranker.local:8091",
+        ] {
+            let err = external(endpoint, false).expect_err("a private endpoint needs the opt-in");
+            assert!(
+                err.to_string()
+                    .contains("memory.external_rerank.allow_private_endpoint"),
+                "{endpoint}: {err}"
+            );
+            external(endpoint, true).expect("the opt-in admits a private endpoint");
+        }
+
+        external("https://rerank.example.com", false).expect("a public endpoint needs no opt-in");
+    }
+
+    #[::core::prelude::v1::test]
+    fn config_validate_checks_nat64_prefixes_when_the_external_rerank_is_on() {
+        let with_prefixes = |strategy: &str, prefixes: &[&str]| {
+            let mut config = super::Config::default();
+            config.memory.rerank_enabled = true;
+            config.memory.rerank_strategy = strategy.into();
+            config.memory.external_rerank.endpoint = "https://rerank.example.com/v1/rerank".into();
+            config.security.nat64_prefixes = prefixes.iter().map(|p| (*p).to_string()).collect();
+            config.validate()
+        };
+
+        with_prefixes("external", &[]).expect("no prefixes validates");
+        with_prefixes("external", &["64:ff9b::/96"]).expect("a valid prefix validates");
+        let err = with_prefixes("external", &["64:ff9b::/96", "not-a-prefix"])
+            .expect_err("a malformed prefix must fail validation");
+        let message = err.to_string();
+        assert!(message.contains("security.nat64_prefixes"), "{message}");
+        assert!(message.contains("not-a-prefix"), "{message}");
+        assert!(message.contains("rerank call is refused"), "{message}");
+
+        // Without the external strategy the rerank never reads the list, so
+        // this check leaves it to the paths that do.
+        with_prefixes("none", &["not-a-prefix"])
+            .expect("the list is not checked here when the external rerank is off");
+    }
+
+    #[::core::prelude::v1::test]
+    fn config_validate_skips_the_external_rerank_section_while_the_stage_is_off() {
+        // The runtime builds the endpoint client only with the stage on, so
+        // an unused section must not stop the config from loading.
+        let mut config = super::Config::default();
+        config.memory.rerank_enabled = false;
+        config.memory.rerank_strategy = "external".into();
+        config.memory.external_rerank.endpoint = String::new();
+        config.security.nat64_prefixes = vec!["not-a-prefix".to_string()];
+        config
+            .validate()
+            .expect("an unused external rerank section is not validated");
+
+        config.memory.rerank_enabled = true;
+        let err = config
+            .validate()
+            .expect_err("the same section fails once the stage is on");
+        assert!(
+            err.to_string()
+                .contains("memory.external_rerank.endpoint is required"),
+            "{err}"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn config_validate_checks_the_external_rerank_endpoint_and_bounds() {
+        let external = |endpoint: &str, timeout_ms: u64, max_candidates: usize| {
+            let mut config = super::Config::default();
+            config.memory.rerank_enabled = true;
+            config.memory.rerank_strategy = " External ".into();
+            config.memory.external_rerank.endpoint = endpoint.into();
+            config.memory.external_rerank.timeout_ms = timeout_ms;
+            config.memory.external_rerank.max_candidates = max_candidates;
+            config.memory.external_rerank.allow_private_endpoint = true;
+            config.validate()
+        };
+
+        external("http://127.0.0.1:8098", 1_500, 16).expect("a local endpoint validates");
+        external("https://rerank.example.com/v1/rerank", 1, 256).expect("bounds are inclusive");
+
+        for (endpoint, timeout_ms, max_candidates, field) in [
+            ("", 1_500, 16, "memory.external_rerank.endpoint"),
+            ("not a url", 1_500, 16, "memory.external_rerank.endpoint"),
+            (
+                "ftp://127.0.0.1/x",
+                1_500,
+                16,
+                "memory.external_rerank.endpoint",
+            ),
+            (
+                "http://127.0.0.1:8098",
+                0,
+                16,
+                "memory.external_rerank.timeout_ms",
+            ),
+            (
+                "http://127.0.0.1:8098",
+                super::MAX_EXTERNAL_RERANK_TIMEOUT_MS + 1,
+                16,
+                "memory.external_rerank.timeout_ms",
+            ),
+            (
+                "http://127.0.0.1:8098",
+                1_500,
+                0,
+                "memory.external_rerank.max_candidates",
+            ),
+            (
+                "http://127.0.0.1:8098",
+                1_500,
+                super::MAX_EXTERNAL_RERANK_CANDIDATES + 1,
+                "memory.external_rerank.max_candidates",
+            ),
+        ] {
+            let err = external(endpoint, timeout_ms, max_candidates)
+                .expect_err("invalid external rerank settings must fail validation");
+            assert!(
+                err.to_string().contains(field),
+                "expected {field}, got {err}"
+            );
+        }
+
+        // Another strategy leaves the section unchecked, so an empty
+        // endpoint does not stop a config that never uses it.
+        let mut config = super::Config::default();
+        config.memory.rerank_strategy = "mmr".into();
+        config.memory.external_rerank.timeout_ms = 0;
+        config
+            .validate()
+            .expect("unused external settings are not checked");
+    }
+
+    #[::core::prelude::v1::test]
     fn skill_bundle_admits_skill_honors_include_and_exclude() {
         let mut bundle = super::SkillBundleConfig::default();
         assert!(bundle.admits_skill("anything"));
@@ -35568,6 +36246,44 @@ zeroclaw-operators = "operator"
         config
             .validate()
             .expect("an existing paired token is a path");
+
+        config.gateway.paired_tokens.clear();
+        config
+            .gateway
+            .paired_token_users
+            .insert("a".repeat(64), "alice".into());
+        config
+            .validate()
+            .expect("a roster-bound paired token is a path too");
+    }
+
+    /// The binding map is gateway-managed state: no property-path surface
+    /// (the gateway's config API, RPC `config/set`) may read or write it.
+    #[::core::prelude::v1::test]
+    fn paired_token_users_is_not_a_config_property() {
+        let mut config = Config::default();
+        config
+            .gateway
+            .paired_token_users
+            .insert("a".repeat(64), "alice".into());
+        assert!(
+            !config
+                .prop_fields()
+                .iter()
+                .any(|p| p.name.starts_with("gateway.paired_token_users")
+                    || p.name.starts_with("gateway.paired-token-users")),
+            "the binding map must not surface as a property"
+        );
+        for path in [
+            "gateway.paired_token_users",
+            "gateway.paired-token-users",
+            &format!("gateway.paired_token_users.{}", "b".repeat(64)),
+        ] {
+            assert!(
+                config.set_prop(path, "alice").is_err(),
+                "{path} must not be settable"
+            );
+        }
     }
 
     #[::core::prelude::v1::test]
@@ -43499,6 +44215,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
     #[test]
     async fn matrix_config_serde() {
         let mc = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -43544,6 +44261,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
     #[test]
     async fn matrix_config_toml_roundtrip() {
         let mc = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -43774,6 +44492,7 @@ access_token = "tok"
             matrix: HashMap::from([(
                 "default".to_string(),
                 MatrixConfig {
+                    owner_user_id: None,
                     ack_reaction_in_progress: None,
                     ack_reaction_done: None,
                     ack_reaction_error: None,
@@ -44616,6 +45335,7 @@ allowed_numbers = ["+1", "+2"]
             g.paired_tokens.is_empty(),
             "No pre-paired tokens by default"
         );
+        assert!(g.paired_token_users.is_empty());
         assert_eq!(g.pair_rate_limit_per_minute, 10);
         assert_eq!(g.webhook_rate_limit_per_minute, 60);
         assert!(!g.trust_forwarded_headers);
@@ -44648,6 +45368,7 @@ allowed_numbers = ["+1", "+2"]
             allow_public_bind: false,
             allow_remote_admin: false,
             paired_tokens: vec!["zc_test_token".into()],
+            paired_token_users: HashMap::from([("a".repeat(64), "alice".to_string())]),
             pair_rate_limit_per_minute: 12,
             webhook_rate_limit_per_minute: 80,
             webhook_secret: None,
@@ -44657,6 +45378,7 @@ allowed_numbers = ["+1", "+2"]
             idempotency_ttl_secs: 600,
             idempotency_max_keys: 4096,
             session_persistence: true,
+            acp_webchat_cutover: false,
             session_ttl_hours: 0,
             session_titles: false,
             websocket_ping_interval_secs: 30,
@@ -44679,6 +45401,7 @@ allowed_numbers = ["+1", "+2"]
         assert!(!parsed.session_titles);
         assert!(!parsed.allow_public_bind);
         assert_eq!(parsed.paired_tokens, vec!["zc_test_token"]);
+        assert_eq!(parsed.paired_token_users, g.paired_token_users);
         assert_eq!(parsed.pair_rate_limit_per_minute, 12);
         assert_eq!(parsed.webhook_rate_limit_per_minute, 80);
         assert!(parsed.trust_forwarded_headers);
@@ -47231,6 +47954,14 @@ name = "weather-tool"
             (
                 "security",
                 "[security]\naudit = \"should-be-a-table-not-a-string\"\n",
+            ),
+            (
+                "tools.send_via",
+                "[tools]\noptional = []\n\n[tools.send_via]\nmax_attachments = \"none\" # off\n",
+            ),
+            (
+                "tools",
+                "[tools]\noptional = \"bad\"\n\n[tools.send_via]\nmax_attachments = \"none\" # off\n",
             ),
         ] {
             let raw =
@@ -52411,6 +53142,206 @@ high_entropy_tokens = false
     }
 
     #[test]
+    async fn validate_mcp_config_accepts_oauth_server() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth: true,
+                oauth_scopes: Some(vec!["openid".to_string(), "profile".to_string()]),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        validate_mcp_config(&cfg).expect("oauth http server should validate");
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_oauth_with_authorization_header() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth: true,
+                headers: HashMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer static".to_string(),
+                )]),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        let err = validate_mcp_config(&cfg).expect_err("two bearer credentials should fail");
+        assert!(
+            err.to_string().contains("authorization header"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_oauth_with_lowercase_authorization_header() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth: true,
+                headers: HashMap::from([("authorization".to_string(), "x".to_string())]),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        let err = validate_mcp_config(&cfg).expect_err("case-insensitive clash should fail");
+        assert!(
+            err.to_string().contains("authorization header"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_oauth_on_stdio() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                name: "svc".to_string(),
+                transport: McpTransport::Stdio,
+                command: "server".to_string(),
+                oauth: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = validate_mcp_config(&cfg).expect_err("oauth on stdio should fail");
+        assert!(
+            err.to_string().contains("require transport=http"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_oauth_fields_without_oauth_enabled() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth_client_id: Some("client-123".to_string()),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        let err = validate_mcp_config(&cfg).expect_err("client id without oauth should fail");
+        assert!(
+            err.to_string().contains("require oauth = true"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_empty_oauth_client_id() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth: true,
+                oauth_client_id: Some("  ".to_string()),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        let err = validate_mcp_config(&cfg).expect_err("empty client id should fail");
+        assert!(
+            err.to_string()
+                .contains("oauth_client_id must not be empty"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_non_grammatical_oauth_client_id() {
+        for client_id in ["client 123", "client\u{7}", "cli\"ent"] {
+            let cfg = McpConfig {
+                enabled: true,
+                servers: vec![McpServerConfig {
+                    oauth: true,
+                    oauth_client_id: Some(client_id.to_string()),
+                    ..http_server("svc", "https://mcp.example.com/mcp")
+                }],
+                ..Default::default()
+            };
+            let err = match validate_mcp_config(&cfg) {
+                Ok(()) => panic!("client id {client_id:?} must be rejected"),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains("accepted client-id alphabet"),
+                "got: {err}"
+            );
+        }
+        // RFC 6749-legal ids (including the URL-ish and base64-ish shapes ASes
+        // actually issue) must keep validating.
+        for client_id in [
+            "a",
+            "client-123",
+            "client_123",
+            "a.b~c-d",
+            "c1/2+3=4",
+            "cli/ent",
+        ] {
+            let cfg = McpConfig {
+                enabled: true,
+                servers: vec![McpServerConfig {
+                    oauth: true,
+                    oauth_client_id: Some(client_id.to_string()),
+                    ..http_server("svc", "https://mcp.example.com/mcp")
+                }],
+                ..Default::default()
+            };
+            if let Err(err) = validate_mcp_config(&cfg) {
+                panic!("client id {client_id:?} must validate: {err}");
+            }
+        }
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_malformed_oauth_scopes() {
+        for scopes in [
+            vec![],
+            vec!["has space".to_string()],
+            vec!["has\"quote".to_string()],
+            vec!["has\\backslash".to_string()],
+            vec!["".to_string()],
+        ] {
+            let cfg = McpConfig {
+                enabled: true,
+                servers: vec![McpServerConfig {
+                    oauth: true,
+                    oauth_scopes: Some(scopes.clone()),
+                    ..http_server("svc", "https://mcp.example.com/mcp")
+                }],
+                ..Default::default()
+            };
+            let err = validate_mcp_config(&cfg).expect_err("malformed scopes should fail");
+            assert!(err.to_string().contains("scope"), "got: {err}");
+        }
+    }
+
+    #[test]
+    async fn validate_mcp_config_accepts_rfc6749_scope_grammar() {
+        // Printable ASCII except '"' and '\\' is the RFC 6749 scope-token
+        // alphabet (%x21 / %x23-5B / %x5D-7E: backtick and '~' are inside it);
+        // URL-shaped scopes must keep validating.
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth: true,
+                oauth_scopes: Some(vec![
+                    "openid".to_string(),
+                    "offline_access".to_string(),
+                    "https://mcp.example.com/mcp".to_string(),
+                    "read:items!*()-./_[]`~".to_string(),
+                ]),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        validate_mcp_config(&cfg).expect("RFC 6749 scope tokens should validate");
+    }
+
+    #[test]
     async fn mcp_transport_required_leaf_is_the_single_source() {
         // The relationship every consumer reads. Wire names must match the
         // `rename_all = "lowercase"` serde representation.
@@ -52625,6 +53556,70 @@ bot_token = "enc:v1:UNRELATED-CIPHERTEXT-THAT-MUST-SURVIVE"
         config.loaded_from = Some(config_path.clone());
         config.config_path = config_path;
         config
+    }
+
+    /// Every pairing persist rewrites `gateway.paired_token_users` as a whole
+    /// next to `paired_tokens`: an incremental save must add new bindings and
+    /// drop revoked ones on disk, and drop the table once it is empty.
+    #[test]
+    async fn save_dirty_writes_and_prunes_paired_token_users() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "schema_version = {}\n",
+                crate::migration::CURRENT_SCHEMA_VERSION
+            ),
+        )
+        .unwrap();
+        let mut config = Config {
+            config_path: config_path.clone(),
+            ..Default::default()
+        };
+        config.secrets.encrypt = false;
+        let reload = |path: &std::path::Path| -> Config {
+            let written = std::fs::read_to_string(path).unwrap();
+            toml::from_str(&written)
+                .unwrap_or_else(|e| panic!("rewritten config must reparse: {e}\n---\n{written}"))
+        };
+
+        let shared = "c".repeat(64);
+        let alice = "a".repeat(64);
+        let bob = "b".repeat(64);
+        config.gateway.paired_tokens = vec![shared.clone()];
+        config.gateway.paired_token_users =
+            HashMap::from([(alice.clone(), "alice".into()), (bob.clone(), "bob".into())]);
+        config.mark_dirty("gateway.paired_tokens");
+        config.mark_dirty("gateway.paired_token_users");
+        config.save_dirty().await.expect("first save");
+        let on_disk = reload(&config_path);
+        assert_eq!(on_disk.gateway.paired_tokens, vec![shared.clone()]);
+        assert_eq!(
+            on_disk.gateway.paired_token_users,
+            config.gateway.paired_token_users
+        );
+
+        config.gateway.paired_token_users.remove(&alice);
+        config.mark_dirty("gateway.paired_tokens");
+        config.mark_dirty("gateway.paired_token_users");
+        config.save_dirty().await.expect("revocation save");
+        assert_eq!(
+            reload(&config_path).gateway.paired_token_users,
+            HashMap::from([(bob.clone(), "bob".to_string())]),
+            "a revoked binding must be gone from disk"
+        );
+
+        config.gateway.paired_token_users.clear();
+        config.mark_dirty("gateway.paired_tokens");
+        config.mark_dirty("gateway.paired_token_users");
+        config.save_dirty().await.expect("last revocation save");
+        let written = std::fs::read_to_string(&config_path).unwrap();
+        assert!(
+            !written.contains("paired_token_users"),
+            "an empty binding map leaves no table behind; got:\n{written}"
+        );
+        assert_eq!(reload(&config_path).gateway.paired_tokens, vec![shared]);
     }
 
     #[test]
@@ -56046,6 +57041,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn matrix_secret_fields_discovered() {
         let mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56090,6 +57086,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn matrix_secret_fields_empty_not_set() {
         let mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56139,6 +57136,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn set_secret_updates_field() {
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56177,6 +57175,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn set_secret_unknown_name_fails() {
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56226,6 +57225,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         config.channels.matrix.insert(
             "default".to_string(),
             MatrixConfig {
+                owner_user_id: None,
                 ack_reaction_in_progress: None,
                 ack_reaction_done: None,
                 ack_reaction_error: None,
@@ -56274,6 +57274,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         config.channels.matrix.insert(
             "default".to_string(),
             MatrixConfig {
+                owner_user_id: None,
                 ack_reaction_in_progress: None,
                 ack_reaction_done: None,
                 ack_reaction_error: None,
@@ -56327,6 +57328,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         config.channels.matrix.insert(
             "default".to_string(),
             MatrixConfig {
+                owner_user_id: None,
                 ack_reaction_in_progress: None,
                 ack_reaction_done: None,
                 ack_reaction_error: None,
@@ -56448,6 +57450,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         let store = crate::secrets::SecretStore::new(dir.path(), true);
 
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56497,6 +57500,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         let store = crate::secrets::SecretStore::new(dir.path(), true);
 
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56542,6 +57546,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         let store = crate::secrets::SecretStore::new(dir.path(), false);
 
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56582,6 +57587,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
 
     fn test_matrix_config() -> MatrixConfig {
         MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56727,6 +57733,22 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         assert_description(&email, ".observer_mode", "never modifies any IMAP flag");
         assert_description(&email, ".html_image_domains", "reduced to its alt text");
         assert_description(&email, ".quote_original", "quotes the message it answers");
+
+        let send_via = SendViaToolConfig::default().prop_fields();
+        assert_description(&send_via, ".max_attachments", "files attached to one");
+        assert_description(&send_via, ".max_attachment_bytes", "each attached file");
+        assert_description(
+            &send_via,
+            ".max_total_attachment_bytes",
+            "combined size in bytes",
+        );
+
+        let peer_group = crate::multi_agent::PeerGroupConfig::default().prop_fields();
+        assert_description(
+            &peer_group,
+            ".attachments_enabled",
+            "may attach workspace files",
+        );
 
         let model_provider = ModelProviderConfig::default().prop_fields();
         assert_description(
@@ -60473,6 +61495,10 @@ allowed_users = []
                 "rate_limit_max_keys",
                 "how many client keys the rate limiter tracks",
             ),
+            (
+                "gateway.paired_token_users",
+                "maps SHA-256 hashes of pairing tokens to roster principal IDs",
+            ),
             ("max_auth_lifetime_secs", "a duration"),
             ("token_ttl_secs", "a duration"),
             (
@@ -60514,6 +61540,10 @@ allowed_users = []
             (
                 "egress_allow_private",
                 "egress policy for private network addresses",
+            ),
+            (
+                "allow_private_endpoint",
+                "a switch for sending memory text to a private network address",
             ),
             (
                 "trusted_publisher_keys",
@@ -61841,6 +62871,37 @@ allowed_users = []
     }
 
     #[test]
+    async fn agent_avatar_is_optional_and_scoped_to_a_workspace_image() {
+        let mut config = multi_agent_test_config();
+        assert_eq!(config.agents["alpha"].avatar, None);
+        let key = "agents.alpha.avatar";
+        for path in ["avatar.png", "icons/team.JPEG", "a.jpg", "icons/role.webp"] {
+            config.set_prop(key, path).unwrap();
+            config.validate().unwrap();
+            let restored: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(restored.get_prop(key).unwrap(), path);
+        }
+        for path in [
+            "/abs.png",
+            "../other.png",
+            "nested/../other.png",
+            r"C:\avatar.png",
+            "https://example.com/b.jpg",
+            "a.svg",
+            "a.gif",
+            "data:image/png;base64,foo.png",
+        ] {
+            config.set_prop(key, path).unwrap();
+            assert!(
+                config.validate().unwrap_err().to_string().contains(key),
+                "{path}"
+            );
+        }
+        config.set_prop(key, "").unwrap();
+        config.validate().unwrap();
+    }
+
+    #[test]
     async fn plugin_channel_instance_uses_ordinary_agent_channel_reference() {
         let mut config = multi_agent_test_config();
         config.channels.plugin.insert(
@@ -62361,6 +63422,193 @@ allowed_users = []
         config
             .validate()
             .expect("two-member same-channel peer group must validate cleanly");
+    }
+
+    /// `alpha` listening on `discord.ops`, in peer group `bots` with one
+    /// external peer, and `routes` as given: `(key, destination)`.
+    fn discord_route_test_config(group_channel: &str, routes: &[(&str, &str)]) -> Config {
+        let mut config = multi_agent_test_config();
+        config
+            .channels
+            .discord
+            .insert("ops".to_string(), DiscordConfig::default());
+        config
+            .agents
+            .get_mut("alpha")
+            .expect("test config has alpha")
+            .channels
+            .push(crate::providers::ChannelRef::new("discord.ops"));
+        let group = crate::multi_agent::PeerGroupConfig {
+            channel: group_channel.into(),
+            agents: vec![crate::multi_agent::AgentAlias::new("alpha")],
+            external_peers: vec![crate::multi_agent::PeerUsername::new("111111111111111111")],
+            routes: routes
+                .iter()
+                .map(|(key, destination)| {
+                    (
+                        (*key).to_string(),
+                        crate::multi_agent::PeerRouteConfig {
+                            destination: (*destination).to_string(),
+                            mention: false,
+                        },
+                    )
+                })
+                .collect(),
+            ..crate::multi_agent::PeerGroupConfig::default()
+        };
+        config.peer_groups.insert("bots".to_string(), group);
+        config
+    }
+
+    fn route_validation_error(config: &Config) -> String {
+        config
+            .validate()
+            .expect_err("invalid route must fail validation")
+            .to_string()
+    }
+
+    #[test]
+    async fn validate_accepts_discord_peer_route() {
+        let config = discord_route_test_config(
+            "discord.ops",
+            &[("111111111111111111", "333333333333333333")],
+        );
+        config
+            .validate()
+            .expect("a listed peer routed to a channel ID validates");
+    }
+
+    #[test]
+    async fn validate_rejects_route_for_peer_outside_external_peers() {
+        let config = discord_route_test_config(
+            "discord.ops",
+            &[("222222222222222222", "333333333333333333")],
+        );
+        let msg = route_validation_error(&config);
+        assert!(
+            msg.contains("peer_groups.bots.routes.222222222222222222"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("not in peer_groups.bots.external_peers"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_wildcard_route_key() {
+        let mut config = discord_route_test_config("discord.ops", &[("*", "333333333333333333")]);
+        config.peer_groups.get_mut("bots").unwrap().external_peers =
+            vec![crate::multi_agent::PeerUsername::new("*")];
+        let msg = route_validation_error(&config);
+        assert!(msg.contains("must be keyed by one external peer"), "{msg}");
+    }
+
+    #[test]
+    async fn validate_accepts_any_listed_peer_as_a_route_key() {
+        // The key format is the channel's business: config only requires the
+        // key to be one of the group's external peers.
+        let mut config =
+            discord_route_test_config("discord.ops", &[("@operator", "333333333333333333")]);
+        config.peer_groups.get_mut("bots").unwrap().external_peers =
+            vec![crate::multi_agent::PeerUsername::new("@operator")];
+        config
+            .validate()
+            .expect("a listed peer is a valid route key");
+
+        let config = discord_route_test_config(
+            "discord.ops",
+            &[("@111111111111111111", "333333333333333333")],
+        );
+        config
+            .validate()
+            .expect("a leading @ on a listed peer key is accepted");
+    }
+
+    #[test]
+    async fn validate_rejects_an_empty_route_destination() {
+        for destination in ["", "  "] {
+            let config =
+                discord_route_test_config("discord.ops", &[("111111111111111111", destination)]);
+            let msg = route_validation_error(&config);
+            assert!(
+                msg.contains("peer_groups.bots.routes.111111111111111111.destination"),
+                "{destination:?}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    async fn validate_leaves_route_support_to_the_channel() {
+        // Config cannot see whether a channel takes peer routes; the channel
+        // declares it, and a send on a channel without them refuses the route.
+        let mut config = multi_agent_test_config();
+        let group = crate::multi_agent::PeerGroupConfig {
+            channel: "telegram".into(),
+            agents: vec![crate::multi_agent::AgentAlias::new("alpha")],
+            external_peers: vec![crate::multi_agent::PeerUsername::new("@operator")],
+            routes: [(
+                "@operator".to_string(),
+                crate::multi_agent::PeerRouteConfig {
+                    destination: "12345".to_string(),
+                    mention: false,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..crate::multi_agent::PeerGroupConfig::default()
+        };
+        config.peer_groups.insert("team_chat".to_string(), group);
+        config
+            .validate()
+            .expect("route support is checked by the channel at send time");
+    }
+
+    #[test]
+    async fn validate_rejects_two_route_keys_for_one_peer() {
+        let config = discord_route_test_config(
+            "discord",
+            &[
+                ("111111111111111111", "333333333333333333"),
+                ("@111111111111111111", "444444444444444444"),
+            ],
+        );
+        let msg = route_validation_error(&config);
+        assert!(msg.contains("already routes"), "{msg}");
+    }
+
+    #[test]
+    async fn collect_warnings_flags_route_for_a_peer_the_group_ignores() {
+        let mut config = discord_route_test_config(
+            "discord.ops",
+            &[("111111111111111111", "333333333333333333")],
+        );
+        config.peer_groups.get_mut("bots").unwrap().ignore =
+            vec![crate::multi_agent::PeerUsername::new("111111111111111111")];
+        let warnings = warnings_with_code(&config, "peer_group_route_ignored");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(
+            warnings[0].path,
+            "peer_groups.bots.routes.111111111111111111"
+        );
+
+        let clean = discord_route_test_config(
+            "discord.ops",
+            &[("111111111111111111", "333333333333333333")],
+        );
+        assert!(warnings_with_code(&clean, "peer_group_route_ignored").is_empty());
+
+        let mut wildcard = discord_route_test_config(
+            "discord.ops",
+            &[("111111111111111111", "333333333333333333")],
+        );
+        wildcard.peer_groups.get_mut("bots").unwrap().ignore =
+            vec![crate::multi_agent::PeerUsername::new("*")];
+        assert_eq!(
+            warnings_with_code(&wildcard, "peer_group_route_ignored").len(),
+            1,
+            "ignore = [\"*\"] covers every routed peer"
+        );
     }
 
     const PEER_GROUP_CHANNEL_DANGLING_WARNING: &str = "peer_group_channel_dangling";
@@ -64301,6 +65549,23 @@ group_policy = "all"
         config.memory.rerank_threshold = 10;
 
         assert!(inert_knob_paths(&config).is_empty());
+    }
+
+    /// The external rerank stage is wired into memory injection, so its knobs
+    /// are live and must not be reported as having no effect.
+    #[test]
+    async fn validate_memory_semantics_does_not_report_live_rerank_knobs() {
+        let mut config = Config::default();
+        config.memory.rerank_enabled = true;
+        config.memory.rerank_threshold = 10;
+        config.memory.rerank_strategy = "external".into();
+        config.memory.external_rerank.endpoint = "http://127.0.0.1:8098".into();
+
+        assert!(
+            inert_knob_paths(&config).is_empty(),
+            "{:?}",
+            inert_knob_paths(&config)
+        );
     }
 
     #[test]

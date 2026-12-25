@@ -229,7 +229,7 @@ The transcript reaches the agent as message content with a `[Voice]` prefix foll
   one whose download or transcription fails, or whose transcript comes back
   empty. Such a note is dropped before it reaches the agent: audio has no media
   placeholder, so the message is left empty and discarded, and the reason is
-  logged.
+  logged. An admitted direct message or positively addressed group voice note also receives a short text explanation when the existing mention rules permit it.
 - Only voice notes are read. Other audio, such as a forwarded clip or a music
   file, is ignored unless `transcription.transcribe_non_ptt_audio = true`.
 
