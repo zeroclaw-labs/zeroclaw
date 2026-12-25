@@ -239,6 +239,11 @@ type FragEntry = (Vec<Option<Vec<u8>>>, Instant);
 /// claiming more is dropped as malformed.
 const MAX_LARK_WS_FRAGMENTS: usize = 1024;
 
+/// Bounded queue of accepted WS messages awaiting delivery to the channel.
+/// Post attachments are downloaded by a single ordered worker so the socket
+/// read loop can keep acknowledging frames and sending heartbeats.
+const LARK_WS_OUTBOUND_QUEUE_CAPACITY: usize = 64;
+
 /// Feed one WS DATA frame into fragment reassembly. `sum` is the frame's raw
 /// `sum` header, empty when the frame has none. Returns the message payload
 /// once all announced fragments have arrived, or `None` while some are still
@@ -1376,6 +1381,14 @@ impl LarkChannel {
         self.platform.ws_base()
     }
 
+    fn ws_endpoint_url(&self) -> String {
+        #[cfg(test)]
+        if let Some(ref url) = self.api_base_override {
+            return format!("{url}/callback/ws/endpoint");
+        }
+        format!("{}/callback/ws/endpoint", self.ws_base())
+    }
+
     fn tenant_access_token_url(&self) -> String {
         format!("{}/auth/v3/tenant_access_token/internal", self.api_base())
     }
@@ -1466,7 +1479,7 @@ impl LarkChannel {
     async fn get_ws_endpoint(&self) -> anyhow::Result<(String, WsClientConfig)> {
         let resp = self
             .http_client()
-            .post(format!("{}/callback/ws/endpoint", self.ws_base()))
+            .post(self.ws_endpoint_url())
             .header("locale", self.platform.locale_header())
             .json(&serde_json::json!({
                 "AppID": self.app_id,
@@ -1561,6 +1574,9 @@ impl LarkChannel {
             anyhow::bail!("initial ping failed");
         }
         let mut frag_cache: HashMap<String, FragEntry> = HashMap::new();
+        let (outbound_tx, outbound_rx) =
+            tokio::sync::mpsc::channel::<WsOutboundItem>(LARK_WS_OUTBOUND_QUEUE_CAPACITY);
+        let mut outbound_worker = Box::pin(run_ws_outbound_worker(self.clone(), outbound_rx, tx));
 
         loop {
             tokio::select! {
@@ -1587,6 +1603,10 @@ impl LarkChannel {
                         ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown), "heartbeat timeout, reconnecting");
                         break;
                     }
+                }
+
+                _ = outbound_worker.as_mut() => {
+                    break;
                 }
 
                 msg = read.next() => {
@@ -1692,107 +1712,129 @@ impl LarkChannel {
                         seen.insert(lark_msg.message_id.clone(), now);
                     }
 
-                    // Decode content by type (mirrors clawdbot-feishu parsing)
-                    let mut group_gate_checked = false;
-                    let (text, post_mentioned_open_ids) = match lark_msg.message_type.as_str() {
-                        "text" => {
-                            let v: serde_json::Value = match serde_json::from_str(&lark_msg.content) {
-                                Ok(v) => v,
-                                Err(_) => continue,
-                            };
-                            match v.get("text").and_then(|t| t.as_str()).filter(|s| !s.is_empty()) {
-                                Some(t) => (t.to_string(), Vec::new()),
-                                None => continue,
-                            }
-                        }
-                        "post" => {
-                            match self
-                                .prepare_post_content(
-                                    &lark_msg.message_id,
-                                    &lark_msg.content,
-                                    &lark_msg.chat_type,
-                                    &lark_msg.mentions,
-                                )
-                                .await
-                            {
-                                Some((text, mentioned_open_ids)) => {
-                                    group_gate_checked = true;
-                                    (text, mentioned_open_ids)
+                    // Decode content by type (mirrors clawdbot-feishu parsing).
+                    // Post attachments are only parsed and mention-gated here;
+                    // downloads happen on the outbound worker so this socket
+                    // loop keeps reading, acknowledging, and heartbeating.
+                    let outbound_item = if lark_msg.message_type == "post" {
+                        let Some(parsed) = self.parse_gated_post_content(
+                            &lark_msg.content,
+                            &lark_msg.chat_type,
+                            &lark_msg.mentions,
+                        ) else {
+                            continue;
+                        };
+                        WsOutboundItem::Post(PendingWsPost {
+                            message_id: lark_msg.message_id.clone(),
+                            chat_id: lark_msg.chat_id.clone(),
+                            sender_open_id: sender_open_id.to_string(),
+                            text: parsed.text,
+                            attachments: parsed.attachments,
+                        })
+                    } else {
+                        let text = match lark_msg.message_type.as_str() {
+                            "text" => {
+                                let v: serde_json::Value = match serde_json::from_str(&lark_msg.content) {
+                                    Ok(v) => v,
+                                    Err(_) => continue,
+                                };
+                                match v.get("text").and_then(|t| t.as_str()).filter(|s| !s.is_empty()) {
+                                    Some(t) => t.to_string(),
+                                    None => continue,
                                 }
-                                None => continue,
                             }
-                        }
-                        "image" => {
-                            let v: serde_json::Value = match serde_json::from_str(&lark_msg.content) {
-                                Ok(v) => v,
-                                Err(_) => continue,
-                            };
-                            let image_key = match v.get("image_key").and_then(|k| k.as_str()) {
-                                Some(k) => k.to_string(),
-                                None => { ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "WS: image message missing image_key"); continue; }
-                            };
-                            let marker = self
-                                .resolve_image_marker(&lark_msg.message_id, &image_key)
-                                .await;
-                            (marker, Vec::new())
-                        }
-                        "file" => {
-                            let v: serde_json::Value = match serde_json::from_str(&lark_msg.content) {
-                                Ok(v) => v,
-                                Err(_) => continue,
-                            };
-                            let file_key = match v.get("file_key").and_then(|k| k.as_str()) {
-                                Some(k) => k.to_string(),
-                                None => { ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "WS: file message missing file_key"); continue; }
-                            };
-                            let file_name = v.get("file_name")
-                                .and_then(|n| n.as_str())
-                                .unwrap_or("unknown_file")
-                                .to_string();
-                            let content = self
-                                .resolve_file_content(
+                            "image" => {
+                                let v: serde_json::Value = match serde_json::from_str(&lark_msg.content) {
+                                    Ok(v) => v,
+                                    Err(_) => continue,
+                                };
+                                let image_key = match v.get("image_key").and_then(|k| k.as_str()) {
+                                    Some(k) => k.to_string(),
+                                    None => { ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "WS: image message missing image_key"); continue; }
+                                };
+                                self.resolve_image_marker(&lark_msg.message_id, &image_key)
+                                    .await
+                            }
+                            "file" => {
+                                let v: serde_json::Value = match serde_json::from_str(&lark_msg.content) {
+                                    Ok(v) => v,
+                                    Err(_) => continue,
+                                };
+                                let file_key = match v.get("file_key").and_then(|k| k.as_str()) {
+                                    Some(k) => k.to_string(),
+                                    None => { ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "WS: file message missing file_key"); continue; }
+                                };
+                                let file_name = v.get("file_name")
+                                    .and_then(|n| n.as_str())
+                                    .unwrap_or("unknown_file")
+                                    .to_string();
+                                self.resolve_file_content(
                                     &lark_msg.message_id,
                                     &file_key,
                                     &file_name,
                                 )
-                                .await;
-                            (content, Vec::new())
+                                .await
+                            }
+                            "audio" => {
+                                let Some(manager) = self.transcription_manager.as_deref() else {
+                                    ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), &format!("WS: audio message in {} (transcription not configured)", lark_msg.chat_id));
+                                    continue;
+                                };
+                                let transcript = self.try_transcribe_audio_message(
+                                    &lark_msg.message_id,
+                                    &lark_msg.content,
+                                    manager,
+                                ).await;
+                                let Some(text) = transcript else { continue; };
+                                text
+                            }
+                            "list" => match parse_list_content(&lark_msg.content) {
+                                Some(t) => t,
+                                None => { ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "WS: list message with no extractable text"); continue; }
+                            },
+                            _ => { ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), &format!("WS: skipping unsupported type '{}'", lark_msg.message_type)); continue; }
+                        };
+
+                        let text = text.trim().to_string();
+                        if text.is_empty() { continue; }
+
+                        // Group-chat: only respond when explicitly @-mentioned
+                        let bot_open_id = self.resolved_bot_open_id();
+                        if lark_msg.chat_type == "group"
+                            && !should_respond_in_group(
+                                self.mention_only,
+                                bot_open_id.as_deref(),
+                                &lark_msg.mentions,
+                                &[],
+                            )
+                        {
+                            continue;
                         }
-                        "audio" => {
-                            let Some(manager) = self.transcription_manager.as_deref() else {
-                                ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), &format!("WS: audio message in {} (transcription not configured)", lark_msg.chat_id));
-                                continue;
-                            };
-                            let transcript = self.try_transcribe_audio_message(
-                                &lark_msg.message_id,
-                                &lark_msg.content,
-                                manager,
-                            ).await;
-                            let Some(text) = transcript else { continue; };
-                            (text, Vec::new())
-                        }
-                        "list" => match parse_list_content(&lark_msg.content) {
-                            Some(t) => (t, Vec::new()),
-                            None => { ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "WS: list message with no extractable text"); continue; }
-                        },
-                        _ => { ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), &format!("WS: skipping unsupported type '{}'", lark_msg.message_type)); continue; }
+
+                        WsOutboundItem::Ready(Box::new(self.build_ws_channel_message(
+                            &lark_msg.message_id,
+                            &lark_msg.chat_id,
+                            sender_open_id,
+                            text,
+                        )))
                     };
 
-                    let text = text.trim().to_string();
-                    if text.is_empty() { continue; }
-
-                    // Group-chat: only respond when explicitly @-mentioned
-                    let bot_open_id = self.resolved_bot_open_id();
-                    if !group_gate_checked
-                        && lark_msg.chat_type == "group"
-                        && !should_respond_in_group(
-                            self.mention_only,
-                            bot_open_id.as_deref(),
-                            &lark_msg.mentions,
-                            &post_mentioned_open_ids,
-                        )
-                    {
-                        continue;
+                    match outbound_tx.try_send(outbound_item) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                            ::zeroclaw_log::record!(
+                                WARN,
+                                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                    .with_attrs(::serde_json::json!({
+                                        "message_id": lark_msg.message_id,
+                                        "error_key": "lark.ws.outbound_queue_full",
+                                    })),
+                                "WS: outbound queue full; dropping message"
+                            );
+                            continue;
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
                     }
 
                     if self.ack_reactions {
@@ -1824,29 +1866,6 @@ impl LarkChannel {
                         }
                     });
                     } // if self.ack_reactions
-
-                    let channel_msg = ChannelMessage {
-                        id: lark_msg.message_id.clone(),
-                        sender: self
-                            .resolve_sender(&lark_msg.chat_id, Some(sender_open_id))
-                            .to_string(),
-                        reply_target: lark_msg.chat_id.clone(),
-                        content: text,
-                        channel: self.channel_name().to_string(),
-            channel_alias: Some(self.alias.clone()),
-                        timestamp: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs(),
-                        thread_ts: None,
-                        interruption_scope_id: None,
-                    attachments: vec![],
-                        subject: None,
-
-                        ..Default::default()};
-
-                    ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), &format!("WS: message in {}", lark_msg.chat_id));
-                    if tx.send(channel_msg).await.is_err() { break; }
                 }
             }
         }
@@ -1929,6 +1948,28 @@ impl LarkChannel {
         *cached = None;
     }
 
+    /// Parse a post and apply the group mention gate before any network work.
+    fn parse_gated_post_content(
+        &self,
+        content: &str,
+        chat_type: &str,
+        mentions: &[serde_json::Value],
+    ) -> Option<ParsedPostContent> {
+        let parsed = parse_post_content_details(content)?;
+        let bot_open_id = self.resolved_bot_open_id();
+        if chat_type == "group"
+            && !should_respond_in_group(
+                self.mention_only,
+                bot_open_id.as_deref(),
+                mentions,
+                &parsed.mentioned_open_ids,
+            )
+        {
+            return None;
+        }
+        Some(parsed)
+    }
+
     /// Parse a post, apply the group mention gate before any network work, then
     /// download embedded attachments and append their markers to the caption.
     async fn prepare_post_content(
@@ -1942,22 +1983,39 @@ impl LarkChannel {
             text,
             mentioned_open_ids,
             attachments,
-        } = parse_post_content_details(content)?;
-        let bot_open_id = self.resolved_bot_open_id();
-        if chat_type == "group"
-            && !should_respond_in_group(
-                self.mention_only,
-                bot_open_id.as_deref(),
-                mentions,
-                &mentioned_open_ids,
-            )
-        {
-            return None;
-        }
+        } = self.parse_gated_post_content(content, chat_type, mentions)?;
         let text = self
             .resolve_post_content(message_id, text, attachments)
             .await;
         Some((text, mentioned_open_ids))
+    }
+
+    fn build_ws_channel_message(
+        &self,
+        message_id: &str,
+        chat_id: &str,
+        sender_open_id: &str,
+        content: String,
+    ) -> ChannelMessage {
+        ChannelMessage {
+            id: message_id.to_string(),
+            sender: self
+                .resolve_sender(chat_id, Some(sender_open_id))
+                .to_string(),
+            reply_target: chat_id.to_string(),
+            content,
+            channel: self.channel_name().to_string(),
+            channel_alias: Some(self.alias.clone()),
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            thread_ts: None,
+            interruption_scope_id: None,
+            attachments: vec![],
+            subject: None,
+            ..Default::default()
+        }
     }
 
     /// Download an image, returning the same fallback marker as standalone
@@ -4237,6 +4295,53 @@ struct ParsedPostContent {
     attachments: Vec<PostAttachment>,
 }
 
+struct PendingWsPost {
+    message_id: String,
+    chat_id: String,
+    sender_open_id: String,
+    text: String,
+    attachments: Vec<PostAttachment>,
+}
+
+enum WsOutboundItem {
+    Ready(Box<ChannelMessage>),
+    Post(PendingWsPost),
+}
+
+async fn run_ws_outbound_worker(
+    channel: LarkChannel,
+    mut rx: tokio::sync::mpsc::Receiver<WsOutboundItem>,
+    tx: tokio::sync::mpsc::Sender<ChannelMessage>,
+) {
+    while let Some(item) = rx.recv().await {
+        let message = match item {
+            WsOutboundItem::Ready(message) => *message,
+            WsOutboundItem::Post(post) => {
+                let content = channel
+                    .resolve_post_content(&post.message_id, post.text, post.attachments)
+                    .await;
+                if content.trim().is_empty() {
+                    continue;
+                }
+                channel.build_ws_channel_message(
+                    &post.message_id,
+                    &post.chat_id,
+                    &post.sender_open_id,
+                    content,
+                )
+            }
+        };
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+            &format!("WS: message in {}", message.reply_target)
+        );
+        if tx.send(message).await.is_err() {
+            break;
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PostAttachment {
     Image { image_key: String },
@@ -4604,6 +4709,47 @@ mod tests {
 
     fn make_channel() -> LarkChannel {
         make_channel_with_peers(vec!["ou_testuser123".into()])
+    }
+
+    #[derive(Clone)]
+    struct WsPostTestApiState {
+        ws_url: String,
+        resource_started: Arc<tokio::sync::Notify>,
+        release_resource: Arc<tokio::sync::Notify>,
+    }
+
+    async fn ws_post_test_ws_endpoint(
+        State(state): State<WsPostTestApiState>,
+    ) -> axum::Json<serde_json::Value> {
+        axum::Json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "URL": state.ws_url,
+                "ClientConfig": { "PingInterval": 120 }
+            }
+        }))
+    }
+
+    async fn ws_post_test_token() -> axum::Json<serde_json::Value> {
+        axum::Json(serde_json::json!({
+            "code": 0,
+            "tenant_access_token": "test-tenant-token",
+            "expire": 7200
+        }))
+    }
+
+    async fn ws_post_test_slow_resource(
+        State(state): State<WsPostTestApiState>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+
+        state.resource_started.notify_one();
+        state.release_resource.notified().await;
+        (
+            [(axum::http::header::CONTENT_TYPE, "image/png")],
+            b"\x89PNG\r\n\x1a\npost-image".to_vec(),
+        )
+            .into_response()
     }
 
     async fn post_lark_challenge(
@@ -6341,6 +6487,190 @@ mod tests {
             requests.is_empty(),
             "shared post preparation must gate before downloading files: {requests:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn lark_ws_event_loop_acks_later_event_while_post_attachment_download_is_blocked() {
+        use axum::routing::{get, post};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+        use tokio::time::{Duration, timeout};
+
+        let resource_started = Arc::new(Notify::new());
+        let release_resource = Arc::new(Notify::new());
+        let close_ws = Arc::new(Notify::new());
+
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let state = WsPostTestApiState {
+            ws_url: format!("ws://{ws_addr}/ws"),
+            resource_started: resource_started.clone(),
+            release_resource: release_resource.clone(),
+        };
+        let app = axum::Router::new()
+            .route("/callback/ws/endpoint", post(ws_post_test_ws_endpoint))
+            .route(
+                "/auth/v3/tenant_access_token/internal",
+                post(ws_post_test_token),
+            )
+            .route(
+                "/im/v1/messages/om_ws_post_slow/resources/img_ws_slow",
+                get(ws_post_test_slow_resource),
+            )
+            .with_state(state);
+        let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = api_listener.local_addr().unwrap();
+        let api_task = zeroclaw_spawn::spawn!(async move {
+            axum::serve(api_listener, app).await.unwrap();
+        });
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(format!("http://{api_addr}"));
+        ch.ack_reactions = false;
+
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        let close_ws_task = close_ws.clone();
+        let ws_task = zeroclaw_spawn::spawn!(async move {
+            let (tcp, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let event_frame = |message_id: &str, event: serde_json::Value| {
+                let payload = serde_json::to_vec(&serde_json::json!({
+                    "header": { "event_type": "im.message.receive_v1" },
+                    "event": event,
+                }))
+                .unwrap();
+                let frame = PbFrame {
+                    seq_id: 1,
+                    log_id: 0,
+                    service: 0,
+                    method: 1,
+                    headers: vec![
+                        PbHeader {
+                            key: "type".into(),
+                            value: "event".into(),
+                        },
+                        PbHeader {
+                            key: "message_id".into(),
+                            value: message_id.into(),
+                        },
+                        PbHeader {
+                            key: "sum".into(),
+                            value: "1".into(),
+                        },
+                        PbHeader {
+                            key: "seq".into(),
+                            value: "0".into(),
+                        },
+                    ],
+                    payload: Some(payload),
+                };
+                WsMsg::Binary(frame.encode_to_vec().into())
+            };
+
+            let post_content = r#"{"title":"","content":[[{"tag":"text","text":"caption","style":[]}],[{"tag":"img","image_key":"img_ws_slow","width":156,"height":84}]]}"#;
+            ws.send(event_frame(
+                "om_ws_post_slow",
+                serde_json::json!({
+                    "sender": { "sender_id": { "open_id": "ou_testuser123" } },
+                    "message": {
+                        "message_id": "om_ws_post_slow",
+                        "message_type": "post",
+                        "chat_type": "p2p",
+                        "chat_id": "oc_ws_chat",
+                        "mentions": [],
+                        "content": post_content
+                    }
+                }),
+            ))
+            .await
+            .unwrap();
+
+            // Wait until the worker is actually blocked inside the attachment
+            // download before sending the second event.
+            timeout(Duration::from_secs(2), resource_started.notified())
+                .await
+                .expect("post attachment download should start");
+
+            ws.send(event_frame(
+                "om_ws_text_after",
+                serde_json::json!({
+                    "sender": { "sender_id": { "open_id": "ou_testuser123" } },
+                    "message": {
+                        "message_id": "om_ws_text_after",
+                        "message_type": "text",
+                        "chat_type": "p2p",
+                        "chat_id": "oc_ws_chat",
+                        "mentions": [],
+                        "content": "{\"text\":\"after\"}"
+                    }
+                }),
+            ))
+            .await
+            .unwrap();
+
+            let acked_before_release = timeout(Duration::from_secs(1), async {
+                loop {
+                    let msg = ws
+                        .next()
+                        .await
+                        .expect("ws should stay open")
+                        .expect("ws frame should decode");
+                    let WsMsg::Binary(bytes) = msg else {
+                        continue;
+                    };
+                    let frame = PbFrame::decode(&bytes[..]).expect("client frame should decode");
+                    if frame.method == 1
+                        && frame.header_value("biz_rt") == "0"
+                        && frame.header_value("message_id") == "om_ws_text_after"
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .is_ok();
+
+            release_resource.notify_one();
+            let _ = ack_tx.send(acked_before_release);
+            let _ = close_ws_task.notified().await;
+        });
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listen_ch = ch.clone();
+        let listen_task = zeroclaw_spawn::spawn!(async move { listen_ch.listen_ws(tx).await });
+
+        let acked_before_release = timeout(Duration::from_secs(2), ack_rx)
+            .await
+            .expect("ack wait should report")
+            .expect("ack task should send result");
+        assert!(
+            acked_before_release,
+            "later WS event must be acknowledged while a post attachment download is pending"
+        );
+
+        let first = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("post message should be emitted")
+            .expect("channel should be open");
+        let second = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("later text message should be emitted")
+            .expect("channel should be open");
+
+        let png = b"\x89PNG\r\n\x1a\npost-image";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+        assert_eq!(first.id, "om_ws_post_slow");
+        assert_eq!(
+            first.content,
+            format!("caption\n[IMAGE:data:image/png;base64,{encoded}]")
+        );
+        assert_eq!(second.id, "om_ws_text_after");
+        assert_eq!(second.content, "after");
+
+        close_ws.notify_one();
+        let _ = timeout(Duration::from_secs(2), ws_task).await;
+        listen_task.abort();
+        api_task.abort();
     }
 
     #[tokio::test]
