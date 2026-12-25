@@ -18,6 +18,7 @@
 import { useState } from 'react';
 import { Loader2, RotateCw, X } from 'lucide-react';
 import { ApiError, reloadDaemon } from '../../lib/api';
+import { invalidateToolCatalogCache } from '../../lib/toolCatalog';
 import { useReloadAvailable } from '../../lib/reloadAvailability';
 import { t } from '@/lib/i18n';
 
@@ -76,6 +77,7 @@ export default function ReloadDaemonButton({ onReloaded, timeoutMs = 30_000 }: R
           // confirmation, then return to idle and refresh parent data.
           setTimeout(() => {
             setState({ kind: 'idle' });
+            invalidateToolCatalogCache();
             onReloaded?.();
           }, 1500);
           return;

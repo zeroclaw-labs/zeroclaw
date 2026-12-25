@@ -71,3 +71,80 @@ export function settleToolCatalogResult(
   }));
   return { entries: [...agentEntries, ...cli], warnings };
 }
+
+export interface ToolCatalogFetcher {
+  fetchTools: (agent?: string) => Promise<ToolSpec[]>;
+  fetchCliTools: () => Promise<CliTool[]>;
+}
+
+export interface ToolCatalogStore {
+  peek: (agent?: string) => CatalogEntry[] | null;
+  loadResult: (agent?: string) => Promise<ToolCatalogLoadResult>;
+  load: (agent?: string) => Promise<CatalogEntry[]>;
+  invalidate: () => void;
+  subscribe: (listener: () => void) => () => void;
+}
+
+/**
+ * Per-agent in-memory catalog cache with epoch-guarded invalidation.
+ *
+ * `invalidate()` clears cached and in-flight entries, bumps the cache epoch so
+ * any pre-reload request that finishes later cannot repopulate stale entries,
+ * and notifies mounted consumers to re-fetch.
+ */
+export function createToolCatalogStore(fetcher: ToolCatalogFetcher): ToolCatalogStore {
+  const catalogCache = new Map<string, CatalogEntry[]>();
+  const catalogInflight = new Map<string, Promise<ToolCatalogLoadResult>>();
+  const invalidationListeners = new Set<() => void>();
+  let cacheEpoch = 0;
+
+  const peek = (agent?: string): CatalogEntry[] | null => {
+    return catalogCache.get(agent ?? '') ?? null;
+  };
+
+  const loadResult = (agent?: string): Promise<ToolCatalogLoadResult> => {
+    const key = agent ?? '';
+    const cached = catalogCache.get(key);
+    if (cached) return Promise.resolve({ entries: cached, warnings: [] });
+    const inflight = catalogInflight.get(key);
+    if (inflight) return inflight;
+    const requestEpoch = cacheEpoch;
+    const promise = Promise.allSettled([fetcher.fetchTools(agent), fetcher.fetchCliTools()])
+      .then(([toolsResult, cliToolsResult]) => {
+        const result = settleToolCatalogResult(toolsResult, cliToolsResult);
+        if (result.warnings.length === 0 && cacheEpoch === requestEpoch) {
+          catalogCache.set(key, result.entries);
+        }
+        return result;
+      })
+      .finally(() => {
+        if (catalogInflight.get(key) === promise) {
+          catalogInflight.delete(key);
+        }
+      });
+    catalogInflight.set(key, promise);
+    return promise;
+  };
+
+  const load = (agent?: string): Promise<CatalogEntry[]> => {
+    return loadResult(agent).then((result) => result.entries);
+  };
+
+  const invalidate = (): void => {
+    cacheEpoch += 1;
+    catalogCache.clear();
+    catalogInflight.clear();
+    for (const listener of invalidationListeners) {
+      listener();
+    }
+  };
+
+  const subscribe = (listener: () => void): (() => void) => {
+    invalidationListeners.add(listener);
+    return () => {
+      invalidationListeners.delete(listener);
+    };
+  };
+
+  return { peek, loadResult, load, invalidate, subscribe };
+}
