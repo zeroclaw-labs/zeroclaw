@@ -2048,4 +2048,69 @@ mod tests {
         assert!(replay.is::<ResumeDenied>(), "{replay:#}");
         assert!(authority.status().state.kill_all);
     }
+
+    /// Tool refusals, the unsupported-level error, and the missing-OTP error
+    /// are the Fluent catalog strings, so a translated locale does not fall
+    /// back to a second English copy on these paths.
+    #[test]
+    fn stop_refusals_come_from_the_cli_catalog() {
+        let dir = tempdir().unwrap();
+        let cfg = estop_config(&dir.path().join("estop-state.json"));
+        let authority = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
+
+        let unsupported = authority
+            .engage(EstopLevel::NetworkKill)
+            .expect_err("network-kill is not enforced");
+        assert_eq!(
+            unsupported.to_string(),
+            zeroclaw_i18n::get_required_cli_string("cli-estop-level-not-enforced")
+        );
+
+        let engaged = authority.engage(EstopLevel::KillAll).unwrap();
+        let revision = engaged.revision.to_string();
+        let denied = authority
+            .check_tool("shell")
+            .expect_err("kill-all refuses every tool");
+        assert_eq!(
+            denied.reason(),
+            zeroclaw_i18n::get_required_cli_string_with_args(
+                "cli-estop-refused-kill-all",
+                &[("revision", &revision)],
+            )
+        );
+
+        authority.resume(ResumeSelector::KillAll, None).unwrap();
+        authority
+            .engage(EstopLevel::ToolFreeze(vec!["shell".into()]))
+            .unwrap();
+        let revision = authority.status().revision.to_string();
+        let frozen = authority
+            .check_tool("shell")
+            .expect_err("a frozen tool is refused");
+        assert_eq!(
+            frozen.reason(),
+            zeroclaw_i18n::get_required_cli_string_with_args(
+                "cli-estop-refused-tool-frozen",
+                &[("tool", "shell"), ("revision", &revision)],
+            )
+        );
+
+        let otp_dir = tempdir().unwrap();
+        let mut otp_cfg = estop_config(&otp_dir.path().join("estop-state.json"));
+        otp_cfg.require_otp_to_resume = true;
+        let otp_authority = EstopAuthority::new(
+            &otp_cfg,
+            otp_dir.path(),
+            Some(otp_validator(otp_dir.path())),
+        )
+        .unwrap();
+        otp_authority.engage(EstopLevel::KillAll).unwrap();
+        let missing = otp_authority
+            .resume(ResumeSelector::KillAll, None)
+            .expect_err("resume requires an OTP");
+        assert_eq!(
+            missing.to_string(),
+            zeroclaw_i18n::get_required_cli_string("cli-estop-otp-required")
+        );
+    }
 }
