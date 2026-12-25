@@ -10,9 +10,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use zeroclaw_api::media::{MarkerKind, RenderedMarker};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, with_ephemeral_workspace_warning};
+use zeroclaw_config::live::LiveConfigHandle;
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::policy::ToolOperation;
-use zeroclaw_config::schema::OpenAIImageProviderConfig;
+use zeroclaw_config::schema::{Config, OpenAIImageProviderConfig};
 
 const FAL_RESPONSE_LIMIT_BYTES: usize = 1024 * 1024;
 const FAL_ERROR_LIMIT_BYTES: usize = 16 * 1024;
@@ -22,6 +23,7 @@ const IMAGE_KEY_LIMIT_BYTES: usize = 16 * 1024;
 const MAX_IMAGE_REDIRECTS: usize = 10;
 const OPENAI_RESPONSE_LIMIT_BYTES: usize = GENERATED_IMAGE_LIMIT_BYTES.div_ceil(3) * 4 + 64 * 1024;
 
+#[derive(Clone)]
 struct OpenAIImageBackend {
     endpoint: reqwest::Url,
     extra_body: serde_json::Map<String, serde_json::Value>,
@@ -295,11 +297,21 @@ async fn read_generated_image_body(response: reqwest::Response) -> anyhow::Resul
 pub struct ImageGenTool {
     security: Arc<SecurityPolicy>,
     workspace_dir: PathBuf,
+    persistent_writes: bool,
+    source: ImageSource,
+}
+
+enum ImageSource {
+    Fixed(Box<ImageSettings>),
+    Live(LiveConfigHandle),
+}
+
+#[derive(Clone)]
+struct ImageSettings {
     default_model: String,
     api_key_env: String,
     openai: Option<OpenAIImageBackend>,
     api_key_file: Option<PathBuf>,
-    persistent_writes: bool,
     nat64_prefixes: Vec<domain_guard::Nat64Prefix>,
 }
 
@@ -335,25 +347,84 @@ impl ImageGenTool {
         Ok(Self {
             security,
             workspace_dir,
+            persistent_writes,
+            source: ImageSource::Fixed(Box::new(ImageSettings::fal(
+                default_model,
+                api_key_env,
+                &nat64_prefixes,
+            )?)),
+        })
+    }
+
+    pub fn from_config(
+        security: Arc<SecurityPolicy>,
+        workspace_dir: PathBuf,
+        persistent_writes: bool,
+        config: &Config,
+        live: Option<LiveConfigHandle>,
+    ) -> anyhow::Result<Self> {
+        let source = match live {
+            Some(handle) => ImageSource::Live(handle),
+            None => ImageSource::Fixed(Box::new(ImageSettings::from_config(config)?)),
+        };
+        Ok(Self {
+            security,
+            workspace_dir,
+            persistent_writes,
+            source,
+        })
+    }
+
+    // Read once and drop the guard before any credential or network I/O.
+    fn settings(&self) -> anyhow::Result<ImageSettings> {
+        match &self.source {
+            ImageSource::Live(handle) => ImageSettings::from_config(&handle.read()),
+            ImageSource::Fixed(settings) => Ok((**settings).clone()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_openai_profile(mut self, profile: &OpenAIImageProviderConfig) -> anyhow::Result<Self> {
+        profile.validate()?;
+        self.source = ImageSource::Fixed(Box::new(self.settings()?.with_openai_profile(profile)?));
+        Ok(self)
+    }
+}
+
+impl ImageSettings {
+    fn fal(
+        default_model: String,
+        api_key_env: String,
+        prefixes: &[String],
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
             default_model,
             api_key_env,
             openai: None,
             api_key_file: None,
-            persistent_writes,
             nat64_prefixes: domain_guard::parse_nat64_prefixes(
-                &nat64_prefixes,
+                prefixes,
                 "security.nat64_prefixes",
             )?,
         })
     }
 
+    fn from_config(config: &Config) -> anyhow::Result<Self> {
+        anyhow::ensure!(config.image_gen.enabled, "image_gen_disabled");
+        let settings = Self::fal(
+            config.image_gen.default_model.clone(),
+            config.image_gen.api_key_env.clone(),
+            &config.security.nat64_prefixes,
+        )?;
+        match config.resolve_image_gen_provider()? {
+            Some(profile) => settings.with_openai_profile(profile),
+            None => Ok(settings),
+        }
+    }
+
     /// Materialize the selected operator-owned provider profile. Neither the URI
     /// nor the credential source is accepted from model/tool arguments.
-    pub fn with_openai_profile(
-        mut self,
-        profile: &OpenAIImageProviderConfig,
-    ) -> anyhow::Result<Self> {
-        profile.validate()?;
+    fn with_openai_profile(mut self, profile: &OpenAIImageProviderConfig) -> anyhow::Result<Self> {
         let extra_body = profile
             .extra_body
             .as_ref()
@@ -373,7 +444,7 @@ impl ImageGenTool {
 
     async fn configured_api_key(&self) -> Result<String, String> {
         let Some(path) = &self.api_key_file else {
-            return Self::read_api_key(&self.api_key_env);
+            return ImageGenTool::read_api_key(&self.api_key_env);
         };
         use tokio::io::AsyncReadExt as _;
         let read_error = |_| get_required_tool_string("image-gen-error-key-read");
@@ -403,7 +474,9 @@ impl ImageGenTool {
         }
         Ok(key.to_owned())
     }
+}
 
+impl ImageGenTool {
     async fn generate_openai(
         &self,
         backend: &OpenAIImageBackend,
@@ -528,6 +601,7 @@ impl ImageGenTool {
 
     /// Core generation logic: call fal.ai, download image, save to disk.
     async fn generate(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        let settings = self.settings()?;
         // ── Parse parameters ───────────────────────────────────────
         let prompt = match args.get("prompt").and_then(|v| v.as_str()) {
             Some(p) if !p.trim().is_empty() => p.trim().to_string(),
@@ -552,7 +626,7 @@ impl ImageGenTool {
 
         let size = match args.get("size") {
             Some(serde_json::Value::String(size)) => size.as_str(),
-            Some(_) if self.openai.is_some() => {
+            Some(_) if settings.openai.is_some() => {
                 return Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
@@ -570,7 +644,7 @@ impl ImageGenTool {
             "landscape_16_9",
             "portrait_16_9",
         ];
-        if self.openai.is_none() && !VALID_SIZES.contains(&size) {
+        if settings.openai.is_none() && !VALID_SIZES.contains(&size) {
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
@@ -581,7 +655,7 @@ impl ImageGenTool {
             });
         }
 
-        let openai_size = if self.openai.is_some() {
+        let openai_size = if settings.openai.is_some() {
             let Some(size) = openai_image_size(size) else {
                 return Ok(ToolResult {
                     success: false,
@@ -607,12 +681,12 @@ impl ImageGenTool {
             .get("model")
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&self.default_model);
+            .unwrap_or(&settings.default_model);
 
         // Validate model identifier: must look like a fal.ai model path
         // (e.g. "fal-ai/flux/schnell"). Reject values with "..", query
         // strings, or fragments that could redirect the HTTP request.
-        if self.openai.is_none()
+        if settings.openai.is_none()
             && (model.contains("..")
                 || model.contains('?')
                 || model.contains('#')
@@ -630,7 +704,7 @@ impl ImageGenTool {
         }
 
         // ── Read API key ───────────────────────────────────────────
-        let api_key = match self.configured_api_key().await {
+        let api_key = match settings.configured_api_key().await {
             Ok(k) => k,
             Err(msg) => {
                 return Ok(ToolResult {
@@ -641,7 +715,7 @@ impl ImageGenTool {
             }
         };
 
-        let bytes = if let Some(backend) = &self.openai {
+        let bytes = if let Some(backend) = &settings.openai {
             match self
                 .generate_openai(
                     backend,
@@ -710,7 +784,7 @@ impl ImageGenTool {
                 })?;
 
             // ── Download image ─────────────────────────────────────────
-            match Self::download_generated_image(image_url, &self.nat64_prefixes).await {
+            match Self::download_generated_image(image_url, &settings.nat64_prefixes).await {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     return Ok(ToolResult {
@@ -804,7 +878,11 @@ impl Tool for ImageGenTool {
                 }
             }
         });
-        if self.openai.is_some() {
+        let openai = match &self.source {
+            ImageSource::Live(handle) => handle.read().image_gen.provider.is_some(),
+            ImageSource::Fixed(settings) => settings.openai.is_some(),
+        };
+        if openai {
             schema["properties"]["size"] = json!({"type":"string", "description":get_required_tool_string("image-gen-size-description")});
             schema["properties"]["extra_body"] = json!({"type":"object", "description":get_required_tool_string("image-gen-extras-description")});
         }
@@ -885,7 +963,9 @@ mod tests {
                 .with_openai_profile(&openai_profile(uri, None))
                 .unwrap();
             assert!(
-                tool.openai
+                tool.settings()
+                    .unwrap()
+                    .openai
                     .as_ref()
                     .unwrap()
                     .endpoint
@@ -1061,6 +1141,74 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn retained_image_tool_uses_one_live_profile_per_generation() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_partial_json, header, method, path},
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let first = MockServer::start().await;
+        let second = MockServer::start().await;
+        let mut config = Config::default();
+        config.image_gen.enabled = true;
+        config.image_gen.provider = Some("openai.first".into());
+        for (alias, server, seed) in [("first", &first, 1), ("second", &second, 2)] {
+            let key = workspace.path().join(alias);
+            tokio::fs::write(&key, format!("fixture-{alias}"))
+                .await
+                .unwrap();
+            let mut profile = openai_profile(&server.uri(), Some(key));
+            profile.model = format!("model-{alias}");
+            profile.extra_body = Some(json!({"seed":seed}));
+            config
+                .providers
+                .image_gen
+                .openai
+                .insert(alias.into(), profile);
+            Mock::given(method("POST")).and(path("/images/generations"))
+                .and(header("authorization",format!("Bearer fixture-{alias}")))
+                .and(body_partial_json(json!({"model":format!("model-{alias}"),"prompt":alias,"seed":seed})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[{"b64_json":base64::engine::general_purpose::STANDARD.encode(png_fixture())}]})))
+                .expect(1).mount(server).await;
+        }
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let tool = ImageGenTool::from_config(
+            test_security(),
+            workspace.path().into(),
+            true,
+            &config,
+            Some(live.handle()),
+        )
+        .unwrap();
+        assert!(
+            tool.execute(json!({"prompt":"first"}))
+                .await
+                .unwrap()
+                .success
+        );
+        config.image_gen.provider = Some("openai.second".into());
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        assert!(
+            tool.execute(json!({"prompt":"second"}))
+                .await
+                .unwrap()
+                .success
+        );
+        config.image_gen.provider = None;
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        assert!(tool.settings().unwrap().openai.is_none());
+        assert!(tool.parameters_schema()["properties"]["extra_body"].is_null());
+        config.image_gen.enabled = false;
+        live.publish(live.next_revision().unwrap(), config).unwrap();
+        assert!(tool.execute(json!({"prompt":"disabled"})).await.is_err());
+        for server in [&first, &second] {
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn openai_image_rejection_is_recoverable_and_corrected_request_succeeds() {
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
@@ -1171,14 +1319,18 @@ mod tests {
             .with_openai_profile(&openai_profile("http://127.0.0.1:1/v1", Some(key.clone())))
             .unwrap();
         assert!(
-            tool.configured_api_key()
+            tool.settings()
+                .unwrap()
+                .configured_api_key()
                 .await
                 .unwrap_err()
                 .contains("read")
         );
         tokio::fs::write(&key, "\n").await.unwrap();
         assert!(
-            tool.configured_api_key()
+            tool.settings()
+                .unwrap()
+                .configured_api_key()
                 .await
                 .unwrap_err()
                 .contains("empty")
@@ -1193,10 +1345,17 @@ mod tests {
             .unwrap();
         let key = "a".repeat(IMAGE_KEY_LIMIT_BYTES);
         tokio::fs::write(&path, &key).await.unwrap();
-        assert_eq!(tool.configured_api_key().await.unwrap(), key);
+        assert_eq!(
+            tool.settings().unwrap().configured_api_key().await.unwrap(),
+            key
+        );
         tokio::fs::write(&path, format!("{key}\n")).await.unwrap();
         assert_eq!(
-            tool.configured_api_key().await.unwrap_err(),
+            tool.settings()
+                .unwrap()
+                .configured_api_key()
+                .await
+                .unwrap_err(),
             get_required_tool_string("image-gen-error-key-invalid")
         );
     }
@@ -1211,7 +1370,11 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(
-            tool.configured_api_key().await.unwrap_err(),
+            tool.settings()
+                .unwrap()
+                .configured_api_key()
+                .await
+                .unwrap_err(),
             get_required_tool_string("image-gen-error-key-read")
         );
     }

@@ -710,7 +710,10 @@ renames the example profile to `openai.studio`.
 Renaming the selected profile through the CLI, gateway or RPC also updates
 `image_gen.provider`. To delete it, select another profile first or clear
 `image_gen.provider` to return to fal.ai. Clearing the setting changes where
-future image prompts are sent.
+future image prompts are sent. After a live configuration reload, a running
+channel uses the selected endpoint, credential source, model, and request
+defaults together on its next generation. Requests already in progress keep
+their original settings.
 
 Malformed size or extra parameters and explicit endpoint request rejections
 return an unsuccessful tool result, allowing the agent to correct the request.
