@@ -106,9 +106,14 @@ impl FirstRun {
         // A fresh install writes its skeleton before the user answers anything.
         config.save().await.expect("seed a clean first-run config");
 
-        quickstart::apply_with_surface(submission.clone(), &mut config, Surface::Test)
-            .await
-            .expect("quickstart apply must succeed on a clean first run");
+        quickstart::apply_with_surface(
+            submission.clone(),
+            &mut config,
+            Surface::Test,
+            zeroclaw_channels::listing::is_channel_type_compiled,
+        )
+        .await
+        .expect("quickstart apply must succeed on a clean first run");
 
         let raw_text = std::fs::read_to_string(dir.path().join("config.toml"))
             .expect("quickstart must persist config.toml");

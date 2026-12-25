@@ -1138,6 +1138,7 @@ pub async fn run_with_authority(
         let rpc_auth = std::sync::Arc::clone(&inbound_auth);
 
         Some(std::sync::Arc::new(RpcContext {
+            channel_available: registry.channel_available.unwrap_or(|_| false),
             gateway_sessions: gateway_sessions.clone(),
             #[cfg(test)]
             config_commit_pause: None,

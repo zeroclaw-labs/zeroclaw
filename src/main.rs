@@ -2081,7 +2081,8 @@ async fn run_quickstart_cli(
     // ── Load config + canonical registries ──────────────────────
     let _dirs = crate::config::schema::resolve_runtime_dirs().await?;
     let mut cfg = Box::pin(crate::config::schema::Config::load_or_init()).await?;
-    let state = snapshot_state(&cfg);
+    let available = zeroclaw_channels::listing::is_channel_type_compiled;
+    let state = snapshot_state(&cfg, available);
     let providers: &[QuickstartTypeOption] = &state.model_provider_types;
     let channel_types: &[QuickstartTypeOption] = &state.channel_types;
     if providers.is_empty() {
@@ -3184,7 +3185,14 @@ async fn run_quickstart_cli(
         },
     };
 
-    match Box::pin(apply_with_surface(submission, &mut cfg, Surface::Cli)).await {
+    match Box::pin(apply_with_surface(
+        submission,
+        &mut cfg,
+        Surface::Cli,
+        available,
+    ))
+    .await
+    {
         Ok(zeroclaw_runtime::quickstart::QuickstartApplyOutcome::Applied(applied)) => {
             println!();
             println!(
@@ -11542,6 +11550,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 let canvas_store_for_gateway = canvas_store_for_gateway.clone();
                 let canvas_store_for_channels = canvas_store_for_channels.clone();
                 let mut registry = daemon::DaemonRegistry::new();
+                #[cfg(feature = "agent-runtime")]
+                registry.register_channel_availability(
+                    zeroclaw_channels::listing::is_channel_type_compiled,
+                );
                 #[cfg(feature = "agent-runtime")]
                 registry.register_channel_registry_clearer(std::sync::Arc::new(|| {
                     zeroclaw_channels::orchestrator::prepare_live_channel_registry(true);
