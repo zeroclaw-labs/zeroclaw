@@ -10238,8 +10238,9 @@ mod tests {
                         // The entry the pairing caller writes for a new group.
                         let on_disk: toml::Table = toml::from_str(&written).unwrap();
                         let expected: toml::Table = toml::from_str(
-                            "admin_for_agent_scope = false\nchannel = \"telegram.default\"\n\
-                             external_peers = [\"444\"]\noutput_modality = \"mirror\"\n",
+                            "admin_for_agent_scope = false\nattachments_enabled = false\n\
+                             channel = \"telegram.default\"\nexternal_peers = [\"444\"]\n\
+                             output_modality = \"mirror\"\n",
                         )
                         .unwrap();
                         assert_eq!(
