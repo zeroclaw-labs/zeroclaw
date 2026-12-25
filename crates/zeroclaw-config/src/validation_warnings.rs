@@ -37,9 +37,26 @@ pub const SECURITY_AUDIT_DISABLED_DROPS_CERTIFICATE_RECORD: &str =
 /// are not checked; see [`crate::opt_in_tools`].
 pub const TOOL_COMPILED_OUT: &str = "tool_compiled_out";
 
+/// Stable code for an enabled section of a tool that has been removed from
+/// ZeroClaw. `Config::validate()` refuses the same condition as an error; this
+/// is the non-fatal copy for surfaces that read only the warning list, such as
+/// `zeroclaw doctor` and the dashboard, so they can say why the tool is gone.
+pub const TOOL_REMOVED: &str = "tool_removed";
+
+/// Stable code for delegate grants the agent's risk profile can never fire:
+/// its delegation_policy forbids delegation or its tool policy blocks `delegate`.
+pub const DEAD_DELEGATE_GRANTS: &str = "dead_delegate_grants";
+
 /// Stable code for a half-configured email outbound pair: the channel loads and
 /// stays inbound-only even though the operator configured sending.
 pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configured";
+
+/// Stable code for an OpenAI TTS provider entry with no model configured. The
+/// entry is skipped at startup because no fallback model is chosen.
+pub const OPENAI_TTS_MODEL_MISSING: &str = "openai_tts_model_missing";
+
+/// Stable code for configured knowledge bundles with no runtime consumer.
+pub const KNOWLEDGE_BUNDLES_UNSUPPORTED: &str = "knowledge_bundles_unsupported";
 
 /// One non-fatal validation issue surfaced after a successful save.
 ///
@@ -59,6 +76,9 @@ pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configur
 /// - `cron_job_contested_claim`: a cron job id is listed in the `cron_jobs` of
 ///   more than one enabled agent; without a stored owner the job is refused
 ///   rather than run under an arbitrary claimant.
+/// - `cron_delivery_unfurl_ignored`: a declared cron job sets
+///   `delivery.unfurl_links` or `delivery.unfurl_media` for a channel other
+///   than Slack. Only Slack reads them, so they have no effect there.
 /// - `whatsapp_chat_policy_inert`: a WhatsApp Web `self_chat_mode` is set but
 ///   the transport only consults it under `mode = "personal"`, so it currently
 ///   has no effect. `dm_policy` and `group_policy` apply under both modes and
@@ -73,6 +93,9 @@ pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configur
 ///   `from_address` is set on an enabled email channel. SMTP needs both, so
 ///   the channel loads and reads mail but refuses every outbound send until
 ///   the missing half is set, or both are cleared for an inbound-only mailbox.
+/// - `openai_tts_model_missing`: an OpenAI TTS provider entry has no `model`.
+///   OpenAI's legacy speech models retire on 2027-01-06, so the provider no
+///   longer chooses a fallback and skips the entry until `model` is set.
 /// - `memory_config_knob_inert`: a `[memory]` knob is set to a non-default
 ///   value but has no runtime consumer yet, so it currently has no effect
 ///   (see `validate_memory_semantics` in `schema.rs` for the current list).
@@ -89,10 +112,17 @@ pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configur
 ///   config-load tracing) that need the diagnostic even when a config that
 ///   failed `validate()` is still allowed to boot.
 /// - `context_compression_unsupported`: a `runtime_profiles.<alias>.context_compression`
-///   knob (`enabled = true`, or any other field set to a non-default value)
-///   has no runtime consumer — the context compressor was removed —
-///   so it currently has no effect. One warning per non-default field (see
+///   knob that summary compaction does not read (`protect_first_n`,
+///   `protect_last_n`, `max_passes`, `summary_provider`, `identifier_policy`,
+///   `tool_result_trim_exempt`) is set to a non-default value, so it has no
+///   effect. One warning per non-default field (see
 ///   `collect_context_compression_ignored_warnings` in `schema.rs`).
+/// - `context_compression_invalid_threshold`: `context_compression.enabled`
+///   is set but `threshold_ratio` is outside `(0, 1]`, so summary compaction
+///   never runs.
+/// - `knowledge_bundles_unsupported`: one warning per named knowledge bundle
+///   and per agent with a non-empty `knowledge_bundles` list. The runtime
+///   ignores knowledge bundles, so their configured sources have no effect.
 /// - `proxy_conflicts_with_dns_pinned_tools`: the configured proxy scope
 ///   selects `http_request` and/or `web_fetch`, whose validated DNS answers
 ///   require direct transport and therefore make the selected tool fail.
@@ -103,9 +133,18 @@ pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configur
 ///   that trace has no sink under `observability.log_persistence = "none"`;
 ///   this warning is the channel that survives, since `zeroclaw doctor` and the
 ///   config API read the structured list rather than the log.
+/// - `matrix_auth_missing`: `channels.matrix.<alias>.enabled` is set without
+///   `access_token` or `user_id` + `password`. A saved Matrix session can
+///   still restore the login, so this is a warning rather than a validation
+///   error; Quickstart refuses to stage an alias with no auth mode at all.
 /// - `tool_compiled_out`: a `[<tool>]` section is enabled, but this build was
 ///   compiled without the tool's `tool-*` feature, so the section has no
 ///   effect and its settings are not validated.
+/// - `tool_removed`: a `[<tool>]` section is enabled for a tool ZeroClaw no
+///   longer ships (currently `[gemini_cli]`). `Config::validate()` refuses
+///   this condition; the warning carries the same removal notice and
+///   migration path to surfaces that do not run validation, such as
+///   `zeroclaw doctor`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct ValidationWarning {

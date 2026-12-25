@@ -1,7 +1,7 @@
 use aes::Aes256;
 use async_trait::async_trait;
 use base64::Engine as _;
-use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as ProstMessage;
 use reqwest::multipart::{Form, Part};
@@ -15,7 +15,7 @@ use tokio::fs;
 use tokio::sync::RwLock;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use uuid::Uuid;
-use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
+use zeroclaw_api::channel::{Channel, ChannelMessage, InboundAck, SendMessage};
 use zeroclaw_config::pairing::constant_time_eq;
 use zeroclaw_config::schema::StreamMode;
 
@@ -216,6 +216,38 @@ const LARK_IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum file size we will download and present as text (512 KiB).
 const LARK_FILE_MAX_BYTES: usize = 512 * 1024;
 
+/// Live-resolved inbound attachment byte limits for a Lark/Feishu channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LarkAttachmentLimits {
+    pub max_image_bytes: usize,
+    pub max_file_bytes: usize,
+    pub max_audio_bytes: u64,
+}
+
+impl Default for LarkAttachmentLimits {
+    fn default() -> Self {
+        Self {
+            max_image_bytes: LARK_IMAGE_MAX_BYTES,
+            max_file_bytes: LARK_FILE_MAX_BYTES,
+            max_audio_bytes: MAX_LARK_AUDIO_BYTES,
+        }
+    }
+}
+
+impl LarkAttachmentLimits {
+    pub fn from_optional(
+        max_image_bytes: Option<usize>,
+        max_file_bytes: Option<usize>,
+        max_audio_bytes: Option<u64>,
+    ) -> Self {
+        Self {
+            max_image_bytes: max_image_bytes.unwrap_or(LARK_IMAGE_MAX_BYTES),
+            max_file_bytes: max_file_bytes.unwrap_or(LARK_FILE_MAX_BYTES),
+            max_audio_bytes: max_audio_bytes.unwrap_or(MAX_LARK_AUDIO_BYTES),
+        }
+    }
+}
+
 /// Image MIME types we support for inline base64 encoding.
 const LARK_SUPPORTED_IMAGE_MIMES: &[&str] = &[
     "image/png",
@@ -225,10 +257,110 @@ const LARK_SUPPORTED_IMAGE_MIMES: &[&str] = &[
     "image/bmp",
 ];
 
+enum ReadBytesOutcome {
+    Complete(Vec<u8>),
+    TooLarge,
+}
+
+fn lark_is_image_content_type(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|mime| mime.trim().to_ascii_lowercase().starts_with("image/"))
+}
+
+/// Stream response body bytes up to `max_bytes`, stopping before extending the
+/// buffer past the limit.
+async fn read_lark_body_with_limit(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<ReadBytesOutcome, reqwest::Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        let remaining = max_bytes.saturating_sub(body.len());
+        if chunk.len() > remaining {
+            return Ok(ReadBytesOutcome::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(ReadBytesOutcome::Complete(body))
+}
+
 /// Returns true when the WebSocket frame indicates live traffic that should
 /// refresh the heartbeat watchdog.
 fn should_refresh_last_recv(msg: &WsMsg) -> bool {
     matches!(msg, WsMsg::Binary(_) | WsMsg::Ping(_) | WsMsg::Pong(_))
+}
+
+// message_id → (fragment_slots, created_at) for multi-part reassembly
+type FragEntry = (Vec<Option<Vec<u8>>>, Instant);
+
+/// Most fragments a WS DATA frame may announce in its `sum` header. The
+/// count sizes the reassembly slots before any fragment arrives, so a frame
+/// claiming more is dropped as malformed.
+const MAX_LARK_WS_FRAGMENTS: usize = 1024;
+
+/// Feed one WS DATA frame into fragment reassembly. `sum` is the frame's raw
+/// `sum` header, empty when the frame has none. Returns the message payload
+/// once all announced fragments have arrived, or `None` while some are still
+/// missing or when the frame is dropped as malformed.
+fn reassemble_lark_ws_frame(
+    frag_cache: &mut HashMap<String, FragEntry>,
+    msg_id: &str,
+    sum: &str,
+    seq_num: usize,
+    payload: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    // A frame without the header is one whole message; a header that is not
+    // a count is malformed.
+    let sum = if sum.is_empty() {
+        1
+    } else if let Ok(sum) = sum.parse::<usize>() {
+        sum
+    } else {
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+            "fragment count is not a number; frame dropped"
+        );
+        return None;
+    };
+    let sum = if sum == 0 { 1 } else { sum };
+    // The announced count is checked before anything else can make the frame
+    // count as a complete payload.
+    if sum > MAX_LARK_WS_FRAGMENTS {
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"sum": sum, "max": MAX_LARK_WS_FRAGMENTS})),
+            "fragment count over limit; frame dropped"
+        );
+        return None;
+    }
+    if sum == 1 || msg_id.is_empty() || seq_num >= sum {
+        return Some(payload.unwrap_or_default().to_vec());
+    }
+    let entry = frag_cache
+        .entry(msg_id.to_string())
+        .or_insert_with(|| (vec![None; sum], Instant::now()));
+    if entry.0.len() != sum {
+        *entry = (vec![None; sum], Instant::now());
+    }
+    entry.0[seq_num] = payload.map(<[u8]>::to_vec);
+    if entry.0.iter().all(|s| s.is_some()) {
+        let full: Vec<u8> = entry
+            .0
+            .iter()
+            .flat_map(|s| s.as_deref().unwrap_or(&[]))
+            .copied()
+            .collect();
+        frag_cache.remove(msg_id);
+        Some(full)
+    } else {
+        None
+    }
 }
 
 /// Build an interactive card JSON string with a single markdown element.
@@ -415,7 +547,7 @@ fn truncate_card_markdown(text: &str, max_bytes: usize) -> String {
         end = next;
     }
     let mut out = String::with_capacity(end + suffix.len());
-    out.push_str(&text[..end]);
+    out.push_str(text.get(..end).unwrap_or_default());
     out.push_str(suffix);
     out
 }
@@ -423,43 +555,50 @@ fn truncate_card_markdown(text: &str, max_bytes: usize) -> String {
 /// Split markdown content into chunks that fit within the card size limit.
 /// Splits on line boundaries to avoid breaking markdown syntax.
 fn split_markdown_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
-    if text.len() <= max_bytes {
+    if text.len() <= max_bytes || max_bytes == 0 {
         return vec![text];
     }
 
     let mut chunks = Vec::new();
     let mut start = 0;
 
-    while start < text.len() {
-        if start + max_bytes >= text.len() {
-            chunks.push(&text[start..]);
+    // `start` stays on a char boundary: it only ever takes a value checked
+    // with `is_char_boundary` below, or one whole character past the last.
+    while let Some(rest) = text.get(start..).filter(|rest| !rest.is_empty()) {
+        if text.len() - start <= max_bytes {
+            chunks.push(rest);
             break;
         }
 
-        let end = start + max_bytes;
-        let search_region = &text[start..end];
+        // Never cut at `start + max_bytes` directly: that byte may fall inside
+        // a multi-byte UTF-8 character. Walk back to the nearest character
+        // boundary first, then prefer a newline within the safe region.
+        let requested_end = start + max_bytes;
+        let end = (start..=requested_end)
+            .rev()
+            .find(|&i| text.is_char_boundary(i))
+            .unwrap_or(start);
+
+        if end <= start {
+            // `max_bytes` is smaller than the next character. Emit one whole
+            // character so the loop always makes progress.
+            let next = start + rest.chars().next().map_or(0, char::len_utf8);
+            chunks.push(text.get(start..next).unwrap_or_default());
+            start = next;
+            continue;
+        }
+
+        let search_region = text.get(start..end).unwrap_or_default();
         let split_at = search_region
             .rfind('\n')
             .map(|pos| start + pos + 1)
             .unwrap_or(end);
 
-        let split_at = if text.is_char_boundary(split_at) {
-            split_at
-        } else {
-            (start..split_at)
-                .rev()
-                .find(|&i| text.is_char_boundary(i))
-                .unwrap_or(start)
-        };
-
         if split_at <= start {
-            let forced = (end..=text.len())
-                .find(|&i| text.is_char_boundary(i))
-                .unwrap_or(text.len());
-            chunks.push(&text[start..forced]);
-            start = forced;
+            chunks.push(text.get(start..end).unwrap_or_default());
+            start = end;
         } else {
-            chunks.push(&text[start..split_at]);
+            chunks.push(text.get(start..split_at).unwrap_or_default());
             start = split_at;
         }
     }
@@ -609,17 +748,19 @@ fn validate_lark_marker_target(
         anyhow::Error::msg("Lark/Feishu channel was started without a workspace_dir")
     })?;
 
-    let workspace = std::fs::canonicalize(workspace).map_err(|err| {
+    let workspace_canon = std::fs::canonicalize(workspace).map_err(|err| {
         anyhow::Error::msg(format!(
             "canonicalize Lark/Feishu workspace_dir failed: {err}"
         ))
     })?;
-    let candidate = Path::new(trimmed);
-    let candidate = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        workspace.join(candidate)
-    };
+    let (candidate, _) = crate::util::check_workspace_attachment_path(
+        Path::new(trimmed),
+        workspace,
+        &workspace_canon,
+    )
+    .ok_or_else(|| {
+        anyhow::Error::msg("Lark/Feishu marker target resolves outside workspace_dir")
+    })?;
 
     let candidate = std::fs::canonicalize(&candidate).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -637,7 +778,7 @@ fn validate_lark_marker_target(
         }
     })?;
 
-    if !candidate.starts_with(&workspace) {
+    if !candidate.starts_with(&workspace_canon) {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -721,6 +862,19 @@ struct PendingApproval {
     arguments_summary: String,
 }
 
+/// Per-message inbound fast-ack state: the acknowledgement emoji this instance
+/// posted and the task that posts it, keyed by message id.
+type InboundAckEntry = (String, tokio::task::JoinHandle<()>, Instant);
+
+/// Most inbound fast-ack records kept for messages the orchestrator has not
+/// taken back yet. Above the orchestrator's pending-turn limit (100), so a
+/// message still queued behind a long turn is never evicted; only records for
+/// messages that were never handled are dropped, oldest first.
+const INBOUND_ACK_CAPACITY: usize = 256;
+
+/// Per-message inbound fast-ack state, keyed by message id.
+type InboundAckEmojis = std::sync::Mutex<std::collections::HashMap<String, InboundAckEntry>>;
+
 #[derive(Clone)]
 pub struct LarkChannel {
     app_id: String,
@@ -733,7 +887,7 @@ pub struct LarkChannel {
     /// blocks are folded into `[channels.lark]` with `use_feishu = true`.)
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Bot open_id resolved at runtime via `/bot/v3/info`.
     resolved_bot_open_id: Arc<StdRwLock<Option<String>>>,
@@ -752,7 +906,7 @@ pub struct LarkChannel {
     /// the orchestrator from `Config::channel_workspace_dir("lark.<alias>")`.
     workspace_dir: Option<PathBuf>,
     transcription: Option<zeroclaw_config::schema::TranscriptionConfig>,
-    transcription_manager: Option<Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager: Option<Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     /// In-flight approval requests keyed by `approval_id` (UUID v4).
     /// Populated by `request_approval`, drained by `handle_card_action_event`.
     pending_approvals: Arc<tokio::sync::Mutex<std::collections::HashMap<String, PendingApproval>>>,
@@ -763,13 +917,30 @@ pub struct LarkChannel {
     /// `[channels.lark.<alias>].ack_reactions` override, falling back to
     /// `[channels].ack_reactions`. Default `true`.
     ack_reactions: bool,
+    /// Resolves the in-progress acknowledgement emoji for the inbound
+    /// fast-ack from the canonical live config for this instance's alias, per
+    /// message. The orchestrator supplies the same resolver it uses for the
+    /// add/remove lifecycle, so the reaction this channel adds is the one the
+    /// orchestrator later withdraws. An empty result disables the fast-ack.
+    ack_emoji_resolver: Arc<dyn Fn() -> String + Send + Sync>,
     reaction_ids: Arc<tokio::sync::Mutex<std::collections::HashMap<(String, String), String>>>,
+    /// In-progress acknowledgement emoji this instance posted for each inbound
+    /// message, keyed by message id, recorded when the inbound fast-ack is
+    /// scheduled and taken back by the orchestrator before it withdraws the
+    /// acknowledgement. The channel is the canonical source of the emoji it
+    /// actually added, so a configured value that changed between receipt and
+    /// cleanup cannot strand the reaction. Per-message state only; the
+    /// configured emoji still comes from live config at use time.
+    inbound_ack_emojis: Arc<InboundAckEmojis>,
     stream_mode: StreamMode,
     /// Minimum interval between consecutive PATCH edits of the same draft
     /// card. Tunes to Feishu's 5 QPS per-message cap. Set by the
     /// orchestrator from `[channels.lark.<alias>].draft_update_interval_ms`
     /// via [`Self::with_streaming`].
     draft_update_interval_ms: u64,
+    /// Resolver that reads the channel's current inbound attachment byte
+    /// limits from canonical live config on each download.
+    attachment_limits_resolver: Arc<dyn Fn() -> LarkAttachmentLimits + Send + Sync>,
     last_draft_edit: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
     #[cfg(test)]
     api_base_override: Option<String>,
@@ -907,8 +1078,9 @@ fn decrypt_lark_webhook_body(body: &[u8], encrypt_key: Option<&str>) -> anyhow::
     let key = Sha256::digest(encrypt_key.as_bytes());
     let iv = &encrypted[..16];
     let mut ciphertext = encrypted[16..].to_vec();
-    let plaintext = cbc::Decryptor::<Aes256>::new(&key, iv.into())
-        .decrypt_padded_mut::<Pkcs7>(&mut ciphertext)
+    let plaintext = cbc::Decryptor::<Aes256>::new_from_slices(&key, iv)
+        .map_err(|error| anyhow::Error::msg(format!("invalid webhook key or IV: {error}")))?
+        .decrypt_padded::<Pkcs7>(&mut ciphertext)
         .map_err(|error| {
             anyhow::Error::msg(format!("failed to decrypt webhook payload: {error}"))
         })?;
@@ -1032,7 +1204,7 @@ async fn handle_lark_http_event(
 
     let messages = state.channel.parse_event_payload_async(&payload).await;
     if !messages.is_empty()
-        && state.channel.ack_reactions
+        && let Some(ack_emoji) = state.channel.ack_emoji()
         && let Some(message_id) = payload
             .pointer("/event/message/message_id")
             .and_then(|m| m.as_str())
@@ -1043,12 +1215,13 @@ async fn handle_lark_http_event(
         // ack target; parse_event_payload_async already filtered
         // out unauthorized senders and non-text payloads.
         let reaction_reply_target = messages[0].reply_target.clone();
-        zeroclaw_spawn::spawn!(async move {
+        let fast_ack_emoji = ack_emoji.clone();
+        let fast_ack_handle = zeroclaw_spawn::spawn!(async move {
             if let Err(e) = <LarkChannel as Channel>::add_reaction(
                 &reaction_channel,
                 &reaction_reply_target,
                 &reaction_message_id,
-                "\u{1F440}",
+                &fast_ack_emoji,
             )
             .await
             {
@@ -1064,6 +1237,9 @@ async fn handle_lark_http_event(
                 );
             }
         });
+        state
+            .channel
+            .record_inbound_ack_emoji(message_id, &ack_emoji, fast_ack_handle);
     }
 
     for msg in messages {
@@ -1147,9 +1323,12 @@ impl LarkChannel {
             approval_timeout_secs: 120,
             per_user_session: false,
             ack_reactions: true,
+            ack_emoji_resolver: Arc::new(|| "\u{1F440}".to_string()),
             reaction_ids: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            inbound_ack_emojis: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             stream_mode: StreamMode::Off,
             draft_update_interval_ms: 1000,
+            attachment_limits_resolver: Arc::new(LarkAttachmentLimits::default),
             last_draft_edit: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             #[cfg(test)]
             api_base_override: None,
@@ -1184,6 +1363,21 @@ impl LarkChannel {
         ch
     }
 
+    /// Install a resolver that reads the channel's inbound attachment byte
+    /// limits from canonical live config on every download.
+    pub fn with_attachment_limits_resolver(
+        mut self,
+        resolver: Arc<dyn Fn() -> LarkAttachmentLimits + Send + Sync>,
+    ) -> Self {
+        self.attachment_limits_resolver = resolver;
+        self
+    }
+
+    /// Resolve the current inbound attachment byte limits for this channel.
+    pub fn attachment_limits(&self) -> LarkAttachmentLimits {
+        (self.attachment_limits_resolver)()
+    }
+
     /// Override the default approval timeout (300s) — set by the
     /// orchestrator from `[channels.lark.<alias>].approval_timeout_secs`.
     pub fn with_approval_timeout_secs(mut self, secs: u64) -> Self {
@@ -1203,6 +1397,76 @@ impl LarkChannel {
     pub fn with_ack_reactions(mut self, enabled: bool) -> Self {
         self.ack_reactions = enabled;
         self
+    }
+
+    /// Supply the resolver for the inbound fast-ack emoji. The orchestrator
+    /// passes a closure that reads the canonical live config for this
+    /// instance's alias, so a published change reaches the next message
+    /// without rebuilding the channel.
+    pub fn with_ack_emoji_resolver(
+        mut self,
+        resolver: Arc<dyn Fn() -> String + Send + Sync>,
+    ) -> Self {
+        self.ack_emoji_resolver = resolver;
+        self
+    }
+
+    /// The in-progress acknowledgement emoji to post for the current inbound
+    /// message, resolved from live config. `None` when the fast-ack is disabled
+    /// (`[channels].ack_reactions = false` or the per-alias override) or the
+    /// resolved emoji is empty.
+    fn ack_emoji(&self) -> Option<String> {
+        let emoji = (self.ack_emoji_resolver)();
+        (self.ack_reactions && !emoji.is_empty()).then_some(emoji)
+    }
+
+    /// Record the in-progress acknowledgement emoji this instance is about to
+    /// post for `message_id`, together with the task that posts it. The
+    /// orchestrator takes this back before withdrawing the acknowledgement, so
+    /// it removes exactly the emoji the channel added and can wait for that add
+    /// to finish during cleanup. The record stays until it is taken, however
+    /// long the message waits in a queue; entries for messages the orchestrator
+    /// never handles are bounded by count ([`INBOUND_ACK_CAPACITY`]), not age.
+    fn record_inbound_ack_emoji(
+        &self,
+        message_id: &str,
+        emoji: &str,
+        handle: tokio::task::JoinHandle<()>,
+    ) {
+        let now = Instant::now();
+        let mut map = self
+            .inbound_ack_emojis
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= INBOUND_ACK_CAPACITY
+            && !map.contains_key(message_id)
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (_, _, recorded))| *recorded)
+                .map(|(id, _)| id.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(message_id.to_string(), (emoji.to_string(), handle, now));
+    }
+
+    /// Take back the in-progress acknowledgement recorded for `message_id`
+    /// without waiting for the channel's own add: the reply path must never
+    /// block on a stalled reaction endpoint. The returned [`InboundAck`] carries
+    /// the emoji the channel actually posted and the task that posts it, so the
+    /// caller can wait for that add during cleanup, before withdrawing. `None`
+    /// when the channel did not fast-ack this message.
+    fn take_inbound_ack(&self, message_id: &str) -> Option<InboundAck> {
+        let entry = self
+            .inbound_ack_emojis
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(message_id);
+        let (emoji, handle, _) = entry?;
+        Some(InboundAck {
+            emoji,
+            completion: Some(handle),
+        })
     }
 
     /// Configure the workspace root used to validate local outbound media
@@ -1253,7 +1517,7 @@ impl LarkChannel {
     /// otherwise leaves the choice unbound (see
     /// `transcription::manager_from_snapshot`).
     pub fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
-        let manager = super::transcription::manager_from_snapshot(&config);
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config);
         self.with_transcription_manager(config, manager)
     }
 
@@ -1263,7 +1527,7 @@ impl LarkChannel {
     pub(crate) fn with_transcription_manager(
         mut self,
         config: zeroclaw_config::schema::TranscriptionConfig,
-        manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+        manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     ) -> Self {
         if let Some(manager) = manager {
             self.transcription_manager = Some(manager);
@@ -1416,7 +1680,6 @@ impl LarkChannel {
 
     /// WS long-connection event loop.  Returns Ok(()) when the connection closes
     /// (the caller reconnects).
-    #[allow(clippy::too_many_lines)]
     async fn listen_ws(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
         self.ensure_bot_open_id().await;
         let (wss_url, client_config) = self.get_ws_endpoint().await?;
@@ -1480,8 +1743,6 @@ impl LarkChannel {
         {
             anyhow::bail!("initial ping failed");
         }
-        // message_id → (fragment_slots, created_at) for multi-part reassembly
-        type FragEntry = (Vec<Option<Vec<u8>>>, Instant);
         let mut frag_cache: HashMap<String, FragEntry> = HashMap::new();
 
         loop {
@@ -1552,7 +1813,7 @@ impl LarkChannel {
                     // DATA frame
                     let msg_type = frame.header_value("type").to_string();
                     let msg_id   = frame.header_value("message_id").to_string();
-                    let sum      = frame.header_value("sum").parse::<usize>().unwrap_or(1);
+                    let sum      = frame.header_value("sum");
                     let seq_num  = frame.header_value("seq").parse::<usize>().unwrap_or(0);
 
                     // ACK immediately (Feishu requires within 3 s)
@@ -1564,22 +1825,9 @@ impl LarkChannel {
                     }
 
                     // Fragment reassembly
-                    let sum = if sum == 0 { 1 } else { sum };
-                    let payload: Vec<u8> = if sum == 1 || msg_id.is_empty() || seq_num >= sum {
-                        frame.payload.clone().unwrap_or_default()
-                    } else {
-                        let entry = frag_cache.entry(msg_id.clone())
-                            .or_insert_with(|| (vec![None; sum], Instant::now()));
-                        if entry.0.len() != sum { *entry = (vec![None; sum], Instant::now()); }
-                        entry.0[seq_num] = frame.payload.clone();
-                        if entry.0.iter().all(|s| s.is_some()) {
-                            let full: Vec<u8> = entry.0.iter()
-                                .flat_map(|s| s.as_deref().unwrap_or(&[]))
-                                .copied().collect();
-                            frag_cache.remove(&msg_id);
-                            full
-                        } else { continue; }
-                    };
+                    let Some(payload) = reassemble_lark_ws_frame(
+                        &mut frag_cache, &msg_id, sum, seq_num, frame.payload.as_deref(),
+                    ) else { continue; };
 
                     if msg_type != "event" { continue; }
 
@@ -1717,16 +1965,17 @@ impl LarkChannel {
                         continue;
                     }
 
-                    if self.ack_reactions {
+                    if let Some(ack_emoji) = self.ack_emoji() {
                         let reaction_channel = self.clone();
                         let reaction_message_id = lark_msg.message_id.clone();
                         let reaction_reply_target = lark_msg.chat_id.clone();
-                        zeroclaw_spawn::spawn!(async move {
+                        let fast_ack_emoji = ack_emoji.clone();
+                        let fast_ack_handle = zeroclaw_spawn::spawn!(async move {
                             if let Err(e) = <LarkChannel as Channel>::add_reaction(
                                 &reaction_channel,
                                 &reaction_reply_target,
                                 &reaction_message_id,
-                                "\u{1F440}",
+                                &fast_ack_emoji,
                             )
                             .await
                         {
@@ -1745,7 +1994,12 @@ impl LarkChannel {
                             );
                         }
                     });
-                    } // if self.ack_reactions
+                        self.record_inbound_ack_emoji(
+                            &lark_msg.message_id,
+                            &ack_emoji,
+                            fast_ack_handle,
+                        );
+                    } // if let Some(ack_emoji) = self.ack_emoji()
 
                     let channel_msg = ChannelMessage {
                         id: lark_msg.message_id.clone(),
@@ -1853,6 +2107,7 @@ impl LarkChannel {
 
     /// Download an image from the Lark API and return an `[IMAGE:data:...]` marker string.
     async fn download_image_as_marker(&self, message_id: &str, image_key: &str) -> Option<String> {
+        let max_image_bytes = self.attachment_limits().max_image_bytes;
         let url = self.image_resource_url(message_id, image_key);
         let mut retried_token = false;
 
@@ -1921,13 +2176,17 @@ impl LarkChannel {
             }
 
             if let Some(cl) = resp.content_length()
-                && cl > LARK_IMAGE_MAX_BYTES as u64
+                && cl > max_image_bytes as u64
             {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"image_key": image_key, "cl": cl})),
+                        .with_attrs(::serde_json::json!({
+                            "image_key": image_key,
+                            "cl": cl,
+                            "limit": max_image_bytes,
+                        })),
                     "image too large for : bytes exceeds limit"
                 );
                 return None;
@@ -1939,8 +2198,21 @@ impl LarkChannel {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
 
-            let bytes = match resp.bytes().await {
-                Ok(b) => b,
+            let bytes = match read_lark_body_with_limit(resp, max_image_bytes).await {
+                Ok(ReadBytesOutcome::Complete(b)) => b,
+                Ok(ReadBytesOutcome::TooLarge) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "image_key": image_key,
+                                "limit": max_image_bytes,
+                            })),
+                        "image stream exceeded byte limit"
+                    );
+                    return None;
+                }
                 Err(e) => {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -1955,15 +2227,12 @@ impl LarkChannel {
                 }
             };
 
-            if bytes.is_empty() || bytes.len() > LARK_IMAGE_MAX_BYTES {
+            if bytes.is_empty() {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                    &format!(
-                        "image body empty or too large for {image_key}: {} bytes",
-                        bytes.len()
-                    )
+                    &format!("image body empty for {image_key}")
                 );
                 return None;
             }
@@ -2043,21 +2312,6 @@ impl LarkChannel {
             return None;
         }
 
-        if let Some(cl) = resp.content_length()
-            && cl > LARK_FILE_MAX_BYTES as u64
-        {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"file_key": file_key, "cl": cl})),
-                "file too large for : bytes exceeds limit"
-            );
-            return Some(format!(
-                "[ATTACHMENT:{file_name} | size={cl} bytes | too large to inline]"
-            ));
-        }
-
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -2065,8 +2319,50 @@ impl LarkChannel {
             .unwrap_or("")
             .to_string();
 
-        let bytes = match resp.bytes().await {
-            Ok(b) => b,
+        let limits = self.attachment_limits();
+        let is_image_content_type = lark_is_image_content_type(&content_type);
+        let max_bytes = if is_image_content_type {
+            limits.max_image_bytes
+        } else {
+            limits.max_file_bytes
+        };
+
+        if let Some(cl) = resp.content_length()
+            && cl > max_bytes as u64
+        {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "file_key": file_key,
+                        "cl": cl,
+                        "limit": max_bytes,
+                    })),
+                "file too large for : bytes exceeds limit"
+            );
+            return Some(format!(
+                "[ATTACHMENT:{file_name} | size={cl} bytes | too large to inline]"
+            ));
+        }
+
+        let bytes = match read_lark_body_with_limit(resp, max_bytes).await {
+            Ok(ReadBytesOutcome::Complete(b)) => b,
+            Ok(ReadBytesOutcome::TooLarge) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "file_key": file_key,
+                            "limit": max_bytes,
+                        })),
+                    "file stream exceeded byte limit"
+                );
+                return Some(format!(
+                    "[ATTACHMENT:{file_name} | size>{max_bytes} bytes | too large to inline]"
+                ));
+            }
             Err(e) => {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -2093,8 +2389,8 @@ impl LarkChannel {
         }
 
         // If the content is image-like, return as image marker
-        if content_type.starts_with("image/")
-            && bytes.len() <= LARK_IMAGE_MAX_BYTES
+        if is_image_content_type
+            && bytes.len() <= limits.max_image_bytes
             && let Some(mime) = lark_detect_image_mime(Some(&content_type), &bytes)
             && LARK_SUPPORTED_IMAGE_MIMES.contains(&mime.as_str())
         {
@@ -2103,7 +2399,7 @@ impl LarkChannel {
         }
 
         // If the file looks like text, inline it
-        if bytes.len() <= LARK_FILE_MAX_BYTES
+        if bytes.len() <= limits.max_file_bytes
             && !bytes.contains(&0)
             && (content_type.starts_with("text/")
                 || content_type.contains("json")
@@ -2215,15 +2511,16 @@ impl LarkChannel {
         }
     }
 
-    async fn stream_audio_bytes(mut resp: reqwest::Response) -> anyhow::Result<Vec<u8>> {
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            body.extend_from_slice(&chunk);
-            if body.len() as u64 > MAX_LARK_AUDIO_BYTES {
-                anyhow::bail!("audio download exceeds {} byte limit", MAX_LARK_AUDIO_BYTES);
+    async fn stream_audio_bytes(&self, resp: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+        let limit = self.attachment_limits().max_audio_bytes;
+        let max_bytes = usize::try_from(limit)
+            .map_err(|_| anyhow::Error::msg("max_audio_bytes exceeds platform usize"))?;
+        match read_lark_body_with_limit(resp, max_bytes).await? {
+            ReadBytesOutcome::Complete(body) => Ok(body),
+            ReadBytesOutcome::TooLarge => {
+                anyhow::bail!("audio download exceeds {limit} byte limit");
             }
         }
-        Ok(body)
     }
 
     async fn download_audio_resource(
@@ -2264,13 +2561,13 @@ impl LarkChannel {
                         resp.status()
                     );
                 }
-                let bytes = Self::stream_audio_bytes(resp).await?;
+                let bytes = self.stream_audio_bytes(resp).await?;
                 return Ok((bytes, inferred_audio_filename(file_key)));
             }
 
             anyhow::bail!("audio download failed: {}", status);
         }
-        let bytes = Self::stream_audio_bytes(resp).await?;
+        let bytes = self.stream_audio_bytes(resp).await?;
         Ok((bytes, inferred_audio_filename(file_key)))
     }
 
@@ -2278,7 +2575,7 @@ impl LarkChannel {
         &self,
         message_id: &str,
         content: &str,
-        manager: &super::transcription::TranscriptionManager,
+        manager: &zeroclaw_providers::transcription::TranscriptionManager,
     ) -> Option<String> {
         let file_key = serde_json::from_str::<serde_json::Value>(content)
             .ok()
@@ -2938,6 +3235,10 @@ impl Channel for LarkChannel {
         Ok(())
     }
 
+    async fn inbound_ack(&self, message_id: &str) -> Option<InboundAck> {
+        self.take_inbound_ack(message_id)
+    }
+
     async fn add_reaction(
         &self,
         _channel_id: &str,
@@ -3178,6 +3479,10 @@ impl Channel for LarkChannel {
         recipient: &str,
         request: &zeroclaw_api::channel::ChannelApprovalRequest,
     ) -> anyhow::Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
+        // This approval card interprets its body as Markdown, not literal data.
+        if zeroclaw_api::is_strict_session_prompt_approval(request) {
+            return Ok(None);
+        }
         let approval_id = Uuid::new_v4().to_string();
         let card = build_approval_card(
             &approval_id,
@@ -4060,7 +4365,7 @@ fn lark_is_text_filename(name: &str) -> bool {
 fn lark_inline_text_file_preview(text: Cow<'_, str>) -> String {
     if text.len() > 50_000 {
         let end = text.floor_char_boundary(50_000);
-        format!("{}...\n[truncated]", &text[..end])
+        format!("{}...\n[truncated]", text.get(..end).unwrap_or_default())
     } else {
         text.into_owned()
     }
@@ -4304,6 +4609,36 @@ mod tests {
     use super::*;
     use axum::{body::to_bytes, extract::State, http::StatusCode};
 
+    #[tokio::test]
+    async fn strict_approval_is_denied_before_registration() {
+        let server = wiremock::MockServer::start().await;
+        let mut channel = make_channel();
+        channel.api_base_override = Some(server.uri());
+        let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "[FILE:report.txt]".into(),
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: true,
+        };
+        assert!(
+            channel
+                .request_approval_attributed("chat", &request)
+                .await
+                .expect("strict denial")
+                .is_none()
+        );
+        assert!(channel.pending_approvals.lock().await.is_empty());
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("HTTP requests")
+                .is_empty()
+        );
+    }
+
     fn with_bot_open_id(ch: LarkChannel, bot_open_id: &str) -> LarkChannel {
         ch.set_resolved_bot_open_id(Some(bot_open_id.to_string()));
         ch
@@ -4330,6 +4665,118 @@ mod tests {
 
     fn make_channel() -> LarkChannel {
         make_channel_with_peers(vec!["ou_testuser123".into()])
+    }
+
+    // The inbound fast-ack emoji must be resolved from the canonical live
+    // config per message, not snapshotted at build time: publishing a new
+    // revision has to change what the channel posts without a rebuild.
+    #[test]
+    fn fast_ack_emoji_resolver_reads_live_config() {
+        use zeroclaw_config::live::LiveConfig;
+        use zeroclaw_config::schema::Config;
+
+        let live = LiveConfig::new(Config::default());
+        let handle = live.handle();
+        let ch = make_channel().with_ack_emoji_resolver({
+            let handle = handle.clone();
+            Arc::new(move || handle.read().channels.ack_reaction_in_progress.clone())
+        });
+        assert_eq!(ch.ack_emoji().as_deref(), Some("\u{1F440}"));
+
+        let mut next = Config::default();
+        next.channels.ack_reaction_in_progress = "\u{23F3}".to_string();
+        let revision = live.next_revision().expect("allocate revision");
+        live.publish(revision, next).expect("publish revision");
+        assert_eq!(
+            ch.ack_emoji().as_deref(),
+            Some("\u{23F3}"),
+            "the resolver must observe the newly published in-progress emoji"
+        );
+
+        // An empty resolved emoji disables the fast-ack entirely.
+        let mut disabled = Config::default();
+        disabled.channels.ack_reaction_in_progress = String::new();
+        let revision = live.next_revision().expect("allocate revision");
+        live.publish(revision, disabled).expect("publish revision");
+        assert_eq!(ch.ack_emoji(), None);
+    }
+
+    // The inbound fast-ack records the emoji it posted per message, and the
+    // orchestrator takes it back exactly once so cleanup withdraws the emoji
+    // the channel added rather than one recomputed later.
+    #[tokio::test]
+    async fn inbound_ack_is_recorded_and_taken_once() {
+        let ch = make_channel();
+        let handle = zeroclaw_spawn::spawn!(async {});
+        ch.record_inbound_ack_emoji("om_msg1", "\u{23F3}", handle);
+        let ack = ch.take_inbound_ack("om_msg1").expect("recorded ack");
+        assert_eq!(ack.emoji, "\u{23F3}");
+        assert!(
+            ack.completion.is_some(),
+            "the add task must be handed back so cleanup can wait for it"
+        );
+        assert!(
+            ch.take_inbound_ack("om_msg1").is_none(),
+            "the entry is consumed once so a replay cannot withdraw twice"
+        );
+        assert!(ch.take_inbound_ack("om_missing").is_none());
+    }
+
+    // A record must survive however long its message waits in a queue: only the
+    // count bound evicts, and then the oldest record goes first.
+    #[tokio::test]
+    async fn inbound_ack_records_are_bounded_by_count_not_age() {
+        let ch = make_channel();
+        for i in 0..INBOUND_ACK_CAPACITY {
+            ch.record_inbound_ack_emoji(
+                &format!("om_{i}"),
+                "\u{23F3}",
+                zeroclaw_spawn::spawn!(async {}),
+            );
+            if i == 0 {
+                // Keep om_0 strictly the oldest record.
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(
+            ch.take_inbound_ack("om_1").is_some(),
+            "under the bound nothing is evicted"
+        );
+        ch.record_inbound_ack_emoji("om_1", "\u{23F3}", zeroclaw_spawn::spawn!(async {}));
+        ch.record_inbound_ack_emoji("om_new", "\u{1F440}", zeroclaw_spawn::spawn!(async {}));
+        assert!(
+            ch.take_inbound_ack("om_0").is_none(),
+            "the oldest record is evicted first"
+        );
+        assert!(ch.take_inbound_ack("om_2").is_some());
+        assert_eq!(
+            ch.take_inbound_ack("om_new").expect("newest kept").emoji,
+            "\u{1F440}"
+        );
+    }
+
+    // Taking the recorded acknowledgement must never wait for the channel's own
+    // add: the reply path hands the pending task back instead of awaiting it, so
+    // a stalled reaction endpoint cannot delay the answer.
+    #[tokio::test]
+    async fn take_inbound_ack_does_not_wait_for_the_add() {
+        let ch = make_channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = zeroclaw_spawn::spawn!(async move {
+            let _ = release_rx.await;
+        });
+        ch.record_inbound_ack_emoji("om_slow", "\u{1F440}", handle);
+        let ack = tokio::time::timeout(Duration::from_millis(200), async {
+            ch.take_inbound_ack("om_slow")
+        })
+        .await
+        .expect("taking the acknowledgement must not wait for the pending add")
+        .expect("recorded ack");
+        assert_eq!(ack.emoji, "\u{1F440}");
+        let _ = release_tx.send(());
+        if let Some(handle) = ack.completion {
+            let _ = handle.await;
+        }
     }
 
     async fn post_lark_challenge(
@@ -4659,6 +5106,104 @@ mod tests {
     }
 
     #[test]
+    fn lark_ws_fragments_reassemble_in_any_order() {
+        let mut cache = HashMap::new();
+        assert_eq!(
+            reassemble_lark_ws_frame(&mut cache, "m1", "2", 1, Some(b"lo")),
+            None
+        );
+        assert_eq!(
+            reassemble_lark_ws_frame(&mut cache, "m1", "2", 0, Some(b"hel")),
+            Some(b"hello".to_vec())
+        );
+        assert!(cache.is_empty());
+        assert_eq!(
+            reassemble_lark_ws_frame(&mut cache, "m2", "1", 0, Some(b"whole")),
+            Some(b"whole".to_vec())
+        );
+    }
+
+    #[test]
+    fn lark_ws_fragment_count_over_the_cap_drops_the_frame() {
+        let mut cache = HashMap::new();
+        let max = MAX_LARK_WS_FRAGMENTS.to_string();
+        for sum in [
+            (MAX_LARK_WS_FRAGMENTS + 1).to_string(),
+            usize::MAX.to_string(),
+        ] {
+            assert_eq!(
+                reassemble_lark_ws_frame(&mut cache, "m1", &sum, 0, Some(b"part")),
+                None,
+                "sum={sum}"
+            );
+            assert!(cache.is_empty(), "sum={sum} must not allocate slots");
+        }
+
+        assert_eq!(
+            reassemble_lark_ws_frame(&mut cache, "m1", &max, 0, Some(b"part")),
+            None
+        );
+        assert_eq!(cache["m1"].0.len(), MAX_LARK_WS_FRAGMENTS);
+    }
+
+    #[test]
+    fn lark_ws_fragment_count_is_checked_before_a_frame_counts_as_complete() {
+        let mut cache = HashMap::new();
+        let over = (MAX_LARK_WS_FRAGMENTS + 1).to_string();
+        // An empty message id, or a sequence number past the count, used to
+        // make the frame a complete payload before the count was looked at.
+        for (msg_id, seq) in [
+            ("", 0),
+            ("m1", MAX_LARK_WS_FRAGMENTS + 1),
+            ("m1", usize::MAX),
+        ] {
+            assert_eq!(
+                reassemble_lark_ws_frame(&mut cache, msg_id, &over, seq, Some(b"{}")),
+                None,
+                "msg_id={msg_id:?} seq={seq}"
+            );
+        }
+        assert!(cache.is_empty());
+
+        // Within the cap those frames are still taken whole, as before.
+        let max = MAX_LARK_WS_FRAGMENTS.to_string();
+        for (msg_id, seq) in [("", 0), ("m1", MAX_LARK_WS_FRAGMENTS)] {
+            assert_eq!(
+                reassemble_lark_ws_frame(&mut cache, msg_id, &max, seq, Some(b"{}")),
+                Some(b"{}".to_vec()),
+                "msg_id={msg_id:?} seq={seq}"
+            );
+        }
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn lark_ws_malformed_fragment_count_drops_the_frame() {
+        let mut cache = HashMap::new();
+        for sum in ["abc", "-1", "1.5", " 2", "2 ", "18446744073709551616"] {
+            assert_eq!(
+                reassemble_lark_ws_frame(&mut cache, "m1", sum, 0, Some(b"{}")),
+                None,
+                "sum={sum:?}"
+            );
+        }
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn lark_ws_missing_fragment_count_means_one_whole_frame() {
+        let mut cache = HashMap::new();
+        for sum in ["", "0", "1"] {
+            assert_eq!(
+                reassemble_lark_ws_frame(&mut cache, "m1", sum, 0, Some(b"{}")),
+                Some(b"{}".to_vec()),
+                "sum={sum:?}"
+            );
+        }
+        assert!(cache.is_empty());
+    }
+
+    #[test]
     fn lark_outgoing_media_kind_maps_shared_marker_kinds() {
         assert_eq!(
             LarkOutgoingMediaKind::from_marker_kind("image"),
@@ -4695,18 +5240,25 @@ mod tests {
 
     #[test]
     fn lark_marker_target_rejects_workspace_escape() {
-        let workspace = tempfile::tempdir().expect("workspace");
-        let outside = tempfile::tempdir().expect("outside");
-        let file = outside.path().join("secret.txt");
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace directory");
+        let file = root.path().join("secret.txt");
         std::fs::write(&file, b"secret").expect("write outside file");
 
-        let err = validate_lark_marker_target(&file.to_string_lossy(), Some(workspace.path()))
-            .expect_err("outside workspace must be refused");
+        for target in [file.to_str().expect("utf8 path"), "../missing.png"] {
+            let err = validate_lark_marker_target(target, Some(&workspace))
+                .expect_err("outside workspace must be refused");
+            assert!(err.to_string().contains("outside workspace_dir"), "{err}");
+        }
+    }
 
-        assert!(
-            err.to_string().contains("outside workspace_dir"),
-            "expected workspace escape error, got: {err}"
-        );
+    #[test]
+    fn lark_marker_target_reports_missing_workspace_file() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let err = validate_lark_marker_target("missing.png", Some(workspace.path())).unwrap_err();
+
+        assert!(err.to_string().contains("not found on disk"), "{err}");
     }
 
     #[test]
@@ -5205,6 +5757,9 @@ mod tests {
     fn lark_config_serde() {
         use zeroclaw_config::schema::{LarkConfig, LarkReceiveMode};
         let lc = LarkConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             app_id: "cli_app123".into(),
             app_secret: "secret456".into(),
@@ -5221,6 +5776,9 @@ mod tests {
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: 1000,
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
         let json = serde_json::to_string(&lc).unwrap();
         let parsed: LarkConfig = serde_json::from_str(&json).unwrap();
@@ -5233,6 +5791,9 @@ mod tests {
     fn lark_config_toml_roundtrip() {
         use zeroclaw_config::schema::{LarkConfig, LarkReceiveMode};
         let lc = LarkConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             app_id: "app".into(),
             app_secret: "secret".into(),
@@ -5249,6 +5810,9 @@ mod tests {
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: 1000,
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
         let toml_str = toml::to_string(&lc).unwrap();
         let parsed: LarkConfig = toml::from_str(&toml_str).unwrap();
@@ -5272,6 +5836,9 @@ mod tests {
         use zeroclaw_config::schema::{LarkConfig, LarkReceiveMode};
 
         let cfg = LarkConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             app_id: "cli_app123".into(),
             app_secret: "secret456".into(),
@@ -5288,6 +5855,9 @@ mod tests {
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: 1000,
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
 
         let ch = LarkChannel::from_config(&cfg, "lark_test_alias", resolver_from(vec!["*".into()]));
@@ -5304,6 +5874,9 @@ mod tests {
         use zeroclaw_config::schema::{LarkConfig, LarkReceiveMode};
 
         let cfg = LarkConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             app_id: "cli_feishu_app123".into(),
             app_secret: "secret456".into(),
@@ -5320,6 +5893,9 @@ mod tests {
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: 1000,
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
 
         let ch =
@@ -5335,6 +5911,9 @@ mod tests {
         use zeroclaw_config::schema::{LarkConfig, LarkReceiveMode};
 
         let cfg = LarkConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             app_id: "cli_app123".into(),
             app_secret: "secret456".into(),
@@ -5351,6 +5930,9 @@ mod tests {
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: 1000,
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
 
         let ch = LarkChannel::from_config(&cfg, "lark_test_alias", resolver_from(vec!["*".into()]))
@@ -5712,6 +6294,9 @@ mod tests {
         );
 
         let feishu_cfg = zeroclaw_config::schema::LarkConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             app_id: "cli_app123".into(),
             app_secret: "secret456".into(),
@@ -5728,6 +6313,9 @@ mod tests {
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: 1000,
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
         let ch_feishu = LarkChannel::from_config(
             &feishu_cfg,
@@ -5741,8 +6329,80 @@ mod tests {
     }
 
     #[test]
-    fn lark_image_max_bytes_is_10_mib() {
+    fn lark_attachment_limit_defaults_match_constants() {
         assert_eq!(LARK_IMAGE_MAX_BYTES, 10 * 1024 * 1024);
+        assert_eq!(LARK_FILE_MAX_BYTES, 512 * 1024);
+        assert_eq!(MAX_LARK_AUDIO_BYTES, 25 * 1024 * 1024);
+
+        let ch = LarkChannel::from_config(
+            &zeroclaw_config::schema::LarkConfig::default(),
+            "lark_default_limits",
+            resolver_from(vec![]),
+        );
+        assert_eq!(ch.attachment_limits(), LarkAttachmentLimits::default());
+    }
+
+    #[test]
+    fn lark_attachment_limits_resolver_reads_live_config() {
+        use zeroclaw_config::live::LiveConfig;
+        use zeroclaw_config::schema::{Config, LarkConfig};
+
+        let mut initial = Config::default();
+        initial.channels.lark.insert(
+            "ops".into(),
+            LarkConfig {
+                max_image_bytes: Some(4096),
+                max_file_bytes: Some(1024),
+                max_audio_bytes: Some(2048),
+                ..Default::default()
+            },
+        );
+        let live = LiveConfig::new(initial);
+        let handle = live.handle();
+        let ch = make_channel().with_attachment_limits_resolver({
+            let handle = handle.clone();
+            Arc::new(move || {
+                let guard = handle.read();
+                match guard.channels.lark.get("ops") {
+                    Some(cfg) => LarkAttachmentLimits::from_optional(
+                        cfg.max_image_bytes,
+                        cfg.max_file_bytes,
+                        cfg.max_audio_bytes,
+                    ),
+                    None => LarkAttachmentLimits::default(),
+                }
+            })
+        });
+        assert_eq!(
+            ch.attachment_limits(),
+            LarkAttachmentLimits {
+                max_image_bytes: 4096,
+                max_file_bytes: 1024,
+                max_audio_bytes: 2048,
+            }
+        );
+
+        let mut updated = Config::default();
+        updated.channels.lark.insert(
+            "ops".into(),
+            LarkConfig {
+                max_image_bytes: Some(8192),
+                max_file_bytes: None,
+                max_audio_bytes: Some(4096),
+                ..Default::default()
+            },
+        );
+        let rev = live.next_revision().expect("allocate revision");
+        live.publish(rev, updated).expect("publish revision");
+        assert_eq!(
+            ch.attachment_limits(),
+            LarkAttachmentLimits {
+                max_image_bytes: 8192,
+                max_file_bytes: LARK_FILE_MAX_BYTES,
+                max_audio_bytes: 4096,
+            },
+            "resolver must observe newly published limits without rebuilding the channel"
+        );
     }
 
     #[test]
@@ -5752,6 +6412,390 @@ mod tests {
             ch.file_download_url("om_msg123", "file_abc"),
             "https://open.larksuite.com/open-apis/im/v1/messages/om_msg123/resources/file_abc?type=file"
         );
+    }
+
+    #[test]
+    fn lark_is_image_content_type_ignores_case_and_params() {
+        assert!(lark_is_image_content_type("image/png"));
+        assert!(lark_is_image_content_type(" IMAGE/JPEG; charset=binary"));
+        assert!(!lark_is_image_content_type("application/octet-stream"));
+        assert!(!lark_is_image_content_type("text/plain"));
+        assert!(!lark_is_image_content_type(""));
+    }
+
+    async fn spawn_chunked_server(
+        content_type: &'static str,
+        chunks: Vec<Vec<u8>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = zeroclaw_spawn::spawn!(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            if socket.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            for chunk in chunks {
+                let prefix = format!("{:x}\r\n", chunk.len());
+                if socket.write_all(prefix.as_bytes()).await.is_err()
+                    || socket.write_all(&chunk).await.is_err()
+                    || socket.write_all(b"\r\n").await.is_err()
+                {
+                    return;
+                }
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_allows_image_over_file_limit_up_to_image_limit() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-file-img",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+
+        let mut png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        png.resize(LARK_FILE_MAX_BYTES + 1024, 0u8);
+
+        Mock::given(method("GET"))
+            .and(path_regex("/im/v1/messages/om_img/resources/fk_img"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(png),
+            )
+            .mount(&server)
+            .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_img", "fk_img", "photo.png")
+            .await
+            .expect("image file should return marker");
+        assert!(
+            result.starts_with("[IMAGE:data:image/png;base64,"),
+            "expected image marker, got prefix {:?}",
+            result.get(..64)
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_rejects_oversized_image_by_content_length() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-file-big-img",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+
+        let oversized_len = LARK_IMAGE_MAX_BYTES + 1;
+        Mock::given(method("GET"))
+            .and(path_regex("/im/v1/messages/om_big/resources/fk_big"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![0u8; oversized_len]),
+            )
+            .mount(&server)
+            .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_big", "fk_big", "huge.png")
+            .await
+            .expect("oversized image should return attachment summary");
+        assert_eq!(
+            result,
+            format!("[ATTACHMENT:huge.png | size={oversized_len} bytes | too large to inline]")
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_rejects_non_image_over_file_limit() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-file-pdf",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+
+        let oversized_len = LARK_FILE_MAX_BYTES + 1;
+        Mock::given(method("GET"))
+            .and(path_regex("/im/v1/messages/om_pdf/resources/fk_pdf"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/pdf")
+                    .set_body_bytes(vec![0u8; oversized_len]),
+            )
+            .mount(&server)
+            .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_pdf", "fk_pdf", "doc.pdf")
+            .await
+            .expect("oversized non-image should return attachment summary");
+        assert_eq!(
+            result,
+            format!("[ATTACHMENT:doc.pdf | size={oversized_len} bytes | too large to inline]")
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_caps_chunked_non_image_stream() {
+        let (uri, server_handle) = spawn_chunked_server(
+            "text/plain",
+            vec![vec![b'a'; 256 * 1024], vec![b'b'; 256 * 1024 + 1]],
+        )
+        .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(uri);
+        *ch.tenant_token.write().await = Some(CachedTenantToken {
+            value: "t-chunked-file".into(),
+            refresh_after: Instant::now() + Duration::from_secs(3600),
+        });
+
+        let result = ch
+            .download_file_as_content("om_chunked", "fk_chunked", "stream.txt")
+            .await
+            .expect("chunked oversized file should return summary");
+        assert_eq!(
+            result,
+            format!(
+                "[ATTACHMENT:stream.txt | size>{LARK_FILE_MAX_BYTES} bytes | too large to inline]"
+            )
+        );
+        let _ = server_handle.await;
+    }
+
+    #[tokio::test]
+    async fn lark_download_image_caps_chunked_stream() {
+        let chunk_size = 1024 * 1024;
+        let chunks = vec![vec![0x89u8; chunk_size]; 11];
+        let (uri, server_handle) = spawn_chunked_server("image/png", chunks).await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(uri);
+        *ch.tenant_token.write().await = Some(CachedTenantToken {
+            value: "t-chunked-img".into(),
+            refresh_after: Instant::now() + Duration::from_secs(3600),
+        });
+
+        let result = ch
+            .download_image_as_marker("om_chunked_img", "img_big")
+            .await;
+        assert!(result.is_none());
+        let _ = server_handle.await;
+    }
+
+    #[tokio::test]
+    async fn lark_download_image_respects_custom_max_image_bytes() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-custom-img",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+
+        let mut png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        png.resize(64, 0u8);
+
+        Mock::given(method("GET"))
+            .and(path_regex("/im/v1/messages/om_cimg/resources/img_c"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(png),
+            )
+            .mount(&server)
+            .await;
+
+        let limit = Arc::new(std::sync::atomic::AtomicUsize::new(32));
+        let mut ch = make_channel().with_attachment_limits_resolver({
+            let limit = limit.clone();
+            Arc::new(move || LarkAttachmentLimits {
+                max_image_bytes: limit.load(std::sync::atomic::Ordering::Relaxed),
+                ..Default::default()
+            })
+        });
+        ch.api_base_override = Some(server.uri());
+        assert!(
+            ch.download_image_as_marker("om_cimg", "img_c")
+                .await
+                .is_none(),
+            "image exceeding custom limit should be rejected"
+        );
+
+        limit.store(64, std::sync::atomic::Ordering::Relaxed);
+        let marker = ch
+            .download_image_as_marker("om_cimg", "img_c")
+            .await
+            .expect("image within updated live limit should be returned");
+        assert!(marker.starts_with("[IMAGE:data:image/png;base64,"));
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_respects_custom_image_and_file_limits() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-custom-file",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+
+        let mut png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        png.resize(64, 0u8);
+        Mock::given(method("GET"))
+            .and(path_regex("/im/v1/messages/om_cfile_img/resources/fk_cimg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(png),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path_regex("/im/v1/messages/om_cfile_txt/resources/fk_ctxt"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/plain")
+                    .set_body_bytes(vec![b'x'; 40]),
+            )
+            .mount(&server)
+            .await;
+
+        let img_limit = Arc::new(std::sync::atomic::AtomicUsize::new(32));
+        let file_limit = Arc::new(std::sync::atomic::AtomicUsize::new(20));
+        let mut ch = make_channel().with_attachment_limits_resolver({
+            let img_limit = img_limit.clone();
+            let file_limit = file_limit.clone();
+            Arc::new(move || LarkAttachmentLimits {
+                max_image_bytes: img_limit.load(std::sync::atomic::Ordering::Relaxed),
+                max_file_bytes: file_limit.load(std::sync::atomic::Ordering::Relaxed),
+                ..Default::default()
+            })
+        });
+        ch.api_base_override = Some(server.uri());
+
+        let img_rejected = ch
+            .download_file_as_content("om_cfile_img", "fk_cimg", "small.png")
+            .await
+            .expect("oversized image should return attachment summary");
+        assert_eq!(
+            img_rejected,
+            "[ATTACHMENT:small.png | size=64 bytes | too large to inline]"
+        );
+
+        let txt_rejected = ch
+            .download_file_as_content("om_cfile_txt", "fk_ctxt", "note.txt")
+            .await
+            .expect("oversized text file should return attachment summary");
+        assert_eq!(
+            txt_rejected,
+            "[ATTACHMENT:note.txt | size=40 bytes | too large to inline]"
+        );
+
+        img_limit.store(64, std::sync::atomic::Ordering::Relaxed);
+        file_limit.store(40, std::sync::atomic::Ordering::Relaxed);
+        let img_ok = ch
+            .download_file_as_content("om_cfile_img", "fk_cimg", "small.png")
+            .await
+            .expect("image within updated live limit should inline");
+        assert!(img_ok.starts_with("[IMAGE:data:image/png;base64,"));
+
+        let txt_ok = ch
+            .download_file_as_content("om_cfile_txt", "fk_ctxt", "note.txt")
+            .await
+            .expect("text file within updated live limit should inline");
+        assert!(txt_ok.starts_with("[FILE:note.txt]"));
+    }
+
+    #[tokio::test]
+    async fn lark_stream_audio_bytes_respects_custom_max_audio_bytes() {
+        let (uri, server_handle) =
+            spawn_chunked_server("audio/ogg", vec![vec![1u8; 24], vec![2u8; 24]]).await;
+        let resp = reqwest::get(&uri).await.expect("get chunked audio");
+        let ch =
+            make_channel().with_attachment_limits_resolver(Arc::new(|| LarkAttachmentLimits {
+                max_audio_bytes: 32,
+                ..Default::default()
+            }));
+        let err = ch
+            .stream_audio_bytes(resp)
+            .await
+            .expect_err("audio exceeding custom limit should error");
+        assert!(
+            err.to_string().contains("32 byte limit"),
+            "unexpected error: {err}"
+        );
+        let _ = server_handle.await;
+
+        let (uri_ok, server_handle_ok) =
+            spawn_chunked_server("audio/ogg", vec![vec![1u8; 16], vec![2u8; 16]]).await;
+        let resp_ok = reqwest::get(&uri_ok).await.expect("get chunked audio");
+        let bytes = ch
+            .stream_audio_bytes(resp_ok)
+            .await
+            .expect("audio within custom limit should succeed");
+        assert_eq!(bytes.len(), 32);
+        let _ = server_handle_ok.await;
     }
 
     #[test]
@@ -5868,6 +6912,54 @@ mod tests {
         let text = "abc";
         let chunks = split_markdown_chunks(text, 3);
         assert_eq!(chunks, vec!["abc"]);
+    }
+
+    #[test]
+    fn split_markdown_chunks_cuts_multibyte_text_on_char_boundaries() {
+        // The card limit is a byte budget and 28_000 is not a multiple of 3,
+        // so a long CJK reply puts the cut inside a character.
+        let text = "中".repeat(10_000);
+        let chunks = split_markdown_chunks(&text, LARK_CARD_MARKDOWN_MAX_BYTES);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].chars().count(), 9_333);
+        assert_eq!(chunks.concat(), text);
+
+        // A newline inside the budget is still preferred over the byte cut.
+        let text = format!("日本語\n{}", "語".repeat(5));
+        assert_eq!(
+            split_markdown_chunks(&text, 8),
+            vec!["日本", "語\n", "語語", "語語", "語"]
+        );
+    }
+
+    #[test]
+    fn split_markdown_chunks_never_panics_inside_multibyte_char() {
+        let text = "好".repeat(100);
+        let chunks = split_markdown_chunks(&text, 10);
+
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.concat(), text);
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(chunk.len() <= 10, "chunk exceeded budget: {chunk:?}");
+            assert!(!chunk.is_empty());
+        }
+    }
+
+    #[test]
+    fn split_markdown_chunks_handles_multibyte_after_newline() {
+        let text = format!("{}\n{}", "a".repeat(8), "好".repeat(10));
+        let chunks = split_markdown_chunks(&text, 10);
+
+        assert_eq!(chunks.concat(), text);
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(chunk.len() <= 10, "chunk exceeded budget: {chunk:?}");
+        }
+    }
+
+    #[test]
+    fn split_markdown_chunks_zero_budget_returns_whole_text() {
+        let text = "好好好";
+        assert_eq!(split_markdown_chunks(text, 0), vec![text]);
     }
 
     #[test]
@@ -6027,6 +7119,7 @@ mod tests {
         let tc = zeroclaw_config::schema::TranscriptionConfig {
             enabled: true,
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                model: None,
                 url: "http://localhost:0/v1/transcribe".to_string(),
                 bearer_token: Some("unused".to_string()),
                 max_audio_bytes: 10 * 1024 * 1024,
@@ -6111,6 +7204,7 @@ mod tests {
         let config = zeroclaw_config::schema::TranscriptionConfig {
             enabled: true,
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                model: None,
                 url: format!("{}/v1/transcribe", whisper_server.uri()),
                 bearer_token: Some("test-token".to_string()),
                 max_audio_bytes: 10 * 1024 * 1024,
@@ -6685,14 +7779,15 @@ mod tests {
         }
 
         fn encrypted_body(plaintext: &[u8], encrypt_key: &str) -> Vec<u8> {
-            use cbc::cipher::{BlockEncryptMut, block_padding::Pkcs7};
+            use cbc::cipher::{BlockModeEncrypt, block_padding::Pkcs7};
 
             let key = Sha256::digest(encrypt_key.as_bytes());
             let iv = [0x42; 16];
             let mut ciphertext = vec![0; plaintext.len() + 16];
             ciphertext[..plaintext.len()].copy_from_slice(plaintext);
-            let ciphertext = cbc::Encryptor::<Aes256>::new(&key, (&iv).into())
-                .encrypt_padded_mut::<Pkcs7>(&mut ciphertext, plaintext.len())
+            let ciphertext = cbc::Encryptor::<Aes256>::new_from_slices(&key, &iv)
+                .unwrap()
+                .encrypt_padded::<Pkcs7>(&mut ciphertext, plaintext.len())
                 .unwrap();
             let mut encrypted = iv.to_vec();
             encrypted.extend_from_slice(ciphertext);
@@ -7057,10 +8152,12 @@ mod tests {
                 ch.request_approval_attributed(
                     "oc_test_chat",
                     &ChannelApprovalRequest {
+                        strict_session_prompt_approval: false,
                         tool_name: "demo_tool".to_string(),
                         arguments_summary: "demo args".to_string(),
                         raw_arguments: None,
                         position: None,
+                        thread_ts: None,
                     },
                 )
                 .await

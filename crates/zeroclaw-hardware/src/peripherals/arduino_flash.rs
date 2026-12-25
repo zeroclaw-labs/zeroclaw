@@ -74,7 +74,13 @@ pub fn ensure_arduino_cli() -> Result<()> {
         anyhow::bail!("arduino-cli not installed.");
     }
 
-    #[allow(unreachable_code)]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(
+            unreachable_code,
+            reason = "every branch above except macOS ends in bail!, so only macOS reaches this"
+        )
+    )]
     Ok(())
 }
 

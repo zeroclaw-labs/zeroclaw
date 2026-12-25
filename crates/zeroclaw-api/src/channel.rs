@@ -120,6 +120,16 @@ pub struct ChannelApprovalRequest {
     /// count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<ApprovalPosition>,
+    /// Thread of the originating conversation, for channels that post the
+    /// prompt inside it. Only meaningful for the origin recipient: routed
+    /// approvals clear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_ts: Option<String>,
+    /// Whether this request is the dedicated strict confirmation for a
+    /// session-prompt mutation. This is explicit so downstream adapters do
+    /// not infer policy from the presence or absence of `raw_arguments`.
+    #[serde(default)]
+    pub strict_session_prompt_approval: bool,
 }
 
 impl ChannelApprovalRequest {
@@ -148,6 +158,15 @@ pub enum ChannelApprovalResponse {
     /// Deny this call and supply an edited replacement for the arguments.
     #[serde(rename = "deny_with_edit")]
     DenyWithEdit { replacement: String },
+}
+
+/// How a person closed a question shown by [`Channel::request_answer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskOutcome {
+    /// The reply text, or the chosen option.
+    Answered(String),
+    /// The question was closed without an answer.
+    Dismissed,
 }
 
 /// An approval response together with the back-channel that produced it.
@@ -440,6 +459,12 @@ pub struct ChannelMessage {
     /// Inbound email References chain (parent thread); used to build the
     /// reply's References header. Empty for non-email channels.
     pub references: Vec<String>,
+    /// IDs of additional inbound messages the orchestrator debounce-merged
+    /// into this turn (excluding the primary id itself, which stays the first
+    /// message). Empty for an unmerged message. Set by the orchestrator
+    /// when a debounce bucket resolves; channels with per-message ack
+    /// reactions use it to clear every merged message, not just the first.
+    pub merged_message_ids: Vec<String>,
     /// Set by the receiving channel when the platform marked the inbound event
     /// itself as a voice message (Matrix: an `m.audio` event carrying
     /// `org.matrix.msc3245.voice`). This field creates that fact for the
@@ -464,6 +489,11 @@ pub struct SendMessage {
     pub attachments: Vec<MediaAttachment>,
     /// Message-ID to set as In-Reply-To header (email threading).
     pub in_reply_to: Option<String>,
+    /// IDs of additional inbound messages debounce-merged into the turn
+    /// this reply answers (see ChannelMessage merged_message_ids).
+    /// Channels with per-message ack reactions clear these together with
+    /// in_reply_to when the final reply lands.
+    pub merged_in_reply_to: Vec<String>,
     /// RFC 5322 References chain for email replies; ignored by non-email channels.
     pub references: Vec<String>,
     /// When `true`, channels that support TTS must not synthesise this
@@ -474,6 +504,121 @@ pub struct SendMessage {
     /// a voice note even if the peer's default modality is text.
     /// Ignored when `suppress_voice` is also `true`.
     pub force_voice: bool,
+    /// When `true`, this message is the terminal error notice for the turn
+    /// answering `in_reply_to` (provider failure, timeout, context
+    /// overflow), not a successful reply. Channels with per-message ack
+    /// reactions swap the receipt reaction for an error reaction on
+    /// `in_reply_to` and every `merged_in_reply_to` ID instead of leaving
+    /// the receipt reaction stranded. Set explicitly by the orchestrator;
+    /// never derived from message content.
+    pub error_notice: bool,
+    /// Link-preview choice for this message. Only Slack's `send` reads it;
+    /// other channels, and Slack's streaming drafts, ignore it.
+    pub unfurl: LinkUnfurl,
+    /// Explicit mention restriction for channels whose message content can
+    /// ping users. `None` keeps the channel's default handling. `Some(users)`
+    /// lets the message ping exactly these user IDs and nothing else, so an
+    /// empty list pings nobody. Channels without such pings ignore it.
+    pub allowed_mentions: Option<Vec<String>>,
+    /// The external peer this message is posted for, when it goes to that
+    /// peer's route rather than to the peer itself. Set through
+    /// [`SendMessage::with_routed_peer`]; channels that support peer routes
+    /// (see [`Channel::supports_peer_routes`]) render the mention themselves.
+    pub routed_peer: Option<RoutedPeer>,
+}
+
+/// Whether the platform should generate link and media previews for one
+/// outbound message, mirroring Slack's `unfurl_links` and `unfurl_media`.
+///
+/// `None` leaves the platform's own default in place, so a channel sends
+/// nothing for an unset field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkUnfurl {
+    /// Previews of linked web pages.
+    pub links: Option<bool>,
+    /// Previews of linked media, such as images and video.
+    pub media: Option<bool>,
+}
+
+/// An external peer a message is posted for on the peer's route: the channel
+/// or thread an operator configured in `peer_groups.<name>.routes`, used when
+/// the channel identifies external peers by user rather than by a place to
+/// post (see [`Channel::supports_peer_routes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedPeer {
+    /// The peer's channel-native ID, as written in the route key; the channel
+    /// applies its own ID format (Discord strips a leading `@`).
+    pub peer: String,
+    /// Whether the message mentions the peer. Without it the message pings
+    /// nobody; with it, it may ping this peer and nobody else.
+    pub mention: bool,
+}
+
+/// How a delivery's recipient relates to an external peer, so the delivery
+/// can be checked against the channel's [`Channel::supports_peer_routes`]
+/// declaration before anything is sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PeerAddressing {
+    /// The recipient is a place to post (an announcement or cron target).
+    #[default]
+    Direct,
+    /// The recipient is an external peer itself, with no route.
+    Peer,
+    /// The recipient is the route destination configured for this peer.
+    Routed(RoutedPeer),
+}
+
+/// Why a delivery to an external peer was refused before sending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerRouteError {
+    /// The channel needs a route to reach an external peer, and none applies.
+    RouteRequired,
+    /// A route applies, but the channel does not support peer routes.
+    RoutesUnsupported,
+}
+
+impl fmt::Display for PeerRouteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::RouteRequired => "this channel needs a peer route to reach an external peer",
+            Self::RoutesUnsupported => "this channel does not support peer routes",
+        })
+    }
+}
+
+impl std::error::Error for PeerRouteError {}
+
+impl PeerAddressing {
+    /// Check this addressing against a channel's peer-route declaration and
+    /// return the routed peer to attach with [`SendMessage::with_routed_peer`].
+    pub fn check(&self, supports_peer_routes: bool) -> Result<Option<RoutedPeer>, PeerRouteError> {
+        match (self, supports_peer_routes) {
+            (Self::Direct, _) | (Self::Peer, false) => Ok(None),
+            (Self::Peer, true) => Err(PeerRouteError::RouteRequired),
+            (Self::Routed(routed), true) => Ok(Some(routed.clone())),
+            (Self::Routed(_), false) => Err(PeerRouteError::RoutesUnsupported),
+        }
+    }
+}
+
+/// What happens when someone votes on a poll this channel posted.
+///
+/// A poll that gathers opinions and one that opens a sale need opposite
+/// behaviour in the same chat, so this travels per poll rather than as a
+/// channel setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PollVoteReply {
+    /// Votes are recorded as ordinary context and start no turn. The default,
+    /// because a poll in a busy group would otherwise have the agent
+    /// answering every voter.
+    #[default]
+    Ignore,
+    /// Each vote starts a turn in the chat the poll was posted in.
+    InChat,
+    /// Each vote starts a turn addressed to the voter privately, leaving the
+    /// rest of the chat out of whatever follows.
+    Direct,
 }
 
 /// A native poll to post in a chat.
@@ -489,6 +634,8 @@ pub struct PollRequest {
     pub options: Vec<String>,
     /// How many options one voter may pick. `1` is a single-choice poll.
     pub selectable_count: u32,
+    /// What a vote on this poll should do. See [`PollVoteReply`].
+    pub vote_reply: PollVoteReply,
 }
 
 impl PollRequest {
@@ -504,7 +651,14 @@ impl PollRequest {
             question: question.into(),
             options,
             selectable_count: 1,
+            vote_reply: PollVoteReply::Ignore,
         }
+    }
+
+    #[must_use]
+    pub fn with_vote_reply(mut self, vote_reply: PollVoteReply) -> Self {
+        self.vote_reply = vote_reply;
+        self
     }
 
     #[must_use]
@@ -627,9 +781,14 @@ impl SendMessage {
             cancellation_token: None,
             attachments: vec![],
             in_reply_to: None,
+            merged_in_reply_to: Vec::new(),
             references: Vec::new(),
             suppress_voice: false,
             force_voice: false,
+            error_notice: false,
+            unfurl: LinkUnfurl::default(),
+            allowed_mentions: None,
+            routed_peer: None,
         }
     }
 
@@ -642,6 +801,13 @@ impl SendMessage {
     /// Force TTS channels to deliver this message as a voice note.
     pub fn force_voice(mut self) -> Self {
         self.force_voice = true;
+        self
+    }
+
+    /// Mark this message as the terminal error notice for its turn, so
+    /// ack reactions resolve to an error state (see `error_notice`).
+    pub fn error_notice(mut self) -> Self {
+        self.error_notice = true;
         self
     }
 
@@ -659,15 +825,26 @@ impl SendMessage {
             cancellation_token: None,
             attachments: vec![],
             in_reply_to: None,
+            merged_in_reply_to: Vec::new(),
             references: Vec::new(),
             suppress_voice: false,
             force_voice: false,
+            error_notice: false,
+            unfurl: LinkUnfurl::default(),
+            allowed_mentions: None,
+            routed_peer: None,
         }
     }
 
     /// Set the In-Reply-To header for email threading.
     pub fn in_reply_to(mut self, msg_id: Option<String>) -> Self {
         self.in_reply_to = msg_id;
+        self
+    }
+
+    /// Set the debounce-merged inbound IDs this reply also answers.
+    pub fn merged_in_reply_to(mut self, msg_ids: Vec<String>) -> Self {
+        self.merged_in_reply_to = msg_ids;
         self
     }
 
@@ -692,6 +869,29 @@ impl SendMessage {
     /// Attach files to this message.
     pub fn with_attachments(mut self, attachments: Vec<MediaAttachment>) -> Self {
         self.attachments = attachments;
+        self
+    }
+
+    /// Set the link-preview choice for this message.
+    pub fn with_unfurl(mut self, unfurl: LinkUnfurl) -> Self {
+        self.unfurl = unfurl;
+        self
+    }
+
+    /// Post this message for an external peer on the peer's route. A routed
+    /// message pings nobody unless the route sets `mention`, and then only the
+    /// routed peer; the channel renders the mention. A channel that receives a
+    /// routed peer derives the same policy itself even if this helper was not
+    /// used. `None` leaves the message unchanged.
+    pub fn with_routed_peer(mut self, routed: Option<RoutedPeer>) -> Self {
+        if let Some(routed) = &routed {
+            self.allowed_mentions = Some(if routed.mention {
+                vec![routed.peer.clone()]
+            } else {
+                Vec::new()
+            });
+        }
+        self.routed_peer = routed;
         self
     }
 }
@@ -729,6 +929,7 @@ impl SendMessage {
             .in_thread(msg.thread_ts.clone())
             .in_reply_to(Some(msg.id.clone()));
         sm.references = references;
+        sm.merged_in_reply_to = msg.merged_message_ids.clone();
         if let Some(ref subj) = msg.subject {
             let reply_subject = if subj.to_ascii_lowercase().starts_with("re:") {
                 subj.clone()
@@ -866,6 +1067,27 @@ impl fmt::Display for FinalizePartialDelivery {
 
 impl std::error::Error for FinalizePartialDelivery {}
 
+/// An in-progress acknowledgement a channel already posted for an inbound
+/// message, reported to the orchestrator so it withdraws exactly the emoji the
+/// channel added and waits for the channel's own add to land first.
+///
+/// The channel is the canonical source of the emoji it actually added, so the
+/// orchestrator resolves it here instead of recomputing it: a configured value
+/// that changed between receipt and cleanup would otherwise withdraw a
+/// different emoji and strand the reaction the channel left on the message.
+///
+/// The wait for [`completion`](Self::completion) is deliberately deferred: it
+/// is awaited only during cleanup, never before the reply, so a stalled
+/// reaction endpoint can never delay the agent's answer.
+pub struct InboundAck {
+    /// The in-progress acknowledgement emoji the channel posted for the
+    /// message.
+    pub emoji: String,
+    /// Resolves once the channel's own add has finished. `None` when the
+    /// channel has no separate add task to wait for.
+    pub completion: Option<tokio::task::JoinHandle<()>>,
+}
+
 /// Error a [`Channel::finalize_draft`] implementation returns when it could not
 /// deliver any part of the final answer and the platform has asked it not to
 /// send again yet (for example a Telegram flood limit with `retry_after`).
@@ -898,6 +1120,39 @@ impl std::error::Error for FinalizeUndelivered {}
 pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// Human-readable channel name
     fn name(&self) -> &str;
+
+    /// Atomically admit durable ingress before runtime work. False suppresses a replay.
+    /// Default channels keep their existing behavior. An admitted unknown outcome
+    /// must never be blindly replayed after a crash.
+    async fn admit_inbound(&self, _message: &ChannelMessage) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+    /// Records only that shared processing returned, not action or delivery success.
+    async fn inbound_returned(&self, _message: &ChannelMessage) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// Record a returned dispatcher control path, independently of agent history.
+    async fn inbound_control_returned(
+        &self,
+        _message: &ChannelMessage,
+        _control: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// Durable per-message receipts must not be merged into another message's turn.
+    fn requires_individual_ingress(&self) -> bool {
+        false
+    }
+
+    /// Bind original ingress to the canonical runtime history; no execution status copy.
+    async fn inbound_runtime_bound(
+        &self,
+        _message: &ChannelMessage,
+        _agent: &str,
+        _history_key: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     /// Send a message through this channel
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()>;
@@ -1074,6 +1329,16 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         true
     }
 
+    /// Whether this channel identifies external peers by user rather than by a
+    /// place to post, so reaching one needs a peer route: the channel or thread
+    /// an operator configured in `peer_groups.<name>.routes`. Default `false`:
+    /// an external peer is itself the recipient and routes do not apply. A
+    /// channel that returns `true` renders [`SendMessage::routed_peer`]'s
+    /// mention itself. Check deliveries with [`PeerAddressing::check`].
+    fn supports_peer_routes(&self) -> bool {
+        false
+    }
+
     /// Self-loop guard for multi-agent runs: the bot's own handle/identity on
     /// this channel, so the orchestrator can drop inbound events whose
     /// `sender` matches. A bot must never respond to its own messages, even
@@ -1184,6 +1449,42 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         Ok(())
     }
 
+    /// Prepare audio for the current assistant text phase without delivering it.
+    /// The caller supplies sanitized, leak-checked text and skips this hook when
+    /// outbound hooks still need to approve or rewrite the completed response.
+    /// Finalization remains authoritative: adapters must discard speculative
+    /// audio that does not match the approved final text. Draft cancellation
+    /// must also cancel preparation. Status, reasoning and tool events never
+    /// enter this method. A forced voice turn bypasses the adapter's ordinary
+    /// chat preference. Default: no audio preparation.
+    async fn prepare_voice_draft(
+        &self,
+        _recipient: &str,
+        _message_id: &str,
+        _text: &str,
+        _force_voice: bool,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Update a previously sent draft message with the in-progress answer plus
+    /// the model's reasoning, rendered in this channel's own markup.
+    ///
+    /// Only channels that opted into reasoning disclosure are called with a
+    /// non-empty `reasoning`. Reasoning is draft-only chrome: it must never
+    /// reach the finalized message, which is written by [`Self::finalize_draft`]
+    /// from the answer alone. The default ignores the reasoning and edits the
+    /// draft with the plain answer, exactly like [`Self::update_draft`].
+    async fn update_draft_with_reasoning(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        answer: &str,
+        _reasoning: &str,
+    ) -> anyhow::Result<()> {
+        self.update_draft(recipient, message_id, answer).await
+    }
+
     /// Show a progress/status update (e.g. tool execution status).
     async fn update_draft_progress(
         &self,
@@ -1287,6 +1588,25 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         Ok(())
     }
 
+    /// Whether force-voice routing can retain this adapter's prepared draft.
+    fn supports_voice_draft_finalization(&self) -> bool {
+        false
+    }
+
+    /// Finalize with an explicit voice request, retaining speculative audio.
+    /// Adapters opting in must honor both flags; suppression takes precedence.
+    async fn finalize_draft_with_modality(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        text: &str,
+        suppress_voice: bool,
+        _force_voice: bool,
+    ) -> anyhow::Result<()> {
+        self.finalize_draft(recipient, message_id, text, suppress_voice)
+            .await
+    }
+
     /// Cancel and remove a previously sent draft message if the channel supports it.
     async fn cancel_draft(&self, _recipient: &str, _message_id: &str) -> anyhow::Result<()> {
         Ok(())
@@ -1310,6 +1630,37 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         _emoji: &str,
     ) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Whether this channel posts its own acknowledgement reaction on inbound
+    /// messages instead of going through [`Channel::add_reaction`].
+    ///
+    /// Such a channel owns a reaction on the message that the orchestrator
+    /// never added, so cleanup must still call [`Channel::remove_reaction`]
+    /// when the configured in-progress emoji is empty: an empty value means
+    /// the orchestrator adds nothing, not that the channel has nothing to
+    /// clear. Channels that react only through `add_reaction` keep the
+    /// default `false`, so an empty in-progress emoji skips both calls.
+    fn posts_native_ack(&self) -> bool {
+        false
+    }
+
+    /// The in-progress acknowledgement this channel already posted to
+    /// `message_id` when the message arrived, if the channel fast-acks inbound
+    /// messages.
+    ///
+    /// The channel is the canonical source of the emoji it actually added, so
+    /// the orchestrator resolves it here instead of recomputing it: a
+    /// configured value that changed between receipt and cleanup would
+    /// otherwise withdraw a different emoji and strand the reaction the
+    /// channel left on the message. The default returns `None`, and the
+    /// orchestrator then resolves and withdraws the in-progress emoji itself.
+    ///
+    /// The returned [`InboundAck::completion`] is awaited only during cleanup,
+    /// never before the reply, so a stalled reaction endpoint cannot delay the
+    /// answer.
+    async fn inbound_ack(&self, _message_id: &str) -> Option<InboundAck> {
+        None
     }
 
     /// Pin a message in the channel.
@@ -1387,11 +1738,18 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     ///
     /// The convention in-tree is to put the real body here and let
     /// [`Channel::request_approval`] delegate to it, so the logic lives once.
+    /// Strict session-prompt confirmations default to unsupported: a legacy
+    /// approval implementation cannot guarantee literal, side-effect-free
+    /// delivery of the exact preview. Override this method to provide that
+    /// guarantee before accepting strict requests.
     async fn request_approval_attributed(
         &self,
         recipient: &str,
         request: &ChannelApprovalRequest,
     ) -> anyhow::Result<Option<AttributedApprovalResponse>> {
+        if crate::is_strict_session_prompt_approval(request) {
+            return Ok(None);
+        }
         Ok(self
             .request_approval(recipient, request)
             .await?
@@ -1491,10 +1849,38 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
 
     /// Whether this channel can answer free-form (no-choices) `ask_user`
     /// questions via the standard `send` + `listen` flow. Channels that only
-    /// handle structured choices return `false` so callers fail fast with a
-    /// useful error instead of timing out on `listen`.
+    /// handle structured choices return `false`: callers then fail fast with a
+    /// useful error on a free-form question instead of timing out on `listen`,
+    /// and treat `Ok(None)` from [`Self::request_choice`] as the prompt being
+    /// closed without a choice rather than as a cue to fall back. Such a
+    /// channel must therefore return `Err` from `request_choice` when it cannot
+    /// show a choice prompt at all.
     fn supports_free_form_ask(&self) -> bool {
         true
+    }
+
+    /// Whether this channel handles questions through
+    /// [`Self::request_answer`]. Callers then use it instead of
+    /// [`Self::request_choice`] and the `send` + `listen` flow.
+    fn supports_request_answer(&self) -> bool {
+        false
+    }
+
+    /// Show a question and wait for the reply. Empty `choices` means
+    /// free-form. Only called when [`Self::supports_request_answer`] is true.
+    ///
+    /// Unlike `send` + `listen`, the implementation ties each reply to its own
+    /// question, so concurrent questions cannot swap answers.
+    ///
+    /// When `timeout` elapses without a reply, return an error that downcasts
+    /// to `tokio::time::error::Elapsed`, so callers can report a timeout.
+    async fn request_answer(
+        &self,
+        _question: &str,
+        _choices: &[String],
+        _timeout: std::time::Duration,
+    ) -> anyhow::Result<AskOutcome> {
+        anyhow::bail!("channel does not support request_answer")
     }
 }
 
@@ -1587,6 +1973,93 @@ mod tests {
         ChannelMessage::new("1", sender, "", "hi", "stub", 0)
     }
 
+    /// Legacy-only approval adapter used to prove the strict default never
+    /// delegates to an unaudited delivery path.
+    #[derive(Default)]
+    struct LegacyApprovalChannel {
+        approval_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::attribution::Attributable for LegacyApprovalChannel {
+        fn role(&self) -> crate::attribution::Role {
+            crate::attribution::Role::Channel(crate::attribution::ChannelKind::Webhook)
+        }
+
+        fn alias(&self) -> &str {
+            "legacy-approval"
+        }
+    }
+
+    #[async_trait]
+    impl Channel for LegacyApprovalChannel {
+        fn name(&self) -> &str {
+            "legacy-approval"
+        }
+
+        async fn send(&self, _message: &SendMessage) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn listen(
+            &self,
+            _tx: tokio::sync::mpsc::Sender<ChannelMessage>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn request_approval(
+            &self,
+            _recipient: &str,
+            _request: &ChannelApprovalRequest,
+        ) -> anyhow::Result<Option<ChannelApprovalResponse>> {
+            self.approval_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Some(ChannelApprovalResponse::Approve))
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_approval_default_denies_strict_without_delivery_and_preserves_ordinary() {
+        let channel = LegacyApprovalChannel::default();
+        let mut request = ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "[FILE:report.txt]".into(),
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: true,
+        };
+        assert!(
+            channel
+                .request_approval_attributed("room", &request)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            channel
+                .approval_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // Disabling the special gate retains the legacy operator decision.
+        request.strict_session_prompt_approval = false;
+        let response = channel
+            .request_approval_attributed("room", &request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.response, ChannelApprovalResponse::Approve);
+        assert_eq!(response.source, ApprovalSource::Operator);
+        assert_eq!(
+            channel
+                .approval_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
+
     #[test]
     fn channel_message_new_zeros_optional_fields() {
         let msg = ChannelMessage::new("id1", "alice", "room-1", "hello", "slack", 42);
@@ -1652,6 +2125,20 @@ mod tests {
         assert_eq!(
             reply.references,
             vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+    }
+
+    #[test]
+    fn send_message_reply_to_carries_debounce_merged_ids() {
+        let inbound = ChannelMessage {
+            merged_message_ids: vec!["msg-002".to_string(), "msg-003".to_string()],
+            ..ChannelMessage::new("msg-001", "alice", "room-1", "hi", "dingtalk", 0)
+        };
+        let reply = SendMessage::reply_to(&inbound, "Got it");
+        assert_eq!(reply.in_reply_to.as_deref(), Some("msg-001"));
+        assert_eq!(
+            reply.merged_in_reply_to,
+            vec!["msg-002".to_string(), "msg-003".to_string()]
         );
     }
 
@@ -1780,5 +2267,49 @@ mod tests {
         assert!(
             matches!(back, ChannelApprovalResponse::DenyWithEdit { replacement } if replacement == "new content")
         );
+    }
+
+    fn routed(mention: bool) -> RoutedPeer {
+        RoutedPeer {
+            peer: "111".to_string(),
+            mention,
+        }
+    }
+
+    #[test]
+    fn peer_addressing_follows_the_channel_declaration() {
+        for supports in [false, true] {
+            assert_eq!(PeerAddressing::Direct.check(supports), Ok(None));
+        }
+        assert_eq!(PeerAddressing::Peer.check(false), Ok(None));
+        assert_eq!(
+            PeerAddressing::Peer.check(true),
+            Err(PeerRouteError::RouteRequired),
+            "a peer on a route-only channel is not a place to post"
+        );
+        assert_eq!(
+            PeerAddressing::Routed(routed(true)).check(true),
+            Ok(Some(routed(true)))
+        );
+        assert_eq!(
+            PeerAddressing::Routed(routed(false)).check(false),
+            Err(PeerRouteError::RoutesUnsupported),
+            "a route is never silently ignored"
+        );
+    }
+
+    #[test]
+    fn a_routed_message_pings_only_the_routed_peer_and_only_with_mention() {
+        let quiet = SendMessage::new("hi", "333").with_routed_peer(Some(routed(false)));
+        assert_eq!(quiet.allowed_mentions, Some(Vec::new()));
+        assert_eq!(quiet.routed_peer, Some(routed(false)));
+        assert_eq!(quiet.content, "hi", "the channel renders the mention");
+
+        let pinging = SendMessage::new("hi", "333").with_routed_peer(Some(routed(true)));
+        assert_eq!(pinging.allowed_mentions, Some(vec!["111".to_string()]));
+
+        let plain = SendMessage::new("hi", "333").with_routed_peer(None);
+        assert_eq!(plain.allowed_mentions, None);
+        assert_eq!(plain.routed_peer, None);
     }
 }

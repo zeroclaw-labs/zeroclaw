@@ -18,18 +18,18 @@ hex = "0.4"
 serde_json = "1.0"
 # Certificate generation for the secure-by-default auto-gen + issuance paths.
 # Pinned to the `ring` backend to match the project's rustls provider.
-rcgen = { version = "0.13", default-features = false, features = ["ring", "pem", "x509-parser"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }
 # Read the subject CN from an outer client certificate for the optional
 # outer-mTLS relay variant (node-id-from-cert routing). Keep aligned with
-# rcgen 0.13's parser stack so cargo-deny does not carry duplicate x509/asn1
+# rcgen 0.14's parser stack so cargo-deny does not carry duplicate x509/asn1
 # versions.
-x509-parser = "0.16"
+x509-parser = "0.18"
 time = { version = "0.3", default-features = false, features = ["std"] }
 # CA private-key at-rest encryption (threat A4): scrypt KDF + XChaCha20-Poly1305
 # AEAD over the PKCS#8 PEM, key material zeroized on drop. All already vetted
 # in-tree dependencies (no new supply-chain surface).
 scrypt = { version = "0.11", default-features = false, features = ["std"] }
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
+chacha20poly1305.workspace = true
 zeroize = { version = "1.8", features = ["alloc"] }
 getrandom = "0.2"
 zeroclaw-log.workspace = true
@@ -40,5 +40,8 @@ zeroclaw-log.workspace = true
 testing = []
 
 [dev-dependencies]
-filetime = "0.2"
 tempfile = "3.26"
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

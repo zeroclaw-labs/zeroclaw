@@ -4,10 +4,13 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use zeroclaw_api::channel::{Channel, SendMessage};
-use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
+use zeroclaw_api::channel::{Channel, RoutedPeer, SendMessage};
+use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, ToolSpec};
 use zeroclaw_config::multi_agent::OutputModality;
 use zeroclaw_config::multi_agent::PeerGroupConfig;
+use zeroclaw_config::multi_agent::{
+    PeerRouteLookup, ResolvedPeerRoute, lookup_peer_route, routed_peers_of_group,
+};
 use zeroclaw_config::policy::{SecurityPolicy, ToolOperation};
 
 /// Per-tool channel-map handle — matches `zeroclaw_runtime::tools::PerToolChannelHandle`.
@@ -24,7 +27,36 @@ tokio::task_local! {
 
 /// Return type of [`SendViaTool::resolve_target`]: resolved channel key, channel arc,
 /// modality, and optional explicit recipient.
-type ResolvedTarget = Result<(String, Arc<dyn Channel>, OutputModality, Option<String>), String>;
+type ResolvedTarget = Result<(String, Arc<dyn Channel>, OutputModality, Option<Recipient>), String>;
+
+/// Where a `send_via` message is addressed on the resolved channel.
+#[derive(Debug, Clone)]
+struct Recipient {
+    /// Channel-native address the message is posted to.
+    address: String,
+    /// The peer route that supplied `address`, when a configured route did.
+    peer_route: Option<ResolvedPeerRoute>,
+}
+
+/// The routed peer a message posted on `route` is sent for, with the peer as
+/// written in the route key; the channel renders its mention and applies its
+/// own ID format (see [`SendMessage::with_routed_peer`]).
+#[must_use]
+pub fn routed_peer(route: &ResolvedPeerRoute) -> RoutedPeer {
+    RoutedPeer {
+        peer: route.peer.trim().to_string(),
+        mention: route.mention,
+    }
+}
+
+/// The `send_via` rejection for a peer group without one eligible routed
+/// external peer on a channel that needs routes.
+fn no_routed_peer_error(group_name: &str, channel_key: &str) -> String {
+    crate::i18n::get_required_tool_string_with_args(
+        "tool-send-via-error-no-routed-peer",
+        &[("group", group_name), ("channel", channel_key)],
+    )
+}
 
 /// A single per-turn routing instruction written by `send_via` in no-body mode.
 /// The orchestrator reads this after `run_tool_call_loop` returns.
@@ -36,12 +68,97 @@ pub struct TurnRoutingEntry {
     pub modality: OutputModality,
     /// Explicit recipient override. `None` = inherit from `msg.reply_target`.
     pub recipient: Option<String>,
+    /// The external peer route that supplied `recipient`, if any. A routed
+    /// reply is posted for that peer; see [`TurnRoutingEntry::routed_peer`].
+    pub peer_route: Option<ResolvedPeerRoute>,
+}
+
+impl TurnRoutingEntry {
+    /// The peer a reply on this route is posted for, to attach with
+    /// [`SendMessage::with_routed_peer`]; `None` when no peer route applies.
+    #[must_use]
+    pub fn routed_peer(&self) -> Option<RoutedPeer> {
+        self.peer_route.as_ref().map(routed_peer)
+    }
 }
 
 /// Handle to one turn's routing state. The orchestrator creates a fresh handle
 /// before each `run_tool_call_loop` call, scopes it into [`TURN_ROUTING`] for the
 /// duration of the loop, and reads it back after the loop completes.
 pub type TurnRoutingHandle = Arc<Mutex<Vec<TurnRoutingEntry>>>;
+
+/// Routing needs a live reply consumer. A registered channel alone is not
+/// evidence that the current task owns a channel turn.
+fn has_turn_routing() -> bool {
+    TURN_ROUTING
+        .try_with(|handle| handle.is_some())
+        .unwrap_or(false)
+}
+
+fn description_for_routing(routing_available: bool) -> &'static str {
+    static ROUTING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static BACKGROUND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let (cache, key) = if routing_available {
+        (&ROUTING, "tool-send-via-description-routing")
+    } else {
+        (&BACKGROUND, "tool-send-via-description-background")
+    };
+    cache
+        .get_or_init(|| crate::i18n::get_required_tool_string(key))
+        .as_str()
+}
+
+fn schema_for_routing(routing_available: bool) -> serde_json::Value {
+    let mut schema = json!({
+        "type": "object",
+        "properties": {
+            "target": {
+                "type": "string",
+                "description": crate::i18n::get_required_tool_string("tool-send-via-param-target")
+            },
+            "modality": {
+                "type": "string",
+                "enum": ["text", "voice"],
+                "description": crate::i18n::get_required_tool_string("tool-send-via-param-modality")
+            },
+            "body": {
+                "type": "string",
+                "description": crate::i18n::get_required_tool_string("tool-send-via-param-body")
+            }
+        }
+    });
+    if !routing_available {
+        schema["required"] = json!(["target", "body"]);
+        schema["properties"]["target"]["description"] = json!(
+            crate::i18n::get_required_tool_string("tool-send-via-param-background-target")
+        );
+        schema["properties"]["body"]["description"] = json!(crate::i18n::get_required_tool_string(
+            "tool-send-via-param-background-body"
+        ));
+        schema["properties"]["body"]["minLength"] = json!(1);
+    }
+    schema
+}
+
+fn description_for_current_turn() -> &'static str {
+    description_for_routing(has_turn_routing())
+}
+
+fn schema_for_current_turn() -> serde_json::Value {
+    schema_for_routing(has_turn_routing())
+}
+
+/// Re-project deferred discovery at read time, without changing a catalog shared
+/// by concurrent turns. The send tool remains the owner of its metadata.
+pub(crate) fn contextual_discovery_spec(spec: &ToolSpec) -> Option<ToolSpec> {
+    if spec.name != "send_via" {
+        return None;
+    }
+    let mut current = spec.clone();
+    current.description = description_for_current_turn().to_string();
+    current.parameters = Arc::new(schema_for_current_turn());
+    Some(current)
+}
 
 /// Static routing/modality wording that suggests a `send_via` call. Each entry
 /// is a multiword phrase that, taken whole, requests a destination or delivery
@@ -89,6 +206,19 @@ pub struct SendViaTool {
 }
 
 impl SendViaTool {
+    /// Project static channel-prompt metadata. The channel owner knows that
+    /// its real turns install a reply consumer; this does not install a fake
+    /// TURN_ROUTING handle or change execution/discovery for headless tasks.
+    pub fn channel_prompt_spec(spec: &ToolSpec) -> Option<ToolSpec> {
+        if spec.name != "send_via" {
+            return None;
+        }
+        let mut projected = spec.clone();
+        projected.description = description_for_routing(true).to_string();
+        projected.parameters = Arc::new(schema_for_routing(true));
+        Some(projected)
+    }
+
     pub fn new(
         security: Arc<SecurityPolicy>,
         channel_map: PerToolChannelHandle,
@@ -111,6 +241,103 @@ impl SendViaTool {
             channel_key.split('.').next() == Some(pg_channel)
         } else {
             false
+        }
+    }
+
+    /// The recipient for a send to peer group `group_name` on `channel_key`.
+    ///
+    /// On a channel that supports peer routes (see
+    /// [`Channel::supports_peer_routes`]) a peer entry identifies a user, not
+    /// somewhere to post, so the recipient comes only from a configured route:
+    /// exactly one external peer of the group must have an eligible route, and
+    /// routes for that peer in the agent's other groups covering the channel
+    /// must agree. On any other channel the group's first external peer is the
+    /// recipient, and a route in the group is refused rather than ignored. A
+    /// group with no external peers has no recipient on any channel, as before.
+    fn group_recipient(
+        group_name: &str,
+        group: &PeerGroupConfig,
+        channel_key: &str,
+        supports_peer_routes: bool,
+        agent_peer_groups: &HashMap<String, PeerGroupConfig>,
+    ) -> Result<Option<Recipient>, String> {
+        if !supports_peer_routes {
+            // Names the group whose routes table the operator must remove.
+            let routes_unsupported = |offending: &str| {
+                crate::i18n::get_required_tool_string_with_args(
+                    "tool-send-via-error-routes-unsupported",
+                    &[("group", offending), ("channel", channel_key)],
+                )
+            };
+            if !group.routes.is_empty() {
+                return Err(routes_unsupported(group_name));
+            }
+            let Some(peer) = group.external_peers.first() else {
+                return Ok(None);
+            };
+            // A route for the same peer in another of the agent's groups
+            // covering this channel is refused too, never ignored.
+            let scope = agent_peer_groups
+                .iter()
+                .map(|(name, group)| (name.as_str(), group));
+            if !matches!(
+                lookup_peer_route(scope, channel_key, peer.as_str()),
+                PeerRouteLookup::Unrouted
+            ) {
+                // On a channel without peer routes every routes table covering
+                // it is misconfigured, so naming the first one is accurate.
+                let mut offending: Vec<&str> = agent_peer_groups
+                    .iter()
+                    .filter(|(_, g)| !g.routes.is_empty() && g.covers_channel(channel_key))
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                offending.sort_unstable();
+                return Err(routes_unsupported(
+                    offending.first().copied().unwrap_or(group_name),
+                ));
+            }
+            return Ok(Some(Recipient {
+                address: peer.as_str().to_string(),
+                peer_route: None,
+            }));
+        }
+        if group.external_peers.is_empty() {
+            return Ok(None);
+        }
+        let routed = routed_peers_of_group(group, agent_peer_groups.values(), channel_key);
+        let peer = match routed.as_slice() {
+            [peer] => peer,
+            [] => return Err(no_routed_peer_error(group_name, channel_key)),
+            several => {
+                return Err(crate::i18n::get_required_tool_string_with_args(
+                    "tool-send-via-error-several-routed-peers",
+                    &[
+                        ("group", group_name),
+                        ("channel", channel_key),
+                        ("peers", &several.join(", ")),
+                    ],
+                ));
+            }
+        };
+        let scope = agent_peer_groups
+            .iter()
+            .map(|(name, group)| (name.as_str(), group));
+        match lookup_peer_route(scope, channel_key, peer) {
+            PeerRouteLookup::Routed(route) => Ok(Some(Recipient {
+                address: route.destination.clone(),
+                peer_route: Some(route),
+            })),
+            PeerRouteLookup::Conflict(groups) => {
+                Err(crate::i18n::get_required_tool_string_with_args(
+                    "tool-send-via-error-route-conflict",
+                    &[
+                        ("peer", peer.as_str()),
+                        ("channel", channel_key),
+                        ("groups", &groups.join(", ")),
+                    ],
+                ))
+            }
+            PeerRouteLookup::Unrouted => Err(no_routed_peer_error(group_name, channel_key)),
         }
     }
 
@@ -137,11 +364,17 @@ impl SendViaTool {
                     .map(|ch| (default_key, Arc::clone(ch)))
             };
 
-            // Recipient: first external peer configured in this group, if any.
-            let recipient = pg.external_peers.first().map(|p| p.as_str().to_string());
-
             return match resolved {
-                Some((key, ch)) => Ok((key, ch, pg.output_modality, recipient)),
+                Some((key, ch)) => {
+                    let recipient = Self::group_recipient(
+                        target,
+                        pg,
+                        &key,
+                        ch.supports_peer_routes(),
+                        &agent_peer_groups,
+                    )?;
+                    Ok((key, ch, pg.output_modality, recipient))
+                }
                 None => Err(format!(
                     "Peer group '{target}' specifies channel '{pg_channel}' \
                      but no matching channel is registered (a bare type resolves \
@@ -181,8 +414,14 @@ impl SendViaTool {
                 "Channel '{channel_key}' is not within any peer group this agent belongs to"
             )),
             1 => {
-                let (_, pg) = matching.remove(0);
-                let recipient = pg.external_peers.first().map(|p| p.as_str().to_string());
+                let (name, pg) = matching.remove(0);
+                let recipient = Self::group_recipient(
+                    name,
+                    pg,
+                    &channel_key,
+                    channel.supports_peer_routes(),
+                    &agent_peer_groups,
+                )?;
                 Ok((channel_key, channel, pg.output_modality, recipient))
             }
             _ => {
@@ -205,31 +444,7 @@ impl Tool for SendViaTool {
     }
 
     fn description(&self) -> &str {
-        "Control where and how this turn's reply is delivered, or send an extra message \
-         to another channel.\n\
-         \n\
-         WHEN TO USE: call this tool at the start of your response whenever the user requests \
-         a specific reply format or destination — e.g. \"reply by text\", \"send as voice\", \
-         \"text only\", \"send to my email\", \"redirect to Discord\". Do not wait for the user \
-         to name the tool; infer intent from natural language just as you would use a weather \
-         tool when asked for the weather.\n\
-         \n\
-         Without `body` (routing instruction — affects this turn's main reply):\n\
-         - `send_via(modality: \"text\")` — reply by text even on a voice-only peer\n\
-         - `send_via(modality: \"voice\")` — reply by voice even on a text-only peer\n\
-         - `send_via(target: \"discord.main\")` — redirect reply to another channel\n\
-         - `send_via(target: \"discord.main\", modality: \"voice\")` — redirect + force modality\n\
-         At least one of `target` or `modality` is required when `body` is absent.\n\
-         Modality applies to this turn's final reply. Progress already streamed \
-         earlier in the turn (e.g. Telegram multi_message narration) keeps its \
-         streamed modality and is not retracted.\n\
-         \n\
-         With `body` (immediate fanout — main reply still goes to originating channel):\n\
-         - `send_via(target: \"email.default\", body: \"...\")` — send separate content elsewhere\n\
-         `target` is required when `body` is present.\n\
-         \n\
-         `target` must be a channel alias (e.g. `telegram.default`) or a peer group name \
-         the active agent belongs to. `modality` defaults to the peer group's output_modality."
+        description_for_current_turn()
     }
 
     fn invocation_triggers(&self) -> Vec<String> {
@@ -273,26 +488,7 @@ impl Tool for SendViaTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "target": {
-                    "type": "string",
-                    "description": "Channel alias (e.g. telegram.default) or peer group name. \
-                                    Required when body is present. Optional otherwise (omit = same channel)."
-                },
-                "modality": {
-                    "type": "string",
-                    "enum": ["text", "voice"],
-                    "description": "Delivery modality. Omit to inherit from the peer group's output_modality."
-                },
-                "body": {
-                    "type": "string",
-                    "description": "Message content for an immediate fanout send. \
-                                    Omit to set a routing instruction for the current reply instead."
-                }
-            }
-        })
+        schema_for_current_turn()
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
@@ -380,23 +576,33 @@ impl Tool for SendViaTool {
             };
 
             let modality = explicit_modality.unwrap_or(pg_modality);
+            // A message on a peer route is posted for that peer; the channel
+            // renders the mention and the route limits who may be pinged.
+            let message = SendMessage::new(&body, &recipient.address)
+                .with_routed_peer(recipient.peer_route.as_ref().map(routed_peer));
             let message = match modality {
-                OutputModality::Voice => SendMessage::new(&body, &recipient).force_voice(),
-                OutputModality::Text => SendMessage::new(&body, &recipient).suppress_voice(),
-                OutputModality::Mirror => SendMessage::new(&body, &recipient),
+                OutputModality::Voice => message.force_voice(),
+                OutputModality::Text => message.suppress_voice(),
+                OutputModality::Mirror => message,
             };
 
             return match channel.send(&message).await {
-                Ok(()) => Ok(ToolResult {
-                    success: true,
-                    output: ToolOutput::json(json!({
+                Ok(()) => {
+                    let mut output = json!({
                         "target": channel_key,
                         "mode": "immediate",
                         "resolved_modality": modality_str(modality),
                         "status": "ok"
-                    })),
-                    error: None,
-                }),
+                    });
+                    if recipient.peer_route.is_some() {
+                        output["destination"] = json!(recipient.address);
+                    }
+                    Ok(ToolResult {
+                        success: true,
+                        output: ToolOutput::json(output),
+                        error: None,
+                    })
+                }
                 Err(e) => Ok(ToolResult {
                     success: false,
                     output: ToolOutput::json(json!({
@@ -410,6 +616,16 @@ impl Tool for SendViaTool {
         }
 
         // ── Routing instruction mode (no body) ───────────────────────────────
+        if !has_turn_routing() {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::json(json!({
+                    "status": "rejected",
+                    "reason": crate::i18n::get_required_tool_string("tool-send-via-error-no-active-reply")
+                })),
+                error: None,
+            });
+        }
         if target.is_none() && explicit_modality.is_none() {
             return Ok(ToolResult {
                 success: false,
@@ -475,10 +691,19 @@ impl Tool for SendViaTool {
             (None, modality, None)
         };
 
+        let (recipient, peer_route) = match resolved_recipient {
+            Some(Recipient {
+                address,
+                peer_route,
+            }) => (Some(address), peer_route),
+            None => (None, None),
+        };
+        let destination = peer_route.as_ref().map(|route| route.destination.clone());
         let entry = TurnRoutingEntry {
             channel: resolved_channel.clone(),
             modality: resolved_modality,
-            recipient: resolved_recipient,
+            recipient,
+            peer_route,
         };
 
         // Write to the current turn's routing handle. Each turn scopes its own
@@ -508,14 +733,18 @@ impl Tool for SendViaTool {
             });
         }
 
+        let mut output = json!({
+            "target": resolved_channel.as_deref().unwrap_or("<originating>"),
+            "mode": "routing",
+            "resolved_modality": modality_str(resolved_modality),
+            "status": "queued"
+        });
+        if let Some(destination) = destination {
+            output["destination"] = json!(destination);
+        }
         Ok(ToolResult {
             success: true,
-            output: ToolOutput::json(json!({
-                "target": resolved_channel.as_deref().unwrap_or("<originating>"),
-                "mode": "routing",
-                "resolved_modality": modality_str(resolved_modality),
-                "status": "queued"
-            })),
+            output: ToolOutput::json(output),
             error: None,
         })
     }
@@ -540,6 +769,7 @@ mod tests {
     struct StubChannel {
         name: String,
         sent: Arc<parking_lot::RwLock<Vec<SendMessage>>>,
+        peer_routes: bool,
     }
 
     impl StubChannel {
@@ -547,6 +777,16 @@ mod tests {
             Self {
                 name: name.to_string(),
                 sent: Arc::new(parking_lot::RwLock::new(Vec::new())),
+                peer_routes: false,
+            }
+        }
+
+        /// A channel that declares peer routes, like one that identifies
+        /// external peers by user ID.
+        fn with_peer_routes(name: &str) -> Self {
+            Self {
+                peer_routes: true,
+                ..Self::new(name)
             }
         }
     }
@@ -568,6 +808,9 @@ mod tests {
         async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
             self.sent.write().push(message.clone());
             Ok(())
+        }
+        fn supports_peer_routes(&self) -> bool {
+            self.peer_routes
         }
         async fn listen(
             &self,
@@ -621,6 +864,85 @@ mod tests {
             output_modality: OutputModality::Text,
             ..PeerGroupConfig::default()
         }
+    }
+
+    #[tokio::test]
+    async fn background_schema_requires_content_but_channel_turn_keeps_routing() {
+        let (tool, routing) = make_tool(vec![], HashMap::new());
+        let assert_background = || {
+            assert_eq!(
+                tool.inner.parameters_schema()["required"],
+                json!(["target", "body"])
+            );
+            assert!(tool.inner.description().contains("non-empty `body`"));
+        };
+        assert_background();
+        TURN_ROUTING
+            .scope(None, async { assert_background() })
+            .await;
+        TURN_ROUTING
+            .scope(Some(routing), async {
+                assert!(tool.inner.parameters_schema().get("required").is_none());
+                assert!(tool.inner.description().contains("routing instruction"));
+            })
+            .await;
+        assert_background();
+    }
+
+    #[tokio::test]
+    async fn background_missing_content_is_rejected_without_sending() {
+        let ch = Arc::new(StubChannel::new("telegram"));
+        let sent = Arc::clone(&ch.sent);
+        let groups = HashMap::from([(
+            "notifications".into(),
+            pg_with_peers("telegram", &["operator"], &["@recipient"]),
+        )]);
+        let (tool, _) = make_tool(vec![("telegram.default", ch)], groups);
+        for body in [serde_json::Value::Null, json!(""), json!("   ")] {
+            let result = tool
+                .inner
+                .execute(json!({"target": "notifications", "body": body}))
+                .await
+                .unwrap();
+            assert!(!result.success);
+            assert!(result.output.contains("non-empty `body`"));
+            assert!(sent.read().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn background_send_starts_conversation_without_inbound_turn() {
+        let ch = Arc::new(StubChannel::new("telegram"));
+        let sent = Arc::clone(&ch.sent);
+        let groups = HashMap::from([(
+            "notifications".into(),
+            pg_with_peers("telegram", &["operator"], &["@recipient"]),
+        )]);
+        let (tool, _) = make_tool(vec![("telegram.default", ch)], groups);
+        // Bypass TestTool's channel-turn wrapper: no routing scope exists.
+        let result = tool
+            .inner
+            .execute(json!({
+                "target": "notifications", "body": "Scheduled notification"
+            }))
+            .await
+            .unwrap();
+        assert!(result.success);
+        let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(output["mode"], "immediate");
+        assert_eq!(output["status"], "ok");
+        assert_eq!(sent.read().len(), 1);
+        assert_eq!(sent.read()[0].recipient, "@recipient");
+
+        let denied = tool
+            .inner
+            .execute(json!({
+                "target": "unconfigured", "body": "Must not send"
+            }))
+            .await
+            .unwrap();
+        assert!(!denied.success);
+        assert_eq!(sent.read().len(), 1);
     }
 
     #[test]
@@ -1281,5 +1603,315 @@ mod tests {
             matches!(after.modality, OutputModality::Voice),
             "reloaded output_modality must take effect live"
         );
+    }
+
+    const BOT: &str = "111111111111111111";
+    const OPERATOR: &str = "222222222222222222";
+    const THREAD: &str = "333333333333333333";
+
+    /// A peer group on `chat.main`, a channel that declares peer routes, with
+    /// `peers`, routing each `(peer, destination, mention)`.
+    fn routed_pg(peers: &[&str], routes: &[(&str, &str, bool)]) -> PeerGroupConfig {
+        let mut group = pg_with_peers("chat.main", &["elisa"], peers);
+        group.routes = routes
+            .iter()
+            .map(|(peer, destination, mention)| {
+                (
+                    (*peer).to_string(),
+                    zeroclaw_config::multi_agent::PeerRouteConfig {
+                        destination: (*destination).to_string(),
+                        mention: *mention,
+                    },
+                )
+            })
+            .collect();
+        group
+    }
+
+    fn routed_tool(
+        groups: Vec<(&str, PeerGroupConfig)>,
+    ) -> (
+        TestTool,
+        TurnRoutingHandle,
+        Arc<parking_lot::RwLock<Vec<SendMessage>>>,
+    ) {
+        let ch = Arc::new(StubChannel::with_peer_routes("chat.main"));
+        let sent = Arc::clone(&ch.sent);
+        let groups = groups
+            .into_iter()
+            .map(|(name, group)| (name.to_string(), group))
+            .collect();
+        let (tool, routing) = make_tool(vec![("chat.main", ch as Arc<dyn Channel>)], groups);
+        (tool, routing, sent)
+    }
+
+    #[tokio::test]
+    async fn routed_send_uses_the_one_routed_peer_regardless_of_peer_order() {
+        for peers in [[OPERATOR, BOT], [BOT, OPERATOR]] {
+            let (tool, _, sent) =
+                routed_tool(vec![("bots", routed_pg(&peers, &[(BOT, THREAD, false)]))]);
+            let result = tool
+                .execute(json!({"target": "bots", "body": "hello"}))
+                .await
+                .unwrap();
+            assert!(result.success, "{peers:?}: {}", result.output);
+            let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+            assert_eq!(
+                out["destination"], THREAD,
+                "the result names the destination"
+            );
+            let sent = sent.read();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(
+                sent[0].recipient, THREAD,
+                "{peers:?}: posts to the route, not a peer"
+            );
+            assert_eq!(sent[0].content, "hello");
+            assert_eq!(
+                sent[0].allowed_mentions,
+                Some(Vec::new()),
+                "a routed message without `mention` pings nobody"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn routed_send_mentions_only_the_routed_peer() {
+        let (tool, _, sent) =
+            routed_tool(vec![("bots", routed_pg(&[BOT], &[(BOT, THREAD, true)]))]);
+        let result = tool
+            .execute(json!({"target": "chat.main", "body": "hi @everyone and <@999>"}))
+            .await
+            .unwrap();
+        assert!(result.success, "{}", result.output);
+        let sent = sent.read();
+        assert_eq!(
+            sent[0].content, "hi @everyone and <@999>",
+            "the channel renders the mention, not send_via"
+        );
+        assert_eq!(
+            sent[0].routed_peer,
+            Some(RoutedPeer {
+                peer: BOT.to_string(),
+                mention: true
+            })
+        );
+        assert_eq!(sent[0].allowed_mentions, Some(vec![BOT.to_string()]));
+    }
+
+    #[tokio::test]
+    async fn routed_send_without_a_single_routed_peer_fails_closed() {
+        for (name, group) in [
+            ("unrouted", routed_pg(&[BOT, OPERATOR], &[])),
+            (
+                "several",
+                routed_pg(
+                    &[BOT, OPERATOR],
+                    &[(BOT, THREAD, false), (OPERATOR, THREAD, false)],
+                ),
+            ),
+        ] {
+            let (tool, routing, sent) = routed_tool(vec![(name, group)]);
+            for args in [
+                json!({"target": name, "body": "hello"}),
+                json!({"target": name}),
+            ] {
+                let result = tool.execute(args).await.unwrap();
+                assert!(!result.success, "{name}: {}", result.output);
+                let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+                assert_eq!(out["status"], "rejected");
+                assert!(out["reason"].as_str().unwrap().contains(name), "{out}");
+            }
+            assert!(sent.read().is_empty(), "{name}: nothing may be sent");
+            assert!(
+                routing.lock().unwrap().is_empty(),
+                "{name}: no route may be queued"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn routed_send_excludes_a_peer_another_of_the_agents_groups_ignores() {
+        // The routed peer is ignored by another of the agent's groups on the
+        // channel, so the group has no eligible routed peer.
+        let mut deny = routed_pg(&[], &[]);
+        deny.ignore = vec![PeerUsername::new(BOT)];
+        let (tool, _, sent) = routed_tool(vec![
+            ("bots", routed_pg(&[BOT], &[(BOT, THREAD, false)])),
+            ("deny", deny),
+        ]);
+        let result = tool
+            .execute(json!({"target": "bots", "body": "hello"}))
+            .await
+            .unwrap();
+        assert!(!result.success, "{}", result.output);
+        assert!(sent.read().is_empty());
+    }
+
+    #[tokio::test]
+    async fn routed_agent_only_group_keeps_the_no_external_peers_rejection() {
+        let (tool, routing, sent) = routed_tool(vec![("agents", routed_pg(&[], &[]))]);
+        for args in [
+            json!({"target": "agents", "body": "hello"}),
+            json!({"target": "agents"}),
+        ] {
+            let result = tool.execute(args.clone()).await.unwrap();
+            assert!(!result.success, "{args}: {}", result.output);
+            let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+            let reason = out["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("no external_peers configured"),
+                "{args}: {reason}"
+            );
+        }
+        assert!(sent.read().is_empty());
+        assert!(routing.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn routed_send_rejects_conflicting_routes_across_the_agents_groups() {
+        let mut typed = routed_pg(&[BOT], &[(BOT, "444444444444444444", false)]);
+        typed.channel = "chat".into();
+        let (tool, _, sent) = routed_tool(vec![
+            ("bots", routed_pg(&[BOT], &[(BOT, THREAD, false)])),
+            ("typed", typed),
+        ]);
+        let result = tool
+            .execute(json!({"target": "bots", "body": "hello"}))
+            .await
+            .unwrap();
+        assert!(!result.success, "{}", result.output);
+        let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        let reason = out["reason"].as_str().unwrap();
+        assert!(reason.contains("bots, typed"), "{reason}");
+        assert!(sent.read().is_empty());
+    }
+
+    #[tokio::test]
+    async fn routing_instruction_carries_the_route() {
+        let (tool, routing, _) = routed_tool(vec![(
+            "bots",
+            routed_pg(&[OPERATOR, BOT], &[(BOT, THREAD, true)]),
+        )]);
+        let result = tool.execute(json!({"target": "bots"})).await.unwrap();
+        assert!(result.success, "{}", result.output);
+        let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(out["destination"], THREAD);
+        let entry = routing.lock().unwrap()[0].clone();
+        assert_eq!(entry.recipient.as_deref(), Some(THREAD));
+        assert_eq!(
+            entry.routed_peer(),
+            Some(RoutedPeer {
+                peer: BOT.to_string(),
+                mention: true
+            })
+        );
+    }
+
+    #[test]
+    fn unrouted_entries_leave_content_and_mentions_alone() {
+        let entry = TurnRoutingEntry {
+            channel: Some("telegram.default".to_string()),
+            modality: OutputModality::Text,
+            recipient: Some("@amaury".to_string()),
+            peer_route: None,
+        };
+        assert_eq!(entry.routed_peer(), None);
+    }
+
+    #[tokio::test]
+    async fn a_route_on_a_channel_without_peer_routes_is_refused() {
+        let ch = Arc::new(StubChannel::new("plain.main"));
+        let sent = Arc::clone(&ch.sent);
+        let mut group = routed_pg(&[BOT], &[(BOT, THREAD, false)]);
+        group.channel = "plain.main".into();
+        let (tool, routing) = make_tool(
+            vec![("plain.main", ch as Arc<dyn Channel>)],
+            [("bots".to_string(), group)].into_iter().collect(),
+        );
+        for args in [
+            json!({"target": "bots", "body": "hello"}),
+            json!({"target": "bots"}),
+        ] {
+            let result = tool.execute(args).await.unwrap();
+            assert!(!result.success, "{}", result.output);
+            let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+            let reason = out["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("bots") && reason.contains("plain.main"),
+                "{reason}"
+            );
+        }
+        assert!(sent.read().is_empty(), "a route is never silently ignored");
+        assert!(routing.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_route_in_a_sibling_group_on_a_channel_without_peer_routes_is_refused() {
+        let ch = Arc::new(StubChannel::new("plain.main"));
+        let sent = Arc::clone(&ch.sent);
+        let mut dotted = routed_pg(&[BOT], &[]);
+        dotted.channel = "plain.main".into();
+        let mut typed = routed_pg(&[BOT], &[(BOT, THREAD, false)]);
+        typed.channel = "plain".into();
+        let (tool, routing) = make_tool(
+            vec![("plain.main", ch as Arc<dyn Channel>)],
+            [("dotted".to_string(), dotted), ("typed".to_string(), typed)]
+                .into_iter()
+                .collect(),
+        );
+        for args in [
+            json!({"target": "dotted", "body": "hello"}),
+            json!({"target": "dotted"}),
+        ] {
+            let result = tool.execute(args).await.unwrap();
+            assert!(!result.success, "{}", result.output);
+            let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+            let reason = out["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("[peer_groups.typed.routes]") && !reason.contains("'dotted'"),
+                "the refusal names the group that sets the route: {reason}"
+            );
+        }
+        assert!(sent.read().is_empty(), "a route is never silently ignored");
+        assert!(routing.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_routed_peer_keeps_the_route_key_as_written() {
+        let route = ResolvedPeerRoute {
+            peer: " @alice:example.org ".to_string(),
+            destination: THREAD.to_string(),
+            mention: false,
+        };
+        assert_eq!(
+            routed_peer(&route),
+            RoutedPeer {
+                peer: "@alice:example.org".to_string(),
+                mention: false
+            },
+            "the channel, not send_via, applies its own ID format"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_channel_without_peer_routes_keeps_the_first_external_peer() {
+        let ch = Arc::new(StubChannel::new("plain.main"));
+        let sent = Arc::clone(&ch.sent);
+        let mut group = routed_pg(&[OPERATOR, BOT], &[]);
+        group.channel = "plain.main".into();
+        let (tool, _) = make_tool(
+            vec![("plain.main", ch as Arc<dyn Channel>)],
+            [("bots".to_string(), group)].into_iter().collect(),
+        );
+        let result = tool
+            .execute(json!({"target": "bots", "body": "hello"}))
+            .await
+            .unwrap();
+        assert!(result.success, "{}", result.output);
+        let sent = sent.read();
+        assert_eq!(sent[0].recipient, OPERATOR);
+        assert_eq!(sent[0].routed_peer, None);
+        assert_eq!(sent[0].allowed_mentions, None);
     }
 }

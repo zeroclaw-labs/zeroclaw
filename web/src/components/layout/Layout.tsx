@@ -4,6 +4,7 @@ import Sidebar from '@/components/layout/Sidebar';
 import Header from '@/components/layout/Header';
 import ReloadBanner from '@/components/layout/ReloadBanner';
 import UnsavedChangesBanner from '@/components/layout/UnsavedChangesBanner';
+import { MainColumn } from '@/components/layout/MainColumn';
 import CommandPalette, { useCommandPalette } from '@/components/CommandPalette';
 import { NotAvailable } from '@/components/auth/NotAvailable';
 import { ErrorBoundary } from '@/App';
@@ -37,10 +38,12 @@ export default function Layout() {
   // A signed-in account without the operator dashboard lands on chat or
   // config, and a deep link to another page says it isn't available. An
   // account with neither sees that at `/` too.
-  const { session } = useAuth();
+  const { session, viaRelay } = useAuth();
   const access = navAccessFor(session);
   const routeAccess = pathAccess(pathname, access);
   const home = homePathFor(access);
+  // Only the transcript scrolls in chat. The workspace explorer still needs page scrolling.
+  const isChat = routeAccess === 'allowed' && /^\/agent\/[^/]+(?:\/new)?\/*$/i.test(pathname);
 
   // Close the mobile drawer on route change.
   useEffect(() => {
@@ -64,13 +67,13 @@ export default function Layout() {
   }, [pathname]);
 
   return (
-    <div className="min-h-screen bg-pc-base text-pc-text">
+    <div className="h-[100dvh] overflow-hidden bg-pc-base text-pc-text">
       {/* Fixed slim icon rail (desktop) + drawer (mobile). */}
       <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} />
 
       {/* Main area — offset by the fixed 56px rail on desktop, full-width on
           mobile. The rail is always slim, so the offset is constant. */}
-      <div className="flex flex-col flex-1 min-w-0 h-screen md:ml-14 ml-0">
+      <MainColumn viaRelay={viaRelay}>
         <Header
           onMenuToggle={() => setSidebarOpen((v) => !v)}
           onOpenPalette={openPalette}
@@ -84,7 +87,7 @@ export default function Layout() {
             changes within a page (e.g. /config/providers → /config/browser).
             Keying on the full pathname remounted the entire route tree
             on every section click and reset scroll/state. */}
-        <main className="flex-1 overflow-y-auto min-h-0">
+        <main className={`flex-1 min-h-0 ${isChat ? 'overflow-hidden' : 'overflow-y-auto'}`}>
           <ErrorBoundary key={pathname.split('/')[1] ?? ''}>
             {pathname === '/' && !access.operatorPages && home ? (
               <Navigate to={home} replace />
@@ -95,7 +98,7 @@ export default function Layout() {
             )}
           </ErrorBoundary>
         </main>
-      </div>
+      </MainColumn>
 
       {/* Command palette — mounted once for the whole app. Toggled globally
           via ⌘K / Ctrl+K and from the Header search trigger. */}
