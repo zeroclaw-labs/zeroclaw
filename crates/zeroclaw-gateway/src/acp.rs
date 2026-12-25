@@ -1457,19 +1457,25 @@ async fn replay_payload(
         serde_json::from_str(&event.payload).expect("hub stores encoded JSON");
     // Never replay a pre-stamped flag: the route or the caller's operator
     // standing may have changed since the originating turn completed.
-    if let Some(meta) = response
-        .get_mut("result")
-        .and_then(|r| r.get_mut("_meta"))
-        .and_then(|m| m.get_mut("zeroclaw"))
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        meta.remove("codexUsageAvailable");
-    }
     if response
         .get("result")
         .is_some_and(serde_json::Value::is_object)
     {
-        server.stamp_codex_usage(sid, &mut response["result"]).await;
+        restamp_codex_usage(server, sid, &mut response["result"]).await;
+    } else if let Some(error) = response
+        .get_mut("error")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let mut data = error
+            .remove("data")
+            .unwrap_or_else(|| serde_json::json!({}));
+        if data.is_object() {
+            restamp_codex_usage(server, sid, &mut data).await;
+        }
+        // Stripping the flag can empty `data`; leave it off as the live error does.
+        if data.as_object().is_none_or(|data| !data.is_empty()) {
+            error.insert("data".to_owned(), data);
+        }
     }
     serde_json::json!({
         "jsonrpc":"2.0",
@@ -1482,6 +1488,27 @@ async fn replay_payload(
         }
     })
     .to_string()
+}
+
+/// Replace a replayed `_meta.zeroclaw.codexUsageAvailable` with `server`'s own,
+/// dropping the containers if that leaves them empty.
+async fn restamp_codex_usage(server: &AcpServer, sid: &str, body: &mut serde_json::Value) {
+    if let Some(body) = body.as_object_mut()
+        && let Some(meta) = body
+            .get_mut("_meta")
+            .and_then(serde_json::Value::as_object_mut)
+        && let Some(zeroclaw) = meta
+            .get_mut("zeroclaw")
+            .and_then(serde_json::Value::as_object_mut)
+        && zeroclaw.remove("codexUsageAvailable").is_some()
+        && zeroclaw.is_empty()
+    {
+        meta.remove("zeroclaw");
+        if meta.is_empty() {
+            body.remove("_meta");
+        }
+    }
+    server.stamp_codex_usage(sid, body).await;
 }
 
 fn extract_ws_token<'a>(headers: &'a HeaderMap, query_token: Option<&'a str>) -> Option<&'a str> {

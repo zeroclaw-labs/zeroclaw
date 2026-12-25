@@ -284,6 +284,7 @@ export class AcpChatSocket {
               code: 'PROVIDER_ERROR',
               message: stringValue(record(params.error)?.message),
               replayed_completion: true,
+              ...codexUsageField(record(record(params.error)?.data)?._meta),
             });
           } else if (params?.result) {
             const result = params.result as AcpSessionPromptResult;
@@ -378,6 +379,7 @@ export class AcpChatSocket {
         type: 'error',
         code,
         message: error instanceof Error ? error.message : String(error),
+        ...codexUsageField(error instanceof AcpError ? record(error.data)?._meta : undefined),
       });
     });
   }

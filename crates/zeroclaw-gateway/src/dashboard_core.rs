@@ -8734,6 +8734,56 @@ mod tests {
         )
         .await;
         assert_eq!(flag(&resumed["result"]), Some(true), "{resumed}");
+
+        // There is no stored Codex sign-in, so a turn on this route fails. The
+        // error reports the route too, to operators only.
+        let mut failing = open(addr, &root, None).await;
+        let params = json!({"agentAlias": "support", "interactionSurface": "webchat"});
+        let created = call_acp(&mut failing, 2, "session/new", params).await;
+        let failed_sid = created["result"]["sessionId"].as_str().unwrap();
+        let failed = call_acp(
+            &mut failing,
+            3,
+            "session/prompt",
+            json!({"sessionId": failed_sid, "prompt": "failing turn"}),
+        )
+        .await;
+        assert!(failed["error"]["code"].is_i64(), "{failed}");
+        assert!(failed["error"]["message"].is_string(), "{failed}");
+        assert_eq!(flag(&failed["error"]["data"]), Some(true), "{failed}");
+
+        let mut scoped = open(addr, &alice, None).await;
+        let created = call_acp(&mut scoped, 2, "session/new", json!({})).await;
+        let scoped_sid = created["result"]["sessionId"].as_str().unwrap();
+        let scoped_failed = call_acp(
+            &mut scoped,
+            3,
+            "session/prompt",
+            json!({"sessionId": scoped_sid, "prompt": "scoped failing turn"}),
+        )
+        .await;
+        assert!(scoped_failed["error"].is_object(), "{scoped_failed}");
+        assert!(
+            scoped_failed["error"].get("data").is_none(),
+            "{scoped_failed}"
+        );
+
+        // A replayed failure is re-stamped from the receiving socket's route.
+        for (provider, available) in [("openai.codex", true), ("openai.test-provider", false)] {
+            fixture.state.publish_test_config(|config| {
+                config.agents.get_mut("support").unwrap().model_provider = provider.into();
+            });
+            let mut replacement = open(addr, &root, Some(failed_sid)).await;
+            let params = json!({"sessionId": failed_sid});
+            call_acp(&mut replacement, 2, "session/resume", params.clone()).await;
+            call_acp(&mut replacement, 3, "_zeroclaw/session/reattach", params).await;
+            let replayed = receive_acp_method(&mut replacement, "_zeroclaw/turn_complete").await;
+            assert_eq!(
+                flag(&replayed["params"]["error"]["data"]),
+                Some(available),
+                "{replayed}"
+            );
+        }
     }
 
     #[tokio::test]

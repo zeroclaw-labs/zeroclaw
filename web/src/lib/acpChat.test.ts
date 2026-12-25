@@ -387,6 +387,46 @@ test('ACP reconnect requests the turn cursor and keeps a single tool card', asyn
     assert.equal(events[events.length - 1]?.codex_usage_available, true);
   });
 
+  await t.test('failed turns carry only a boolean Codex usage availability', async (t) => {
+    const usage = new AcpChatSocket({ agentAlias: 'test', sessionId: 'failed', autoReconnect: false });
+    t.after(() => usage.disconnect());
+    const events: WsMessage[] = [];
+    usage.onMessage = (message) => events.push(message);
+    usage.connect();
+    const socket = sockets[sockets.length - 1]!;
+    socket.open();
+    socket.reply('initialize', { protocolVersion: 1 });
+    await Promise.resolve();
+    socket.reply('session/resume', { messageCount: 1 });
+    await Promise.resolve();
+    socket.reply('_zeroclaw/session/reattach', { inFlight: false });
+    await Promise.resolve();
+
+    for (const flag of [true, false, 'true', undefined]) {
+      const error = {
+        code: -32603,
+        message: 'turn failed',
+        ...(flag === undefined ? {} : { data: { _meta: { zeroclaw: { codexUsageAvailable: flag } } } }),
+      };
+      const expected = typeof flag === 'boolean' ? flag : undefined;
+
+      usage.sendMessage('fail');
+      const prompts = socket.sent.filter((frame) => frame.method === 'session/prompt');
+      socket.receive({ id: prompts[prompts.length - 1]!.id, error });
+      await new Promise((resolve) => setImmediate(resolve));
+      const live = events[events.length - 1]!;
+      assert.equal(live.type, 'error');
+      assert.equal(live.codex_usage_available, expected);
+      assert.equal('codex_usage_available' in live, expected !== undefined);
+
+      socket.receive({ method: '_zeroclaw/turn_complete', params: { sessionId: 'failed', error } });
+      const replayed = events[events.length - 1]!;
+      assert.equal(replayed.replayed_completion, true);
+      assert.equal(replayed.codex_usage_available, expected);
+      assert.equal('codex_usage_available' in replayed, expected !== undefined);
+    }
+  });
+
   await t.test('a tombstoned session stops automatic reconnect without creating a replacement', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const sessionId = 'a42d7981-8398-4b5c-a866-3bb27044afd7';

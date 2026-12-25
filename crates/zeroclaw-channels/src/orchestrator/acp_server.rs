@@ -684,7 +684,7 @@ impl AcpServer {
     }
 
     /// Report `_meta.zeroclaw.codexUsageAvailable` on session creation,
-    /// resume and prompt results.
+    /// resume and prompt results, and in the `data` of prompt errors.
     pub fn with_codex_usage_probe(mut self, probe: Option<CodexUsageProbe>) -> Self {
         self.codex_usage_probe = probe;
         self
@@ -2448,8 +2448,7 @@ impl AcpServer {
             }
             .await;
             if let Err(e) = refreshed {
-                self.write_error_with_data(id, e.code, &e.message, e.wire_data())
-                    .await;
+                self.write_prompt_error(id, params, e).await;
                 return;
             }
         }
@@ -2466,11 +2465,24 @@ impl AcpServer {
                 }
                 self.write_result(id, value).await;
             }
-            Err(e) => {
-                self.write_error_with_data(id, e.code, &e.message, e.wire_data())
-                    .await
-            }
+            Err(e) => self.write_prompt_error(id, params, e).await,
         }
+    }
+
+    /// A failed turn can leave a switched provider installed, so its error
+    /// carries the availability too, in `error.data._meta.zeroclaw`.
+    async fn write_prompt_error(&self, id: Value, params: &Value, error: RpcError) {
+        let mut data = error.wire_data().unwrap_or_else(|| serde_json::json!({}));
+        if let Some(session_id) = params
+            .get("sessionId")
+            .or_else(|| params.get("session_id"))
+            .and_then(Value::as_str)
+        {
+            self.stamp_codex_usage(session_id, &mut data).await;
+        }
+        let data = Some(data).filter(|data| data.as_object().is_none_or(|d| !d.is_empty()));
+        self.write_error_with_data(id, error.code, &error.message, data)
+            .await;
     }
 
     /// Route a reattached client's answer back to the original pending ACP request.
