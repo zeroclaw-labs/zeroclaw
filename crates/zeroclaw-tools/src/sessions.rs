@@ -1007,8 +1007,7 @@ impl Tool for SessionsSendTool {
 
         let chat_msg = zeroclaw_api::model_provider::ChatMessage::user(message);
         let appended = if let Some(scope) = &self.ownership_scope {
-            self.backend.append_with_authority(
-                target_session_key,
+            target.append_with_authority(
                 &chat_msg,
                 &scope.agent_alias,
                 scope.channel_ids.authority().as_ref(),
@@ -1907,7 +1906,68 @@ mod tests {
             lookup: zeroclaw_infra::session_backend::AppendKeyLookup,
         ) -> std::io::Result<Option<Box<dyn zeroclaw_infra::session_backend::ExistingSessionAppend>>>
         {
-            Arc::clone(&self.inner).admit_existing_append(keys, lookup)
+            let Some(target) = Arc::clone(&self.inner).admit_existing_append(keys, lookup)? else {
+                return Ok(None);
+            };
+            Ok(Some(Box::new(MetadataExistingAppend {
+                backend: self,
+                target,
+            })))
+        }
+    }
+
+    struct MetadataExistingAppend {
+        backend: Arc<MetadataBackend>,
+        target: Box<dyn zeroclaw_infra::session_backend::ExistingSessionAppend>,
+    }
+
+    impl zeroclaw_infra::session_backend::ExistingSessionAppend for MetadataExistingAppend {
+        fn key(&self) -> &str {
+            self.target.key()
+        }
+
+        fn append(
+            &self,
+            message: &ChatMessage,
+            authorize: &zeroclaw_infra::session_backend::SessionEffectAuthorization<'_>,
+            include_count: bool,
+            committed: &mut dyn FnMut(),
+        ) -> std::io::Result<Option<usize>> {
+            self.target
+                .append(message, authorize, include_count, committed)
+        }
+
+        fn append_with_authority(
+            &self,
+            message: &ChatMessage,
+            agent_alias: &str,
+            authority: &zeroclaw_infra::session_backend::ChannelAuthority,
+        ) -> std::io::Result<ScopedSessionAccess<()>> {
+            let metadata = self.backend.metadata.lock().unwrap();
+            let mut result = Err(std::io::Error::other("authority unavailable"));
+            authority(&mut |channel_ids| {
+                result = (|| {
+                    let Some(session) = metadata
+                        .get(self.target.key())
+                        .cloned()
+                        .or_else(|| self.backend.inner.get_session_metadata(self.target.key()))
+                    else {
+                        return Ok(ScopedSessionAccess::Missing);
+                    };
+                    if let Err(denial) = check_session_ownership(
+                        session.agent_alias.as_deref(),
+                        session.channel_id.as_deref(),
+                        agent_alias,
+                        channel_ids,
+                    ) {
+                        return Ok(ScopedSessionAccess::Denied(denial));
+                    }
+                    self.target
+                        .append(message, &|_| Ok(Box::new(())), false, &mut || {})?;
+                    Ok(ScopedSessionAccess::Granted(()))
+                })();
+            });
+            result
         }
     }
 
@@ -1980,7 +2040,47 @@ mod tests {
             lookup: zeroclaw_infra::session_backend::AppendKeyLookup,
         ) -> std::io::Result<Option<Box<dyn zeroclaw_infra::session_backend::ExistingSessionAppend>>>
         {
-            Arc::clone(&self.inner).admit_existing_append(keys, lookup)
+            let Some(target) = Arc::clone(&self.inner).admit_existing_append(keys, lookup)? else {
+                return Ok(None);
+            };
+            Ok(Some(Box::new(PauseExistingAppend {
+                backend: self,
+                target,
+            })))
+        }
+    }
+
+    struct PauseExistingAppend {
+        backend: Arc<PauseBeforeAccessBackend>,
+        target: Box<dyn zeroclaw_infra::session_backend::ExistingSessionAppend>,
+    }
+
+    impl zeroclaw_infra::session_backend::ExistingSessionAppend for PauseExistingAppend {
+        fn key(&self) -> &str {
+            self.target.key()
+        }
+
+        fn append(
+            &self,
+            message: &ChatMessage,
+            authorize: &zeroclaw_infra::session_backend::SessionEffectAuthorization<'_>,
+            include_count: bool,
+            committed: &mut dyn FnMut(),
+        ) -> std::io::Result<Option<usize>> {
+            self.backend.pause();
+            self.target
+                .append(message, authorize, include_count, committed)
+        }
+
+        fn append_with_authority(
+            &self,
+            message: &ChatMessage,
+            agent_alias: &str,
+            authority: &zeroclaw_infra::session_backend::ChannelAuthority,
+        ) -> std::io::Result<ScopedSessionAccess<()>> {
+            self.backend.pause();
+            self.target
+                .append_with_authority(message, agent_alias, authority)
         }
     }
 
@@ -2776,6 +2876,59 @@ mod tests {
                     .all(|message| message.content != "must not cross ownership"),
                 "backend={backend_name}: {messages:?}"
             );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scoped_send_does_not_reach_a_replacement_session() {
+        for backend_name in ["sqlite", "jsonl"] {
+            let tmp = TempDir::new().unwrap();
+            let inner = zeroclaw_infra::make_session_backend(tmp.path(), backend_name).unwrap();
+            inner
+                .append("gw_shared", &ChatMessage::user("original conversation"))
+                .unwrap();
+            inner
+                .set_session_agent_alias("gw_shared", "agent_a")
+                .unwrap();
+
+            let (access_ready, access_rx) = std::sync::mpsc::sync_channel(0);
+            let (resume_tx, resume_access) = std::sync::mpsc::sync_channel(0);
+            let backend: Arc<dyn SessionBackend> = Arc::new(PauseBeforeAccessBackend {
+                inner: Arc::clone(&inner),
+                access_ready,
+                resume_access: Mutex::new(resume_access),
+            });
+            let tool = SessionsSendTool::for_agent(
+                backend,
+                test_security(),
+                SessionOwnershipScope::for_agent("agent_a"),
+            );
+
+            let task = zeroclaw_spawn::spawn!(async move {
+                tool.execute(json!({
+                    "session_id": "shared",
+                    "message": "must not reach the replacement"
+                }))
+                .await
+                .unwrap()
+            });
+            access_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("send must pause after admitting the original transcript");
+            inner.delete_session("gw_shared").unwrap();
+            inner
+                .append("gw_shared", &ChatMessage::user("replacement conversation"))
+                .unwrap();
+            inner
+                .set_session_agent_alias("gw_shared", "agent_a")
+                .unwrap();
+            resume_tx.send(()).unwrap();
+
+            let result = task.await.unwrap();
+            assert!(!result.success, "backend={backend_name}: {result:?}");
+            let messages = inner.load("gw_shared");
+            assert_eq!(messages.len(), 1, "backend={backend_name}: {messages:?}");
+            assert_eq!(messages[0].content, "replacement conversation");
         }
     }
 

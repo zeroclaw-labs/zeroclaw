@@ -482,6 +482,21 @@ pub trait ExistingSessionAppend: Send + Sync {
         include_count: bool,
         committed: &mut dyn FnMut(),
     ) -> std::io::Result<Option<usize>>;
+
+    /// Append to this admitted transcript only while it is still the same
+    /// incarnation and `agent_alias` may write it under live channel authority.
+    /// A replacement session that reused the key is `NotFound`, even when the
+    /// same agent owns the replacement. Unsupported stores fail closed.
+    fn append_with_authority(
+        &self,
+        _message: &ChatMessage,
+        _agent_alias: &str,
+        _authority: &ChannelAuthority,
+    ) -> std::io::Result<ScopedSessionAccess<()>> {
+        Ok(ScopedSessionAccess::Denied(
+            SessionOwnershipDenial::AtomicCheckUnavailable,
+        ))
+    }
 }
 
 /// Outcome of a conditional stale-state settlement.
@@ -553,6 +568,22 @@ pub trait SessionBackend: Send + Sync {
         _session_key: &str,
         _message: &ChatMessage,
     ) -> std::io::Result<SessionPromptOwner> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "session prompt ownership requires SQLite persistence",
+        ))
+    }
+
+    /// Persist an inbound message and capture its prompt owner in the same
+    /// critical section as a check that `agent_alias` still owns the session.
+    /// A later prompt read then names the conversation this write landed in,
+    /// not a replacement that reused the key.
+    fn append_as_owner_with_session_prompt_owner(
+        &self,
+        _session_key: &str,
+        _agent_alias: &str,
+        _message: &ChatMessage,
+    ) -> std::io::Result<ScopedSessionAccess<SessionPromptOwner>> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "session prompt ownership requires SQLite persistence",
@@ -820,6 +851,23 @@ pub trait SessionBackend: Send + Sync {
     /// transcript back to find out what stayed. The default is `false`.
     fn append_exchange_is_atomic(&self) -> bool {
         false
+    }
+
+    /// Append an exchange only while `agent_alias` still owns the session.
+    ///
+    /// The default writes unconditionally, which suits a backend that persists
+    /// no ownership. Persistent backends override it so the owner check and
+    /// the exchange share one critical section. A store whose `append_exchange`
+    /// is atomic keeps that promise here: a failure writes nothing, and the
+    /// caller must not take messages back with `RemoveLast`.
+    fn append_exchange_as_owner(
+        &self,
+        session_key: &str,
+        _agent_alias: &str,
+        messages: &[ChatMessage],
+    ) -> std::io::Result<ScopedSessionAccess<()>> {
+        self.append_exchange(session_key, messages)
+            .map(|()| ScopedSessionAccess::Granted(()))
     }
 
     /// Append under the storage mutation boundary, resolving its current owner

@@ -1,7 +1,7 @@
 //! JSONL-based session persistence for channel conversations.
 
 use crate::session_backend::{
-    OwnedSessionWrite, ScopedSessionAccess, SessionBackend, SessionContext,
+    ChannelAuthority, OwnedSessionWrite, ScopedSessionAccess, SessionBackend, SessionContext,
     SessionDeletionAdmission, SessionDeletionAuthorization, SessionDeletionCandidate,
     SessionMetadata, check_claimed_owner, check_session_ownership,
 };
@@ -205,6 +205,42 @@ impl crate::session_backend::ExistingSessionAppend for JsonlExistingAppend {
         self.store.append_unlocked(&self.key, message)?;
         committed();
         Ok(count)
+    }
+
+    fn append_with_authority(
+        &self,
+        message: &ChatMessage,
+        agent_alias: &str,
+        authority: &ChannelAuthority,
+    ) -> std::io::Result<ScopedSessionAccess<()>> {
+        let _guard = self.store.mutation_guard()?;
+        if !self.current.load(Ordering::Acquire)
+            || !validate_jsonl_session_file_path(&self.store.session_path(&self.key))?
+        {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+        let mut result = Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "channel authority unavailable",
+        ));
+        authority(&mut |channel_ids| {
+            result = (|| {
+                let Some(metadata) = self.store.metadata_for_session(&self.key) else {
+                    return Ok(ScopedSessionAccess::Missing);
+                };
+                if let Err(denial) = check_session_ownership(
+                    metadata.agent_alias.as_deref(),
+                    metadata.channel_id.as_deref(),
+                    agent_alias,
+                    channel_ids,
+                ) {
+                    return Ok(ScopedSessionAccess::Denied(denial));
+                }
+                self.store.append_unlocked(&self.key, message)?;
+                Ok(ScopedSessionAccess::Granted(()))
+            })();
+        });
+        result
     }
 }
 
@@ -1333,6 +1369,31 @@ impl SessionBackend for SessionStore {
         result
     }
 
+    fn append_exchange_as_owner(
+        &self,
+        session_key: &str,
+        agent_alias: &str,
+        messages: &[ChatMessage],
+    ) -> std::io::Result<ScopedSessionAccess<()>> {
+        let _guard = self.mutation_guard()?;
+        match self.admit_claimed_owner_unlocked(session_key, agent_alias, true)? {
+            ScopedSessionAccess::Granted(()) => {}
+            ScopedSessionAccess::Missing => return Ok(ScopedSessionAccess::Missing),
+            ScopedSessionAccess::Denied(denial) => return Ok(ScopedSessionAccess::Denied(denial)),
+        }
+        let mut written = 0;
+        for message in messages {
+            if let Err(error) = self.append_unlocked(session_key, message) {
+                while written > 0 && matches!(self.remove_last_unlocked(session_key), Ok(true)) {
+                    written -= 1;
+                }
+                return Err(error);
+            }
+            written += 1;
+        }
+        Ok(ScopedSessionAccess::Granted(()))
+    }
+
     fn write_as_owner(
         &self,
         session_key: &str,
@@ -1807,6 +1868,33 @@ mod tests {
         );
         assert_eq!(other.load(key).len(), 1);
         assert_eq!(other.load(key)[0].content, "successor");
+    }
+
+    #[test]
+    fn admitted_existing_jsonl_append_with_authority_rejects_replacement() {
+        use crate::session_backend::AppendKeyLookup;
+
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        let key = "gw_existing";
+        store.append(key, &ChatMessage::user("original")).unwrap();
+        store.set_session_agent_alias(key, "agent-a").unwrap();
+        let admission = store
+            .clone()
+            .admit_existing_append(&[key], AppendKeyLookup::Addressed)
+            .unwrap()
+            .unwrap();
+        store.delete_session(key).unwrap();
+        store.append(key, &ChatMessage::user("successor")).unwrap();
+        store.set_session_agent_alias(key, "agent-a").unwrap();
+        let error = admission
+            .append_with_authority(&ChatMessage::user("late send"), "agent-a", &|effect| {
+                effect(&BTreeSet::new())
+            })
+            .expect_err("a replacement transcript must not receive the admitted send");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(store.load(key).len(), 1);
+        assert_eq!(store.load(key)[0].content, "successor");
     }
 
     #[test]

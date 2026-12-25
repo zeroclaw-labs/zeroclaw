@@ -146,6 +146,60 @@ impl crate::session_backend::ExistingSessionAppend for SqliteExistingAppend {
         committed();
         Ok(count)
     }
+
+    fn append_with_authority(
+        &self,
+        message: &ChatMessage,
+        agent_alias: &str,
+        authority: &crate::session_backend::ChannelAuthority,
+    ) -> std::io::Result<ScopedSessionAccess<()>> {
+        let mut conn = self.backend.conn.lock();
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let mut transaction = Some(transaction);
+        let mut result = Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "channel authority unavailable",
+        ));
+        authority(&mut |channel_ids| {
+            result = (|| {
+                let transaction = transaction.take().ok_or_else(|| {
+                    std::io::Error::other("authority effect invoked more than once")
+                })?;
+                let row = deletion_rows(&transaction, std::slice::from_ref(&self.key))?.pop();
+                let Some((_, _, incarnation)) = row else {
+                    return Ok(ScopedSessionAccess::Missing);
+                };
+                if incarnation != self.incarnation {
+                    return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+                }
+                let Some((owner_agent, owner_channel)) =
+                    SqliteSessionBackend::session_ownership(&transaction, &self.key)?
+                else {
+                    return Ok(ScopedSessionAccess::Missing);
+                };
+                if let Err(denial) = check_session_ownership(
+                    owner_agent.as_deref(),
+                    owner_channel.as_deref(),
+                    agent_alias,
+                    channel_ids,
+                ) {
+                    return Ok(ScopedSessionAccess::Denied(denial));
+                }
+                SqliteSessionBackend::append_on(
+                    &transaction,
+                    &self.key,
+                    message,
+                    &Utc::now().to_rfc3339(),
+                )
+                .map_err(std::io::Error::other)?;
+                transaction.commit().map_err(std::io::Error::other)?;
+                Ok(ScopedSessionAccess::Granted(()))
+            })();
+        });
+        result
+    }
 }
 
 struct SqliteDeletionAdmission {
@@ -1980,6 +2034,28 @@ impl SessionBackend for SqliteSessionBackend {
         Ok(owner)
     }
 
+    fn append_as_owner_with_session_prompt_owner(
+        &self,
+        session_key: &str,
+        agent_alias: &str,
+        message: &ChatMessage,
+    ) -> std::io::Result<ScopedSessionAccess<SessionPromptOwner>> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        match Self::admit_claimed_owner(&tx, session_key, agent_alias, true)? {
+            ScopedSessionAccess::Granted(()) => {}
+            ScopedSessionAccess::Missing => return Ok(ScopedSessionAccess::Missing),
+            ScopedSessionAccess::Denied(denial) => return Ok(ScopedSessionAccess::Denied(denial)),
+        }
+        Self::append_on(&tx, session_key, message, &Utc::now().to_rfc3339())
+            .map_err(std::io::Error::other)?;
+        let owner = Self::prompt_owner_on(&tx, session_key)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(ScopedSessionAccess::Granted(owner))
+    }
+
     fn list_session_prompts_for_owner(
         &self,
         owner: &SessionPromptOwner,
@@ -2189,6 +2265,29 @@ impl SessionBackend for SqliteSessionBackend {
     /// `COMMIT` drops it, and the drop rolls everything back.
     fn append_exchange_is_atomic(&self) -> bool {
         true
+    }
+
+    fn append_exchange_as_owner(
+        &self,
+        session_key: &str,
+        agent_alias: &str,
+        messages: &[ChatMessage],
+    ) -> std::io::Result<ScopedSessionAccess<()>> {
+        let mut conn = self.conn.lock();
+        let now = Utc::now().to_rfc3339();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        match Self::admit_claimed_owner(&tx, session_key, agent_alias, true)? {
+            ScopedSessionAccess::Granted(()) => {}
+            ScopedSessionAccess::Missing => return Ok(ScopedSessionAccess::Missing),
+            ScopedSessionAccess::Denied(denial) => return Ok(ScopedSessionAccess::Denied(denial)),
+        }
+        for message in messages {
+            Self::append_on(&tx, session_key, message, &now).map_err(std::io::Error::other)?;
+        }
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(ScopedSessionAccess::Granted(()))
     }
 
     fn append_authorized(
@@ -5349,6 +5448,117 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
         assert!(backend.append_exchange_is_atomic());
+    }
+
+    #[test]
+    fn admitted_append_with_authority_rejects_a_replacement_session() {
+        let tmp = TempDir::new().unwrap();
+        let backend = Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        backend
+            .append("shared", &ChatMessage::user("original"))
+            .unwrap();
+        backend
+            .set_session_agent_alias("shared", "agent-a")
+            .unwrap();
+        let target = Arc::clone(&backend)
+            .admit_existing_append(&["shared"], crate::session_backend::AppendKeyLookup::Listed)
+            .unwrap()
+            .expect("original session");
+        backend.delete_session("shared").unwrap();
+        backend
+            .append("shared", &ChatMessage::user("replacement"))
+            .unwrap();
+        backend
+            .set_session_agent_alias("shared", "agent-a")
+            .unwrap();
+
+        let error = target
+            .append_with_authority(&ChatMessage::user("late send"), "agent-a", &|effect| {
+                effect(&BTreeSet::new())
+            })
+            .expect_err("a replacement transcript must not receive the admitted send");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        let messages = backend.load("shared");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "replacement");
+    }
+
+    #[test]
+    fn owner_prompt_capture_stays_with_the_inbound_write() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let owner = match backend
+            .append_as_owner_with_session_prompt_owner(
+                "owned",
+                "agent-a",
+                &ChatMessage::user("inbound"),
+            )
+            .unwrap()
+        {
+            ScopedSessionAccess::Granted(owner) => owner,
+            ScopedSessionAccess::Missing => panic!("expected granted prompt owner, got missing"),
+            ScopedSessionAccess::Denied(_) => {
+                panic!("expected granted prompt owner, got denied")
+            }
+        };
+        backend
+            .set_session_prompt_for_owner(&owner, "task", "original prompt", None)
+            .unwrap();
+        backend.delete_session("owned").unwrap();
+        backend
+            .append_as_owner_with_session_prompt_owner(
+                "owned",
+                "agent-b",
+                &ChatMessage::user("foreign inbound"),
+            )
+            .unwrap();
+        assert!(matches!(
+            backend
+                .append_as_owner_with_session_prompt_owner(
+                    "owned",
+                    "agent-a",
+                    &ChatMessage::user("stale inbound"),
+                )
+                .unwrap(),
+            ScopedSessionAccess::Denied(_)
+        ));
+        assert!(backend.list_session_prompts_for_owner(&owner).is_err());
+        assert_eq!(backend.load("owned").len(), 1);
+        assert_eq!(backend.load("owned")[0].content, "foreign inbound");
+    }
+
+    #[test]
+    fn owner_exchange_refuses_a_foreign_agent_without_writing() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend
+            .append("owned", &ChatMessage::user("original"))
+            .unwrap();
+        backend.set_session_agent_alias("owned", "agent-a").unwrap();
+        backend
+            .append_exchange_as_owner(
+                "owned",
+                "agent-a",
+                &[
+                    ChatMessage::user("[cron:job-1 reminder] Remind me"),
+                    ChatMessage::assistant("Reminder sent."),
+                ],
+            )
+            .unwrap();
+        assert!(matches!(
+            backend
+                .append_exchange_as_owner(
+                    "owned",
+                    "agent-b",
+                    &[ChatMessage::user("foreign exchange")],
+                )
+                .unwrap(),
+            ScopedSessionAccess::Denied(_)
+        ));
+        let loaded = backend.try_load("owned").unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0].content, "original");
+        assert_eq!(loaded[2].content, "Reminder sent.");
     }
 
     #[test]

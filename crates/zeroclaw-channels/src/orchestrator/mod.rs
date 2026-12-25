@@ -4668,37 +4668,41 @@ fn append_sender_turn_admitted(
     // session until now.
     let mut prompt_owner = None;
     if let Some(ref store) = ctx.session_store {
-        let written = match claimed_session_owner(ctx) {
-            Some(owner) => store.write_as_owner(
+        let capture_prompt_owner =
+            admit_prompt_owner && ctx.prompt_config.channels.session_prompts_enabled;
+        let written = match (claimed_session_owner(ctx), capture_prompt_owner) {
+            (Some(owner), true) => {
+                match store.append_as_owner_with_session_prompt_owner(sender_key, owner, &turn) {
+                    Ok(zeroclaw_infra::session_backend::ScopedSessionAccess::Granted(owner)) => {
+                        prompt_owner = Some(owner);
+                        Ok(zeroclaw_infra::session_backend::ScopedSessionAccess::Granted(true))
+                    }
+                    Ok(zeroclaw_infra::session_backend::ScopedSessionAccess::Missing) => {
+                        Ok(zeroclaw_infra::session_backend::ScopedSessionAccess::Missing)
+                    }
+                    Ok(zeroclaw_infra::session_backend::ScopedSessionAccess::Denied(denial)) => {
+                        Ok(zeroclaw_infra::session_backend::ScopedSessionAccess::Denied(denial))
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            (None, true) => store
+                .append_with_session_prompt_owner(sender_key, &turn)
+                .map(|owner| {
+                    prompt_owner = Some(owner);
+                    zeroclaw_infra::session_backend::ScopedSessionAccess::Granted(true)
+                }),
+            (Some(owner), false) => store.write_as_owner(
                 sender_key,
                 owner,
                 zeroclaw_infra::session_backend::OwnedSessionWrite::Append(&turn),
             ),
-            None => store
+            (None, false) => store
                 .append(sender_key, &turn)
                 .map(|()| zeroclaw_infra::session_backend::ScopedSessionAccess::Granted(true)),
         };
         match written {
-            Ok(zeroclaw_infra::session_backend::ScopedSessionAccess::Granted(_)) => {
-                if admit_prompt_owner && ctx.prompt_config.channels.session_prompts_enabled {
-                    match store.admit_session_prompt_owner(sender_key) {
-                        Ok(owner) => prompt_owner = Some(owner),
-                        Err(e) => {
-                            ::zeroclaw_log::record!(
-                                WARN,
-                                ::zeroclaw_log::Event::new(
-                                    module_path!(),
-                                    ::zeroclaw_log::Action::Note
-                                )
-                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                                "Failed to persist session turn"
-                            );
-                            return None;
-                        }
-                    }
-                }
-            }
+            Ok(zeroclaw_infra::session_backend::ScopedSessionAccess::Granted(_)) => {}
             Ok(refused) => {
                 // The session changed hands after this turn claimed it. The
                 // message belongs to neither the cache nor the new owner's
@@ -4893,71 +4897,45 @@ fn append_bound_exchange(
     let crumb_present = reconcile_breadcrumb_flag_with_cache(ctx, sender_key);
 
     let owner = claimed_session_owner(ctx);
-    let (kept, failure) = if owner.is_some() {
-        let mut kept = messages.len();
-        let mut failure = None;
-        if let Some(ref store) = ctx.session_store {
-            kept = 0;
-            for message in messages {
-                if let Err(e) = write_owned_transcript(
-                    store.as_ref(),
-                    sender_key,
-                    owner,
-                    zeroclaw_infra::session_backend::OwnedSessionWrite::Append(message),
-                ) {
-                    failure = Some(anyhow::Error::new(e));
-                    break;
-                }
-                kept += 1;
-            }
-            if failure.is_some() {
-                // The persist lock is held, so the rows just written are still
-                // the last ones of this history, unless the session has changed
-                // hands, in which case nothing of it is taken.
-                while kept > 0
-                    && matches!(
-                        write_owned_transcript(
-                            store.as_ref(),
-                            sender_key,
-                            owner,
-                            zeroclaw_infra::session_backend::OwnedSessionWrite::RemoveLast,
-                        ),
-                        Ok(true)
-                    )
-                {
-                    kept -= 1;
-                }
-            }
-        }
-        (kept, failure)
-    } else {
-        // The transcript's length before the write is the only sound baseline
-        // for what a failed write leaves behind: the cache is capped shorter than
-        // the transcript, and a cron exchange can repeat an earlier one word for
-        // word, so neither the cache's length nor the transcript's tail can say
-        // what this write added. The persist lock is held from here to the end,
-        // so no other writer moves the baseline. An atomic store needs none.
-        let atomic = ctx
-            .session_store
-            .as_ref()
-            .is_some_and(|store| store.append_exchange_is_atomic());
-        let durable_before = match ctx.session_store {
-            Some(ref store) if !atomic => store
-                .try_load(sender_key)
-                .map_err(|error| {
-                    anyhow::Error::new(error)
-                        .context("conversation history could not be read before the write")
-                })?
-                .len(),
-            _ => 0,
-        };
+    // The transcript's length before the write is the only sound baseline
+    // for what a failed write leaves behind: the cache is capped shorter than
+    // the transcript, and a cron exchange can repeat an earlier one word for
+    // word, so neither the cache's length nor the transcript's tail can say
+    // what this write added. The persist lock is held from here to the end,
+    // so no other channel writer moves the baseline. An atomic store needs
+    // none. `sessions_send` does not take this lock, so a failed write must
+    // not take messages back with `RemoveLast`.
+    let atomic = ctx
+        .session_store
+        .as_ref()
+        .is_some_and(|store| store.append_exchange_is_atomic());
+    let durable_before = match ctx.session_store {
+        Some(ref store) if !atomic => load_owned_transcript(store.as_ref(), sender_key, owner)
+            .map_err(|error| {
+                anyhow::Error::new(error)
+                    .context("conversation history could not be read before the write")
+            })?
+            .len(),
+        _ => 0,
+    };
 
-        match ctx.session_store {
-            None => (messages.len(), None),
-            Some(ref store) => match store.append_exchange(sender_key, messages) {
+    let (kept, failure) = match ctx.session_store {
+        None => (messages.len(), None),
+        Some(ref store) => {
+            let persisted = match owner {
+                Some(owner) => match store.append_exchange_as_owner(sender_key, owner, messages) {
+                    Ok(zeroclaw_infra::session_backend::ScopedSessionAccess::Granted(())) => Ok(()),
+                    Ok(refused) => Err(std::io::Error::other(format!(
+                        "session is no longer owned by this turn's agent: {refused:?}"
+                    ))),
+                    Err(error) => Err(error),
+                },
+                None => store.append_exchange(sender_key, messages),
+            };
+            match persisted {
                 Ok(()) => (messages.len(), None),
                 Err(error) if atomic => (0, Some(anyhow::Error::new(error))),
-                Err(error) => match store.try_load(sender_key) {
+                Err(error) => match load_owned_transcript(store.as_ref(), sender_key, owner) {
                     Ok(durable) => (
                         durable
                             .len()
@@ -4970,13 +4948,13 @@ fn append_bound_exchange(
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .pop(sender_key);
-                        return Err(anyhow::Error::new(error).context(format!(
+                        return Err(anyhow::Error::new(read_error).context(format!(
                             "failed to persist bound exchange, and the transcript could not be \
-                             read back to reconcile ({read_error}); cache evicted"
+                             read back to reconcile ({error}); cache evicted"
                         )));
                     }
                 },
-            },
+            }
         }
     };
 
@@ -23629,6 +23607,9 @@ fn append_after_compaction_keeps_the_persisted_record_true_to_the_transcript() {
     backend
         .set_session_trim_breadcrumb(key, true)
         .expect("seed durable record");
+    backend
+        .set_session_agent_alias(key, "test")
+        .expect("seeded transcript belongs to the test agent");
     ctx.conversation_histories
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -75243,6 +75224,15 @@ Done."#;
             }
             fn set_session_trim_breadcrumb(&self, key: &str, value: bool) -> std::io::Result<()> {
                 self.sqlite.set_session_trim_breadcrumb(key, value)
+            }
+            fn claim_session_with_authority(
+                &self,
+                key: &str,
+                agent: &str,
+                authority: &zeroclaw_infra::session_backend::SessionClaimAuthority,
+            ) -> std::io::Result<zeroclaw_infra::session_backend::SessionOwnerClaim> {
+                self.sqlite
+                    .claim_session_with_authority(key, agent, authority)
             }
         }
 
