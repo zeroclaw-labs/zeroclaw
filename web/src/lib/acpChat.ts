@@ -1,4 +1,9 @@
-import type { ActiveRouteMeta, ApprovalDecision, WsMessage } from '@/types/api';
+import type {
+  ActiveRouteMeta,
+  ApprovalDecision,
+  ProviderUsageEntry,
+  WsMessage,
+} from '@/types/api';
 import {
   AcpError,
   AcpWebSocketClient,
@@ -150,6 +155,33 @@ function activeRouteMeta(value: unknown): ActiveRouteMeta | null {
   };
 }
 
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/** One malformed entry drops the whole list, so totals are never partial. */
+function usageByProviderMeta(value: unknown): ProviderUsageEntry[] | null {
+  if (!Array.isArray(value)) return null;
+  const entries: ProviderUsageEntry[] = [];
+  for (const item of value) {
+    const entry = record(item);
+    if (!entry) return null;
+    const { providerRef, model, inputTokens, outputTokens, cachedInputTokens, costUsd } = entry;
+    if (typeof providerRef !== 'string' || typeof model !== 'string'
+      || !isFiniteNumber(inputTokens) || !isFiniteNumber(outputTokens)
+      || !isFiniteNumber(cachedInputTokens) || !isFiniteNumber(costUsd)) return null;
+    entries.push({
+      provider_ref: providerRef,
+      model,
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      cached_input_tokens: cachedInputTokens,
+      cost_usd: costUsd,
+    });
+  }
+  return entries;
+}
+
 /** Operator-only: the server omits these for everyone else, so leave them unset. */
 function operatorRouteFields(meta: unknown): OperatorRouteFields {
   const zeroclaw = record(record(meta)?.zeroclaw);
@@ -177,11 +209,22 @@ export function acpPromptResultToWsMessage(result: AcpSessionPromptResult): WsMe
     context_input_tokens_source: stringValue(meta.contextInputTokensSource),
     ...operatorRouteFields(result._meta),
   };
+  if (typeof meta.provider === 'string') message.provider = meta.provider;
+  if (typeof meta.providerRef === 'string') message.provider_ref = meta.providerRef;
+  if (typeof meta.model === 'string') message.model = meta.model;
   if (Object.prototype.hasOwnProperty.call(meta, 'lastInputTokens')) {
     message.last_input_tokens = typeof meta.lastInputTokens === 'number'
       ? meta.lastInputTokens
       : null;
   }
+  if (Object.prototype.hasOwnProperty.call(meta, 'lastServingProviderRef')) {
+    message.last_serving_provider_ref = stringValue(meta.lastServingProviderRef) ?? null;
+  }
+  if (Object.prototype.hasOwnProperty.call(meta, 'lastServingModel')) {
+    message.last_serving_model = stringValue(meta.lastServingModel) ?? null;
+  }
+  const usage = usageByProviderMeta(meta.usageByProvider);
+  if (usage) message.usage_by_provider = usage;
   return message;
 }
 

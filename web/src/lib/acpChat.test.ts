@@ -174,6 +174,91 @@ test('ACP prompt results carry the active route only when well formed', () => {
   }
 });
 
+const promptDone = (zeroclaw: Record<string, unknown>) => acpPromptResultToWsMessage({
+  content: 'done', stopReason: 'end_turn', _meta: { zeroclaw },
+});
+
+const usageEntry = {
+  providerRef: 'openai.codex', model: 'codex-test',
+  inputTokens: 120, outputTokens: 30, cachedInputTokens: 80, costUsd: 0,
+};
+
+test('ACP prompt results carry turn serving identity and per-provider usage', () => {
+  const done = promptDone({
+    provider: 'openai.codex',
+    providerRef: 'gemini.helium',
+    model: 'gemini-helium',
+    lastServingProviderRef: 'gemini.helium',
+    lastServingModel: 'gemini-helium',
+    usageByProvider: [
+      usageEntry,
+      {
+        providerRef: 'gemini.helium', model: 'gemini-helium',
+        inputTokens: 10, outputTokens: 5, cachedInputTokens: 0, costUsd: 0.25,
+      },
+    ],
+  });
+  assert.equal(done.provider, 'openai.codex');
+  assert.equal(done.provider_ref, 'gemini.helium');
+  assert.equal(done.model, 'gemini-helium');
+  assert.equal(done.last_serving_provider_ref, 'gemini.helium');
+  assert.equal(done.last_serving_model, 'gemini-helium');
+  assert.deepEqual(done.usage_by_provider, [
+    {
+      provider_ref: 'openai.codex', model: 'codex-test',
+      input_tokens: 120, output_tokens: 30, cached_input_tokens: 80, cost_usd: 0,
+    },
+    {
+      provider_ref: 'gemini.helium', model: 'gemini-helium',
+      input_tokens: 10, output_tokens: 5, cached_input_tokens: 0, cost_usd: 0.25,
+    },
+  ]);
+});
+
+test('ACP prompt results keep a null serving route distinct from an omitted one', () => {
+  for (const value of [null, 7]) {
+    const done = promptDone({ lastServingProviderRef: value, lastServingModel: value });
+    assert.equal(done.last_serving_provider_ref, null);
+    assert.equal(done.last_serving_model, null);
+  }
+  const omitted = promptDone({});
+  assert.equal('last_serving_provider_ref' in omitted, false);
+  assert.equal('last_serving_model' in omitted, false);
+});
+
+test('ACP prompt results drop the whole usage list when any part is malformed', () => {
+  const { model: _model, ...missingModel } = usageEntry;
+  for (const usageByProvider of [
+    undefined,
+    null,
+    'openai.codex',
+    usageEntry,
+    [null],
+    [[]],
+    [missingModel],
+    [{ ...usageEntry, providerRef: 7 }],
+    [{ ...usageEntry, inputTokens: '120' }],
+    [{ ...usageEntry, outputTokens: Number.NaN }],
+    [{ ...usageEntry, cachedInputTokens: Number.POSITIVE_INFINITY }],
+    [{ ...usageEntry, costUsd: null }],
+    [usageEntry, { ...usageEntry, costUsd: Number.NEGATIVE_INFINITY }, usageEntry],
+  ]) {
+    const done = promptDone({ model: 'codex-test', inputTokens: 120, usageByProvider });
+    assert.equal('usage_by_provider' in done, false, String(JSON.stringify(usageByProvider)));
+    assert.equal(done.model, 'codex-test');
+    assert.equal(done.input_tokens, 120);
+  }
+});
+
+test('ACP prompt results omit mistyped turn identity fields', () => {
+  for (const value of [null, 7, {}, ['openai.codex']]) {
+    const done = promptDone({ provider: value, providerRef: value, model: value });
+    assert.equal('provider' in done, false);
+    assert.equal('provider_ref' in done, false);
+    assert.equal('model' in done, false);
+  }
+});
+
 test('permission requests count down to the server deadline across replay', () => {
   const issued = 1_800_000_000_000;
   const request = {
