@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Plus, X, Columns2, Square, Bot, Loader2 } from 'lucide-react';
+import { Plus, X, Columns2, Square, Loader2 } from 'lucide-react';
+import AgentAvatar from './AgentAvatar';
 import { t } from '@/lib/i18n';
 import { Button } from '@/components/ui';
 import { getAvailableAgents, getMapKeys } from '@/lib/api';
@@ -162,7 +163,7 @@ export function ChatTabBar({
               ].join(' ')}
             >
               <StatusDot streaming={ind?.streaming} unread={ind?.unread} active={active} />
-              <Bot className="h-3.5 w-3.5 shrink-0" aria-hidden />
+              <AgentAvatar alias={tab.alias} className="h-3.5 w-3.5 shrink-0" imageClassName="h-5 w-5 shrink-0" />
               <span className="max-w-[160px] truncate">{tab.label}</span>
               <span
                 role="button"
@@ -233,7 +234,7 @@ export function ChatTabBar({
                     onClick={() => { onOpen(alias); setPickerOpen(false); }}
                     className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-pc-text transition-colors hover:bg-[var(--pc-hover)] focus-visible:outline-none focus-visible:bg-[var(--pc-hover)]"
                   >
-                    <Bot className="h-3.5 w-3.5 text-pc-accent shrink-0" aria-hidden />
+                    <AgentAvatar alias={alias} className="h-3.5 w-3.5 text-pc-accent shrink-0" imageClassName="h-5 w-5 shrink-0" />
                     <span className="truncate">{alias}</span>
                     {/* Say what picking this will do, so choosing an agent that
                         is already open does not look like a no-op. */}
