@@ -112,6 +112,10 @@ pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// Verify bearer token against PairingGuard. Returns error response if unauthorized.
+///
+/// Only a shared-operator token passes. The routes behind this check act with
+/// the operator's full authority, so a token bound to a roster user is
+/// refused here; it works on the principal-aware surfaces instead.
 pub(crate) fn require_auth(
     state: &AppState,
     headers: &HeaderMap,
@@ -2004,21 +2008,47 @@ pub async fn handle_api_sessions_list(
         return e.into_response();
     }
 
-    let Some(ref backend) = state.session_backend else {
+    if state.session_backend.is_none() {
         return Json(serde_json::json!({
             "sessions": [],
             "message": "Session persistence is disabled"
         }))
         .into_response();
-    };
+    }
 
+    Json(serde_json::json!({ "sessions": legacy_session_list(&state, true) })).into_response()
+}
+
+pub(crate) fn add_session_labels(
+    entry: &mut serde_json::Value,
+    name: Option<String>,
+    title: Option<String>,
+    show_titles: bool,
+) {
+    if let Some(name) = name {
+        entry["name"] = serde_json::Value::String(name);
+    }
+    // Disabling generated titles restores the id label without deleting the title.
+    if show_titles && let Some(title) = title.filter(|title| !title.is_empty()) {
+        entry["title"] = serde_json::Value::String(title);
+    }
+}
+
+pub(crate) fn legacy_session_list(
+    state: &AppState,
+    include_webchat: bool,
+) -> Vec<serde_json::Value> {
+    let Some(backend) = &state.session_backend else {
+        return Vec::new();
+    };
     // Include every session that's attributable (agent_alias stamped,
     // or a channel_id that resolves to an owning agent).
     // Pre-migration rows with neither set are skipped as orphans.
     let config = state.config.read().clone();
     let all_metadata = backend.list_sessions_with_metadata();
-    let sessions: Vec<serde_json::Value> = all_metadata
+    all_metadata
         .into_iter()
+        .filter(|meta| include_webchat || !meta.key.starts_with(GW_SESSION_PREFIX))
         .filter(|meta| meta.agent_alias.is_some() || meta.channel_id.is_some())
         .map(|meta| {
             // Resolve owning agent: prefer the stamped alias, otherwise
@@ -2049,21 +2079,15 @@ pub async fn handle_api_sessions_list(
                 "agent_alias": agent_alias,
                 "channel_id": meta.channel_id,
             });
-            if let Some(name) = meta.name {
-                entry["name"] = serde_json::Value::String(name);
-            }
-            // A generated title is listed only while titling is on, so turning
-            // it off restores the id label without deleting stored titles.
-            if config.gateway.session_titles
-                && let Some(title) = meta.title.filter(|title| !title.is_empty())
-            {
-                entry["title"] = serde_json::Value::String(title);
-            }
+            add_session_labels(
+                &mut entry,
+                meta.name,
+                meta.title,
+                config.gateway.session_titles,
+            );
             entry
         })
-        .collect();
-
-    Json(serde_json::json!({ "sessions": sessions })).into_response()
+        .collect()
 }
 
 /// Resolve a path `{id}` to the persisted session key.
@@ -2594,7 +2618,7 @@ pub async fn handle_api_session_rename(
 
 // Config owns the current aliases; deletion cannot retire an alias with active
 // work. Lifecycle leases own activity, independent of transport or persistence.
-fn runtime_work_is_busy(state: &AppState) -> bool {
+pub(crate) fn runtime_work_is_busy(state: &AppState) -> bool {
     use zeroclaw_runtime::live_config_authority::AgentDeleteBlocker;
     state.config.read().agents.keys().any(|alias| {
         state.agent_lifecycle.active_turn_count(alias) > 0
@@ -4959,14 +4983,34 @@ pub(crate) mod tests {
         );
         backend.set_session_name("gw_named", "Billing DB").unwrap();
 
-        let listed = |enabled: bool| {
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
+        store
+            .import_legacy_gateway_sessions(backend.as_ref(), |_| {
+                ("default".into(), tmp.path().into())
+            })
+            .unwrap();
+        let listed = |cutover: bool, enabled: bool| {
             let mut config = zeroclaw_config::schema::Config::default();
             config.gateway.session_titles = enabled;
             let state = test_state_with_session_backend(config, backend.clone());
+            let cutover = cutover.then(|| {
+                axum::Extension(crate::dashboard_core::CutoverWebChat {
+                    store: Arc::clone(&store),
+                    turns: Arc::new(crate::acp::AcpTurnHub::new(Arc::clone(
+                        &state.session_queue,
+                    ))),
+                })
+            });
             async move {
-                let response = handle_api_sessions_list(State(state), HeaderMap::new())
-                    .await
-                    .into_response();
+                let response = crate::dashboard_core::sessions_list(
+                    State(state),
+                    cutover,
+                    None,
+                    None,
+                    HeaderMap::new(),
+                )
+                .await;
                 assert_eq!(response.status(), StatusCode::OK);
                 let json = response_json(response).await;
                 let row = |id: &str| {
@@ -4982,15 +5026,17 @@ pub(crate) mod tests {
             }
         };
 
-        let (titled, named) = listed(true).await;
-        assert_eq!(titled["title"], "Postgres migration");
-        assert!(titled.get("name").is_none());
-        assert_eq!(named["name"], "Billing DB");
-        assert!(named.get("title").is_none());
+        for cutover in [false, true] {
+            let (titled, named) = listed(cutover, false).await;
+            assert!(titled.get("title").is_none());
+            assert_eq!(named["name"], "Billing DB");
 
-        // Turned off: the id label comes back and the stored title survives.
-        let (titled, _) = listed(false).await;
-        assert!(titled.get("title").is_none());
+            let (titled, named) = listed(cutover, true).await;
+            assert_eq!(titled["title"], "Postgres migration");
+            assert!(titled.get("name").is_none());
+            assert_eq!(named["name"], "Billing DB");
+            assert!(named.get("title").is_none());
+        }
         assert_eq!(
             backend
                 .get_session_metadata("gw_titled")
@@ -8070,7 +8116,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn cron_api_run_records_best_effort_delivery_failure_as_degraded() {
         zeroclaw_runtime::cron::scheduler::register_delivery_fn(Box::new(
-            |_config, channel, _target, _thread_id, _unfurl, _output| {
+            |_config, channel, _target, _thread_id, _unfurl, _output, _addressing| {
                 Box::pin(async move {
                     if channel == "fail-delivery" {
                         anyhow::bail!("synthetic delivery failure");

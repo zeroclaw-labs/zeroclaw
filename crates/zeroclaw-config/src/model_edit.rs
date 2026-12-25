@@ -3,113 +3,204 @@
 //! selector, though, would give the next turn different behavior after restart.
 use crate::schema::Config;
 use crate::secrets::SecretStore;
-use anyhow::{Context, Result, ensure};
+
+/// Stable refusal kinds from [`Config::check_model_edit_base`].
+///
+/// `zeroclaw-config` cannot depend on `zeroclaw-i18n`, so the RPC boundary
+/// translates [`Self::fluent_key`] into the caller's language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ModelEditError {
+    #[error("cannot change a model selection owned by the environment")]
+    EnvironmentOwned,
+    #[error("cannot change a provider setting owned by the environment")]
+    ProfileEnvironmentOwned,
+    #[error("cannot verify current model settings on disk")]
+    VerifyDisk,
+    #[error("cannot parse model settings on disk")]
+    ParseDisk,
+    #[error("agent selection changed on disk, reload before editing")]
+    AgentSelectionDrift,
+    #[error("cannot restore original model settings")]
+    RestoreSettings,
+    #[error("missing config directory")]
+    MissingConfigDir,
+    #[error("cannot verify model route credentials on disk")]
+    RouteCredentials,
+    #[error("model routes changed on disk, reload before editing")]
+    RoutesDrift,
+    #[error("provider reference changed on disk, reload before editing")]
+    ProviderReferenceDrift,
+    #[error("missing provider profile")]
+    MissingProviderProfile,
+    #[error("cannot verify provider credentials on disk")]
+    ProviderCredentials,
+    #[error("provider settings changed on disk, reload before editing")]
+    ProviderSettingsDrift,
+    #[error("checking model edit inputs")]
+    CheckInputs,
+    #[error("cannot compare model settings")]
+    CompareSettings,
+}
+
+impl ModelEditError {
+    /// Fluent key for the user-facing `config/set` refusal.
+    pub const fn fluent_key(self) -> &'static str {
+        match self {
+            Self::EnvironmentOwned => "rpc-model-edit-environment-owned",
+            Self::ProfileEnvironmentOwned => "rpc-model-edit-profile-environment-owned",
+            Self::VerifyDisk => "rpc-model-edit-verify-disk",
+            Self::ParseDisk => "rpc-model-edit-parse-disk",
+            Self::AgentSelectionDrift => "rpc-model-edit-agent-selection-drift",
+            Self::RestoreSettings => "rpc-model-edit-restore-settings",
+            Self::MissingConfigDir => "rpc-model-edit-missing-config-dir",
+            Self::RouteCredentials => "rpc-model-edit-route-credentials",
+            Self::RoutesDrift => "rpc-model-edit-routes-drift",
+            Self::ProviderReferenceDrift => "rpc-model-edit-provider-reference-drift",
+            Self::MissingProviderProfile => "rpc-model-edit-missing-provider-profile",
+            Self::ProviderCredentials => "rpc-model-edit-provider-credentials",
+            Self::ProviderSettingsDrift => "rpc-model-edit-provider-settings-drift",
+            Self::CheckInputs => "rpc-model-edit-check-inputs",
+            Self::CompareSettings => "rpc-model-edit-compare-settings",
+        }
+    }
+}
 
 impl Config {
     /// Check the persisted inputs to one direct agent selection, under the
     /// existing config writer. Do not resolve external credentials on read.
-    pub async fn check_model_edit_base(&self, alias: &str, target: &str) -> Result<()> {
-        ensure!(
-            !self.prop_is_env_overridden(&format!("agents.{alias}.model_provider")),
-            "cannot change a model selection owned by the environment"
-        );
+    pub async fn check_model_edit_base(
+        &self,
+        alias: &str,
+        target: &str,
+    ) -> Result<(), ModelEditError> {
+        if self.prop_is_env_overridden(&format!("agents.{alias}.model_provider")) {
+            return Err(ModelEditError::EnvironmentOwned);
+        }
         self.check_model_inputs(Some(alias), target).await
     }
 
-    /// Verify the original profile (including its route and fallback inputs)
-    /// before preparing an in-place edit through the supervised writer.
-    pub async fn check_profile_edit_base(&self, path: &str, target: &str) -> Result<()> {
-        ensure!(
-            !self.prop_is_env_overridden(path),
-            "cannot change a provider setting owned by the environment"
-        );
+    /// Verify the selected shared profile without comparing an unrelated agent.
+    pub async fn check_profile_edit_base(
+        &self,
+        path: &str,
+        target: &str,
+    ) -> Result<(), ModelEditError> {
+        if self.prop_is_env_overridden(path) {
+            return Err(ModelEditError::ProfileEnvironmentOwned);
+        }
         self.check_model_inputs(None, target).await
     }
 
-    async fn check_model_inputs(&self, alias: Option<&str>, target: &str) -> Result<()> {
+    async fn check_model_inputs(
+        &self,
+        alias: Option<&str>,
+        target: &str,
+    ) -> Result<(), ModelEditError> {
         let raw = match tokio::fs::read_to_string(&self.config_path).await {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.loaded_from.is_none() => {
                 return Ok(());
             }
-            Err(e) => return Err(e).context("cannot verify current model settings on disk"),
+            Err(_) => return Err(ModelEditError::VerifyDisk),
         };
         let mut source = Box::new(self.clone());
         let (alias, target) = (alias.map(str::to_owned), target.to_owned());
         tokio::task::spawn_blocking(move || {
             // Parse errors can quote the offending TOML line. The guard's
             // errors are returned to the caller through config/set.
-            let mut disk = Box::new(crate::migration::migrate_to_current(&raw)
-                .map_err(|_| anyhow::Error::msg("cannot parse model settings on disk"))?);
-            if let Some(alias) = alias {
-                ensure!(
-                    disk.agent(&alias).map(|a| &a.model_provider)
-                        == source.agent(&alias).map(|a| &a.model_provider),
-                    "agent selection changed on disk, reload before editing"
-                );
+            let mut disk = Box::new(
+                crate::migration::migrate_to_current(&raw).map_err(|_| ModelEditError::ParseDisk)?,
+            );
+            if let Some(alias) = alias
+                && disk.agent(&alias).map(|a| &a.model_provider)
+                != source.agent(&alias).map(|a| &a.model_provider)
+            {
+                return Err(ModelEditError::AgentSelectionDrift);
             }
             // Unwind environment injection first, then restore op:// references.
             // Compare these references literally, without executing a subprocess.
             let overrides = std::mem::take(&mut source.pre_override_snapshots);
             let external = std::mem::take(&mut source.onepassword_reference_snapshots);
-            let restore = |config: &mut Config, prefix: &str| -> Result<()> {
+            let restore = |config: &mut Config, prefix: &str| -> Result<(), ModelEditError> {
                 for (path, original) in overrides.iter().chain(&external) {
                     if path.starts_with(prefix) {
-                        config.set_prop(path, original)
-                            .map_err(|_| anyhow::Error::msg("cannot restore original model settings"))?;
+                        config
+                            .set_prop(path, original)
+                            .map_err(|_| ModelEditError::RestoreSettings)?;
                     }
                 }
                 Ok(())
             };
             restore(&mut source, "model_routes.")?;
-            let root = source.config_path.parent().context("missing config directory")?;
+            let root = source
+                .config_path
+                .parent()
+                .ok_or(ModelEditError::MissingConfigDir)?;
             // Use the same #[secret] traversal as normal loading, scoped to
             // the selected dependency graph and without resolving op://.
             let store = SecretStore::for_local_comparison(root, disk.secrets.encrypt);
             let mut pending = vec![target];
             for route in &mut disk.model_routes {
-                route.decrypt_secrets(&store)
-                    .map_err(|_| anyhow::Error::msg("cannot verify model route credentials on disk"))?;
+                route
+                    .decrypt_secrets(&store)
+                    .map_err(|_| ModelEditError::RouteCredentials)?;
                 pending.push(route.model_provider.clone());
             }
-            ensure!(serde_json::to_value(&disk.model_routes)? == serde_json::to_value(&source.model_routes)?,
-                "model routes changed on disk, reload before editing");
+            if serde_json::to_value(&disk.model_routes).map_err(|_| ModelEditError::CompareSettings)?
+                != serde_json::to_value(&source.model_routes)
+                    .map_err(|_| ModelEditError::CompareSettings)?
+            {
+                return Err(ModelEditError::RoutesDrift);
+            }
             // Route construction also uses the target's transitive fallbacks.
             // Ignore unrelated profiles, even when they have changed on disk.
             let mut visited = std::collections::HashSet::new();
             let saved = &mut disk.providers.models;
             while let Some(key) = pending.pop() {
                 let resolve = |c: &crate::providers::ModelProviders| {
-                    c.find_by_name(key.trim()).map(|(family, name, _)| (family, name))
+                    c.find_by_name(key.trim())
+                        .map(|(family, name, _)| (family, name))
                 };
                 let resolved = resolve(saved);
-                ensure!(resolved == resolve(&source.providers.models),
-                    "provider reference changed on disk, reload before editing");
-                let Some((family, name)) = resolved else {continue};
-                if !visited.insert((family, name.clone())) {continue}
+                if resolved != resolve(&source.providers.models) {
+                    return Err(ModelEditError::ProviderReferenceDrift);
+                }
+                let Some((family, name)) = resolved else {
+                    continue;
+                };
+                if !visited.insert((family, name.clone())) {
+                    continue;
+                }
                 if !overrides.is_empty() || !external.is_empty() {
-                    restore(&mut source, &format!("providers.models.{family}.{name}."))?;
+                    restore(
+                        &mut source,
+                        &format!("providers.models.{family}.{name}."),
+                    )?;
                 }
                 macro_rules! unchanged {
                     ($(($field:ident, $kind:literal, $ty:ty)),+ $(,)?) => {
                         match family {
                             $($kind => {
-                                let profile = saved.$field.get_mut(&name).context("missing provider profile")?;
+                                let profile = saved.$field.get_mut(&name).ok_or(ModelEditError::MissingProviderProfile)?;
                                 profile.decrypt_secrets(&store)
-                                    .map_err(|_| anyhow::Error::msg("cannot verify provider credentials on disk"))?;
+                                    .map_err(|_| ModelEditError::ProviderCredentials)?;
                                 pending.extend(profile.base.fallback.iter().map(ToString::to_string));
-                                serde_json::to_value(profile)?
-                                    == serde_json::to_value(source.providers.models.$field.get(&name))?
+                                serde_json::to_value(profile).map_err(|_| ModelEditError::CompareSettings)?
+                                    == serde_json::to_value(source.providers.models.$field.get(&name))
+                                        .map_err(|_| ModelEditError::CompareSettings)?
                             },)+
                             _ => false,
                         }
                     };
                 }
-                ensure!(crate::for_each_model_provider_slot!(unchanged),
-                    "provider settings changed on disk, reload before editing");
+                if !crate::for_each_model_provider_slot!(unchanged) {
+                    return Err(ModelEditError::ProviderSettingsDrift);
+                }
             }
             Ok(())
-        }).await.context("checking model edit inputs")?
+        })
+        .await
+        .map_err(|_| ModelEditError::CheckInputs)?
     }
 }
 
@@ -258,10 +349,7 @@ api_key = "{protected}"
                 .check_model_edit_base("research", &target)
                 .await
                 .unwrap_err();
-            assert_eq!(
-                format!("{err:#}"),
-                "provider settings changed on disk, reload before editing"
-            );
+            assert_eq!(err, ModelEditError::ProviderSettingsDrift);
             assert_eq!(std::fs::read_to_string(&cfg.config_path).unwrap(), changed);
         }
     }
@@ -275,7 +363,7 @@ api_key = "{protected}"
             .check_model_edit_base("research", "custom.b")
             .await
             .unwrap_err();
-        assert_eq!(format!("{err:#}"), "cannot parse model settings on disk");
+        assert_eq!(err, ModelEditError::ParseDisk);
 
         std::fs::write(&cfg.config_path, INPUT).unwrap();
         cfg.pre_override_snapshots.insert(
@@ -289,7 +377,7 @@ api_key = "{protected}"
             .check_model_edit_base("research", "custom.b")
             .await
             .unwrap_err();
-        assert_eq!(format!("{err:#}"), "cannot restore original model settings");
+        assert_eq!(err, ModelEditError::RestoreSettings);
     }
 
     #[tokio::test]
@@ -342,10 +430,7 @@ oauth_client_secret = "enc2:invalid-fixture"
             .check_model_edit_base("research", "gemini.other")
             .await
             .unwrap_err();
-        assert_eq!(
-            format!("{err:#}"),
-            "cannot verify provider credentials on disk"
-        );
+        assert_eq!(err, ModelEditError::ProviderCredentials);
         assert!(!dir.path().join(".secret_key").exists());
         std::fs::write(
             &cfg.config_path,

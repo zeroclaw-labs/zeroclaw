@@ -16,6 +16,10 @@ name: Docker Publish
 # tag and `stems` naming the variant; other pinned tags are left untouched.
 # A manual push requires an existing stable release tag. Only the current
 # GitHub Latest release can also update floating tags during a manual repair.
+#
+# Every run that pushes a stable release ends by copying its images to Docker Hub
+# (docker-hub-mirror.yml). The copy is by digest, so Docker Hub gets the same
+# signed images; GHCR stays the source.
 
 on:
   push:
@@ -37,6 +41,9 @@ on:
         required: false
         type: boolean
         default: true
+    secrets:
+      DOCKERHUB_TOKEN:
+        required: false
   workflow_dispatch:
     inputs:
       release_ref:
@@ -254,7 +261,7 @@ jobs:
 
       - name: Set up Buildx (one step at a time)
         if: contains(matrix.platforms, 'linux/arm64')
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           buildkitd-config-inline: |
             [worker.oci]
@@ -262,7 +269,7 @@ jobs:
 
       - name: Set up Buildx
         if: ${{ !contains(matrix.platforms, 'linux/arm64') }}
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build and push pinned + floating tags
         id: build-push
@@ -361,7 +368,7 @@ jobs:
         uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GHCR
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login "${{ env.REGISTRY }}" -u "${{ github.actor }}" --password-stdin
@@ -451,7 +458,7 @@ jobs:
 
       - name: Upload Trivy SARIF artifact
         if: always() && hashFiles('trivy-results.sarif') != ''
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: trivy-results-${{ matrix.stem }}
           path: trivy-results.sarif
@@ -483,7 +490,7 @@ jobs:
 
       - name: Upload relay Trivy SARIF artifact
         if: always() && hashFiles('trivy-results.sarif') != ''
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: trivy-results-zerorelay
           path: trivy-results.sarif
@@ -505,12 +512,12 @@ jobs:
         include: ${{ fromJSON(needs.matrix.outputs.include) }}
     steps:
       - name: Download Trivy SARIF artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: trivy-results-${{ matrix.stem }}
 
       - name: Upload Trivy SARIF to GitHub Security tab
-        uses: github/codeql-action/upload-sarif@b96794f015dfd88f77b49b1c93e0fa7110f94c63 # v4.38.0
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: trivy-results.sarif
 
@@ -525,11 +532,28 @@ jobs:
       security-events: write
     steps:
       - name: Download relay Trivy SARIF artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: trivy-results-zerorelay
 
       - name: Upload relay Trivy SARIF to GitHub Security tab
-        uses: github/codeql-action/upload-sarif@b96794f015dfd88f77b49b1c93e0fa7110f94c63 # v4.38.0
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: trivy-results.sarif
+
+  # Copies what this run published (and the rest of the release already on
+  # GHCR) to Docker Hub. It waits for both image jobs and runs even when one
+  # matrix leg failed, so the images that did publish still reach Docker Hub.
+  # Only stable release tags are copied: a dispatch that builds a branch and a
+  # prerelease tag such as v1.2.0-beta.1 are skipped.
+  docker-hub:
+    name: Copy to Docker Hub
+    needs: [publish, publish-relay]
+    if: ${{ !cancelled() && github.repository == 'zeroclaw-labs/zeroclaw' && (inputs.push || github.event_name == 'push') && startsWith(inputs.release_ref || github.ref_name, 'v') && !contains(inputs.release_ref || github.ref_name, '-') }}
+    uses: ./.github/workflows/docker-hub-mirror.yml
+    with:
+      release_ref: ${{ inputs.release_ref || github.ref_name }}
+    permissions:
+      contents: read
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}

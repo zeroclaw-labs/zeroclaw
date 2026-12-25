@@ -456,7 +456,7 @@ fn ensure_canonical_session_id(session_id: &str) -> Result<(), JsonRpcError> {
 /// prompts and steering. A wildcard tool or agent selector does not grant
 /// ownership of other sessions, or authority for work that runs later, on
 /// another agent or as SOP steps without the caller's principal.
-fn principal_tool_posture(
+pub fn principal_tool_posture(
     grants: &zeroclaw_api::grants::ResolvedGrants,
 ) -> crate::agent::SteeringPosture {
     crate::agent::SteeringPosture {
@@ -515,6 +515,27 @@ fn personality_template_context(
         include_memory: configured_agent_exists || agent_requested,
         ..Default::default()
     }
+}
+
+const DIRECT_PROFILE_FIELDS: [&str; 6] = [
+    "temperature",
+    "max_tokens",
+    "timeout_secs",
+    "model",
+    "api_key",
+    "uri",
+];
+
+/// Only a scalar field on an existing profile can be handed off between
+/// turns. The full alias between family and final field can contain dots.
+fn direct_profile_field<'a>(config: &Config, prop: &'a str) -> Option<(&'a str, [&'a str; 5])> {
+    let (target, field) = prop.strip_prefix("providers.models.")?.rsplit_once('.')?;
+    let (family, alias) = target.split_once('.')?;
+    if alias.is_empty() || !DIRECT_PROFILE_FIELDS.contains(&field) {
+        return None;
+    }
+    config.providers.models.find(family, alias)?;
+    Some((target, ["providers", "models", family, alias, field]))
 }
 
 fn model_provider_ref_from_provider_profile_prop(prop: &str) -> Option<String> {
@@ -8253,19 +8274,19 @@ impl RpcDispatcher {
                 .await);
         }
 
-        // Resolve the canonical Agent only after admission and reconciliation;
-        // this prevents executing through an orphaned predecessor handle.
-        let agent = self
-            .ctx
-            .sessions
-            .get_agent(sid)
-            .await
-            .ok_or_else(|| rpc_err(SESSION_NOT_FOUND, "Session not found"))?;
+        // All failures after queue admission must end the client's turn.
+        // Finish this step and release its locks before sending a refusal.
+        let admitted = async {
+            // Resolve the canonical Agent only after admission and reconciliation.
+            let agent = self
+                .ctx
+                .sessions
+                .get_agent(sid)
+                .await
+                .ok_or_else(|| rpc_err(SESSION_NOT_FOUND, "Session not found"))?;
 
-        // The handler Agent wait and the execution task's later Agent wait
-        // are distinct admission boundaries. Do not mutate tools/checkpoints
-        // here: the task performs preparation only after its final acquisition.
-        let (model_provider, model, provider_turn) = {
+            // The execution task takes the Agent again. Prepare its tools and
+            // checkpoints only after that final acquisition.
             self.ctx
                 .sessions
                 .wait_test_effect_pause("prompt-agent")
@@ -8304,20 +8325,20 @@ impl RpcDispatcher {
                     self.with_live_effect(Method::SessionPrompt, session, |_| ())?;
                     Ok(session.admit_provider_turn(sid, &mut agent_guard, turn_choice?))
                 })
-                .await;
-            if checked.is_ok() {
-                agent_guard.pin_stream_generation();
-            }
+                .await?;
+            agent_guard.pin_stream_generation();
             let (_, model_provider, model) = agent_guard.attribution_fields();
             drop(admission);
             drop(agent_guard);
-            match checked {
-                Ok(lifetime) => (model_provider, model, lifetime),
-                Err(denied) => {
-                    return Err(self
-                        .refuse_admitted_prompt(sid, req.client_turn_generation, denied)
-                        .await);
-                }
+            Ok((agent, model_provider, model, checked))
+        }
+        .await;
+        let (agent, model_provider, model, provider_turn) = match admitted {
+            Ok(turn) => turn,
+            Err(denied) => {
+                return Err(self
+                    .refuse_admitted_prompt(sid, req.client_turn_generation, denied)
+                    .await);
             }
         };
         self.ctx.sessions.wait_test_prompt_execution_pause().await;
@@ -12438,11 +12459,7 @@ impl RpcDispatcher {
                 .map(|alias| self.ctx.agent_lifecycle.reserve_config_mutation(alias))
                 .transpose()
                 .map_err(|error| rpc_err(INVALID_PARAMS, error.to_string()))?;
-        let refresh_model_provider_ref = model_provider_ref_from_provider_profile_prop(&req.prop);
         let refresh_channel_agent = agent_alias_from_channel_auth_prop(&req.prop);
-        let mut refresh_scope = agent_alias_from_model_provider_prop(&req.prop)
-            .map(LiveSessionRefreshScope::DirectAgent)
-            .or_else(|| LiveSessionRefreshScope::for_prop(&req.prop));
         let config_commit = self
             .ctx
             .begin_config_commit()
@@ -12450,39 +12467,42 @@ impl RpcDispatcher {
             .map_err(config_commit_admission_error)?;
         self.recheck_config_write_authority(Method::ConfigSet, Some(&req.prop), &config_commit)?;
         let old_config = self.ctx.config.read().clone();
-        if let Some(LiveSessionRefreshScope::DirectAgent(alias)) = &refresh_scope {
-            let target = req.value.as_str().ok_or_else(|| {
-                rpc_err(
-                    INVALID_PARAMS,
-                    crate::i18n::get_required_cli_string(
-                        "cli-agent-error-provider-model-not-found",
-                    ),
-                )
-            })?;
-            Box::pin(old_config.check_model_edit_base(alias, target))
-                .await
-                .map_err(|error| rpc_err(INVALID_PARAMS, error.to_string()))?;
-        } else if let Some(LiveSessionRefreshScope::ModelProvider(target)) = &refresh_scope
-            && let Some((family, alias)) = target.split_once('.')
-            && let Some(field) = req
-                .prop
-                .strip_prefix("providers.models.")
-                .and_then(|rest| rest.strip_prefix(target))
-                .and_then(|rest| rest.strip_prefix('.'))
-            && matches!(
-                field,
-                "temperature" | "max_tokens" | "timeout_secs" | "model" | "api_key" | "uri"
+        let refusal = |error: zeroclaw_config::ModelEditError| {
+            rpc_err(
+                INVALID_PARAMS,
+                crate::i18n::get_required_cli_string(error.fluent_key()),
             )
-            && old_config.providers.models.find(family, alias).is_some()
-        {
-            Box::pin(old_config.check_profile_edit_base(&req.prop, target))
-                .await
-                .map_err(|error| rpc_err(INVALID_PARAMS, error.to_string()))?;
-            let path = ["providers", "models", family, alias, field];
-            refresh_scope = Some(LiveSessionRefreshScope::DirectProfile(
-                path.map(str::to_owned).to_vec(),
-            ));
-        }
+        };
+        let (refresh_scope, refresh_model_provider_ref) =
+            if let Some(alias) = agent_alias_from_model_provider_prop(&req.prop) {
+                let target = req.value.as_str().ok_or_else(|| {
+                    rpc_err(
+                        INVALID_PARAMS,
+                        crate::i18n::get_required_cli_string(
+                            "cli-agent-error-provider-model-not-found",
+                        ),
+                    )
+                })?;
+                Box::pin(old_config.check_model_edit_base(&alias, target))
+                    .await
+                    .map_err(refusal)?;
+                (Some(LiveSessionRefreshScope::DirectAgent(alias)), None)
+            } else if let Some((target, path)) = direct_profile_field(&old_config, &req.prop) {
+                Box::pin(old_config.check_profile_edit_base(&req.prop, target))
+                    .await
+                    .map_err(refusal)?;
+                (
+                    Some(LiveSessionRefreshScope::DirectProfile(
+                        path.map(str::to_owned).to_vec(),
+                    )),
+                    Some(target.to_owned()),
+                )
+            } else {
+                (
+                    LiveSessionRefreshScope::for_prop(&req.prop),
+                    model_provider_ref_from_provider_profile_prop(&req.prop),
+                )
+            };
         let channel_generation_revocation = self.prepare_channel_generation_revocation(
             is_channel_generation_prop(&req.prop),
             &old_config,
@@ -12857,25 +12877,28 @@ impl RpcDispatcher {
         }
         let previous = ctx.config.snapshot();
         let changed_paths = Config::semantic_changed_paths(&previous, config).unwrap_or_default();
-        // Derive each snapshot's property metadata once, not once per path.
-        let (candidate_capabilities, previous_capabilities) = if changed_paths.is_empty() {
-            (None, None)
+        let application_paths: Vec<_> = if changed_paths.is_empty() {
+            Vec::new()
+        } else if let LiveSessionRefreshScope::DirectProfile(requested) = scope {
+            // The direct handoff already resolved one supported scalar on an
+            // existing profile. Keep the alias intact and require a real change.
+            // Generic dotted metadata cannot distinguish "blue.fast" from nesting.
+            changed_paths
+                .into_iter()
+                .filter(|path| path == requested)
+                .collect()
         } else {
-            (
-                Some(config.application_capabilities()),
-                Some(previous.application_capabilities()),
-            )
+            use zeroclaw_config::traits::ApplicationCapability::ModelProviderRefresh;
+            let candidate = config.application_capabilities();
+            let previous = previous.application_capabilities();
+            changed_paths
+                .into_iter()
+                .filter(|path| {
+                    candidate.capability(path) == ModelProviderRefresh
+                        || previous.capability(path) == ModelProviderRefresh
+                })
+                .collect()
         };
-        let application_paths: Vec<_> = changed_paths
-            .into_iter()
-            .filter(|path| {
-                use zeroclaw_config::traits::ApplicationCapability::ModelProviderRefresh;
-                [&candidate_capabilities, &previous_capabilities]
-                    .into_iter()
-                    .flatten()
-                    .any(|capabilities| capabilities.capability(path) == ModelProviderRefresh)
-            })
-            .collect();
         for session_id in session_ids {
             // Capture the generation before acquiring the lock so we can
             // detect same-ID replacement while waiting.
@@ -19363,6 +19386,44 @@ mod tests {
         let denied = dispatcher
             .authorize(Method::Status, Resource::System, Verb::Read)
             .expect_err("revoked pairing token invalidates the connection");
+        assert_eq!(denied.code, AUTH_REQUIRED);
+    }
+
+    #[tokio::test]
+    async fn wss_bound_token_binds_its_roster_principal_and_revocation_bites_live() {
+        use zeroclaw_api::grants::{Resource, Verb};
+        let mut config = roster_config(4242);
+        config.gateway.paired_token_users.insert(
+            zeroclaw_config::pairing::PairingGuard::token_hash("zc_bound"),
+            "alice".into(),
+        );
+        let ctx = enforcement_ctx(config);
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher = RpcDispatcher::new(Arc::clone(&ctx), tx, "wss:test".into())
+            .with_transport(
+                crate::rpc::transport::TransportKind::Wss,
+                crate::security::auth_provider::Credential::None,
+            );
+        let result = dispatcher
+            .handle_initialize(&json!({"auth_token": "zc_bound"}))
+            .await
+            .expect("a bound pairing token authenticates over wss");
+        assert_eq!(result["principal_id"].as_str(), Some("user:alice"));
+        assert!(
+            dispatcher
+                .authorize(Method::SessionList, Resource::Sessions, Verb::Read)
+                .is_ok(),
+            "the roster user's profile grant applies"
+        );
+        let denied = dispatcher
+            .authorize(Method::ConfigSet, Resource::Config, Verb::Update)
+            .expect_err("a bound token carries only its roster user's grants");
+        assert_eq!(denied.code, zeroclaw_api::jsonrpc::error_codes::FORBIDDEN);
+
+        assert!(ctx.auth.pairing().revoke_token("zc_bound"));
+        let denied = dispatcher
+            .authorize(Method::SessionList, Resource::Sessions, Verb::Read)
+            .expect_err("a revoked bound token invalidates the connection");
         assert_eq!(denied.code, AUTH_REQUIRED);
     }
 
@@ -36794,6 +36855,7 @@ mod tests {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
+                ..zeroclaw_config::builtin_tools::BuiltinToolsConfig::default()
             },
             data_dir: workspace_dir,
             config_path: tmp.path().join("config.toml"),
@@ -37285,7 +37347,7 @@ mod tests {
     #[tokio::test]
     async fn cron_trigger_rpc_reports_degraded_status_and_broadcasts() {
         crate::cron::scheduler::register_delivery_fn(Box::new(
-            |_config, channel, _target, _thread_id, _unfurl, _output| {
+            |_config, channel, _target, _thread_id, _unfurl, _output, _addressing| {
                 Box::pin(async move {
                     if channel == "fail-delivery" {
                         anyhow::bail!("synthetic delivery failure");
@@ -48893,6 +48955,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn direct_profile_fields_are_refreshable_in_every_provider_family() {
+        use zeroclaw_config::traits::ApplicationCapability::ModelProviderRefresh;
+
+        let mut config = Config::default();
+        let families = zeroclaw_config::providers::ModelProviders::slot_names();
+        for family in families {
+            config.providers.models.ensure(family, "blue.fast").unwrap();
+        }
+        let fields = config.prop_fields();
+        for family in families {
+            let target = format!("{family}.blue.fast");
+            for field in DIRECT_PROFILE_FIELDS {
+                let prop = format!("providers.models.{target}.{field}");
+                let (name, path) = direct_profile_field(&config, &prop).unwrap();
+                assert_eq!(name, target);
+                assert_eq!(path, ["providers", "models", *family, "blue.fast", field]);
+                assert!(
+                    fields.iter().any(
+                        |entry| entry.name == prop && entry.application == ModelProviderRefresh
+                    ),
+                    "{prop}"
+                );
+            }
+        }
+        for suffix in [
+            "blue.model",
+            "blue.fast.extra_headers.model",
+            "blue.fast.fallback",
+        ] {
+            let prop = format!("providers.models.openai.{suffix}");
+            assert!(direct_profile_field(&config, &prop).is_none(), "{prop}");
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_profile_edit_uses_the_whole_dotted_alias() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = direct_edit_config(&tmp, "http://127.0.0.1:1");
+        let profile = config
+            .providers
+            .models
+            .ensure("openai", "blue.fast")
+            .unwrap();
+        profile.api_key = Some("test-key".into());
+        profile.model = Some("original".into());
+        profile.uri = Some("http://127.0.0.1:1".into());
+        config.agents.get_mut("test-agent").unwrap().model_provider = "openai.blue.fast".into();
+        let key = "providers.models.openai.blue.fast.api_key";
+        config.env_overridden_paths.insert(key.into());
+        let dispatcher = make_config_set_test_dispatcher(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+
+        let denied = direct_edit(&dispatcher, key, json!("new-key"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            denied.message,
+            crate::i18n::get_required_cli_string("rpc-model-edit-profile-environment-owned")
+        );
+
+        let store = &dispatcher.ctx.sessions;
+        let turn = store.lock_model_provider_update(&sid).await.unwrap();
+        queue_edit(&dispatcher, &sid, "blue.fast.model", json!("updated")).await;
+        assert_outcome(&dispatcher, &sid, "blue.model", None).await;
+        assert_eq!(model_name_for_session(&dispatcher, &sid).await, "original");
+        store.finish_provider_turn(&sid, turn).await;
+        assert_eq!(model_name_for_session(&dispatcher, &sid).await, "updated");
+        assert_outcome(&dispatcher, &sid, "blue.fast.model", APPLIED).await;
+    }
+
     #[tokio::test]
     async fn busy_profile_refresh_respects_explicit_provider_and_temperature() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -49056,7 +49189,7 @@ mod tests {
         setting: &str,
         expected: Option<&str>,
     ) {
-        let (alias, field) = setting.split_once('.').unwrap();
+        let (alias, field) = setting.rsplit_once('.').unwrap();
         let path = json!(["providers", "models", "openai", alias, field]);
         let status = dispatcher.handle_config_status().await.unwrap();
         let outcome = status["application"]["records"]
@@ -50029,6 +50162,64 @@ mod tests {
             revision
         );
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn direct_profile_edit_localizes_refusals_before_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = make_model_refresh_test_config(&tmp);
+        let path = config.config_path.clone();
+        let key = "providers.models.openai.test-provider.api_key";
+        config.env_overridden_paths.insert(key.into());
+        let dispatcher = make_config_set_test_dispatcher(config);
+        let denied = direct_edit(&dispatcher, key, json!("synthetic-replacement"))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, INVALID_PARAMS);
+        assert_eq!(
+            denied.message,
+            crate::i18n::get_required_cli_string("rpc-model-edit-profile-environment-owned")
+        );
+        assert!(!path.exists());
+
+        let malformed = "api_key = \"broken-fixture";
+        std::fs::write(&path, malformed).unwrap();
+        let refused = direct_edit(
+            &dispatcher,
+            "providers.models.openai.test-provider.temperature",
+            json!(0.6),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, INVALID_PARAMS);
+        assert_eq!(
+            refused.message,
+            crate::i18n::get_required_cli_string("rpc-model-edit-parse-disk")
+        );
+        assert!(!refused.message.contains("broken-fixture"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), malformed);
+    }
+
+    #[tokio::test]
+    async fn direct_agent_edit_localizes_model_edit_parse_errors() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_model_refresh_test_config(&tmp);
+        let path = config.config_path.clone();
+        std::fs::write(&path, "api_key = \"broken-fixture").unwrap();
+        let dispatcher = make_config_set_test_dispatcher(config);
+        let err = edit_agent(&dispatcher, "openai.test-provider")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert_eq!(
+            err.message,
+            crate::i18n::get_required_cli_string("rpc-model-edit-parse-disk")
+        );
+        assert!(!err.message.contains("broken-fixture"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "api_key = \"broken-fixture"
+        );
     }
 
     #[tokio::test]
@@ -52936,6 +53127,58 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn provider_admission_timeout_completes_the_prompt_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dispatcher, mut rx, sessions) =
+            make_dispatcher_with_capture(direct_edit_config(&tmp, "http://127.0.0.1:1"));
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        while rx.try_recv().is_ok() {}
+        let gate = sessions
+            .lock_provider_admission(&sid, std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        tokio::time::pause();
+        let denied = dispatcher
+            .handle_session_prompt(&json!({
+                "session_id": sid, "prompt": "never sent", "client_turn_generation": 34,
+            }))
+            .await
+            .unwrap_err();
+        tokio::time::resume();
+        assert_eq!(denied.code, SESSION_BUSY);
+        assert!(!sessions.has_inflight_turn(&sid));
+        drop(gate);
+        let raw = rx.try_recv().expect("missing terminal notification");
+        assert_turn_refused(&[serde_json::from_str(&raw).unwrap()], &sid, 34);
+        assert!(rx.try_recv().is_err(), "expected one termination event");
+        assert!(sessions.get_agent(&sid).await.unwrap().try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn provider_admission_completes_when_the_session_disappears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dispatcher, mut rx, sessions) =
+            make_dispatcher_with_capture(direct_edit_config(&tmp, "http://127.0.0.1:1"));
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        while rx.try_recv().is_ok() {}
+        let (arrived, release) = sessions.set_test_effect_pause("prompt-agent");
+        let params = json!({"session_id":sid, "prompt":"never sent","client_turn_generation":35});
+        let handle = dispatcher.spawn_handle();
+        let prompt =
+            zeroclaw_spawn::spawn!(async move { handle.handle_session_prompt(&params).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified())
+            .await
+            .unwrap();
+        sessions.remove(&sid).await;
+        release.notify_one();
+        let error = prompt.await.unwrap().unwrap_err();
+        assert_eq!(error.code, SESSION_NOT_FOUND);
+        let raw = rx.try_recv().expect("missing terminal notification");
+        assert_turn_refused(&[serde_json::from_str(&raw).unwrap()], &sid, 35);
+        assert!(rx.try_recv().is_err(), "expected one termination event");
     }
 
     #[tokio::test]
@@ -65085,7 +65328,11 @@ mod tests {
             rx: &mut tokio::sync::mpsc::Receiver<String>,
             payload: serde_json::Value,
         ) -> serde_json::Value {
-            disp.process_line(&payload.to_string()).await;
+            // Heap-pin so this helper does not keep `process_line` on the
+            // test-thread stack. After earlier dispatch tests install the
+            // process-global subscriber, the unpinned future overflows the
+            // default 2 MiB stack in the OIDC refresh race test.
+            Box::pin(disp.process_line(&payload.to_string())).await;
             let raw = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
                 .await
                 .expect("response arrives")
@@ -65996,8 +66243,12 @@ mod tests {
             assert_eq!(idp.token_calls(), 0);
         }
 
-        #[tokio::test]
-        async fn oidc_refresh_in_flight_races_never_release_losing_access_token() {
+        #[test]
+        fn oidc_refresh_in_flight_races_never_release_losing_access_token() {
+            run_on_a_large_stack(oidc_refresh_in_flight_races);
+        }
+
+        async fn oidc_refresh_in_flight_races() {
             // Race 1: Sign-out during in-flight IdP token exchange.
             {
                 let idp = MockRefreshIdp::start(true).await;
