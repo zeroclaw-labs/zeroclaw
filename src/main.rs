@@ -15371,7 +15371,10 @@ fn estop_standalone_command(command: &Commands) -> Option<&'static str> {
         | Commands::MarkdownSchema
         | Commands::Desktop { .. }
         | Commands::Props { .. }
-        | Commands::Locales { .. } => None,
+        | Commands::Locales { .. }
+        // Local journal of workspace identity files; it runs no agent turn,
+        // tool or process.
+        | Commands::IdentityHistory { .. } => None,
         #[cfg(feature = "plugins-wasm")]
         Commands::Plugin { .. } => None,
     }
@@ -22031,6 +22034,10 @@ mod tests {
             (&["zeroclaw", "daemon"][..], None),
             (&["zeroclaw", "estop", "status"][..], None),
             (&["zeroclaw", "cron", "list"][..], None),
+            (
+                &["zeroclaw", "identity-history", "--agent", "default", "list"][..],
+                None,
+            ),
         ] {
             let cli = Cli::try_parse_from(argv)
                 .unwrap_or_else(|error| panic!("{argv:?} should parse: {error}"));

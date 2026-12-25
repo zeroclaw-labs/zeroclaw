@@ -235,16 +235,24 @@ impl RecoveryBarrier {
     }
 
     /// Clear the recovery-needed state after a successful reset + re-handshake
-    /// for `recovered_epoch`, then wake any waiting writers.
+    /// for `recovered_epoch`, then wake any waiting writers. A finish for an
+    /// older epoch must not drop a newer pending recovery or the retry flag
+    /// that belongs to it.
     fn finish(&self, recovered_epoch: u64) {
-        {
-            let mut needed = self.needed_epoch();
-            if matches!(*needed, Some(pending) if pending <= recovered_epoch) {
+        let mut needed = self.needed_epoch();
+        let clear_deferred = match *needed {
+            Some(pending) if pending <= recovered_epoch => {
                 *needed = None;
+                true
             }
+            None => true,
+            Some(_) => false,
+        };
+        if clear_deferred {
+            self.deferred_by_stop
+                .store(false, std::sync::atomic::Ordering::Release);
         }
-        self.deferred_by_stop
-            .store(false, std::sync::atomic::Ordering::Release);
+        drop(needed);
         self.notify.notify_waiters();
     }
 
@@ -268,11 +276,16 @@ impl RecoveryBarrier {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Claim the retry of a recovery the stop deferred. Only one writer gets
-    /// `true`; the others wait for the outcome of that retry.
-    fn take_deferred_by_stop(&self) -> bool {
+    /// Claim the retry of a recovery the stop deferred, together with the
+    /// epoch that is pending now. Only one writer gets `Some`; the others wait
+    /// for the outcome of that retry. Reading the epoch and claiming the flag
+    /// under the same lock keeps a stale epoch from taking a newer retry.
+    fn take_deferred_retry(&self) -> Option<u64> {
+        let needed = self.needed_epoch();
+        let epoch = (*needed)?;
         self.deferred_by_stop
             .swap(false, std::sync::atomic::Ordering::AcqRel)
+            .then_some(epoch)
     }
 
     /// Mark recovery as permanently failed. Subsequent writers fail closed.
@@ -651,10 +664,7 @@ impl McpServer {
             if !self.recovery.recovery_pending() {
                 return Ok(());
             }
-            let pending = *self.recovery.needed_epoch();
-            if let Some(epoch) = pending
-                && self.recovery.take_deferred_by_stop()
-            {
+            if let Some(epoch) = self.recovery.take_deferred_retry() {
                 // The stop refused the restart earlier. Try the recovery again:
                 // if the stop has been lifted it restarts the server, and if
                 // not, this writer gets the refusal now instead of waiting.
@@ -2537,6 +2547,37 @@ mod tests {
             .expect("the server must recover once the stop is lifted");
         assert_eq!(result, json!({"ok": true}));
         assert_eq!(resets.load(Ordering::SeqCst), 1);
+    }
+
+    /// A waiter can observe epoch E, then lose the race while E recovers and a
+    /// later stop leaves E+1 deferred. Finishing the stale epoch must leave
+    /// E+1 pending and still claimable, or resume never restarts the server.
+    #[test]
+    fn a_stale_finish_does_not_strand_a_newer_deferred_recovery() {
+        let recovery = RecoveryBarrier::new();
+        recovery.arm(1);
+        recovery.defer_for_stop();
+        assert_eq!(recovery.take_deferred_retry(), Some(1));
+
+        recovery.finish(1);
+        recovery.arm(2);
+        recovery.defer_for_stop();
+
+        recovery.finish(1);
+        assert!(
+            recovery.recovery_pending(),
+            "epoch 2 must stay pending after a finish for epoch 1"
+        );
+        assert!(
+            recovery.deferred_by_stop(),
+            "the stop deferral for epoch 2 must survive a stale finish"
+        );
+        assert_eq!(
+            recovery.take_deferred_retry(),
+            Some(2),
+            "the retry claim must use the epoch that is pending now"
+        );
+        assert_eq!(recovery.take_deferred_retry(), None);
     }
 
     /// The retry after the stop is lifted is a recovery of its own: a call
