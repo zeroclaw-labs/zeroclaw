@@ -578,16 +578,18 @@ fn parse_attendees(args: &serde_json::Value) -> anyhow::Result<Vec<String>> {
     let items = match args.get("attendees") {
         None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
         Some(serde_json::Value::Array(items)) => items,
-        Some(_) => anyhow::bail!("attendees must be an array of email addresses"),
+        Some(_) => return Err(invalid_attendees()),
     };
     items
         .iter()
-        .map(|v| {
-            v.as_str()
-                .map(String::from)
-                .ok_or_else(|| anyhow::Error::msg("attendees must be an array of email addresses"))
-        })
+        .map(|v| v.as_str().map(String::from).ok_or_else(invalid_attendees))
         .collect()
+}
+
+fn invalid_attendees() -> anyhow::Error {
+    anyhow::Error::msg(crate::i18n::get_required_tool_string(
+        "tool-microsoft365-attendees-argument",
+    ))
 }
 
 #[async_trait]
@@ -787,6 +789,8 @@ mod tests {
     async fn calendar_event_create_rejects_non_array_attendees() {
         let dir = tempfile::tempdir().unwrap();
         let tool = calendar_test_tool(dir.path());
+        let expected =
+            crate::i18n::get_required_tool_string("tool-microsoft365-attendees-argument");
         for attendees in [
             json!("alice@example.com"),
             json!(["alice@example.com", {"address": "bob@example.com"}]),
@@ -804,7 +808,7 @@ mod tests {
             assert!(!result.success);
             let error = result.error.unwrap_or_default();
             assert!(
-                error.contains("attendees must be an array of email addresses"),
+                error.contains(&expected),
                 "unexpected error for {attendees}: {error}"
             );
         }
