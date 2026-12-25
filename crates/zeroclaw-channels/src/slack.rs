@@ -5473,16 +5473,21 @@ fn split_text_into_chunks(text: &str, max_chars: usize, max_chunks: usize) -> Ve
             chunk.push('\n');
         }
         for line in piece.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("```") {
-                open_fence = match open_fence {
-                    Some(_) => None,
-                    None if trimmed.len() <= SLACK_MAX_REOPEN_FENCE_CHARS => {
-                        Some(trimmed.trim_end().to_string())
-                    }
-                    None => Some("```".to_string()),
-                };
+            // A line with an even number of fences (e.g. "```x```") opens and
+            // closes a block on the same line, so it leaves the state as is.
+            if line.matches("```").count() % 2 == 0 {
+                continue;
             }
+            let trimmed = line.trim();
+            open_fence = match open_fence {
+                Some(_) => None,
+                None if trimmed.starts_with("```")
+                    && trimmed.len() <= SLACK_MAX_REOPEN_FENCE_CHARS =>
+                {
+                    Some(trimmed.to_string())
+                }
+                None => Some("```".to_string()),
+            };
         }
         // A truncated last chunk keeps its indicator after the closing fence.
         let (body, indicator) = match piece.strip_suffix(SLACK_TRUNCATION_INDICATOR) {
@@ -7155,6 +7160,28 @@ mod tests {
                 0,
                 "unbalanced fence in chunk: {chunk:?}"
             );
+        }
+    }
+
+    #[test]
+    fn split_text_into_chunks_ignores_fence_closed_on_same_line() {
+        // "```x```" opens and closes on one line; the prose after it must not
+        // be treated as an open code block in later chunks.
+        let prose: String = (0..400)
+            .map(|i| format!("line {i:03} of plain prose\n"))
+            .collect();
+        let text = format!("```x```\n{prose}");
+        assert!(text.len() > SLACK_BLOCK_TEXT_MAX_CHARS);
+        let chunks = split_text_into_chunks(
+            &text,
+            SLACK_BLOCK_TEXT_MAX_CHARS,
+            SLACK_MAX_BLOCKS_PER_MESSAGE,
+        );
+        assert!(chunks.len() > 1);
+        assert!(chunks[0].starts_with("```x```\n"), "{:?}", chunks[0]);
+        assert_eq!(chunks[0].matches("```").count(), 2, "{:?}", chunks[0]);
+        for chunk in &chunks[1..] {
+            assert!(!chunk.contains("```"), "unexpected fence: {chunk:?}");
         }
     }
 
