@@ -1,30 +1,43 @@
 use crate::multimodal;
-use crate::output::chat_completions::{
-    FunctionCall as NativeFunctionCall, Response as NativeChatResponse, ToolCall as NativeToolCall,
-};
+use crate::output::chat_completions::Response as NativeChatResponse;
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
     ModelProvider, ProviderCapabilities, ToolCall as ProviderToolCall, ToolsPayload,
 };
 use async_trait::async_trait;
-use reqwest::Client;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
+use zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS;
 use zeroclaw_api::tool::ToolSpec;
+use zeroclaw_api::turn_stop::{self, TurnStop, TurnStopCode};
+use zeroclaw_config::schema::AzureOpenAiAuthMethod;
+
+mod identity;
 
 const DEFAULT_API_VERSION: &str = "2024-08-01-preview";
 // Azure added max_completion_tokens in the 2024-09-01-preview API.
 const COMPLETION_TOKEN_LIMIT_API_VERSION: &str = "2024-09-01";
 
+enum Auth {
+    ApiKey(Option<String>),
+    Identity(identity::TokenCache),
+}
+
+// Scope a loopback endpoint to one provider construction.
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_BASE_URL: String; }
+
 pub struct AzureOpenAiModelProvider {
     /// `[providers.models.azure.<alias>]` config-key alias.
     alias: String,
-    credential: Option<String>,
+    auth: Auth,
     api_version: String,
     base_url: String,
     /// Operator-configured reasoning effort (minimal/low/medium/high).
     /// Sent only to models that accept it (GPT-5.x / o-series).
     reasoning_effort: Option<String>,
     max_tokens: Option<u32>,
+    timeout_secs: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,29 +85,26 @@ struct ImageUrlPart {
 
 impl MessageContent {
     fn user(content: &str) -> Self {
-        Self::Text(content.to_string())
-    }
+        // Keep prompt-mode tool results in the same text form as native results.
+        if !content.contains(multimodal::IMAGE_MARKER_PREFIX)
+            || zeroclaw_api::tool_carrier::is_tool_result_carrier("user", content)
+        {
+            return Self::Text(content.to_string());
+        }
 
-    fn from_message(message: &ChatMessage) -> Self {
-        let mut image_refs = multimodal::message_image_refs(message);
+        let (text, mut image_refs) = multimodal::parse_user_message_image_refs(content);
         // Only lift inline image data. Loading files and fetching URLs belong
         // to the shared multimodal preparation step.
         image_refs.retain(|url| {
-            multimodal::split_base64_image_data_uri(
-                url,
-                multimodal::MAX_ENCODED_IMAGE_PAYLOAD_BYTES,
-            )
-            .is_ok()
+            multimodal::split_base64_image_data_uri(url, multimodal::MAX_IMAGE_MARKER_BYTES).is_ok()
         });
         if image_refs.is_empty() {
-            return Self::Text(message.content.clone());
+            return Self::Text(content.to_string());
         }
 
         let mut parts = Vec::with_capacity(image_refs.len() + 1);
-        if !message.content.is_empty() {
-            parts.push(MessagePart::Text {
-                text: message.content.clone(),
-            });
+        if !text.is_empty() {
+            parts.push(MessagePart::Text { text });
         }
         parts.extend(image_refs.into_iter().map(|url| MessagePart::ImageUrl {
             image_url: ImageUrlPart { url },
@@ -203,6 +213,21 @@ fn parse_native_tool_spec(value: serde_json::Value) -> anyhow::Result<NativeTool
     Ok(spec)
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct NativeToolCall {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    function: NativeFunctionCall,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct NativeFunctionCall {
+    name: String,
+    arguments: String,
+}
+
 /// Typed builder for [`AzureOpenAiModelProvider`].
 ///
 /// `alias` is the only positional argument. `resource_name` and
@@ -215,10 +240,11 @@ pub struct AzureOpenAiBuilder {
     alias: String,
     resource_name: Option<String>,
     deployment_name: Option<String>,
-    credential: Option<String>,
+    auth: Auth,
     api_version: Option<String>,
     reasoning_effort: Option<String>,
     max_tokens: Option<u32>,
+    timeout_secs: Option<u64>,
 }
 
 impl AzureOpenAiBuilder {
@@ -240,10 +266,23 @@ impl AzureOpenAiBuilder {
     /// "no credential" (matching the trimming behaviour of the original
     /// positional constructor).
     pub fn credential(mut self, credential: Option<&str>) -> Self {
-        self.credential = credential
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string);
+        self.auth = Auth::ApiKey(
+            credential
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string),
+        );
+        self
+    }
+
+    pub(crate) fn identity_auth(
+        mut self,
+        method: AzureOpenAiAuthMethod,
+        managed_client_id: Option<&str>,
+    ) -> Self {
+        if let Some(source) = identity::Identity::for_alias(method, managed_client_id) {
+            self.auth = Auth::Identity(identity::TokenCache::new(Box::new(source)));
+        }
         self
     }
 
@@ -266,6 +305,14 @@ impl AzureOpenAiBuilder {
         self
     }
 
+    /// Override the HTTP request timeout with a positive number of seconds.
+    pub fn timeout_secs(mut self, secs: u64) -> Self {
+        if secs > 0 {
+            self.timeout_secs = Some(secs);
+        }
+        self
+    }
+
     /// # Panics
     /// Panics if [`Self::resource_name`] or [`Self::deployment_name`]
     /// was not called — Azure needs both to construct the deployment
@@ -284,13 +331,16 @@ impl AzureOpenAiBuilder {
             "https://{}.openai.azure.com/openai/deployments/{}",
             resource_name, deployment_name
         );
+        #[cfg(test)]
+        let base_url = TEST_BASE_URL.try_with(Clone::clone).unwrap_or(base_url);
         AzureOpenAiModelProvider {
             alias: self.alias,
-            credential: self.credential,
+            auth: self.auth,
             api_version: version,
             base_url,
             reasoning_effort: self.reasoning_effort,
             max_tokens: self.max_tokens,
+            timeout_secs: self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS),
         }
     }
 }
@@ -304,10 +354,11 @@ impl AzureOpenAiModelProvider {
             alias: alias.to_string(),
             resource_name: None,
             deployment_name: None,
-            credential: None,
+            auth: Auth::ApiKey(None),
             api_version: None,
             reasoning_effort: None,
             max_tokens: None,
+            timeout_secs: None,
         }
     }
     fn chat_completions_url(&self) -> String {
@@ -328,48 +379,65 @@ impl AzureOpenAiModelProvider {
         })
     }
 
-    /// Return the configured `reasoning_effort` when the model accepts it
-    /// (GPT-5.x / o-series), otherwise `None`.  Mirrors the compatible
-    /// provider's `reasoning_effort_for_model` so Azure parity is maintained.
-    fn reasoning_effort_for_model(&self, model: &str) -> Option<String> {
-        let effort = self.reasoning_effort.as_ref()?;
-        let id = model
-            .rsplit('/')
-            .next()
-            .unwrap_or(model)
-            .to_ascii_lowercase();
-        // gpt-5*-chat-latest are non-reasoning router models; they reject
-        // reasoning_effort, so exclude them the same way compatible.rs does.
-        let is_gpt5_chat_latest = id.starts_with("gpt-5") && id.ends_with("-chat-latest");
-        let is_reasoning_model = id == "o1"
-            || id.starts_with("o1-")
-            || id == "o3"
-            || id.starts_with("o3-")
-            || id == "o4"
-            || id.starts_with("o4-")
-            || (id.starts_with("gpt-5") && !is_gpt5_chat_latest);
-        is_reasoning_model.then(|| effort.clone())
+    /// The `reasoning_effort` to send for `model`: this turn's effort fitted
+    /// to the model, else the configured one, and only when the model
+    /// accepts it (GPT-5.x / o-series). Mirrors the compatible provider's
+    /// `reasoning_effort_for_model` so Azure parity is maintained.
+    fn reasoning_effort_for_model(
+        &self,
+        model: &str,
+        turn_effort: Option<&'static str>,
+    ) -> Option<String> {
+        if !super::is_openai_reasoning_model(model) {
+            return None;
+        }
+        turn_effort
+            .map(|effort| super::turn_reasoning_effort_for_model(model, effort).to_string())
+            .or_else(|| self.reasoning_effort.clone())
     }
 
     async fn send_native_chat_request(
         &self,
-        credential: &str,
+        mut headers: HeaderMap,
         request: &mut NativeChatRequest,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
     ) -> anyhow::Result<reqwest::Response> {
         let tools_count = request.tools.as_ref().map_or(0, Vec::len);
+        let mut auth_retried = false;
+        let mut previous_error = None;
         loop {
-            let response = self
-                .http_client()
+            let client = match budget {
+                Some(_) => crate::bounded::timeout_client(
+                    "model_provider.azure_openai",
+                    self.timeout_secs,
+                )?,
+                None => self.http_client()?,
+            };
+            let request_builder = client
                 .post(self.chat_completions_url())
-                .header("api-key", credential)
-                .json(request)
-                .send()
-                .await?;
+                .headers(headers.clone())
+                .json(request);
+            let response =
+                crate::bounded::send(request_builder, budget, previous_error.take()).await?;
             if response.status().is_success() {
                 return Ok(response);
             }
 
             let status = response.status();
+            if !auth_retried && self.invalidate_rejected_auth(status, &headers) {
+                let error =
+                    Self::identity_http_error(status, response.error_for_status_ref().err(), "");
+                if let Some(budget) = budget
+                    && budget.ensure_available().is_err()
+                {
+                    return Err(crate::bounded::exhausted(error));
+                }
+                auth_retried = true;
+                previous_error = Some(error);
+                headers = self.auth_headers().await?;
+                continue;
+            }
+            let http_error = response.error_for_status_ref().err();
             let body = response.text().await.unwrap_or_else(|_| {
                 "<failed to read Azure OpenAI error response body>".to_string()
             });
@@ -385,6 +453,12 @@ impl AzureOpenAiModelProvider {
                 && request.reasoning_effort.as_deref() != Some("none")
                 && super::rejects_tools_with_reasoning_effort(status, &body)
             {
+                previous_error = Some(match &self.auth {
+                    Auth::ApiKey(_) => {
+                        super::api_error_from_parts("Azure OpenAI", status, &body).into()
+                    }
+                    Auth::Identity(_) => Self::identity_http_error(status, http_error, &body),
+                });
                 request.reasoning_effort = Some("none".to_string());
                 ::zeroclaw_log::record!(
                     WARN,
@@ -404,7 +478,12 @@ impl AzureOpenAiModelProvider {
                 continue;
             }
 
-            return Err(super::api_error_from_parts("Azure OpenAI", status, &body).into());
+            return Err(match &self.auth {
+                Auth::ApiKey(_) => {
+                    super::api_error_from_parts("Azure OpenAI", status, &body).into()
+                }
+                Auth::Identity(_) => Self::identity_http_error(status, http_error, &body),
+            });
         }
     }
 
@@ -425,13 +504,11 @@ impl AzureOpenAiModelProvider {
     }
 
     fn convert_messages(messages: &[ChatMessage]) -> Vec<NativeMessage> {
-        let projected = crate::multimodal::project_attachment_metadata(messages);
-        let messages = projected.as_ref();
         messages
             .iter()
             .map(|m| {
                 if m.role == "assistant"
-                    && let Some(value) = crate::tool_protocol::tool_message_value(m)
+                    && let Some(value) = crate::request_payload::tool_message_value(m)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ProviderToolCall>>(tool_calls_value.clone())
@@ -441,12 +518,9 @@ impl AzureOpenAiModelProvider {
                         .map(|tc| {
                             let name = tc.name;
                             NativeToolCall {
-                                extensions: Default::default(),
-                                extra_content: tc.extra_content,
                                 id: Some(tc.id),
                                 kind: Some("function".to_string()),
                                 function: NativeFunctionCall {
-                                    extensions: Default::default(),
                                     arguments: crate::compatible::sanitize_tool_arguments(
                                         &name,
                                         &tc.arguments,
@@ -456,7 +530,7 @@ impl AzureOpenAiModelProvider {
                             }
                         })
                         .collect::<Vec<_>>();
-                    let content = crate::tool_protocol::non_empty_string_field(&value, "content")
+                    let content = crate::request_payload::non_empty_string_field(&value, "content")
                         .map(MessageContent::Text);
                     let reasoning_content = value
                         .get("reasoning_content")
@@ -472,7 +546,7 @@ impl AzureOpenAiModelProvider {
                 }
 
                 if m.role == "tool"
-                    && let Some(value) = crate::tool_protocol::tool_message_value(m)
+                    && let Some(value) = crate::request_payload::tool_message_value(m)
                 {
                     let tool_call_id = value
                         .get("tool_call_id")
@@ -491,7 +565,11 @@ impl AzureOpenAiModelProvider {
                     };
                 }
 
-                let content = MessageContent::from_message(m);
+                let content = if m.role == "user" {
+                    MessageContent::user(&m.content)
+                } else {
+                    MessageContent::Text(m.content.clone())
+                };
                 NativeMessage {
                     role: m.role.clone(),
                     content: Some(content),
@@ -503,6 +581,12 @@ impl AzureOpenAiModelProvider {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_endpoint(mut self, endpoint: &str) -> Self {
+        self.base_url = endpoint.trim_end_matches('/').into();
+        self
+    }
+
     async fn decode_native_response(
         response: reqwest::Response,
     ) -> anyhow::Result<ProviderChatResponse> {
@@ -512,24 +596,127 @@ impl AzureOpenAiModelProvider {
         }
         let native: NativeChatResponse = serde_json::from_value(value)?;
         let mut result = native.into_response("Azure OpenAI")?;
-        // Keep the adapter's existing empty-text projection separate from its
-        // complete observed output blocks.
         result.text = result.text.filter(|text| !text.is_empty());
         Ok(result)
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_test_endpoint(mut self, endpoint: &str) -> Self {
-        self.base_url = endpoint.trim_end_matches('/').into();
-        self
+    async fn auth_headers(&self) -> anyhow::Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        match &self.auth {
+            Auth::ApiKey(Some(credential)) => {
+                let mut value = HeaderValue::from_str(credential)
+                    .map_err(|_| anyhow::Error::msg("Invalid Azure OpenAI API key header"))?;
+                value.set_sensitive(true);
+                headers.insert("api-key", value);
+            }
+            Auth::ApiKey(None) => anyhow::bail!(
+                "Azure OpenAI API key not set. Configure api_key on the Azure provider alias."
+            ),
+            Auth::Identity(cache) => {
+                headers.insert(AUTHORIZATION, cache.header(&self.alias).await?);
+            }
+        }
+        Ok(headers)
     }
 
-    fn http_client(&self) -> Client {
-        zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
-            "model_provider.azure_openai",
-            120,
+    fn identity_http_error(
+        status: reqwest::StatusCode,
+        http_error: Option<reqwest::Error>,
+        body: &str,
+    ) -> anyhow::Error {
+        let message =
+            super::api_error_from_parts("Azure OpenAI", status, "Azure declined the request");
+        let error = match http_error {
+            Some(error) => anyhow::Error::new(error.without_url()).context(message),
+            None => crate::reliable::ProviderHttpError::new(status, message.to_string()).into(),
+        };
+        if status == reqwest::StatusCode::BAD_REQUEST
+            && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| {
+                value
+                    .pointer("/error/code")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("context_length_exceeded")
+            })
+        {
+            return turn_stop::tag(
+                error,
+                TurnStop::recoverable(
+                    TurnStopCode::ContextOverflow,
+                    "Azure OpenAI context overflow",
+                ),
+            );
+        }
+        error
+    }
+
+    fn http_client(&self) -> anyhow::Result<reqwest::Client> {
+        let service = "model_provider.azure_openai";
+        if matches!(&self.auth, Auth::ApiKey(_)) {
+            return Ok(
+                zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
+                    service,
+                    self.timeout_secs,
+                    10,
+                ),
+            );
+        }
+        zeroclaw_config::schema::try_build_runtime_proxy_client_without_redirects(
+            service,
+            self.timeout_secs,
             10,
         )
+    }
+
+    /// Azure can revoke a token before it expires. On a 401, drop the rejected
+    /// token so that an allowed retry or later generation can acquire a fresh one.
+    fn invalidate_rejected_auth(&self, status: reqwest::StatusCode, headers: &HeaderMap) -> bool {
+        let Auth::Identity(cache) = &self.auth else {
+            return false;
+        };
+        if status != reqwest::StatusCode::UNAUTHORIZED {
+            return false;
+        }
+        if let Some(rejected) = headers.get(AUTHORIZATION) {
+            cache.invalidate(rejected);
+        }
+        true
+    }
+}
+
+impl AzureOpenAiModelProvider {
+    async fn chat_inner(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
+        let headers = self.auth_headers().await?;
+
+        let tools = Self::convert_tools(request.tools);
+        let mut native_request = NativeChatRequest {
+            messages: Self::convert_messages(request.messages),
+            temperature,
+            // Omit tool_choice when the tool list is empty — Azure (and
+            // spec-compliant validators) reject tool_choice without a
+            // non-empty tools field (HTTP 400).
+            tool_choice: tools
+                .as_ref()
+                .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
+            tools,
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
+            completion_limit: self.completion_limit(),
+        };
+
+        let response = self
+            .send_native_chat_request(headers, &mut native_request, budget)
+            .await?;
+
+        Self::decode_native_response(response).await
     }
 }
 
@@ -577,18 +764,7 @@ impl ModelProvider for AzureOpenAiModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<String> {
-        let credential = self.credential.as_ref().ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({"missing": "credentials"})),
-                "azure_openai: API key not configured"
-            );
-            anyhow::Error::msg(
-                "Azure OpenAI API key not set. Set AZURE_OPENAI_API_KEY or edit config.toml.",
-            )
-        })?;
+        let headers = self.auth_headers().await?;
 
         let mut messages = Vec::new();
 
@@ -607,20 +783,36 @@ impl ModelProvider for AzureOpenAiModelProvider {
         let request = ChatRequest {
             messages,
             temperature,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             completion_limit: self.completion_limit(),
         };
 
-        let response = self
-            .http_client()
-            .post(self.chat_completions_url())
-            .header("api-key", credential.as_str())
-            .json(&request)
-            .send()
-            .await?;
+        let client = self.http_client()?;
+        let send = |headers: HeaderMap| {
+            client
+                .post(self.chat_completions_url())
+                .headers(headers)
+                .json(&request)
+                .send()
+        };
+        let mut response = send(headers.clone()).await?;
+        if self.invalidate_rejected_auth(response.status(), &headers) {
+            response = send(self.auth_headers().await?).await?;
+        }
 
         if !response.status().is_success() {
-            return Err(super::api_error("Azure OpenAI", response).await);
+            return Err(match &self.auth {
+                Auth::ApiKey(_) => super::api_error("Azure OpenAI", response).await,
+                Auth::Identity(_) => {
+                    let status = response.status();
+                    let http_error = response.error_for_status_ref().err();
+                    let body = response.text().await.unwrap_or_else(|_| {
+                        "<failed to read Azure OpenAI error response body>".to_string()
+                    });
+                    Self::identity_http_error(status, http_error, &body)
+                }
+            });
         }
 
         let chat_response: ChatResponse = response.json().await?;
@@ -648,39 +840,19 @@ impl ModelProvider for AzureOpenAiModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
-        let credential = self.credential.as_ref().ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({"missing": "credentials"})),
-                "azure_openai: API key not configured"
-            );
-            anyhow::Error::msg(
-                "Azure OpenAI API key not set. Set AZURE_OPENAI_API_KEY or edit config.toml.",
-            )
-        })?;
+        self.chat_inner(request, model, temperature, None).await
+    }
 
-        let tools = Self::convert_tools(request.tools);
-        let mut native_request = NativeChatRequest {
-            messages: Self::convert_messages(request.messages),
-            temperature,
-            // Omit tool_choice when the tool list is empty — Azure (and
-            // spec-compliant validators) reject tool_choice without a
-            // non-empty tools field (HTTP 400).
-            tool_choice: tools
-                .as_ref()
-                .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
-            tools,
-            reasoning_effort: self.reasoning_effort_for_model(model),
-            completion_limit: self.completion_limit(),
-        };
-
-        let response = self
-            .send_native_chat_request(credential, &mut native_request)
-            .await?;
-
-        Self::decode_native_response(response).await
+    async fn chat_with_attempt_budget(
+        &self,
+        request: crate::traits::ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<crate::traits::ChatResponse> {
+        self.chat_inner(request, model, temperature, Some(budget))
+            .await
     }
 
     async fn chat_with_tools(
@@ -690,18 +862,7 @@ impl ModelProvider for AzureOpenAiModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
-        let credential = self.credential.as_ref().ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({"missing": "credentials"})),
-                "azure_openai: API key not configured"
-            );
-            anyhow::Error::msg(
-                "Azure OpenAI API key not set. Set AZURE_OPENAI_API_KEY or edit config.toml.",
-            )
-        })?;
+        let headers = self.auth_headers().await?;
 
         let native_tools: Option<Vec<NativeToolSpec>> = if tools.is_empty() {
             None
@@ -723,12 +884,13 @@ impl ModelProvider for AzureOpenAiModelProvider {
                 .as_ref()
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
             tools: native_tools,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             completion_limit: self.completion_limit(),
         };
 
         let response = self
-            .send_native_chat_request(credential, &mut native_request)
+            .send_native_chat_request(headers, &mut native_request, None)
             .await?;
 
         Self::decode_native_response(response).await
@@ -757,6 +919,84 @@ impl ::zeroclaw_api::attribution::Attributable for AzureOpenAiModelProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn managed_identity_alias_authenticates_chat_through_factory() -> anyhow::Result<()> {
+        use serde_json::json;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Keep the App Service environment isolated from parallel provider tests.
+        if std::env::var_os("ZEROCLAW_TEST_AZURE_CHAT_PORT").is_none() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/token"))
+                .and(header("X-IDENTITY-HEADER", "test-header"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "access_token": "synthetic-chat-token",
+                    "expires_on": (chrono::Utc::now().timestamp() + 3600).to_string(),
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(
+                    "/openai/deployments/example-deployment/chat/completions",
+                ))
+                .and(header("Authorization", "Bearer synthetic-chat-token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{"message": {"content": "hello from Azure"}}]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            const TEST_NAME: &str =
+                "azure_openai::tests::managed_identity_alias_authenticates_chat_through_factory";
+            let status = tokio::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env("IDENTITY_ENDPOINT", format!("{}/token", server.uri()))
+                .env("IDENTITY_HEADER", "test-header")
+                .env(
+                    "ZEROCLAW_TEST_AZURE_CHAT_PORT",
+                    server.address().port().to_string(),
+                )
+                .env("NO_PROXY", "127.0.0.1")
+                .status()
+                .await?;
+            assert!(
+                status.success(),
+                "Azure identity subprocess failed: {status}"
+            );
+            return Ok(());
+        }
+
+        let config = toml::from_str(
+            r#"
+[providers.models.azure.example]
+model = "gpt-4o"
+resource = "example-resource"
+deployment = "example-deployment"
+auth_method = "managed_identity"
+"#,
+        )?;
+        let port = std::env::var("ZEROCLAW_TEST_AZURE_CHAT_PORT")?.parse::<u16>()?;
+        let base_url = format!("http://127.0.0.1:{port}/openai/deployments/example-deployment");
+        let provider = TEST_BASE_URL.sync_scope(base_url, || {
+            crate::create_model_provider_for_alias(
+                &config,
+                "azure",
+                "example",
+                None,
+                &crate::ModelProviderRuntimeOptions::default(),
+            )
+        })?;
+        let response = provider
+            .chat_with_system(None, "hello", "gpt-4o", None)
+            .await?;
+        assert_eq!(response, "hello from Azure");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn sends_inline_user_images_and_preserves_tool_result_text() -> anyhow::Result<()> {
@@ -792,7 +1032,7 @@ mod tests {
             {"type": "image_url", "image_url": {"url": IMAGE}}
         ]);
         assert_eq!(direct["messages"][0]["content"], system);
-        assert_eq!(direct["messages"][1]["content"], caption);
+        assert_eq!(direct["messages"][1]["content"], expected_parts);
 
         let raw_markers =
             "[IMAGE:https://example.invalid/image.png] [IMAGE:data:image/png;base64,A]";
@@ -803,29 +1043,22 @@ mod tests {
         assert_eq!(text["messages"][0]["content"], raw_markers);
 
         let tool_text = format!("Marker from tool output: [IMAGE:{IMAGE}]");
-        let prompt_tool = format!("Literal tool-like text: {tool_text}");
-        let messages = [
-            ChatMessage::user("Describe this image.").with_attachments(vec![AttachmentReference {
+        let prompt_tool = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
+            &tool_text,
+            &[AttachmentReference {
                 target: IMAGE.to_string(),
                 kind: AttachmentKind::Image,
-            }]),
-            ChatMessage::assistant_tool_calls(
-                "",
-                vec![ProviderToolCall {
-                    id: "call_fixture".into(),
-                    name: "fixture".into(),
-                    arguments: "{}".into(),
-                    extra_content: None,
-                }],
-                None,
+            }],
+        );
+        let messages = [
+            ChatMessage::user(caption),
+            ChatMessage::assistant(
+                json!({"tool_calls": [{"id": "call_fixture", "name": "fixture", "arguments": "{}"}]})
+                    .to_string(),
             ),
-            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: "call_fixture".to_string(),
-                tool_name: "fixture".to_string(),
-                content: tool_text.clone(),
-                success: Some(true),
-                attachments: Vec::new(),
-            }),
+            ChatMessage::tool(
+                json!({"tool_call_id": "call_fixture", "content": tool_text}).to_string(),
+            ),
             ChatMessage::user(&prompt_tool),
         ];
         let tools = [ToolSpec::new(
@@ -838,6 +1071,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-4o",
@@ -860,26 +1094,6 @@ mod tests {
             assert_eq!(body["tools"][0]["function"]["name"], "fixture");
         }
         Ok(())
-    }
-
-    #[test]
-    fn native_plain_reasoning_is_preserved_without_inferring_signed_content() {
-        let reasoning =
-            r#"{"thinking":"ordinary token=fixture-token","signature":"sk-fixture-signature"}"#;
-        let message: crate::output::chat_completions::Message =
-            serde_json::from_value(serde_json::json!({
-                "content":"answer", "reasoning_content":reasoning,
-            }))
-            .expect("native response");
-        assert_eq!(message.reasoning_content.as_deref(), Some(reasoning));
-        let zeroclaw_api::model_provider::ProviderOutputBlock::Reasoning { bytes, .. } =
-            &message.output_blocks[0]
-        else {
-            panic!("typed reasoning");
-        };
-        assert_eq!(bytes, reasoning.to_owned().as_bytes());
-        assert!(String::from_utf8_lossy(bytes).contains("fixture-token"));
-        assert!(String::from_utf8_lossy(bytes).contains("sk-fixture-signature"));
     }
 
     #[test]
@@ -923,26 +1137,16 @@ mod tests {
     }
 
     #[test]
-    fn auth_header_uses_api_key_not_bearer() {
-        // This test verifies the model_provider stores the credential correctly
-        // and that the auth header name is "api-key" (verified via the
-        // implementation in chat_with_system which uses .header("api-key", ...)).
-        let p = AzureOpenAiModelProvider::builder("test")
-            .resource_name("resource")
-            .deployment_name("deployment")
-            .credential(Some("my-azure-key"))
-            .build();
-        assert_eq!(p.credential.as_deref(), Some("my-azure-key"));
-    }
-
-    #[test]
     fn creates_with_credential() {
         let p = AzureOpenAiModelProvider::builder("test")
             .resource_name("resource")
             .deployment_name("deployment")
             .credential(Some("azure-test-credential"))
             .build();
-        assert_eq!(p.credential.as_deref(), Some("azure-test-credential"));
+        assert!(matches!(
+            p.auth,
+            Auth::ApiKey(Some(key)) if key == "azure-test-credential"
+        ));
         assert_eq!(
             p.base_url,
             "https://resource.openai.azure.com/openai/deployments/deployment"
@@ -956,7 +1160,7 @@ mod tests {
             .resource_name("resource")
             .deployment_name("deployment")
             .build();
-        assert!(p.credential.is_none());
+        assert!(matches!(p.auth, Auth::ApiKey(None)));
     }
 
     #[test]
@@ -969,14 +1173,37 @@ mod tests {
             .build();
 
         assert_eq!(
-            p.reasoning_effort_for_model("gpt-5"),
+            p.reasoning_effort_for_model("gpt-5", None),
             Some("high".to_string()),
             "eligible models keep the operator-selected effort"
         );
         assert_eq!(
-            p.reasoning_effort_for_model("gpt-5-chat-latest"),
+            p.reasoning_effort_for_model("gpt-5-chat-latest", None),
             None,
             "ineligible router models still omit reasoning_effort"
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_for_model_prefers_turn_effort() {
+        let p = AzureOpenAiModelProvider::builder("test")
+            .resource_name("resource")
+            .deployment_name("deployment")
+            .credential(Some("key"))
+            .reasoning_effort(Some("low".to_string()))
+            .build();
+
+        assert_eq!(
+            p.reasoning_effort_for_model("gpt-5", Some("high")),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            p.reasoning_effort_for_model("o4-mini", Some("xhigh")),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            p.reasoning_effort_for_model("gpt-5-chat-latest", Some("high")),
+            None
         );
     }
 
@@ -1042,35 +1269,41 @@ mod tests {
             serde_json::json!({"type": "object", "properties": {}}),
         )];
 
-        let response = provider
-            .chat(
-                ProviderChatRequest {
-                    messages: &messages,
-                    tools: Some(&tools),
-                    thinking: None,
-                },
-                "gpt-5",
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.text.as_deref(), Some("ok"));
+        for thinking_level in [None, Some(zeroclaw_api::model_provider::ThinkingLevel::Low)] {
+            let response = provider
+                .chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: Some(&tools),
+                        thinking_level,
+                        thinking: None,
+                    },
+                    "gpt-5",
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.text.as_deref(), Some("ok"));
+        }
 
         let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 2, "fallback must retry exactly once");
+        assert_eq!(bodies.len(), 4, "each call must retry exactly once");
         assert_eq!(
-            bodies[0]
-                .get("reasoning_effort")
-                .and_then(serde_json::Value::as_str),
-            Some("high")
+            bodies[0], bodies[2],
+            "profile level must not change the initial Azure request"
         );
         assert_eq!(
-            bodies[1]
-                .get("reasoning_effort")
-                .and_then(serde_json::Value::as_str),
-            Some("none")
+            bodies[1], bodies[3],
+            "profile level must not change the Azure retry"
         );
-        assert!(bodies.iter().all(|body| body.get("tools").is_some()));
+        assert_eq!(bodies[0]["reasoning_effort"], "high");
+        assert!(bodies[0].get("tools").is_some());
+        let mut expected_retry = bodies[0].clone();
+        expected_retry["reasoning_effort"] = serde_json::json!("none");
+        assert_eq!(
+            bodies[1], expected_retry,
+            "retry changes only reasoning effort"
+        );
         server.abort();
     }
 
@@ -1146,6 +1379,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -1232,6 +1466,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -1319,6 +1554,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -1348,6 +1584,307 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn plain_and_tool_requests_use_only_the_selected_auth_header() -> anyhow::Result<()> {
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::post,
+        };
+        use serde_json::{Value, json};
+
+        struct TestTokenSource;
+
+        #[async_trait]
+        impl identity::TokenSource for TestTokenSource {
+            async fn fetch(&self) -> anyhow::Result<identity::AccessToken> {
+                identity::AccessToken::new("synthetic-token", chrono::Utc::now().timestamp() + 3600)
+            }
+        }
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                if body["messages"][0]["content"] == "reject" {
+                    return (StatusCode::TOO_MANY_REQUESTS, "synthetic-private-error")
+                        .into_response();
+                }
+                if body["messages"][0]["content"] == "redirect" {
+                    return (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [("location", "/redirected")],
+                    )
+                        .into_response();
+                }
+                let observed = json!({
+                    "key": headers.get("api-key").and_then(|v| v.to_str().ok()),
+                    "authorization": headers.get("authorization").and_then(|v| v.to_str().ok()),
+                    "tools": body.get("tools").is_some(),
+                });
+                Json(json!({"choices": [{"message": {"content": observed.to_string()}}]}))
+                    .into_response()
+            }),
+        );
+        let server = zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await });
+        let _server = scopeguard::guard(server, |server| server.abort());
+
+        let messages = [ChatMessage::user("hello")];
+        let tools = [json!({
+            "type": "function",
+            "function": {"name": "lookup", "description": "Look up an item", "parameters": {"type": "object"}}
+        })];
+        for (auth, key, bearer) in [
+            (
+                Auth::ApiKey(Some("synthetic-key".into())),
+                Some("synthetic-key"),
+                None,
+            ),
+            (
+                Auth::Identity(identity::TokenCache::new(Box::new(TestTokenSource))),
+                None,
+                Some("Bearer synthetic-token"),
+            ),
+        ] {
+            let mut provider = AzureOpenAiModelProvider::builder("test")
+                .resource_name("resource")
+                .deployment_name("deployment")
+                .build();
+            provider.auth = auth;
+            provider.base_url.clone_from(&base_url);
+            let plain = provider
+                .chat_with_system(None, "hello", "gpt-4o", None)
+                .await?;
+            let tool = provider
+                .chat_with_tools(&messages, &tools, "gpt-4o", None)
+                .await?;
+            let budget = zeroclaw_api::model_provider::GenerationAttemptBudget::new(1);
+            let bounded = provider
+                .chat_with_attempt_budget(
+                    ProviderChatRequest::new(&messages),
+                    "gpt-4o",
+                    None,
+                    zeroclaw_api::model_provider::ToolRoundPolicy::Single,
+                    &budget,
+                )
+                .await?;
+            assert_eq!(budget.remaining(), 0);
+            for (response, has_tools) in [
+                (plain.as_str(), false),
+                (tool.text.as_deref().unwrap(), true),
+                (bounded.text.as_deref().unwrap(), false),
+            ] {
+                assert_eq!(
+                    serde_json::from_str::<Value>(response)?,
+                    json!({"key": key, "authorization": bearer, "tools": has_tools}),
+                );
+            }
+            if bearer.is_some() {
+                let error = provider
+                    .chat_with_system(None, "reject", "gpt-4o", None)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    error
+                        .downcast_ref::<reqwest::Error>()
+                        .and_then(reqwest::Error::status),
+                    Some(StatusCode::TOO_MANY_REQUESTS)
+                );
+                assert!(!format!("{error:#}").contains("synthetic-private-error"));
+
+                let messages = [ChatMessage::user("redirect")];
+                let budget = zeroclaw_api::model_provider::GenerationAttemptBudget::new(2);
+                let bounded_error = provider
+                    .chat_with_attempt_budget(
+                        ProviderChatRequest::new(&messages),
+                        "gpt-4o",
+                        None,
+                        zeroclaw_api::model_provider::ToolRoundPolicy::Single,
+                        &budget,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(budget.remaining(), 1);
+                let plain_error = provider
+                    .chat_with_system(None, "redirect", "gpt-4o", None)
+                    .await
+                    .unwrap_err();
+                for error in [plain_error, bounded_error] {
+                    assert_eq!(
+                        error
+                            .downcast_ref::<crate::reliable::ProviderHttpError>()
+                            .map(crate::reliable::ProviderHttpError::status),
+                        Some(StatusCode::TEMPORARY_REDIRECT.as_u16())
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rejected_identity_token_is_refreshed_and_retried_once() -> anyhow::Result<()> {
+        use axum::{
+            Json, Router,
+            extract::State,
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::post,
+        };
+        use serde_json::{Value, json};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use zeroclaw_api::model_provider::{
+            GenerationAttemptBudget, GenerationAttemptBudgetExhausted, ToolRoundPolicy,
+        };
+
+        struct CountingSource(Arc<AtomicUsize>);
+
+        #[async_trait]
+        impl identity::TokenSource for CountingSource {
+            async fn fetch(&self) -> anyhow::Result<identity::AccessToken> {
+                let number = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+                identity::AccessToken::new(
+                    &format!("synthetic-token-{number}"),
+                    chrono::Utc::now().timestamp() + 3600,
+                )
+            }
+        }
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+        let requests = Arc::new(AtomicUsize::new(0));
+        // Odd-numbered tokens are revoked; "always" rejects every token.
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(
+                    |State(requests): State<Arc<AtomicUsize>>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        requests.fetch_add(1, Ordering::Relaxed);
+                        let bearer = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        let revoked = bearer
+                            .trim_start_matches("Bearer synthetic-token-")
+                            .parse::<u32>()
+                            .is_ok_and(|n| n % 2 == 1);
+                        if revoked || body["messages"][0]["content"] == "always" {
+                            return (StatusCode::UNAUTHORIZED, "synthetic-private-error")
+                                .into_response();
+                        }
+                        Json(json!({"choices": [{"message": {"content": bearer}}]})).into_response()
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&requests));
+        let server = zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await });
+        let _server = scopeguard::guard(server, |server| server.abort());
+
+        let mut provider = AzureOpenAiModelProvider::builder("test")
+            .resource_name("resource")
+            .deployment_name("deployment")
+            .build();
+        let token_fetches = Arc::new(AtomicUsize::new(0));
+        provider.auth = Auth::Identity(identity::TokenCache::new(Box::new(CountingSource(
+            Arc::clone(&token_fetches),
+        ))));
+        provider.base_url.clone_from(&base_url);
+
+        let plain = provider
+            .chat_with_system(None, "hello", "gpt-4o", None)
+            .await?;
+        assert_eq!(plain, "Bearer synthetic-token-2");
+        assert_eq!(requests.swap(0, Ordering::Relaxed), 2);
+
+        // The next token (3) is revoked too; the tool path retries with token 4.
+        if let Auth::Identity(cache) = &provider.auth {
+            cache.invalidate(&HeaderValue::from_static("Bearer synthetic-token-2"));
+        }
+        let tool = provider
+            .chat_with_tools(&[ChatMessage::user("hello")], &[], "gpt-4o", None)
+            .await?;
+        assert_eq!(tool.text.as_deref(), Some("Bearer synthetic-token-4"));
+        assert_eq!(requests.swap(0, Ordering::Relaxed), 2);
+
+        if let Auth::Identity(cache) = &provider.auth {
+            cache.invalidate(&HeaderValue::from_static("Bearer synthetic-token-4"));
+        }
+        let messages = [ChatMessage::user("hello")];
+        let request = ProviderChatRequest::new(&messages);
+        let exhausted = GenerationAttemptBudget::new(1);
+        let error = provider
+            .chat_with_attempt_budget(request, "gpt-4o", None, ToolRoundPolicy::Single, &exhausted)
+            .await
+            .unwrap_err();
+        assert!(error.is::<GenerationAttemptBudgetExhausted>());
+        assert!(error.chain().any(|cause| {
+            cause
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status)
+                == Some(StatusCode::UNAUTHORIZED)
+        }));
+        assert!(!format!("{error:#}").contains("synthetic-private-error"));
+        assert_eq!(exhausted.remaining(), 0);
+        assert_eq!(requests.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(token_fetches.load(Ordering::Relaxed), 5);
+
+        // The rejected token was invalidated even when the budget could not fund a retry.
+        let budget = GenerationAttemptBudget::new(1);
+        let next = provider
+            .chat_with_attempt_budget(request, "gpt-4o", None, ToolRoundPolicy::Single, &budget)
+            .await?;
+        assert_eq!(next.text.as_deref(), Some("Bearer synthetic-token-6"));
+        assert_eq!(requests.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(budget.remaining(), 0);
+
+        if let Auth::Identity(cache) = &provider.auth {
+            cache.invalidate(&HeaderValue::from_static("Bearer synthetic-token-6"));
+        }
+        let budget = GenerationAttemptBudget::new(2);
+        let bounded = provider
+            .chat_with_attempt_budget(request, "gpt-4o", None, ToolRoundPolicy::Single, &budget)
+            .await?;
+        assert_eq!(bounded.text.as_deref(), Some("Bearer synthetic-token-8"));
+        assert_eq!(requests.swap(0, Ordering::Relaxed), 2);
+        assert_eq!(budget.remaining(), 0);
+
+        let error = provider
+            .chat_with_system(None, "always", "gpt-4o", None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 2, "one retry, no loop");
+        Ok(())
+    }
+
+    #[test]
+    fn identity_error_preserves_context_window_recovery_without_the_body() {
+        let error = AzureOpenAiModelProvider::identity_http_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            None,
+            r#"{"error":{"code":"context_length_exceeded","message":"synthetic private input"}}"#,
+        );
+        assert!(crate::reliable::is_context_window_exceeded(&error));
+        assert!(!crate::reliable::is_non_retryable(&error));
+        assert!(!format!("{error:#}").contains("synthetic private input"));
+    }
+
     #[test]
     fn blank_credential_is_treated_as_missing() {
         let p = AzureOpenAiModelProvider::builder("test")
@@ -1355,7 +1892,7 @@ mod tests {
             .deployment_name("deployment")
             .credential(Some("   \t  "))
             .build();
-        assert!(p.credential.is_none());
+        assert!(matches!(p.auth, Auth::ApiKey(None)));
     }
 
     #[test]
@@ -1365,7 +1902,10 @@ mod tests {
             .deployment_name("deployment")
             .credential(Some("  azure-test-credential \n"))
             .build();
-        assert_eq!(p.credential.as_deref(), Some("azure-test-credential"));
+        assert!(matches!(
+            p.auth,
+            Auth::ApiKey(Some(key)) if key == "azure-test-credential"
+        ));
     }
 
     #[tokio::test]
@@ -1484,8 +2024,7 @@ mod tests {
             }]
         }}],"usage":{"prompt_tokens":50,"completion_tokens":25}}"#;
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
-        let message = resp.choices.into_iter().next().unwrap().message;
-        let parsed = message.into_response();
+        let parsed = resp.into_response("Azure OpenAI").unwrap();
         assert_eq!(parsed.text.as_deref(), Some("Let me check"));
         assert_eq!(parsed.tool_calls.len(), 1);
         assert_eq!(parsed.tool_calls[0].id, "call_abc123");
@@ -1502,8 +2041,7 @@ mod tests {
             }]
         }}]}"#;
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
-        let message = resp.choices.into_iter().next().unwrap().message;
-        let parsed = message.into_response();
+        let parsed = resp.into_response("Azure OpenAI").unwrap();
         assert_eq!(parsed.tool_calls.len(), 1);
         assert!(!parsed.tool_calls[0].id.is_empty());
     }
@@ -1515,8 +2053,7 @@ mod tests {
             "reasoning_content":"internal reasoning"
         }}]}"#;
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
-        let message = resp.choices.into_iter().next().unwrap().message;
-        let parsed = message.into_response();
+        let parsed = resp.into_response("Azure OpenAI").unwrap();
         assert_eq!(
             parsed.reasoning_content.as_deref(),
             Some("internal reasoning")
@@ -1647,6 +2184,7 @@ mod tests {
                         ProviderChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "gpt-4o",
@@ -1736,6 +2274,8 @@ mod tests {
                 content: literal.into(),
                 success: Some(true),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
 
@@ -1744,8 +2284,165 @@ mod tests {
         assert_eq!(tool_calls[0].function.arguments, r#"{"command":"pwd"}"#);
         assert_eq!(native[1].tool_call_id.as_deref(), Some("call_ok"));
         assert!(matches!(
-            native[1].content.as_ref(),
-            Some(MessageContent::Text(content)) if content == literal
+            &native[1].content,
+            Some(MessageContent::Text(value)) if value == literal
         ));
+    }
+
+    #[test]
+    fn builder_defaults_to_baseline_timeout_and_ignores_zero() {
+        let builder = || {
+            AzureOpenAiModelProvider::builder("test")
+                .resource_name("resource")
+                .deployment_name("deployment")
+        };
+        assert_eq!(builder().build().timeout_secs, BASELINE_TIMEOUT_SECS);
+        assert_eq!(
+            builder().timeout_secs(0).build().timeout_secs,
+            BASELINE_TIMEOUT_SECS
+        );
+        assert_eq!(builder().timeout_secs(300).build().timeout_secs, 300);
+        assert_eq!(
+            builder()
+                .timeout_secs(300)
+                .timeout_secs(0)
+                .build()
+                .timeout_secs,
+            300
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_obeys_configured_timeout() {
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"choices": [{"message": {"content": "ok"}}]}))
+                    .set_delay(Duration::from_secs(3)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = TEST_BASE_URL.sync_scope(server.uri(), || {
+            AzureOpenAiModelProvider::builder("test")
+                .resource_name("resource")
+                .deployment_name("deployment")
+                .credential(Some("test-key"))
+                .timeout_secs(1)
+                .build()
+        });
+        let error = provider
+            .simple_chat("hello", "test-model", None)
+            .await
+            .expect_err("one-second timeout should fire before the mock response");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected request timeout, got {error:#}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod attempt_budget_tests {
+    use super::*;
+    use crate::bounded::tests as fixture;
+
+    #[tokio::test]
+    async fn azure_shares_budget_across_calls() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(200, fixture::CHAT_OK),
+            fixture::Reply::json(200, fixture::CHAT_OK),
+        ])
+        .await;
+        let provider = AzureOpenAiModelProvider::builder("fixture")
+            .resource_name("fixture")
+            .deployment_name("fixture")
+            .credential(Some("fixture-key"))
+            .build();
+        fixture::assert_two_requests(&provider, &server).await;
+    }
+
+    #[tokio::test]
+    async fn denied_identity_reasoning_retry_retains_status_without_private_response_body() {
+        struct TestTokenSource;
+
+        #[async_trait]
+        impl identity::TokenSource for TestTokenSource {
+            async fn fetch(&self) -> anyhow::Result<identity::AccessToken> {
+                identity::AccessToken::new("synthetic-token", chrono::Utc::now().timestamp() + 3600)
+            }
+        }
+
+        let server = fixture::server(vec![fixture::Reply::json(
+            400,
+            r#"{"error":{"message":"Function tools with reasoning effort are not supported: synthetic-private-error"}}"#,
+        )])
+        .await;
+        let mut provider = AzureOpenAiModelProvider::builder("fixture")
+            .resource_name("fixture")
+            .deployment_name("fixture")
+            .reasoning_effort(Some("high".into()))
+            .build();
+        provider.auth = Auth::Identity(identity::TokenCache::new(Box::new(TestTokenSource)));
+        let tools = [ToolSpec::new(
+            "lookup",
+            "Look up a value",
+            serde_json::json!({"type": "object"}),
+        )];
+        let budget = zeroclaw_api::model_provider::GenerationAttemptBudget::new(1);
+        let error =
+            fixture::at_endpoint(&server.url, fixture::call(&provider, &budget, Some(&tools)))
+                .await
+                .unwrap_err();
+        assert!(error.is::<crate::traits::GenerationAttemptBudgetExhausted>());
+        assert!(error.chain().any(|cause| {
+            cause
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status)
+                == Some(reqwest::StatusCode::BAD_REQUEST)
+        }));
+        assert!(!format!("{error:#}").contains("synthetic-private-error"));
+        assert_eq!(server.requests.lock().len(), 1);
+        assert_eq!(budget.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn denied_internal_retry_preserves_the_provider_cause() {
+        let server = fixture::server(vec![fixture::Reply::json(
+            400,
+            r#"{"error":{"message":"Function tools with reasoning effort are not supported"}}"#,
+        )])
+        .await;
+        let provider = AzureOpenAiModelProvider::builder("fixture")
+            .resource_name("fixture")
+            .deployment_name("fixture")
+            .credential(Some("fixture-key"))
+            .build();
+        let budget = crate::traits::GenerationAttemptBudget::new(1);
+        let tools = [zeroclaw_api::tool::ToolSpec::new(
+            "fixture",
+            "fixture",
+            serde_json::json!({"type":"object"}),
+        )];
+        let error =
+            fixture::at_endpoint(&server.url, fixture::call(&provider, &budget, Some(&tools)))
+                .await
+                .unwrap_err();
+        assert!(
+            error.is::<crate::traits::GenerationAttemptBudgetExhausted>(),
+            "{error:#}"
+        );
+        assert!(format!("{error:#}").contains("reasoning effort"));
+        assert_eq!(server.requests.lock().len(), 1);
     }
 }

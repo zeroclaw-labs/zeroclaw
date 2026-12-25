@@ -36,6 +36,7 @@ pub mod session_events;
 pub mod session_keys;
 pub mod task;
 pub mod tool;
+pub mod tool_carrier;
 pub mod tts;
 pub mod turn_stop;
 pub mod webhook;

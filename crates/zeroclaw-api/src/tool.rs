@@ -153,8 +153,8 @@ macro_rules! mock_tool_attribution {
 ///
 /// `attachments` is the attachment identity contract: a tool that produced a
 /// file the model should see as media records it here, and nothing in `text`
-/// is ever scanned for marker syntax to recover that fact. Conversation
-/// tool results retain these references as structured fields.
+/// is ever scanned for marker syntax to recover that fact. See
+/// `tool_carrier` for the carrier grammar this feeds on the history side.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ToolOutput {
     text: String,
@@ -191,12 +191,12 @@ impl ToolOutput {
         }
     }
 
-    /// Declare one media attachment produced by this tool. The reference's
+    /// Declare one media attachment produced by this tool. The marker's
     /// `target` is the exact path or URI the multimodal loader should resolve;
     /// the attachment rides alongside the text and is never recovered by
     /// scanning it.
-    pub fn with_attachment(mut self, attachment: AttachmentReference) -> Self {
-        self.attachments.push(attachment);
+    pub fn with_attachment(mut self, marker: AttachmentReference) -> Self {
+        self.attachments.push(marker);
         self
     }
 

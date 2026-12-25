@@ -332,18 +332,13 @@ impl CopilotModelProvider {
     }
 
     /// Convert message content to API format, with multi-part support for
-    /// user messages carrying image attachments.
-    fn to_api_content(message: &ChatMessage) -> Option<ApiContent> {
-        let role = message.role.as_str();
-        let content = message.content.as_str();
+    /// user messages containing `[IMAGE:...]` markers.
+    fn to_api_content(role: &str, content: &str) -> Option<ApiContent> {
         if role != "user" {
             return Some(ApiContent::Text(content.to_string()));
         }
 
-        let (cleaned_text, image_refs) = (
-            message.content.clone(),
-            crate::multimodal::message_image_refs(message),
-        );
+        let (cleaned_text, image_refs) = crate::multimodal::parse_user_message_image_refs(content);
         if image_refs.is_empty() {
             return Some(ApiContent::Text(content.to_string()));
         }
@@ -364,14 +359,36 @@ impl CopilotModelProvider {
         Some(ApiContent::Parts(parts))
     }
 
+    fn to_api_content_message(message: &ChatMessage) -> Option<ApiContent> {
+        if message.role != "user" || message.attachments.is_empty() {
+            return Self::to_api_content(&message.role, &message.content);
+        }
+        let (text, image_refs) = crate::multimodal::parse_user_message(message);
+        if image_refs.is_empty() {
+            return Some(ApiContent::Text(message.content.clone()));
+        }
+        let mut parts = Vec::with_capacity(image_refs.len() + 1);
+        if !text.trim().is_empty() {
+            parts.push(ContentPart::Text {
+                text: text.trim().to_string(),
+            });
+        }
+        parts.extend(
+            image_refs
+                .into_iter()
+                .map(|image_url| ContentPart::ImageUrl {
+                    image_url: ImageUrlDetail { url: image_url },
+                }),
+        );
+        Some(ApiContent::Parts(parts))
+    }
+
     fn convert_messages(messages: &[ChatMessage]) -> Vec<ApiMessage> {
-        let projected = crate::multimodal::project_attachment_metadata(messages);
-        let messages = projected.as_ref();
         messages
             .iter()
             .map(|message| {
                 if message.role == "assistant"
-                    && let Some(value) = crate::tool_protocol::tool_message_value(message)
+                    && let Some(value) = crate::request_payload::tool_message_value(message)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ProviderToolCall>>(tool_calls_value.clone())
@@ -397,7 +414,7 @@ impl CopilotModelProvider {
                         })
                         .collect::<Vec<_>>();
 
-                    let content = crate::tool_protocol::non_empty_string_field(&value, "content")
+                    let content = crate::request_payload::non_empty_string_field(&value, "content")
                         .map(ApiContent::Text);
 
                     return ApiMessage {
@@ -409,7 +426,7 @@ impl CopilotModelProvider {
                 }
 
                 if message.role == "tool"
-                    && let Some(value) = crate::tool_protocol::tool_message_value(message)
+                    && let Some(value) = crate::request_payload::tool_message_value(message)
                 {
                     let tool_call_id = value
                         .get("tool_call_id")
@@ -430,7 +447,7 @@ impl CopilotModelProvider {
 
                 ApiMessage {
                     role: message.role.clone(),
-                    content: Self::to_api_content(message),
+                    content: Self::to_api_content_message(message),
                     tool_call_id: None,
                     tool_calls: None,
                 }
@@ -938,7 +955,7 @@ impl ModelProvider for CopilotModelProvider {
         }
         messages.push(ApiMessage {
             role: "user".to_string(),
-            content: Self::to_api_content(&ChatMessage::user(message)),
+            content: Self::to_api_content("user", message),
             tool_call_id: None,
             tool_calls: None,
         });
@@ -1163,13 +1180,8 @@ pub(crate) mod tests {
 
     #[test]
     fn to_api_content_user_with_image_returns_parts() {
-        let message = ChatMessage::user("describe this").with_attachments(vec![
-            zeroclaw_api::media::AttachmentReference {
-                kind: zeroclaw_api::media::AttachmentKind::Image,
-                target: "data:image/png;base64,abc123".into(),
-            },
-        ]);
-        let result = CopilotModelProvider::to_api_content(&message).unwrap();
+        let content = "describe this [IMAGE:data:image/png;base64,abc123]";
+        let result = CopilotModelProvider::to_api_content("user", content).unwrap();
         match result {
             ApiContent::Parts(parts) => {
                 assert_eq!(parts.len(), 2);
@@ -1186,18 +1198,16 @@ pub(crate) mod tests {
 
     #[test]
     fn to_api_content_user_plain_returns_text() {
-        let result =
-            CopilotModelProvider::to_api_content(&ChatMessage::user("hello world")).unwrap();
+        let result = CopilotModelProvider::to_api_content("user", "hello world").unwrap();
         assert!(matches!(result, ApiContent::Text(ref s) if s == "hello world"));
     }
 
     #[test]
     fn to_api_content_non_user_returns_text() {
-        let result =
-            CopilotModelProvider::to_api_content(&ChatMessage::system("you are helpful")).unwrap();
+        let result = CopilotModelProvider::to_api_content("system", "you are helpful").unwrap();
         assert!(matches!(result, ApiContent::Text(ref s) if s == "you are helpful"));
 
-        let result = CopilotModelProvider::to_api_content(&ChatMessage::assistant("sure")).unwrap();
+        let result = CopilotModelProvider::to_api_content("assistant", "sure").unwrap();
         assert!(matches!(result, ApiContent::Text(ref s) if s == "sure"));
     }
 

@@ -21,6 +21,9 @@ const ENDPOINT_PREFIX: &str = "bedrock-runtime";
 const SIGNING_SERVICE: &str = "bedrock";
 const DEFAULT_REGION: &str = "us-east-1";
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_BASE_URL: String; }
+
 // ── Authentication ──────────────────────────────────────────────
 
 /// Authentication method for Bedrock: either SigV4 (AKSK) or Bearer token.
@@ -714,10 +717,13 @@ pub struct BedrockModelProvider {
     alias: String,
     auth: Option<BedrockAuth>,
     max_tokens: u32,
+    timeout_secs: u64,
     /// Cached SigV4 credentials from `credential_process` (with expiry).
     cred_cache: Mutex<Option<AwsCredentials>>,
     #[cfg(test)]
     test_endpoint: Option<String>,
+    #[cfg(test)]
+    test_base_url: Option<String>,
 }
 
 /// Typed builder for [`BedrockModelProvider`].
@@ -736,6 +742,7 @@ pub struct BedrockBuilder {
     alias: String,
     bearer_token: Option<String>,
     max_tokens: Option<u32>,
+    timeout_secs: Option<u64>,
 }
 
 impl BedrockBuilder {
@@ -751,6 +758,13 @@ impl BedrockBuilder {
     /// [`zeroclaw_api::model_provider::BASELINE_MAX_TOKENS`] when unset.
     pub fn max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = Some(max_tokens);
+        self
+    }
+
+    pub fn timeout_secs(mut self, secs: u64) -> Self {
+        if secs > 0 {
+            self.timeout_secs = Some(secs);
+        }
         self
     }
 
@@ -774,9 +788,12 @@ impl BedrockBuilder {
             max_tokens: self
                 .max_tokens
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_MAX_TOKENS),
+            timeout_secs: self.timeout_secs.unwrap_or(120),
             cred_cache: Mutex::new(None),
             #[cfg(test)]
             test_endpoint: None,
+            #[cfg(test)]
+            test_base_url: TEST_BASE_URL.try_with(Clone::clone).ok(),
         }
     }
 
@@ -795,9 +812,12 @@ impl BedrockBuilder {
             max_tokens: self
                 .max_tokens
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_MAX_TOKENS),
+            timeout_secs: self.timeout_secs.unwrap_or(120),
             cred_cache: Mutex::new(None),
             #[cfg(test)]
             test_endpoint: None,
+            #[cfg(test)]
+            test_base_url: TEST_BASE_URL.try_with(Clone::clone).ok(),
         }
     }
 }
@@ -841,13 +861,14 @@ impl BedrockModelProvider {
             alias: alias.to_string(),
             bearer_token: None,
             max_tokens: None,
+            timeout_secs: None,
         }
     }
 
     fn http_client(&self) -> Client {
         zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
             "model_provider.bedrock",
-            120,
+            self.timeout_secs,
             10,
         )
     }
@@ -869,6 +890,18 @@ impl BedrockModelProvider {
     /// Build the actual request URL. Uses raw model ID (reqwest sends colons as-is).
     fn endpoint_url(region: &str, model_id: &str) -> String {
         format!("https://{ENDPOINT_PREFIX}.{region}.amazonaws.com/model/{model_id}/converse")
+    }
+
+    fn converse_url(&self, region: &str, model_id: &str) -> String {
+        #[cfg(test)]
+        if let Some(endpoint) = &self.test_endpoint {
+            return endpoint.clone();
+        }
+        #[cfg(test)]
+        if let Some(base_url) = &self.test_base_url {
+            return format!("{base_url}/model/{model_id}/converse");
+        }
+        Self::endpoint_url(region, model_id)
     }
 
     /// Build the canonical URI for SigV4 signing. Must URI-encode the path
@@ -943,8 +976,6 @@ impl BedrockModelProvider {
     fn convert_messages(
         messages: &[ChatMessage],
     ) -> (Option<Vec<SystemBlock>>, Vec<ConverseMessage>) {
-        let projected = crate::multimodal::project_attachment_metadata(messages);
-        let messages = projected.as_ref();
         let mut system_blocks = Vec::new();
         let mut converse_messages = Vec::new();
 
@@ -980,18 +1011,42 @@ impl BedrockModelProvider {
                     }
                 }
                 "tool" => {
-                    let Some(tool_result_msg) = Self::parse_tool_result_message(msg) else {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Reject,
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                            "bedrock: structured tool result identity is missing; dropping message"
-                        );
-                        continue;
-                    };
+                    let tool_result_msg =
+                        Self::parse_tool_result_message(msg).unwrap_or_else(|| {
+                            // Fallback: always emit a toolResult block so the
+                            // Bedrock API contract (every toolUse needs a matching
+                            // toolResult) is never violated.
+                            let tool_use_id = Self::extract_tool_call_id(&msg.content)
+                                .or_else(|| Self::last_pending_tool_use_id(&converse_messages))
+                                .unwrap_or_else(|| "unknown".to_string());
+
+                            ::zeroclaw_log::record!(
+                                WARN,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Note
+                                )
+                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                                &format!(
+                                    "Failed to parse tool result message, creating error \
+                                 toolResult for tool_use_id={}",
+                                    tool_use_id
+                                )
+                            );
+
+                            ConverseMessage {
+                                role: "user".to_string(),
+                                content: vec![ContentBlock::ToolResult(ToolResultWrapper {
+                                    tool_result: ToolResultBlock {
+                                        tool_use_id,
+                                        content: vec![ToolResultContent {
+                                            text: msg.content.clone(),
+                                        }],
+                                        status: "error".to_string(),
+                                    },
+                                })],
+                            }
+                        });
 
                     // Merge consecutive tool results into a single user message.
                     // Bedrock requires all toolResult blocks for a multi-tool-call
@@ -1009,9 +1064,20 @@ impl BedrockModelProvider {
                     converse_messages.push(tool_result_msg);
                 }
                 _ => {
-                    // Image blocks come only from explicit attachments;
-                    // ordinary message and tool-result text stays verbatim.
-                    let content_blocks = Self::parse_user_content_blocks(msg);
+                    // A prompt-mode tool-result carrier reads through its
+                    // declaration, never its body: the declared image
+                    // attachments become image blocks and the carrier text
+                    // survives verbatim as one text block, through the same
+                    // `parse_user_message_image_refs` seam every other
+                    // adapter uses. Ordinary user messages keep the marker
+                    // behavior unchanged.
+                    let content_blocks = if !msg.attachments.is_empty()
+                        || zeroclaw_api::tool_carrier::classify(&msg.role, &msg.content).is_some()
+                    {
+                        Self::parse_prompt_carrier_content_blocks(msg)
+                    } else {
+                        Self::parse_user_content_blocks(&msg.content)
+                    };
                     converse_messages.push(ConverseMessage {
                         role: "user".to_string(),
                         content: content_blocks,
@@ -1082,13 +1148,133 @@ impl BedrockModelProvider {
         }
     }
 
-    /// Build user-role blocks from explicit image attachments and verbatim text.
-    /// Only normalized data URI references become image blocks; text is never parsed.
-    fn parse_user_content_blocks(message: &ChatMessage) -> Vec<ContentBlock> {
-        let (text, image_refs) = (
-            message.content.clone(),
-            crate::multimodal::message_image_refs(message),
+    /// Try to extract a tool_call_id from partially-valid JSON content.
+    fn extract_tool_call_id(content: &str) -> Option<String> {
+        let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
+        value
+            .get("tool_call_id")
+            .or_else(|| value.get("tool_use_id"))
+            .or_else(|| value.get("toolUseId"))
+            .and_then(serde_json::Value::as_str)
+            .map(String::from)
+    }
+
+    fn last_pending_tool_use_id(converse_messages: &[ConverseMessage]) -> Option<String> {
+        let last_assistant = converse_messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")?;
+
+        let tool_use_ids: Vec<&str> = last_assistant
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolUse(wrapper) => Some(wrapper.tool_use.tool_use_id.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        let answered_ids: Vec<&str> = converse_messages
+            .iter()
+            .rev()
+            .take_while(|m| m.role == "user")
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult(wrapper) => Some(wrapper.tool_result.tool_use_id.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        tool_use_ids
+            .into_iter()
+            .find(|id| !answered_ids.contains(id))
+            .map(String::from)
+    }
+
+    /// Parse user message content, extracting [IMAGE:data:...] markers into image blocks.
+    fn parse_user_content_blocks(content: &str) -> Vec<ContentBlock> {
+        let mut blocks: Vec<ContentBlock> = Vec::new();
+        let mut remaining = content;
+        let has_image = content.contains("[IMAGE:");
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+            &format!(
+                "parse_user_content_blocks called, len={}, has_image={}",
+                content.len(),
+                has_image
+            )
         );
+
+        while let Some((text_before, after)) = remaining.split_once("[IMAGE:") {
+            // Add any text before the marker
+            if !text_before.trim().is_empty() {
+                blocks.push(ContentBlock::Text(TextBlock {
+                    text: text_before.to_string(),
+                }));
+            }
+
+            if let Some((src, after_marker)) = after.split_once(']') {
+                remaining = after_marker;
+
+                // Only handle data URIs (base64 encoded images)
+                if let Some(rest) = src.strip_prefix("data:")
+                    && let Some((mime, after_semi)) = rest.split_once(';')
+                    && let Some(b64) = after_semi.strip_prefix("base64,")
+                {
+                    let format = Self::image_format_for_mime(mime);
+                    blocks.push(ContentBlock::Image(ImageWrapper {
+                        image: ImageBlock {
+                            format: format.to_string(),
+                            source: ImageSource {
+                                bytes: b64.to_string(),
+                            },
+                        },
+                    }));
+                    continue;
+                }
+                // Non-data-uri image: just include as text reference
+                blocks.push(ContentBlock::Text(TextBlock {
+                    text: format!("[image: {}]", src),
+                }));
+            } else {
+                // No closing bracket, treat rest as text
+                blocks.push(ContentBlock::Text(TextBlock {
+                    text: remaining.to_string(),
+                }));
+                break;
+            }
+        }
+
+        // Add any remaining text
+        if !remaining.trim().is_empty() {
+            blocks.push(ContentBlock::Text(TextBlock {
+                text: remaining.to_string(),
+            }));
+        }
+
+        if blocks.is_empty() {
+            let fallback = if content.trim().is_empty() {
+                "(empty)".to_string()
+            } else {
+                content.to_string()
+            };
+            blocks.push(ContentBlock::Text(TextBlock { text: fallback }));
+        }
+
+        blocks
+    }
+
+    /// Build user-role blocks for a prompt-mode tool-result carrier: the
+    /// declared image attachments become image blocks, and the carrier text
+    /// `parse_user_message_image_refs` returns (the rebuilt carrier without
+    /// its image attachment lines) becomes one verbatim text block that is
+    /// never scanned for markers. The Bedrock counterpart of the seam every
+    /// other adapter routes user-role carriers through, so a carrier body
+    /// quoting marker syntax stays text instead of smuggling an image into
+    /// the request.
+    fn parse_prompt_carrier_content_blocks(message: &ChatMessage) -> Vec<ContentBlock> {
+        let (text, image_refs) = crate::multimodal::parse_user_message(message);
         let mut blocks = Vec::new();
 
         for image_ref in &image_refs {
@@ -1114,9 +1300,9 @@ impl BedrockModelProvider {
                             .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                             .with_attrs(::serde_json::json!({
                                 "error": format!("{reason}"),
-                                "error_key": "bedrock_image_reference_malformed_data_uri",
+                                "error_key": "bedrock_image_marker_malformed_data_uri",
                             })),
-                            "dropping image reference: data URI failed the structural check"
+                            "dropping image marker: data URI failed the structural check"
                         );
                         continue;
                     }
@@ -1129,7 +1315,7 @@ impl BedrockModelProvider {
                         .with_attrs(::serde_json::json!({
                             "error_key": "bedrock_image_source_missing",
                         })),
-                    "dropping image reference: source is neither a data URI nor an existing file"
+                    "dropping image marker: source is neither a data URI nor an existing file"
                 );
                 // The multimodal normalizer is the only component allowed to
                 // turn a file reference into inline image content, so a
@@ -1169,7 +1355,7 @@ impl BedrockModelProvider {
 
     /// Parse assistant message containing structured tool calls.
     fn parse_assistant_tool_call_message(message: &ChatMessage) -> Option<Vec<ContentBlock>> {
-        let value = crate::tool_protocol::tool_message_value(message)?;
+        let value = crate::request_payload::tool_message_value(message)?;
         let tool_calls = match value.get("tool_calls") {
             Some(calls) => serde_json::from_value::<Vec<ProviderToolCall>>(calls.clone()).ok()?,
             None if message.reasoning_content.is_some() => Vec::new(),
@@ -1247,24 +1433,44 @@ impl BedrockModelProvider {
 
     /// Parse tool result message into a user message with ToolResult block.
     fn parse_tool_result_message(message: &ChatMessage) -> Option<ConverseMessage> {
-        let result = message.tool_result.as_ref()?;
+        let value = crate::request_payload::tool_message_value(message)?;
+        let tool_use_id = value
+            .get("tool_call_id")
+            .or_else(|| value.get("tool_use_id"))
+            .or_else(|| value.get("toolUseId"))
+            .and_then(serde_json::Value::as_str)?
+            .to_string();
+        let result = value
+            .get("content")
+            .map(Self::tool_result_content_text)
+            .unwrap_or_default();
         Some(ConverseMessage {
             role: "user".to_string(),
             content: vec![ContentBlock::ToolResult(ToolResultWrapper {
                 tool_result: ToolResultBlock {
-                    tool_use_id: result.tool_call_id.clone(),
-                    content: vec![ToolResultContent {
-                        text: message.content.clone(),
-                    }],
-                    status: if result.success == Some(false) {
-                        "error"
+                    tool_use_id,
+                    content: vec![ToolResultContent { text: result }],
+                    status: if message
+                        .tool_result
+                        .as_ref()
+                        .is_some_and(|metadata| metadata.success == Some(false))
+                    {
+                        "error".to_string()
                     } else {
-                        "success"
-                    }
-                    .into(),
+                        "success".to_string()
+                    },
                 },
             })],
         })
+    }
+
+    // Bedrock toolResult content is text-only. Preserve string tool output as-is;
+    // encode structured output compactly so object/array results are not dropped.
+    fn tool_result_content_text(value: &serde_json::Value) -> String {
+        value
+            .as_str()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| value.to_string())
     }
 
     // ── Tool conversion ─────────────────────────────────────────
@@ -1383,6 +1589,9 @@ impl BedrockModelProvider {
                 output_tokens: u.output_tokens,
                 cached_input_tokens: u.cache_read_input_tokens,
                 cache_creation_input_tokens: u.cache_write_input_tokens,
+                reasoning_tokens: None,
+                provider_total_tokens: None,
+                provider_cost_usd: None,
             }
         });
 
@@ -1478,9 +1687,7 @@ impl BedrockModelProvider {
         let response: reqwest::Response = match auth {
             BedrockAuth::BearerToken(token) => {
                 let region = Self::resolve_region();
-                let url = Self::endpoint_url(&region, model);
-                #[cfg(test)]
-                let url = self.test_endpoint.as_deref().unwrap_or(&url);
+                let url = self.converse_url(&region, model);
 
                 self.http_client()
                     .post(url)
@@ -1491,7 +1698,7 @@ impl BedrockModelProvider {
                     .await?
             }
             BedrockAuth::SigV4(credentials) => {
-                let url = Self::endpoint_url(&credentials.region, model);
+                let url = self.converse_url(&credentials.region, model);
                 let canonical_uri = Self::canonical_uri(model);
                 let now = chrono::Utc::now();
                 let host = credentials.host();
@@ -1603,7 +1810,7 @@ impl ModelProvider for BedrockModelProvider {
 
         let mut messages = vec![ConverseMessage {
             role: "user".to_string(),
-            content: Self::parse_user_content_blocks(&ChatMessage::user(message)),
+            content: Self::parse_user_content_blocks(message),
         }];
         Self::sanitize_empty_content_blocks(&mut messages);
 
@@ -1763,7 +1970,7 @@ impl ::zeroclaw_api::attribution::Attributable for BedrockModelProvider {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::test_util::{EnvGuard, env_lock};
     use crate::traits::ChatMessage;
@@ -1939,8 +2146,10 @@ mod tests {
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
+            test_base_url: None,
         };
         let result = model_provider
             .chat_with_system(None, "hello", "anthropic.claude-sonnet-4-6", Some(0.7))
@@ -2126,7 +2335,10 @@ mod tests {
     }
 
     fn image_marker(target: &str) -> String {
-        format!("[IMAGE:{target}]")
+        zeroclaw_api::tool_carrier::marker_line(&zeroclaw_api::media::AttachmentReference {
+            target: target.to_string(),
+            kind: zeroclaw_api::media::AttachmentKind::Image,
+        })
     }
 
     /// A count-zero carrier whose body quotes a data-URI marker and a path
@@ -2141,7 +2353,7 @@ mod tests {
             image_marker("data:image/png;base64,QUJD"),
             image_marker("/tmp/quoted.png")
         );
-        let carrier = body.to_string();
+        let carrier = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(&body, &[]);
         let messages = vec![ChatMessage::user(carrier.clone())];
         let (_, msgs) = BedrockModelProvider::convert_messages(&messages);
         assert_eq!(msgs.len(), 1);
@@ -2175,13 +2387,14 @@ mod tests {
             "source example: {} in prose",
             image_marker("data:image/png;base64,QUJD")
         );
-        let carrier = body.to_string();
-        let messages = vec![ChatMessage::user(carrier).with_attachments(vec![
-            zeroclaw_api::media::AttachmentReference {
+        let carrier = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
+            &body,
+            &[zeroclaw_api::media::AttachmentReference {
+                target: declared.to_string(),
                 kind: zeroclaw_api::media::AttachmentKind::Image,
-                target: declared.into(),
-            },
-        ])];
+            }],
+        );
+        let messages = vec![ChatMessage::user(carrier)];
         let (_, msgs) = BedrockModelProvider::convert_messages(&messages);
         assert_eq!(msgs.len(), 1);
         let images: Vec<&ImageBlock> = msgs[0]
@@ -2207,7 +2420,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let expected = body.to_string();
+        let expected = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(&body, &[]);
         assert_eq!(
             text, expected,
             "the body text is verbatim in the rebuilt count-zero carrier"
@@ -2218,15 +2431,16 @@ mod tests {
         );
     }
 
-    /// A plain user message carries image content through its attachment field.
+    /// Control for the carrier branch: a plain user message whose text carries
+    /// one data-URI marker still lifts it into exactly one image block, the
+    /// pre-carrier behavior of `parse_user_content_blocks` unchanged.
     #[test]
-    fn convert_messages_user_attachment_builds_image_block() {
-        let messages = vec![ChatMessage::user("look").with_attachments(vec![
-            zeroclaw_api::media::AttachmentReference {
-                kind: zeroclaw_api::media::AttachmentKind::Image,
-                target: "data:image/png;base64,iVBORw0KGgo=".into(),
-            },
-        ])];
+    fn convert_messages_user_text_marker_still_builds_image_block() {
+        let content = format!(
+            "look {}",
+            image_marker("data:image/png;base64,iVBORw0KGgo=")
+        );
+        let messages = vec![ChatMessage::user(content)];
         let (_, msgs) = BedrockModelProvider::convert_messages(&messages);
         assert_eq!(msgs.len(), 1);
         let images: Vec<&ImageBlock> = msgs[0]
@@ -2237,22 +2451,15 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(images.len(), 1, "the attachment becomes an image block");
+        assert_eq!(images.len(), 1, "the user-text marker still lifts");
         assert_eq!(images[0].source.bytes, "iVBORw0KGgo=");
         assert_eq!(images[0].format, "png");
     }
 
     #[test]
     fn convert_messages_tool_role_to_tool_result() {
-        let messages = vec![ChatMessage::tool_result(
-            zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: "call_123".into(),
-                tool_name: "".into(),
-                success: None,
-                content: "Result data".into(),
-                attachments: Vec::new(),
-            },
-        )];
+        let tool_json = r#"{"tool_call_id": "call_123", "content": "Result data"}"#;
+        let messages = vec![ChatMessage::tool(tool_json)];
         let (_, msgs) = BedrockModelProvider::convert_messages(&messages);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].role, "user");
@@ -2279,6 +2486,8 @@ mod tests {
                 content: literal.into(),
                 success: Some(false),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
         let (_, native) = BedrockModelProvider::convert_messages(&messages);
@@ -2307,16 +2516,8 @@ mod tests {
 
     #[test]
     fn convert_messages_assistant_tool_calls_parsed() {
-        let messages = vec![ChatMessage::assistant_tool_calls(
-            "Let me check",
-            vec![zeroclaw_api::model_provider::ToolCall {
-                id: "call_1".into(),
-                name: "shell".into(),
-                arguments: "{\"command\":\"ls\"}".into(),
-                extra_content: None,
-            }],
-            None,
-        )];
+        let tool_call_json = r#"{"content": "Let me check", "tool_calls": [{"id": "call_1", "name": "shell", "arguments": "{\"command\":\"ls\"}"}]}"#;
+        let messages = vec![ChatMessage::assistant(tool_call_json)];
         let (_, msgs) = BedrockModelProvider::convert_messages(&messages);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].role, "assistant");
@@ -2330,16 +2531,8 @@ mod tests {
         // Belt-and-suspenders: if an orphaned tool_use slips past the runtime
         // history pruner, the Bedrock converter must strip it so AWS doesn't
         // reject with "Expected toolResult blocks at messages.N.content".
-        let messages = vec![ChatMessage::assistant_tool_calls(
-            "Let me check",
-            vec![zeroclaw_api::model_provider::ToolCall {
-                id: "call_ORPHAN".into(),
-                name: "shell".into(),
-                arguments: "{\"command\":\"ls\"}".into(),
-                extra_content: None,
-            }],
-            None,
-        )];
+        let tool_call_json = r#"{"content": "Let me check", "tool_calls": [{"id": "call_ORPHAN", "name": "shell", "arguments": "{\"command\":\"ls\"}"}]}"#;
+        let messages = vec![ChatMessage::assistant(tool_call_json)];
         let (_, mut msgs) = BedrockModelProvider::convert_messages(&messages);
         // Pre-condition: the converter produced an (orphaned) ToolUse block.
         assert!(
@@ -2365,24 +2558,11 @@ mod tests {
 
     #[test]
     fn strip_orphaned_tool_uses_retains_answered_tool_use() {
+        let tool_call_json = r#"{"content": "Let me check", "tool_calls": [{"id": "call_OK", "name": "shell", "arguments": "{\"command\":\"ls\"}"}]}"#;
+        let tool_result_json = r#"{"content":"ls output","tool_call_id":"call_OK"}"#;
         let messages = vec![
-            ChatMessage::assistant_tool_calls(
-                "Let me check",
-                vec![zeroclaw_api::model_provider::ToolCall {
-                    id: "call_OK".into(),
-                    name: "shell".into(),
-                    arguments: "{\"command\":\"ls\"}".into(),
-                    extra_content: None,
-                }],
-                None,
-            ),
-            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: "call_OK".into(),
-                tool_name: "".into(),
-                success: None,
-                content: "ls output".into(),
-                attachments: Vec::new(),
-            }),
+            ChatMessage::assistant(tool_call_json),
+            ChatMessage::tool(tool_result_json),
         ];
         let (_, mut msgs) = BedrockModelProvider::convert_messages(&messages);
         BedrockModelProvider::strip_orphaned_tool_uses(&mut msgs);
@@ -2439,10 +2619,6 @@ mod tests {
         let mut messages = vec![ChatMessage::system("System")];
         for i in 0..5 {
             messages.push(ChatMessage {
-                timestamp: None,
-                tool_calls: Vec::new(),
-                tool_result: None,
-                reasoning_content: None,
                 role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
                 ..ChatMessage::user(format!("Message {i}"))
             });
@@ -2637,37 +2813,6 @@ mod tests {
     }
 
     #[test]
-    fn converse_response_preserves_actual_stop_reason_without_inventing_one() {
-        use zeroclaw_api::model_provider::ProviderOutputBlock;
-        for reason in [
-            Some("end_turn"),
-            Some("max_tokens"),
-            Some("content_filtered"),
-            Some("guardrail_intervened"),
-            Some("tool_use"),
-            Some("future_reason"),
-            None,
-        ] {
-            let wire = serde_json::json!({
-                "output":{"message":{"content":[{"text":"answer"}]}},
-                "stopReason":reason,
-            });
-            let response = BedrockModelProvider::parse_converse_response(
-                serde_json::from_value(wire).unwrap(),
-            );
-            let finish = response.output_blocks.iter().find_map(|block| match block {
-                ProviderOutputBlock::ProtocolMetadata { metadata } => Some(metadata),
-                _ => None,
-            });
-            assert_eq!(
-                finish.map(|value| value["stop_reason"].as_str()),
-                reason.map(Some)
-            );
-            assert_eq!(response.text.as_deref(), Some("answer"));
-        }
-    }
-
-    #[test]
     fn converse_response_deserializes_tool_use() {
         let json = r#"{
             "output": {
@@ -2754,8 +2899,10 @@ mod tests {
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
+            test_base_url: None,
         };
         let result = model_provider.warmup().await;
         assert!(result.is_ok());
@@ -2767,8 +2914,10 @@ mod tests {
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
+            test_base_url: None,
         };
         let caps = model_provider.capabilities();
         assert!(caps.native_tool_calling);
@@ -2796,41 +2945,53 @@ mod tests {
     // ── Tool result fallback & merge tests ───────────────────────
 
     #[test]
+    fn fallback_tool_result_emits_tool_result_block_not_text() {
+        // When tool message content is not valid JSON, we should still get
+        // a toolResult block (not a plain text user message).
+        let messages = vec![
+            ChatMessage::user("do something"),
+            ChatMessage::assistant(
+                r#"{"content":"","tool_calls":[{"id":"tool_1","name":"shell","arguments":"{}"}]}"#,
+            ),
+            ChatMessage::tool("not valid json".to_string()),
+        ];
+        let (_, msgs) = BedrockModelProvider::convert_messages(&messages);
+        let tool_msg = &msgs[2];
+        assert_eq!(tool_msg.role, "user");
+        assert!(
+            matches!(&tool_msg.content[0], ContentBlock::ToolResult(_)),
+            "Expected ToolResult block, got {:?}",
+            tool_msg.content[0]
+        );
+    }
+
+    #[test]
+    fn fallback_recovers_tool_use_id_from_assistant() {
+        let messages = vec![
+            ChatMessage::user("run it"),
+            ChatMessage::assistant(
+                r#"{"content":"","tool_calls":[{"id":"tool_abc","name":"shell","arguments":"{}"}]}"#,
+            ),
+            ChatMessage::tool("raw output with no json".to_string()),
+        ];
+        let (_, msgs) = BedrockModelProvider::convert_messages(&messages);
+        if let ContentBlock::ToolResult(ref wrapper) = msgs[2].content[0] {
+            assert_eq!(wrapper.tool_result.tool_use_id, "tool_abc");
+            assert_eq!(wrapper.tool_result.status, "error");
+        } else {
+            panic!("Expected ToolResult block");
+        }
+    }
+
+    #[test]
     fn consecutive_tool_results_merged_into_single_message() {
         let messages = vec![
             ChatMessage::user("do two things"),
-            ChatMessage::assistant_tool_calls(
-                "",
-                vec![
-                    zeroclaw_api::model_provider::ToolCall {
-                        id: "t1".into(),
-                        name: "a".into(),
-                        arguments: "{}".into(),
-                        extra_content: None,
-                    },
-                    zeroclaw_api::model_provider::ToolCall {
-                        id: "t2".into(),
-                        name: "b".into(),
-                        arguments: "{}".into(),
-                        extra_content: None,
-                    },
-                ],
-                None,
+            ChatMessage::assistant(
+                r#"{"content":"","tool_calls":[{"id":"t1","name":"a","arguments":"{}"},{"id":"t2","name":"b","arguments":"{}"}]}"#,
             ),
-            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: "t1".into(),
-                tool_name: "".into(),
-                success: None,
-                content: "result 1".into(),
-                attachments: Vec::new(),
-            }),
-            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: "t2".into(),
-                tool_name: "".into(),
-                success: None,
-                content: "result 2".into(),
-                attachments: Vec::new(),
-            }),
+            ChatMessage::tool(r#"{"tool_call_id":"t1","content":"result 1"}"#),
+            ChatMessage::tool(r#"{"tool_call_id":"t2","content":"result 2"}"#),
         ];
         let (_, msgs) = BedrockModelProvider::convert_messages(&messages);
         // Should be: user, assistant, user (merged tool results)
@@ -2846,16 +3007,44 @@ mod tests {
     }
 
     #[test]
+    fn extract_tool_call_id_tries_multiple_field_names() {
+        assert_eq!(
+            BedrockModelProvider::extract_tool_call_id(r#"{"tool_call_id":"a"}"#),
+            Some("a".to_string())
+        );
+        assert_eq!(
+            BedrockModelProvider::extract_tool_call_id(r#"{"tool_use_id":"b"}"#),
+            Some("b".to_string())
+        );
+        assert_eq!(
+            BedrockModelProvider::extract_tool_call_id(r#"{"toolUseId":"c"}"#),
+            Some("c".to_string())
+        );
+        assert_eq!(
+            BedrockModelProvider::extract_tool_call_id("not json at all"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_tool_result_accepts_alternate_id_fields() {
+        let msg = BedrockModelProvider::parse_tool_result_message(&ChatMessage::tool(
+            r#"{"tool_use_id":"x","content":"ok"}"#,
+        ));
+        assert!(msg.is_some());
+        if let ContentBlock::ToolResult(ref wrapper) = msg.unwrap().content[0] {
+            assert_eq!(wrapper.tool_result.tool_use_id, "x");
+            assert_eq!(wrapper.tool_result.content[0].text, "ok");
+        } else {
+            panic!("Expected ToolResult");
+        }
+    }
+
+    #[test]
     fn parse_tool_result_preserves_structured_content_as_json_text() {
-        let object_msg = BedrockModelProvider::parse_tool_result_message(
-            &ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: "obj".into(),
-                tool_name: "".into(),
-                success: None,
-                content: "{\"count\":2,\"ok\":true}".into(),
-                attachments: Vec::new(),
-            }),
-        )
+        let object_msg = BedrockModelProvider::parse_tool_result_message(&ChatMessage::tool(
+            r#"{"tool_call_id":"obj","content":{"ok":true,"count":2}}"#,
+        ))
         .expect("object content should parse");
         if let ContentBlock::ToolResult(ref wrapper) = object_msg.content[0] {
             assert_eq!(wrapper.tool_result.tool_use_id, "obj");
@@ -2867,14 +3056,8 @@ mod tests {
             panic!("Expected ToolResult");
         }
 
-        let array_msg = BedrockModelProvider::parse_tool_result_message(&ChatMessage::tool_result(
-            zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: "arr".into(),
-                tool_name: "".into(),
-                success: None,
-                content: "[\"alpha\",{\"beta\":1}]".into(),
-                attachments: Vec::new(),
-            },
+        let array_msg = BedrockModelProvider::parse_tool_result_message(&ChatMessage::tool(
+            r#"{"tool_call_id":"arr","content":["alpha",{"beta":1}]}"#,
         ))
         .expect("array content should parse");
         if let ContentBlock::ToolResult(ref wrapper) = array_msg.content[0] {
@@ -3086,8 +3269,10 @@ credential_process=some-command
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
+            test_base_url: None,
         };
         assert!(model_provider.cached_credentials().is_none());
     }
@@ -3099,8 +3284,10 @@ credential_process=some-command
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(Some(make_creds(Some(future)))),
             test_endpoint: None,
+            test_base_url: None,
         };
         let cached = model_provider.cached_credentials();
         assert!(cached.is_some());
@@ -3114,8 +3301,10 @@ credential_process=some-command
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(Some(make_creds(Some(past)))),
             test_endpoint: None,
+            test_base_url: None,
         };
         assert!(model_provider.cached_credentials().is_none());
     }
@@ -3127,8 +3316,10 @@ credential_process=some-command
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
+            test_base_url: None,
         };
         assert!(model_provider.cached_credentials().is_none());
         model_provider.cache_credentials(&make_creds(Some(future)));

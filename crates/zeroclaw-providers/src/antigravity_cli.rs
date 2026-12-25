@@ -685,10 +685,7 @@ impl AntigravityCliModelProvider {
         if !self.vision_enabled {
             return vec![acp::AcpPromptContent::Text(message.content.clone())];
         }
-        let (text, image_refs) = (
-            message.content.clone(),
-            crate::multimodal::message_image_refs(message),
-        );
+        let (text, image_refs) = crate::multimodal::parse_user_message(message);
         if image_refs.is_empty() {
             return vec![acp::AcpPromptContent::Text(message.content.clone())];
         }
@@ -1543,12 +1540,9 @@ mod tests {
             .expect("vision provider");
         assert!(provider.capabilities().vision);
         assert_eq!(
-            provider.acp_prompt_content(&ChatMessage::user("Describe").with_attachments(vec![
-                zeroclaw_api::media::AttachmentReference {
-                    kind: zeroclaw_api::media::AttachmentKind::Image,
-                    target: "data:image/png;base64,cG5n".into(),
-                },
-            ])),
+            provider.acp_prompt_content(&ChatMessage::user(
+                "Describe [IMAGE:data:image/png;base64,cG5n]"
+            )),
             vec![
                 acp::AcpPromptContent::Text("Describe".to_string()),
                 acp::AcpPromptContent::Image {

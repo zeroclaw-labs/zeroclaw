@@ -1,5 +1,5 @@
 //! KiloCLI subprocess model_provider.
-use crate::traits::{ChatMessage, ChatRequest, ChatResponse, ModelProvider};
+use crate::traits::{ChatRequest, ChatResponse, ModelProvider};
 use async_trait::async_trait;
 use std::path::PathBuf;
 use tokio::process::Command;
@@ -193,24 +193,11 @@ impl ModelProvider for KiloCliModelProvider {
 
     async fn chat_with_history(
         &self,
-        messages: &[ChatMessage],
+        messages: &[crate::ChatMessage],
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<String> {
-        let mut messages = messages.to_vec();
-        messages = crate::tool_protocol::render_text_tool_protocol(&messages).into_owned();
-        let projected = crate::multimodal::project_attachment_metadata(&messages);
-        let system = projected
-            .iter()
-            .find(|message| message.role == "system")
-            .map(|message| message.content.as_str());
-        let last_user = projected
-            .iter()
-            .rfind(|message| message.role == "user")
-            .map(|message| message.content.as_str())
-            .unwrap_or_default();
-        self.chat_with_system(system, last_user, model, temperature)
-            .await
+        crate::tool_protocol::chat_with_last_user(self, messages, model, temperature).await
     }
 
     async fn chat(
@@ -224,11 +211,11 @@ impl ModelProvider for KiloCliModelProvider {
             .await?;
 
         Ok(ChatResponse {
-            output_blocks: Vec::new(),
             text: Some(text),
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }

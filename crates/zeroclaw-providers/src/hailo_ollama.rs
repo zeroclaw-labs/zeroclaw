@@ -511,14 +511,8 @@ impl HailoOllamaModelProvider {
         serde_json::from_str(arguments).unwrap_or_else(|_| serde_json::json!({}))
     }
 
-    fn convert_user_message_content(
-        message: &ChatMessage,
-    ) -> (Option<String>, Option<Vec<String>>) {
-        let content = message.content.as_str();
-        let (cleaned, image_refs) = (
-            message.content.clone(),
-            multimodal::message_image_refs(message),
-        );
+    fn convert_user_message_content(content: &str) -> (Option<String>, Option<Vec<String>>) {
+        let (cleaned, image_refs) = multimodal::parse_user_message_image_refs(content);
         if image_refs.is_empty() {
             return (Some(content.to_string()), None);
         }
@@ -536,16 +530,26 @@ impl HailoOllamaModelProvider {
         (content, Some(images))
     }
 
+    fn convert_user_message(message: &ChatMessage) -> (Option<String>, Option<Vec<String>>) {
+        if message.attachments.is_empty() {
+            return Self::convert_user_message_content(&message.content);
+        }
+        let (text, refs) = multimodal::parse_user_message(message);
+        let images = refs
+            .iter()
+            .filter_map(|reference| multimodal::extract_ollama_image_payload(reference))
+            .collect::<Vec<_>>();
+        (Some(text), (!images.is_empty()).then_some(images))
+    }
+
     fn convert_messages(&self, messages: &[ChatMessage]) -> Vec<Message> {
-        let projected = crate::multimodal::project_attachment_metadata(messages);
-        let messages = projected.as_ref();
         let mut tool_name_by_id: HashMap<String, String> = HashMap::new();
 
         messages
             .iter()
             .map(|message| {
                 if message.role == "assistant"
-                    && let Some(value) = crate::tool_protocol::tool_message_value(message)
+                    && let Some(value) = crate::request_payload::tool_message_value(message)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ToolCall>>(tool_calls_value.clone())
@@ -577,7 +581,7 @@ impl HailoOllamaModelProvider {
                 }
 
                 if message.role == "tool"
-                    && let Some(value) = crate::tool_protocol::tool_message_value(message)
+                    && let Some(value) = crate::request_payload::tool_message_value(message)
                 {
                     let tool_name = value
                         .get("name")
@@ -608,7 +612,7 @@ impl HailoOllamaModelProvider {
                 }
 
                 if message.role == "user" {
-                    let (content, images) = Self::convert_user_message_content(message);
+                    let (content, images) = Self::convert_user_message(message);
                     return Message {
                         role: "user".to_string(),
                         content,
@@ -690,6 +694,11 @@ impl HailoOllamaModelProvider {
                 .images
                 .as_ref()
                 .is_some_and(|images| !images.is_empty())
+                || (message.role != "system"
+                    && message
+                        .content
+                        .as_deref()
+                        .is_some_and(multimodal::carries_image_marker))
             {
                 return Err(anyhow::Error::new(NonRetryableProviderError::new(
                     "Hailo-Ollama does not support image inputs",
@@ -731,6 +740,9 @@ impl HailoOllamaModelProvider {
             }
 
             let (kind, content) = match message.role.as_str() {
+                "user" if zeroclaw_api::tool_carrier::is_tool_result_carrier("user", &content) => {
+                    (MessageKind::ToolResult, content)
+                }
                 "user" => (MessageKind::User, content),
                 "assistant" => (MessageKind::Assistant, content),
                 "tool" => {
@@ -1009,24 +1021,10 @@ impl HailoOllamaModelProvider {
         let http_failure = (!status.is_success()).then(|| {
             crate::dispatch::ProviderHttpFailure::from_response("Hailo-Ollama", &response)
         });
+        let body = response.bytes().await?;
+
         if let Some(mut http_failure) = http_failure {
-            // New diagnostic fields follow this adapter's existing error
-            // policy, including response headers that reflect configured auth.
-            http_failure.request_id = http_failure
-                .request_id
-                .take()
-                .map(|value| self.sanitize_response_body(&value));
-            http_failure.retry_after = http_failure
-                .retry_after
-                .take()
-                .map(|value| self.sanitize_response_body(&value));
-            // A response header already proves rejection even if reading the
-            // error body fails; do not turn that into an uncertain invocation.
-            let raw = match response.bytes().await {
-                Ok(body) => String::from_utf8_lossy(&body).into_owned(),
-                Err(error) => format!("Failed to read Hailo-Ollama error body: {error}"),
-            };
-            http_failure.provider_error_code = crate::dispatch::http_error_code(&raw);
+            let raw = String::from_utf8_lossy(&body);
             let sanitized = self.sanitize_response_body(&raw);
             ::zeroclaw_log::record!(
                 ERROR,
@@ -1045,7 +1043,6 @@ impl HailoOllamaModelProvider {
             return Err(http_failure.into());
         }
 
-        let body = response.bytes().await?;
         let parsed: ApiChatResponse = serde_json::from_slice(&body).map_err(|error| {
             let raw = String::from_utf8_lossy(&body);
             let sanitized = self.sanitize_response_body(&raw);
@@ -1240,11 +1237,11 @@ impl HailoOllamaModelProvider {
         let text = Self::response_text(&response).unwrap_or_default();
         let output_blocks = response.output_blocks(&[]);
         Ok(ChatResponse {
-            output_blocks,
             text: Some(text),
             tool_calls: Vec::new(),
             usage,
             reasoning_content: response.message.thinking,
+            output_blocks,
         })
     }
 
@@ -1255,14 +1252,6 @@ impl HailoOllamaModelProvider {
         temperature: Option<f64>,
         budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
     ) -> anyhow::Result<ApiChatResponse> {
-        if messages
-            .iter()
-            .any(|message| !multimodal::message_image_refs(message).is_empty())
-        {
-            return Err(anyhow::Error::new(NonRetryableProviderError::new(
-                "Hailo-Ollama does not support image inputs",
-            )));
-        }
         let messages = self.convert_messages(messages);
         self.send_request(messages, model, temperature, budget)
             .await
@@ -1537,48 +1526,6 @@ mod tests {
 
         let sanitized = provider.sanitize_response_body("reflected private-prefix-sk-abc");
         assert!(!sanitized.contains("private-prefix-"));
-    }
-
-    #[tokio::test]
-    async fn http_failure_preserves_status_without_reflecting_configured_credentials() {
-        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
-        let secret = "fixture-custom-header-value";
-        let app = axum::Router::new().route("/api/chat", axum::routing::post(move || async move {
-            (axum::http::StatusCode::UNAUTHORIZED,
-             [("x-request-id", secret), ("retry-after", secret)],
-             axum::Json(serde_json::json!({"error":{"code":"fixture_rejected","message":format!("reflected {secret}"),"api_key":"fixture-api-key"}})))
-        }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener");
-        let url = format!("http://{}", listener.local_addr().expect("address"));
-        let server = zeroclaw_spawn::spawn!(async move {
-            axum::serve(listener, app).await.expect("fixture server");
-        });
-        let provider =
-            HailoOllamaModelProvider::new("audit", Some(&url), 5, 5, OllamaTuning::default())
-                .expect("provider")
-                .with_auth_headers(
-                    Some("fixture-api-key"),
-                    &[("X-Fixture".into(), secret.into())].into_iter().collect(),
-                )
-                .expect("headers");
-        let error = provider
-            .chat_with_system(None, "fixture", "fixture", None)
-            .await
-            .expect_err("rejection");
-        let failure = error
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<crate::dispatch::ProviderHttpFailure>())
-            .expect("typed HTTP evidence");
-        assert_eq!(failure.status(), 401);
-        assert!(failure.detail.contains("fixture_rejected"));
-        assert!(!format!("{failure:?}").contains(secret));
-        assert!(!format!("{failure:?}").contains("fixture-api-key"));
-        assert_eq!(failure.request_id.as_deref(), Some("[REDACTED]"));
-        assert_eq!(failure.retry_after.as_deref(), Some("[REDACTED]"));
-        server.abort();
-        let _ = server.await;
     }
 
     #[test]

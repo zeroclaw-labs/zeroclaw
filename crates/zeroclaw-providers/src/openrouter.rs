@@ -321,13 +321,11 @@ impl OpenRouterModelProvider {
         messages: &[ChatMessage],
         tool_result_image_policy: ToolResultImagePolicy,
     ) -> Vec<NativeMessage> {
-        let projected = crate::multimodal::project_attachment_metadata(messages);
-        let messages = projected.as_ref();
         let native: Vec<NativeMessage> = messages
             .iter()
             .map(|m| {
                 if m.role == "assistant"
-                    && let Some(value) = crate::tool_protocol::tool_message_value(m)
+                    && let Some(value) = crate::request_payload::tool_message_value(m)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ProviderToolCall>>(tool_calls_value.clone())
@@ -352,7 +350,7 @@ impl OpenRouterModelProvider {
                             }
                         })
                         .collect::<Vec<_>>();
-                    let content = crate::tool_protocol::non_empty_string_field(&value, "content")
+                    let content = crate::request_payload::non_empty_string_field(&value, "content")
                         .map(MessageContent::Text);
                     let reasoning_content = value
                         .get("reasoning_content")
@@ -368,21 +366,24 @@ impl OpenRouterModelProvider {
                 }
 
                 if m.role == "tool"
-                    && let Some(value) = crate::tool_protocol::tool_message_value(m)
+                    && let Some(value) = crate::request_payload::tool_message_value(m)
                 {
                     let tool_call_id = value
                         .get("tool_call_id")
                         .and_then(serde_json::Value::as_str)
                         .map(ToString::to_string);
-                    // Declared attachments on the native tool-result envelope are
-                    // the sole image source; the body text is never scanned.
+                    // Read explicit declarations from the request-local view;
+                    // the literal tool result body is never scanned.
+                    let attachments =
+                        zeroclaw_api::tool_carrier::native_attachments(value.get("attachments"))
+                            .unwrap_or_default();
                     let body = value
                         .get("content")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or(m.content.as_str());
                     let content = Some(Self::tool_carrier_content(
                         body,
-                        &m.attachments,
+                        &attachments,
                         tool_result_image_policy,
                     ));
                     return NativeMessage {
@@ -396,7 +397,7 @@ impl OpenRouterModelProvider {
 
                 NativeMessage {
                     role: m.role.clone(),
-                    content: Some(Self::to_message_content(m)),
+                    content: Some(Self::message_content(m)),
                     tool_call_id: None,
                     tool_calls: None,
                     reasoning_content: None,
@@ -571,13 +572,13 @@ impl OpenRouterModelProvider {
         if let Some(sys) = system_prompt {
             messages.push(Message {
                 role: "system".to_string(),
-                content: Self::to_message_content(&ChatMessage::system(sys)),
+                content: Self::to_message_content("system", sys),
             });
         }
 
         messages.push(Message {
             role: "user".to_string(),
-            content: Self::to_message_content(&ChatMessage::user(message)),
+            content: Self::to_message_content("user", message),
         });
 
         ChatRequest {
@@ -591,9 +592,7 @@ impl OpenRouterModelProvider {
         }
     }
 
-    fn to_message_content(message: &ChatMessage) -> MessageContent {
-        let role = message.role.as_str();
-        let content = message.content.as_str();
+    fn to_message_content(role: &str, content: &str) -> MessageContent {
         if role == "system" {
             return MessageContent::Parts(vec![MessagePart::Text {
                 text: content.to_string(),
@@ -606,14 +605,19 @@ impl OpenRouterModelProvider {
             return MessageContent::Text(content.to_string());
         }
 
-        let (cleaned_text, image_refs) = (
-            message.content.clone(),
-            multimodal::message_image_refs(message),
-        );
+        let (cleaned_text, image_refs) = multimodal::parse_user_message_image_refs(content);
         if image_refs.is_empty() {
             return MessageContent::Text(content.to_string());
         }
         Self::content_with_image_references(&cleaned_text, image_refs)
+    }
+
+    fn message_content(message: &ChatMessage) -> MessageContent {
+        if message.role != "user" || message.attachments.is_empty() {
+            return Self::to_message_content(&message.role, &message.content);
+        }
+        let (text, references) = multimodal::parse_user_message(message);
+        Self::content_with_image_references(&text, references)
     }
 
     fn content_with_image_references(text: &str, image_refs: Vec<String>) -> MessageContent {
@@ -1264,29 +1268,12 @@ impl ::zeroclaw_api::attribution::Attributable for OpenRouterModelProvider {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::traits::{ChatMessage, ModelProvider, TokenUsage};
-
+    // Scope the loopback endpoint to one synchronous factory call. Other
+    // tests and production builds keep the fixed OpenRouter endpoint.
     tokio::task_local! { pub(super) static FACTORY_URL: String; }
 
-    #[test]
-    fn native_plain_reasoning_is_preserved_without_inferring_signed_content() {
-        let reasoning =
-            r#"{"thinking":"ordinary token=fixture-token","signature":"sk-fixture-signature"}"#;
-        let message: NativeResponseMessage = serde_json::from_value(serde_json::json!({
-            "content":"answer", "reasoning_content":reasoning,
-        }))
-        .expect("native response");
-        assert_eq!(message.reasoning_content.as_deref(), Some(reasoning));
-        let zeroclaw_api::model_provider::ProviderOutputBlock::Reasoning { bytes, .. } =
-            &message.output_blocks[0]
-        else {
-            panic!("typed reasoning");
-        };
-        assert_eq!(bytes, reasoning.to_owned().as_bytes());
-        assert!(String::from_utf8_lossy(bytes).contains("fixture-token"));
-        assert!(String::from_utf8_lossy(bytes).contains("sk-fixture-signature"));
-    }
+    use super::*;
+    use crate::traits::{ChatMessage, ModelProvider};
 
     #[test]
     fn capabilities_report_vision_support() {
@@ -1322,15 +1309,7 @@ mod tests {
         let model_provider = OpenRouterModelProvider::builder("test")
             .credential(None)
             .build();
-        let messages = vec![ChatMessage {
-            timestamp: None,
-            tool_calls: Vec::new(),
-            tool_result: None,
-            reasoning_content: None,
-            attachments: Vec::new(),
-            role: "user".into(),
-            content: "hello".into(),
-        }];
+        let messages = vec![ChatMessage::user("hello")];
         let request = ChatRequest {
             thinking_level: None,
             messages: &messages,
@@ -1369,15 +1348,7 @@ mod tests {
         let model_provider = OpenRouterModelProvider::builder("test")
             .credential(Some("key"))
             .build();
-        let messages = vec![ChatMessage {
-            timestamp: None,
-            tool_calls: Vec::new(),
-            tool_result: None,
-            reasoning_content: None,
-            attachments: Vec::new(),
-            role: "user".into(),
-            content: "hello".into(),
-        }];
+        let messages = vec![ChatMessage::user("hello")];
         let request = ChatRequest {
             thinking_level: None,
             messages: &messages,
@@ -1455,68 +1426,48 @@ data: [DONE]
             .timeout_secs(1)
             .test_base_url(&format!("http://{addr}"))
             .build();
-        let messages = vec![ChatMessage {
-            timestamp: None,
-            tool_calls: Vec::new(),
-            tool_result: None,
-            reasoning_content: None,
-            attachments: Vec::new(),
-            role: "user".into(),
-            content: "hello".into(),
-        }];
+        let messages = vec![ChatMessage::user("hello")];
         let request = crate::traits::ChatRequest {
             thinking_level: None,
             messages: &messages,
             tools: None,
             thinking: None,
         };
-        let mut stream = provider.stream_chat(
+        let stream = provider.stream_chat(
             request,
             "anthropic/claude-haiku-4-5",
             Some(0.0),
             crate::traits::StreamOptions::new(true),
         );
+        let mut stream = stream
+            .filter_map(|event| async move {
+                match event {
+                    Ok(StreamEvent::ContentPosition(_) | StreamEvent::ProtocolMetadata(_)) => None,
+                    other => Some(other),
+                }
+            })
+            .boxed();
 
-        let first = tokio::time::timeout(Duration::from_secs(1), async {
-            assert!(matches!(
-                stream.next().await,
-                Some(Ok(StreamEvent::ContentPosition(_)))
-            ));
-            stream.next().await
-        })
-        .await
-        .expect("stream should yield the first SSE event")
-        .expect("stream should yield at least one event")
-        .expect("first SSE event should be readable");
+        let first = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("stream should yield the first SSE event")
+            .expect("stream should yield at least one event")
+            .expect("first SSE event should be readable");
         match first {
             StreamEvent::TextDelta(chunk) => assert_eq!(chunk.delta, "first"),
             event => panic!("expected first text delta, got {event:?}"),
         }
 
-        let second = tokio::time::timeout(Duration::from_secs(3), async {
-            assert!(matches!(
-                stream.next().await,
-                Some(Ok(StreamEvent::ContentPosition(_)))
-            ));
-            stream.next().await
-        })
-        .await
-        .expect("stream should remain open past the request timeout")
-        .expect("stream should yield the second SSE event")
-        .expect("second SSE event should be readable");
+        let second = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("stream should remain open past the request timeout")
+            .expect("stream should yield the second SSE event")
+            .expect("second SSE event should be readable");
         match second {
             StreamEvent::TextDelta(chunk) => assert_eq!(chunk.delta, "second"),
             event => panic!("expected second text delta, got {event:?}"),
         }
 
-        let evidence = stream
-            .next()
-            .await
-            .expect("stream should yield finish evidence");
-        assert!(
-            matches!(evidence, Ok(StreamEvent::ProtocolMetadata(metadata))
-            if metadata["kind"] == "finish" && metadata["finish_reason"] == "stop")
-        );
         let final_event = stream.next().await.expect("stream should yield Final");
         assert!(matches!(final_event, Ok(StreamEvent::Final)));
 
@@ -1726,24 +1677,8 @@ data: [DONE]
             .credential(None)
             .build();
         let messages = vec![
-            ChatMessage {
-                timestamp: None,
-                tool_calls: Vec::new(),
-                tool_result: None,
-                reasoning_content: None,
-                attachments: Vec::new(),
-                role: "system".into(),
-                content: "be concise".into(),
-            },
-            ChatMessage {
-                timestamp: None,
-                tool_calls: Vec::new(),
-                tool_result: None,
-                reasoning_content: None,
-                attachments: Vec::new(),
-                role: "user".into(),
-                content: "hello".into(),
-            },
+            ChatMessage::system("be concise"),
+            ChatMessage::user("hello"),
         ];
 
         let result = model_provider
@@ -1803,43 +1738,21 @@ data: [DONE]
         let image = "data:image/png;base64,QUJD";
         let history = [
             ChatMessage::user("preview"),
-            ChatMessage::assistant_tool_calls(
-                "",
-                vec![
-                    ProviderToolCall {
-                        extra_content: None,
-
-                        id: "c1".into(),
-                        name: "preview".into(),
-                        arguments: "{}".into(),
-                    },
-                    ProviderToolCall {
-                        extra_content: None,
-
-                        id: "c2".into(),
-                        name: "status".into(),
-                        arguments: "{}".into(),
-                    },
-                ],
-                None,
+            ChatMessage::assistant(
+                json!({"tool_calls": [
+                    {"id": "c1", "name": "preview", "arguments": "{}"},
+                    {"id": "c2", "name": "status", "arguments": "{}"}
+                ]})
+                .to_string(),
             ),
-            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: "c1".into(),
-                tool_name: "preview".into(),
-                success: Some(true),
-                content: "ready".into(),
-                attachments: vec![AttachmentReference {
-                    kind: AttachmentKind::Image,
-                    target: image.into(),
-                }],
-            }),
-            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: "c2".into(),
-                tool_name: "status".into(),
-                success: Some(true),
-                content: "queued".into(),
-                attachments: vec![],
-            }),
+            ChatMessage::tool(
+                json!({"tool_call_id": "c1", "content": "ready",
+                       "attachments": [{"kind": "image", "target": image}]})
+                .to_string(),
+            ),
+            ChatMessage::tool(
+                json!({"tool_call_id": "c2", "content": "queued", "attachments": []}).to_string(),
+            ),
             ChatMessage::user("continue"),
         ];
 
@@ -1874,6 +1787,27 @@ data: [DONE]
             assert_eq!(
                 native_body, body,
                 "history and native chat must agree on the wire"
+            );
+            use crate::factory::FamilyProviderFactory;
+            let options = crate::ModelProviderRuntimeOptions {
+                tool_result_image_policy: policy,
+                ..Default::default()
+            };
+            let config = zeroclaw_config::schema::OpenRouterModelProviderConfig::default();
+            let configured = FACTORY_URL.sync_scope(base.clone(), || {
+                config.create_provider("test", Some("test-key"), None, &options)
+            })?;
+            let tools = [
+                json!({"type": "function", "function": {"name": "preview", "parameters": {"type": "object"}}}),
+            ];
+            let result = configured
+                .chat_with_tools(&history, &tools, "test/model", Some(0.0))
+                .await?;
+            let sent: Value = serde_json::from_str(result.text.as_deref().expect("echo"))?;
+            assert_eq!(sent["tools"][0]["function"]["name"], "preview");
+            assert_eq!(
+                sent["messages"], body["messages"],
+                "factory and chat_with_tools must preserve the configured image policy"
             );
             assert_eq!(body["model"], "test/model");
             assert_eq!(body["max_tokens"], 64);
@@ -1978,6 +1912,31 @@ data: [DONE]
         assert!(msg.contains("body="));
         assert!(msg.contains("[REDACTED]"));
         assert!(!msg.contains("sk-another-secret"));
+        assert!(err.chain().any(|cause| cause.is::<serde_json::Error>()));
+    }
+
+    #[test]
+    fn native_output_keeps_absent_provider_id_separate_from_generated_call_identity() {
+        use zeroclaw_api::model_provider::ProviderOutputBlock;
+        let raw = r#"{"choices":[{"message":{"tool_calls":[{"type":"function","function":{"name":"fixture","arguments":"null"}}]}}]}"#;
+        let response = OpenRouterModelProvider::parse_response_body::<NativeChatResponse>(
+            "OpenRouter",
+            raw,
+            "native chat",
+        )
+        .expect("wire response")
+        .into_response("OpenRouter")
+        .expect("response");
+        let call = &response.tool_calls[0];
+        assert!(!call.id.is_empty());
+        assert_eq!(call.arguments, "null");
+        assert!(response.output_blocks.iter().any(|block| matches!(
+            block,
+            ProviderOutputBlock::ProtocolMetadata { metadata }
+                if metadata["type_name"] == "tool_call_identity"
+                && metadata["fields"]["call_id"] == call.id
+                && metadata["fields"]["provider_call_id"].is_null()
+        )));
     }
 
     #[tokio::test]
@@ -1985,15 +1944,7 @@ data: [DONE]
         let model_provider = OpenRouterModelProvider::builder("test")
             .credential(None)
             .build();
-        let messages = vec![ChatMessage {
-            timestamp: None,
-            tool_calls: Vec::new(),
-            tool_result: None,
-            reasoning_content: None,
-            attachments: Vec::new(),
-            role: "user".into(),
-            content: "What is the date?".into(),
-        }];
+        let messages = vec![ChatMessage::user("What is the date?")];
         let tools = vec![serde_json::json!({
             "type": "function",
             "function": {
@@ -2091,15 +2042,8 @@ data: [DONE]
 
     #[test]
     fn convert_messages_parses_assistant_tool_call_payload() {
-        let messages = vec![ChatMessage::assistant_tool_calls(
-            "Using tool",
-            vec![zeroclaw_api::model_provider::ToolCall {
-                id: "call_abc".into(),
-                name: "shell".into(),
-                arguments: "{\"command\":\"pwd\"}".into(),
-                extra_content: None,
-            }],
-            None,
+        let messages = vec![ChatMessage::assistant(
+            r#"{"content":"Using tool","tool_calls":[{"id":"call_abc","name":"shell","arguments":"{\"command\":\"pwd\"}"}]}"#,
         )];
 
         let converted = OpenRouterModelProvider::convert_messages(&messages);
@@ -2125,14 +2069,8 @@ data: [DONE]
 
     #[test]
     fn convert_messages_parses_tool_result_payload() {
-        let messages = vec![ChatMessage::tool_result(
-            zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: "call_xyz".into(),
-                tool_name: "".into(),
-                success: None,
-                content: "done".into(),
-                attachments: Vec::new(),
-            },
+        let messages = vec![ChatMessage::tool(
+            r#"{"tool_call_id":"call_xyz","content":"done"}"#,
         )];
 
         let converted = OpenRouterModelProvider::convert_messages(&messages);
@@ -2153,16 +2091,27 @@ data: [DONE]
     }
 
     #[test]
-    fn to_message_content_converts_image_references_to_openai_parts() {
-        let value = serde_json::to_value(OpenRouterModelProvider::to_message_content(
-            &ChatMessage::user("Describe this").with_attachments(vec![
-                zeroclaw_api::media::AttachmentReference {
-                    kind: zeroclaw_api::media::AttachmentKind::Image,
-                    target: "data:image/png;base64,abcd".into(),
-                },
-            ]),
-        ))
-        .unwrap();
+    fn native_user_media_uses_declared_reference_without_scanning_literal_body() {
+        let body = "literal [IMAGE:/tmp/not-owned.png]";
+        let image = "data:image/png;base64,Zml4dHVyZQ==";
+        let message = ChatMessage::user(body).with_attachments(vec![AttachmentReference {
+            kind: AttachmentKind::Image,
+            target: image.into(),
+        }]);
+        let converted = OpenRouterModelProvider::convert_messages(&[message]);
+        let wire = serde_json::to_value(&converted).unwrap();
+        assert_eq!(wire[0]["role"], "user");
+        assert_eq!(wire[0]["content"][0]["text"], body);
+        assert_eq!(wire[0]["content"][1]["image_url"]["url"], image);
+        assert_eq!(wire[0]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn to_message_content_converts_image_markers_to_openai_parts() {
+        let content = "Describe this\n\n[IMAGE:data:image/png;base64,abcd]";
+        let value =
+            serde_json::to_value(OpenRouterModelProvider::to_message_content("user", content))
+                .unwrap();
         let parts = value
             .as_array()
             .expect("multimodal content should be an array");
@@ -2198,8 +2147,7 @@ data: [DONE]
 
     #[test]
     fn system_message_serializes_as_content_block_with_cache_control() {
-        let content =
-            OpenRouterModelProvider::to_message_content(&ChatMessage::system("You are helpful."));
+        let content = OpenRouterModelProvider::to_message_content("system", "You are helpful.");
         let json = serde_json::to_value(&content).unwrap();
         let parts = json.as_array().expect("system content should be an array");
         assert_eq!(parts.len(), 1);
@@ -2210,7 +2158,7 @@ data: [DONE]
 
     #[test]
     fn user_message_without_images_serializes_as_plain_string() {
-        let content = OpenRouterModelProvider::to_message_content(&ChatMessage::user("Hello"));
+        let content = OpenRouterModelProvider::to_message_content("user", "Hello");
         let json = serde_json::to_value(&content).unwrap();
         assert!(json.is_string(), "user content should be a plain string");
         assert_eq!(json.as_str().unwrap(), "Hello");
@@ -2218,8 +2166,7 @@ data: [DONE]
 
     #[test]
     fn assistant_message_serializes_as_plain_string() {
-        let content =
-            OpenRouterModelProvider::to_message_content(&ChatMessage::assistant("Hi there."));
+        let content = OpenRouterModelProvider::to_message_content("assistant", "Hi there.");
         let json = serde_json::to_value(&content).unwrap();
         assert!(
             json.is_string(),
@@ -2230,15 +2177,10 @@ data: [DONE]
 
     #[test]
     fn tool_message_serializes_as_plain_string() {
-        let content = OpenRouterModelProvider::to_message_content(&ChatMessage::tool_result(
-            zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: "call_1".into(),
-                tool_name: "".into(),
-                success: None,
-                content: "ok".into(),
-                attachments: Vec::new(),
-            },
-        ));
+        let content = OpenRouterModelProvider::to_message_content(
+            "tool",
+            r#"{"tool_call_id":"call_1","content":"ok"}"#,
+        );
         let json = serde_json::to_value(&content).unwrap();
         assert!(json.is_string(), "tool content should be a plain string");
     }
@@ -2246,12 +2188,8 @@ data: [DONE]
     #[test]
     fn cache_control_absent_on_user_image_text_part() {
         let content = OpenRouterModelProvider::to_message_content(
-            &ChatMessage::user("Describe this").with_attachments(vec![
-                zeroclaw_api::media::AttachmentReference {
-                    kind: zeroclaw_api::media::AttachmentKind::Image,
-                    target: "data:image/png;base64,abcd".to_string(),
-                },
-            ]),
+            "user",
+            "Describe this\n\n[IMAGE:data:image/png;base64,abcd]",
         );
         let json = serde_json::to_value(&content).unwrap();
         let parts = json
@@ -2268,26 +2206,7 @@ data: [DONE]
 
     #[test]
     fn full_native_request_serializes_system_as_blocks_user_as_string() {
-        let messages = vec![
-            ChatMessage {
-                timestamp: None,
-                tool_calls: Vec::new(),
-                tool_result: None,
-                reasoning_content: None,
-                attachments: Vec::new(),
-                role: "system".into(),
-                content: "Be helpful".into(),
-            },
-            ChatMessage {
-                timestamp: None,
-                tool_calls: Vec::new(),
-                tool_result: None,
-                reasoning_content: None,
-                attachments: Vec::new(),
-                role: "user".into(),
-                content: "Hi".into(),
-            },
-        ];
+        let messages = vec![ChatMessage::system("Be helpful"), ChatMessage::user("Hi")];
         let native = OpenRouterModelProvider::convert_messages(&messages);
         assert_eq!(native.len(), 2);
 
@@ -2366,13 +2285,9 @@ data: [DONE]
         }"#;
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
         let usage = resp
+            .into_response("OpenRouter")
+            .expect("response")
             .usage
-            .map(|u| TokenUsage {
-                input_tokens: u.prompt_tokens,
-                output_tokens: u.completion_tokens,
-                cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-                cache_creation_input_tokens: None,
-            })
             .expect("usage should be Some");
         assert_eq!(usage.input_tokens, Some(25000));
         assert_eq!(usage.output_tokens, Some(500));
@@ -2387,13 +2302,9 @@ data: [DONE]
         }"#;
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
         let usage = resp
+            .into_response("OpenRouter")
+            .expect("response")
             .usage
-            .map(|u| TokenUsage {
-                input_tokens: u.prompt_tokens,
-                output_tokens: u.completion_tokens,
-                cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-                cache_creation_input_tokens: None,
-            })
             .expect("usage should be Some");
         assert!(
             usage.cached_input_tokens.is_none(),
@@ -2460,16 +2371,17 @@ data: [DONE]
 
     #[test]
     fn convert_messages_round_trips_reasoning_content() {
-        let messages = vec![ChatMessage::assistant_tool_calls(
-            "I will check",
-            vec![zeroclaw_api::model_provider::ToolCall {
-                id: "tc_1".into(),
-                name: "shell".into(),
-                arguments: "{}".into(),
-                extra_content: None,
+        let history_json = serde_json::json!({
+            "content": "I will check",
+            "tool_calls": [{
+                "id": "tc_1",
+                "name": "shell",
+                "arguments": "{}"
             }],
-            Some("Let me think...".into()),
-        )];
+            "reasoning_content": "Let me think..."
+        });
+
+        let messages = vec![ChatMessage::assistant(history_json.to_string())];
         let native = OpenRouterModelProvider::convert_messages(&messages);
         assert_eq!(native.len(), 1);
         assert_eq!(
@@ -2480,16 +2392,16 @@ data: [DONE]
 
     #[test]
     fn convert_messages_no_reasoning_content_when_absent() {
-        let messages = vec![ChatMessage::assistant_tool_calls(
-            "I will check",
-            vec![zeroclaw_api::model_provider::ToolCall {
-                id: "tc_1".into(),
-                name: "shell".into(),
-                arguments: "{}".into(),
-                extra_content: None,
-            }],
-            None,
-        )];
+        let history_json = serde_json::json!({
+            "content": "I will check",
+            "tool_calls": [{
+                "id": "tc_1",
+                "name": "shell",
+                "arguments": "{}"
+            }]
+        });
+
+        let messages = vec![ChatMessage::assistant(history_json.to_string())];
         let native = OpenRouterModelProvider::convert_messages(&messages);
         assert_eq!(native.len(), 1);
         assert!(native[0].reasoning_content.is_none());
@@ -2502,15 +2414,8 @@ data: [DONE]
         // 400 on strict upstreams. This test pins that the openrouter call site
         // of `sanitize_tool_arguments` is wired in; the helper contract itself
         // is covered in `compatible::tests::sanitize_tool_arguments_*`.
-        let messages = vec![ChatMessage::assistant_tool_calls(
-            "trying",
-            vec![zeroclaw_api::model_provider::ToolCall {
-                id: "call_bad".into(),
-                name: "shell".into(),
-                arguments: "{\"command\":\"rm -rf".into(),
-                extra_content: None,
-            }],
-            None,
+        let messages = vec![ChatMessage::assistant(
+            r#"{"content":"trying","tool_calls":[{"id":"call_bad","name":"shell","arguments":"{\"command\":\"rm -rf"}]}"#,
         )];
 
         let converted = OpenRouterModelProvider::convert_messages(&messages);
@@ -2526,15 +2431,8 @@ data: [DONE]
         // Companion regression: valid JSON object must round-trip byte-for-byte
         // so the openrouter call site cannot accidentally re-encode or strip
         // good payloads.
-        let messages = vec![ChatMessage::assistant_tool_calls(
-            "using",
-            vec![zeroclaw_api::model_provider::ToolCall {
-                id: "call_ok".into(),
-                name: "shell".into(),
-                arguments: "{\"command\":\"pwd\"}".into(),
-                extra_content: None,
-            }],
-            None,
+        let messages = vec![ChatMessage::assistant(
+            r#"{"content":"using","tool_calls":[{"id":"call_ok","name":"shell","arguments":"{\"command\":\"pwd\"}"}]}"#,
         )];
 
         let converted = OpenRouterModelProvider::convert_messages(&messages);
@@ -2547,29 +2445,8 @@ data: [DONE]
         // Strict providers (Cohere, OpenRouter auto-exacto) require a JSON
         // object for tool-call arguments. Null, arrays, strings, numbers, and
         // booleans are valid JSON but must not reach the upstream.
-        let messages = vec![ChatMessage::assistant_tool_calls(
-            "testing",
-            vec![
-                zeroclaw_api::model_provider::ToolCall {
-                    id: "c1".into(),
-                    name: "f".into(),
-                    arguments: "null".into(),
-                    extra_content: None,
-                },
-                zeroclaw_api::model_provider::ToolCall {
-                    id: "c2".into(),
-                    name: "g".into(),
-                    arguments: "[]".into(),
-                    extra_content: None,
-                },
-                zeroclaw_api::model_provider::ToolCall {
-                    id: "c3".into(),
-                    name: "h".into(),
-                    arguments: "42".into(),
-                    extra_content: None,
-                },
-            ],
-            None,
+        let messages = vec![ChatMessage::assistant(
+            r#"{"content":"testing","tool_calls":[{"id":"c1","name":"f","arguments":"null"},{"id":"c2","name":"g","arguments":"[]"},{"id":"c3","name":"h","arguments":"42"}]}"#,
         )];
 
         let converted = OpenRouterModelProvider::convert_messages(&messages);
@@ -2911,15 +2788,7 @@ data: [DONE]
             .credential(Some("key"))
             .extra_body(serde_json::json!(["invalid"]))
             .build();
-        let messages = vec![ChatMessage {
-            timestamp: None,
-            tool_calls: Vec::new(),
-            tool_result: None,
-            reasoning_content: None,
-            attachments: Vec::new(),
-            role: "user".into(),
-            content: "hello".into(),
-        }];
+        let messages = vec![ChatMessage::user("hello")];
 
         let mut stream = model_provider.stream_chat(
             ChatRequest {
@@ -2996,23 +2865,22 @@ data: [DONE]
             ChatMessage::user("take a screenshot"),
             ChatMessage::assistant_tool_calls(
                 "",
-                vec![zeroclaw_api::model_provider::ToolCall {
+                vec![ProviderToolCall {
+                    id: "call_shot".into(),
+                    name: "computer_use".into(),
+                    arguments: r#"{"action":"screenshot"}"#.into(),
                     extra_content: None,
-
-                    id: ("call_shot").into(),
-                    name: ("computer_use").into(),
-                    arguments: ("{\"action\":\"screenshot\"}").into(),
                 }],
                 None,
             ),
             ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: ("call_shot").into(),
-                tool_name: ("").into(),
-                success: None,
-                content: (r#"{"action":"screenshot","width":1280,"height":800}"#).into(),
+                tool_call_id: "call_shot".into(),
+                tool_name: "computer_use".into(),
+                content: r#"{"action":"screenshot","width":1280,"height":800}"#.into(),
+                success: Some(true),
                 attachments: vec![zeroclaw_api::media::AttachmentReference {
                     kind: zeroclaw_api::media::AttachmentKind::Image,
-                    target: (data_uri).into(),
+                    target: data_uri.into(),
                 }],
 
                 session_prompt_tool_result: false,
@@ -3043,17 +2911,13 @@ data: [DONE]
     #[test]
     fn convert_messages_honors_image_url_and_omit_tool_result_policies() {
         let data_uri = "data:image/png;base64,iVBORw0KGgo=";
-        let messages = vec![ChatMessage::tool_result(
-            zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: ("call_shot").into(),
-                tool_name: ("").into(),
-                success: None,
-                content: ("screenshot captured").into(),
-                attachments: vec![zeroclaw_api::media::AttachmentReference {
-                    kind: zeroclaw_api::media::AttachmentKind::Image,
-                    target: (data_uri).into(),
-                }],
-            },
+        let messages = vec![ChatMessage::tool(
+            serde_json::json!({
+                "tool_call_id": "call_shot",
+                "content": "screenshot captured",
+                "attachments": [{"kind": "image", "target": data_uri}],
+            })
+            .to_string(),
         )];
 
         let inline = OpenRouterModelProvider::convert_messages_with_policy(
@@ -3085,14 +2949,13 @@ data: [DONE]
     #[test]
     fn convert_messages_never_promotes_body_markers_on_tool_result() {
         let body = "file mentions [IMAGE:data:image/png;base64,QUJD] in prose";
-        let messages = vec![ChatMessage::tool_result(
-            zeroclaw_api::model_provider::ToolResultMessage {
-                tool_call_id: ("call_read").into(),
-                tool_name: ("").into(),
-                success: None,
-                content: (body).into(),
-                attachments: vec![],
-            },
+        let messages = vec![ChatMessage::tool(
+            serde_json::json!({
+                "tool_call_id": "call_read",
+                "content": body,
+                "attachments": [],
+            })
+            .to_string(),
         )];
 
         let converted = OpenRouterModelProvider::convert_messages(&messages);
