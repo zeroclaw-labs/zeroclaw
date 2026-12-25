@@ -225,12 +225,14 @@ impl crate::session_backend::ExistingSessionAppend for JsonlExistingAppend {
         ));
         authority(&mut |channel_ids| {
             result = (|| {
-                let Some(metadata) = self.store.metadata_for_session(&self.key) else {
+                let Some((owner_agent, owner_channel)) =
+                    self.store.ownership_for_session(&self.key)
+                else {
                     return Ok(ScopedSessionAccess::Missing);
                 };
                 if let Err(denial) = check_session_ownership(
-                    metadata.agent_alias.as_deref(),
-                    metadata.channel_id.as_deref(),
+                    owner_agent.as_deref(),
+                    owner_channel.as_deref(),
                     agent_alias,
                     channel_ids,
                 ) {
@@ -630,6 +632,24 @@ impl SessionStore {
                 metadata.sender_id = sender_id;
             }
         })
+    }
+
+    /// Ownership recorded for an existing session, without parsing the
+    /// transcript. A sidecar-less transcript is unattributed, not absent.
+    /// Authorization uses this so a long history cannot stall other sessions
+    /// while the directory-wide mutation lock is held.
+    fn ownership_for_session(&self, session_key: &str) -> Option<(Option<String>, Option<String>)> {
+        let session_path = self.session_path(session_key);
+        let metadata_path = self.metadata_path(session_key);
+        if !session_path.exists() && !metadata_path.exists() {
+            return None;
+        }
+        let persisted = self
+            .read_metadata(session_key)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Some((persisted.agent_alias, persisted.channel_id))
     }
 
     fn metadata_for_session(&self, session_key: &str) -> Option<SessionMetadata> {
@@ -1307,12 +1327,13 @@ impl SessionBackend for SessionStore {
         ));
         authority(&mut |channel_ids| {
             result = (|| {
-                let Some(metadata) = self.metadata_for_session(session_key) else {
+                let Some((owner_agent, owner_channel)) = self.ownership_for_session(session_key)
+                else {
                     return Ok(ScopedSessionAccess::Missing);
                 };
                 if let Err(denial) = check_session_ownership(
-                    metadata.agent_alias.as_deref(),
-                    metadata.channel_id.as_deref(),
+                    owner_agent.as_deref(),
+                    owner_channel.as_deref(),
                     agent_alias,
                     channel_ids,
                 ) {
@@ -1351,12 +1372,13 @@ impl SessionBackend for SessionStore {
         ));
         authority(&mut |channel_ids| {
             result = (|| {
-                let Some(metadata) = self.metadata_for_session(session_key) else {
+                let Some((owner_agent, owner_channel)) = self.ownership_for_session(session_key)
+                else {
                     return Ok(ScopedSessionAccess::Missing);
                 };
                 if let Err(denial) = check_session_ownership(
-                    metadata.agent_alias.as_deref(),
-                    metadata.channel_id.as_deref(),
+                    owner_agent.as_deref(),
+                    owner_channel.as_deref(),
                     agent_alias,
                     channel_ids,
                 ) {
@@ -1735,11 +1757,9 @@ impl SessionBackend for SessionStore {
         let _guard = self.mutation_guard()?;
         // A transcript without a sidecar is an existing, unattributed
         // session (master wrote every channel transcript this way), not an
-        // absent one; `metadata_for_session` is `None` only when neither file
-        // exists.
-        let ownership = self
-            .metadata_for_session(session_key)
-            .map(|metadata| (metadata.agent_alias, metadata.channel_id));
+        // absent one. Ownership comes from the sidecar; the transcript is
+        // not parsed here.
+        let ownership = self.ownership_for_session(session_key);
         let mut claim = SessionOwnerClaim::Foreign(SessionOwnershipDenial::AtomicCheckUnavailable);
         let mut result = Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -3065,6 +3085,27 @@ mod tests {
         assert_eq!(meta.key, "test_session");
         assert_eq!(meta.message_count, 2);
         assert!(meta.name.is_none());
+    }
+
+    #[test]
+    fn ownership_lookup_does_not_need_the_transcript_body() {
+        let tmp = TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        store
+            .append("owned", &ChatMessage::user("private"))
+            .unwrap();
+        store.set_session_agent_alias("owned", "agent-a").unwrap();
+        assert_eq!(
+            store.ownership_for_session("owned"),
+            Some((Some("agent-a".to_string()), None))
+        );
+        std::fs::write(store.session_path("owned"), b"not-json\n").unwrap();
+        assert_eq!(
+            store.ownership_for_session("owned"),
+            Some((Some("agent-a".to_string()), None)),
+            "authorization reads the sidecar even when the transcript cannot be parsed"
+        );
+        assert!(store.ownership_for_session("missing").is_none());
     }
 
     #[test]

@@ -4870,6 +4870,28 @@ fn channel_history_cap(ctx: &ChannelRuntimeContext) -> usize {
     }
 }
 
+/// How many leading exchange messages sit immediately after `before` in
+/// `after`. A later concurrent append does not count as part of the exchange.
+fn exchange_prefix_kept(
+    before: &[ChatMessage],
+    after: &[ChatMessage],
+    exchange: &[ChatMessage],
+) -> usize {
+    if after.len() < before.len()
+        || before
+            .iter()
+            .zip(after.iter())
+            .any(|(left, right)| left.role != right.role || left.content != right.content)
+    {
+        return 0;
+    }
+    exchange
+        .iter()
+        .zip(after[before.len()..].iter())
+        .take_while(|(want, got)| want.role == got.role && want.content == got.content)
+        .count()
+}
+
 /// Append an internally initiated exchange to a sender's history as one
 /// serialized write, so no concurrent turn lands between its messages.
 ///
@@ -4879,9 +4901,9 @@ fn channel_history_cap(ctx: &ChannelRuntimeContext) -> usize {
 /// on SQLite, best effort elsewhere). A store that declares the write atomic
 /// (`append_exchange_is_atomic`) kept nothing when it reports a failure, so
 /// nothing is read and nothing is mirrored. Otherwise the durable transcript
-/// is read back on a failure, and its growth since the read taken just before
-/// the write says how much of the exchange landed; the cache mirrors exactly
-/// that. A transcript that cannot be read back is evicted from the cache, so
+/// is read back on a failure and installed in the cache, so a concurrent
+/// `sessions_send` cannot be mistaken for exchange rows that never landed.
+/// A transcript that cannot be read back is evicted from the cache, so
 /// the next turn rehydrates instead of building on a guess.
 fn append_bound_exchange(
     ctx: &ChannelRuntimeContext,
@@ -4910,17 +4932,17 @@ fn append_bound_exchange(
         .as_ref()
         .is_some_and(|store| store.append_exchange_is_atomic());
     let durable_before = match ctx.session_store {
-        Some(ref store) if !atomic => load_owned_transcript(store.as_ref(), sender_key, owner)
-            .map_err(|error| {
+        Some(ref store) if !atomic => Some(
+            load_owned_transcript(store.as_ref(), sender_key, owner).map_err(|error| {
                 anyhow::Error::new(error)
                     .context("conversation history could not be read before the write")
-            })?
-            .len(),
-        _ => 0,
+            })?,
+        ),
+        _ => None,
     };
 
-    let (kept, failure) = match ctx.session_store {
-        None => (messages.len(), None),
+    let (kept, failure, durable_after) = match ctx.session_store {
+        None => (messages.len(), None, None),
         Some(ref store) => {
             let persisted = match owner {
                 Some(owner) => match store.append_exchange_as_owner(sender_key, owner, messages) {
@@ -4933,16 +4955,19 @@ fn append_bound_exchange(
                 None => store.append_exchange(sender_key, messages),
             };
             match persisted {
-                Ok(()) => (messages.len(), None),
-                Err(error) if atomic => (0, Some(anyhow::Error::new(error))),
+                Ok(()) => (messages.len(), None, None),
+                Err(error) if atomic => (0, Some(anyhow::Error::new(error)), None),
                 Err(error) => match load_owned_transcript(store.as_ref(), sender_key, owner) {
-                    Ok(durable) => (
-                        durable
-                            .len()
-                            .saturating_sub(durable_before)
-                            .min(messages.len()),
-                        Some(anyhow::Error::new(error)),
-                    ),
+                    Ok(durable) => {
+                        // Length growth is not evidence of what this exchange
+                        // wrote: `sessions_send` can append without the persist
+                        // lock, and a take-back can remove that later row. The
+                        // cache is rebuilt from this durable snapshot.
+                        let kept = durable_before
+                            .as_ref()
+                            .map_or(0, |before| exchange_prefix_kept(before, &durable, messages));
+                        (kept, Some(anyhow::Error::new(error)), Some(durable))
+                    }
                     Err(read_error) => {
                         ctx.conversation_histories
                             .lock()
@@ -4958,7 +4983,17 @@ fn append_bound_exchange(
         }
     };
 
-    if kept > 0 {
+    if let Some(mut durable) = durable_after {
+        let max_history = channel_history_cap(ctx);
+        if durable.len() > max_history {
+            durable.drain(..durable.len() - max_history);
+        }
+        ctx.conversation_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(sender_key.to_string(), durable);
+        let _ = reconcile_breadcrumb_flag_with_cache(ctx, sender_key);
+    } else if kept > 0 {
         let max_history = channel_history_cap(ctx);
         let marker_in_cache = {
             let mut histories = ctx
@@ -23837,11 +23872,11 @@ fn bound_exchange_reconciles_a_failure_after_mutation() {
     assert_eq!(durable.len(), 5);
     assert_eq!(
         cached.len(),
-        3,
-        "the cache gained exactly what the store kept"
+        durable.len(),
+        "the cache is rebuilt from the durable transcript"
     );
-    assert_eq!(cached[1].content, "[cron:job-1 reminder] Remind me");
-    assert_eq!(cached[2].content, "Reminder sent.");
+    assert_eq!(cached[3].content, "[cron:job-1 reminder] Remind me");
+    assert_eq!(cached[4].content, "Reminder sent.");
 
     // A store that kept nothing of the exchange leaves the cache as it was,
     // although the transcript is longer than the cache and already ends with
@@ -23880,7 +23915,123 @@ fn bound_exchange_reconciles_a_failure_after_mutation() {
         .peek(sender)
         .cloned()
         .unwrap_or_default();
-    assert_eq!(cached.len(), 1, "nothing landed, so nothing is mirrored");
+    assert_eq!(
+        cached
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>(),
+        backend
+            .load(sender)
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>(),
+        "a failed write rebuilds the cache from the durable transcript"
+    );
+    assert_eq!(
+        cached
+            .iter()
+            .filter(|message| message.content == "[cron:job-2 reminder] Remind me")
+            .count(),
+        1,
+        "the refused exchange is not invented as a second copy"
+    );
+}
+
+/// A concurrent `sessions_send` can land after a failed non-atomic exchange.
+/// Length growth would then treat that send as part of the exchange. The
+/// cache must be the durable transcript, including the send and excluding
+/// any exchange row that never landed.
+#[cfg(test)]
+#[test]
+fn bound_exchange_failure_reloads_a_concurrent_send() {
+    use std::sync::Mutex as StdMutex;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_providers::ChatMessage;
+
+    struct FailsAfterConcurrentSend {
+        messages: StdMutex<Vec<ChatMessage>>,
+    }
+    impl SessionBackend for FailsAfterConcurrentSend {
+        fn load(&self, _key: &str) -> Vec<ChatMessage> {
+            self.messages.lock().unwrap().clone()
+        }
+        fn append(&self, _key: &str, msg: &ChatMessage) -> std::io::Result<()> {
+            self.messages.lock().unwrap().push(msg.clone());
+            Ok(())
+        }
+        fn append_exchange(&self, key: &str, messages: &[ChatMessage]) -> std::io::Result<()> {
+            self.append(key, &messages[0])?;
+            self.append(key, &ChatMessage::user("concurrent send"))?;
+            Err(std::io::Error::other(
+                "exchange failed after a partial write",
+            ))
+        }
+        fn remove_last(&self, _key: &str) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn list_sessions(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn get_session_trim_breadcrumb(&self, _key: &str) -> std::io::Result<Option<bool>> {
+            Ok(Some(false))
+        }
+    }
+
+    let backend = Arc::new(FailsAfterConcurrentSend {
+        messages: StdMutex::new(vec![ChatMessage::user("recent")]),
+    });
+    let ctx = test_channel_ctx_with_backend(backend.clone());
+    let sender = "bound_exchange_concurrent_send_key";
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(sender.to_string(), vec![ChatMessage::user("recent")]);
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(sender.to_string(), false);
+
+    let error = append_bound_exchange(
+        ctx.as_ref(),
+        sender,
+        &[
+            ChatMessage::user("[cron:job-1 reminder] Remind me"),
+            ChatMessage::assistant("Reminder sent."),
+        ],
+    )
+    .expect_err("the failure must be reported");
+    assert!(error.to_string().contains("kept its first 1"), "{error:#}");
+
+    let durable = backend.load(sender);
+    let cached = ctx
+        .conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(sender)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        durable
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "recent",
+            "[cron:job-1 reminder] Remind me",
+            "concurrent send"
+        ]
+    );
+    assert_eq!(
+        cached
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>(),
+        durable
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>(),
+        "the cache keeps the concurrent send and does not invent the unwritten reply"
+    );
 }
 
 /// A store that declares its exchange write atomic is never read around it:
