@@ -66,6 +66,8 @@ mod sop_list_cli;
 #[cfg(feature = "agent-runtime")]
 mod status_memory_cli;
 #[cfg(feature = "agent-runtime")]
+mod user_cli;
+#[cfg(feature = "agent-runtime")]
 mod verifiable_intent_notice_visibility;
 #[cfg(feature = "gateway")]
 mod whatsapp_webhook_security;

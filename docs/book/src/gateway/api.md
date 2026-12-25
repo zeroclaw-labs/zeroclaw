@@ -194,7 +194,8 @@ The CLI counterpart is `zeroclaw config patch <file-or-stdin>`, which applies
 the same op set and returns the same structured response shape (`--json` for
 scripts). The op set goes through the running daemon when the patch touches
 the authorization sections (`[users]`, `[permission_profiles]`, `[oidc]`,
-`security.trust_daemon_uid`) and the daemon can take every write in it, and
+`security.trust_daemon_uid`, `[security.password_auth]`) and the daemon can
+take every write in it, and
 against the local Config otherwise. A patch bound for the daemon fails and
 saves nothing if it has any `test` op, because the CLI would check the
 `test` against the file, not the daemon's live configuration that the patch

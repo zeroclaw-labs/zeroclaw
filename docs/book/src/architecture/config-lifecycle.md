@@ -22,6 +22,7 @@ For the build order, tracked-output rules, and drift checks that turn the typed 
 | Schema-mirror overrides | `ZEROCLAW_<lowercase_path>` with `__` for dots | In-memory only | Each `Config::load_or_init()` |
 | Disk-only CLI config writes | Config and alias writes outside daemon-routed agent-alias paths | `save_dirty()` to `config.toml` | Next load/reload unless the current command uses the new in-memory value. A running daemon may commit authorization edits at save time; see [Saved vs applied](#saved-vs-applied) |
 | Daemon-routed CLI agent mutations | With `agent-runtime`, agent-targeting `config set` / `config init` and agent-alias create, rename, and delete | Daemon RPC (`config/*` and `agents/delete*`) while running; guarded disk writes when offline | The daemon coordinates the mutation; agent-targeting `config patch` refuses while the daemon owns config |
+| Daemon-committed CLI authorization writes | `config set` / `config patch` of authorization sections, and `zeroclaw user`, when this configuration's running daemon accepts the edit | Daemon RPC (`config/*`) commit | Published at save time; see [Saved vs applied](#saved-vs-applied) |
 | RPC and TUI config writes | `config/*` RPC methods used by zerocode | Admitted config commit: `save_dirty()` then publish | Published config pair and accepted authorization policy update before success; daemon-owned subsystems that need rebuilding still need reload |
 | Quickstart apply | Shared web, CLI, and zerocode apply path | Staged apply completed as a config commit (supervised surfaces) | Web and RPC can signal daemon reload; standalone CLI applies on next load/reload |
 | Gateway config writes | Config API handlers through `persist_and_swap()` | Admitted config commit: `save_dirty()` then publish | Published config pair and accepted authorization policy update before success; shared with RPC in a supervised run; other daemon subsystems apply after reload |
@@ -158,10 +159,11 @@ agent-alias mutations use the running daemon's RPC; agent-targeting
 `config patch` refuses while the daemon owns config.
 
 Authorization sections (`[users]`, `[permission_profiles]`, `[oidc]`,
-`security.trust_daemon_uid`) are the exception: this configuration's running
-daemon commits a `zeroclaw config set` or `config patch` edit to them and
-publishes it at save time; when it does not, the CLI saves the file and
-reports the edit pending reload, or fails without saving. See
+`security.trust_daemon_uid`, `[security.password_auth]`) are the exception:
+this configuration's running daemon commits a `zeroclaw config set`,
+`config patch`, or `zeroclaw user` edit to them and publishes it at save
+time; when it does not, the CLI saves the file and reports the edit pending
+reload, or fails without saving. See
 [When authorization edits take effect](../security/authentication.md#when-authorization-edits-take-effect).
 
 Standalone `zeroclaw gateway start` has no daemon supervisor. Its reload

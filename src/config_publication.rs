@@ -1,9 +1,10 @@
-//! Commit authorization edits made by `zeroclaw config` through the running
-//! daemon.
+//! Commit authorization edits made by `zeroclaw config` and `zeroclaw user`
+//! through the running daemon.
 //!
 //! The daemon compiles the policy it enforces from the `[users]`,
-//! `[permission_profiles]` and `[oidc]` sections and
-//! `security.trust_daemon_uid` (`zeroclaw_runtime::rpc::auth::auth_inputs`).
+//! `[permission_profiles]` and `[oidc]` sections,
+//! `security.trust_daemon_uid`, and `[security.password_auth]`
+//! (`zeroclaw_runtime::rpc::auth::auth_inputs`).
 //! An edit that only rewrites config.toml leaves a running daemon enforcing
 //! the previous policy while the CLI reports success.
 //!
@@ -18,8 +19,10 @@
 //! names.
 //!
 //! While one runs, an edit that writes the authorization inputs, or changes
-//! them, goes to the daemon (`config/set` or `config/set-many`), which
-//! validates, saves, swaps and publishes it as one step. A write that
+//! them, goes to the daemon (`config/set` or `config/set-many`, or for a
+//! roster entry's removal or a cleared secret `config/map-key-delete` or
+//! `config/delete`), which validates, saves, swaps and publishes it as one
+//! step. A write that
 //! re-asserts the value already in the file goes to the daemon too: the file
 //! is not what the daemon enforces. When the daemon cannot be reached, is not
 //! the process the heartbeat names, runs another release or refuses this
@@ -58,8 +61,11 @@ use chrono::Utc;
 use serde_json::Value;
 use zeroclaw_runtime::daemon::{STATUS_FLUSH_SECONDS, state_file_path};
 use zeroclaw_runtime::live_config_authority::{ConfigOwnershipError, ConfigOwnershipGuard};
-use zeroclaw_runtime::rpc::auth::{auth_inputs, validate_accepted_auth_config};
-use zeroclaw_runtime::rpc::types::{ConfigSetManyParams, ConfigSetParams};
+use zeroclaw_runtime::rpc::auth::{auth_inputs, is_auth_input_path, validate_accepted_auth_config};
+use zeroclaw_runtime::rpc::types::{
+    ConfigDeleteParams, ConfigMapKeyDeleteParams, ConfigMapKeysParams, ConfigMapKeysResult,
+    ConfigSetManyParams, ConfigSetParams,
+};
 
 use crate::config::Config;
 use crate::daemon_rpc::CLI_VERSION;
@@ -69,20 +75,6 @@ use crate::daemon_rpc::{self, DaemonCallError};
 /// connections.
 const RECONNECT_WINDOW: Duration = Duration::from_secs(3);
 const RECONNECT_INTERVAL: Duration = Duration::from_millis(250);
-
-/// Whether the dotted property `path` writes one of the [`auth_inputs`]: the
-/// `oidc`, `users` or `permission_profiles` section or anything under it, or
-/// `security.trust_daemon_uid`.
-///
-/// A surface that edits configuration outside the daemon uses this where
-/// comparing [`auth_inputs`] before and after the edit is not enough: a write
-/// that re-asserts the value already in the file changes nothing there, yet
-/// the running daemon may still enforce another one.
-fn is_auth_input_path(path: &str) -> bool {
-    let section = path.split_once('.').map_or(path, |(section, _)| section);
-    matches!(section, "oidc" | "users" | "permission_profiles")
-        || path == "security.trust_daemon_uid"
-}
 
 /// The authorization inputs as they stood before a command staged its edit,
 /// and the configuration they came from, which tells whether the policy they
@@ -249,6 +241,12 @@ pub(crate) enum Publication {
     /// The daemon validated, saved, swapped and published the edit. The
     /// caller must NOT save locally.
     Applied,
+    /// The daemon took the request but its live configuration already
+    /// lacked what the edit removes, so it changed and saved nothing: an
+    /// entry the file carries that the daemon never loaded, such as one
+    /// added by hand since it started. Save locally, so the file stops
+    /// carrying it too; the daemon has nothing to apply.
+    DaemonUnchanged,
     /// A daemon runs, or may be starting, but did not take the edit: it could
     /// not be asked, is not this configuration's, refused the caller at the
     /// handshake, or was never asked because the write has no daemon path, no
@@ -287,7 +285,7 @@ impl Publication {
                 )
                 .await
             }
-            Self::NotAuthorizationEdit | Self::NoDaemon => {
+            Self::NotAuthorizationEdit | Self::NoDaemon | Self::DaemonUnchanged => {
                 Box::pin(config.save_dirty_with_comments(annotations)).await
             }
         }
@@ -298,7 +296,7 @@ impl Publication {
     /// has nothing to apply.
     pub(crate) fn envelope_field(&self) -> Option<Value> {
         match self {
-            Self::NotAuthorizationEdit | Self::NoDaemon => None,
+            Self::NotAuthorizationEdit | Self::NoDaemon | Self::DaemonUnchanged => None,
             Self::Applied => Some(serde_json::json!({ "applied": true })),
             Self::Pending { reason, .. } => Some(serde_json::json!({
                 "applied": false,
@@ -308,8 +306,8 @@ impl Publication {
         }
     }
 
-    /// Print the human notice to stderr (nothing for `NotAuthorizationEdit`
-    /// or `NoDaemon`). With `json` output the envelope's `daemon` member
+    /// Print the human notice to stderr (nothing for `NotAuthorizationEdit`,
+    /// `NoDaemon` or `DaemonUnchanged`). With `json` output the envelope's `daemon` member
     /// carries the outcome instead, so stderr stays clean for the machine
     /// reading it.
     pub(crate) fn report(&self, json: bool) {
@@ -323,7 +321,7 @@ impl Publication {
 
     fn notice(&self) -> Option<String> {
         match self {
-            Self::NotAuthorizationEdit | Self::NoDaemon => None,
+            Self::NotAuthorizationEdit | Self::NoDaemon | Self::DaemonUnchanged => None,
             Self::Applied => Some(crate::t(
                 "cli-config-auth-applied",
                 "Authorization change applied to the running daemon.",
@@ -524,6 +522,7 @@ pub(crate) async fn commit_set(
         true,
         holds_config_ownership,
         None,
+        |_| true,
     )
     .await
 }
@@ -567,8 +566,123 @@ pub(crate) async fn commit_set_many(
         false,
         holds_config_ownership,
         uncheckable_test,
+        |_| true,
     )
     .await
+}
+
+/// Same for clearing the property `path` through `config/delete`, which
+/// writes it empty. `config/set` refuses to overwrite a secret with an empty
+/// value, so this is how the daemon takes the clearing of one, as when
+/// `zeroclaw user disable-password` removes a roster password.
+pub(crate) async fn commit_delete(
+    before: &AuthSnapshot,
+    staged: &Config,
+    path: &str,
+) -> anyhow::Result<Publication> {
+    if !(before.changed_by(staged)? || is_auth_input_path(path)) {
+        return Ok(Publication::NotAuthorizationEdit);
+    }
+    let params = serde_json::to_value(ConfigDeleteParams {
+        prop: path.to_owned(),
+    })?;
+    commit(
+        before,
+        staged,
+        "config/delete",
+        params,
+        path,
+        false,
+        false,
+        None,
+        |_| true,
+    )
+    .await
+}
+
+/// Same for removing the entry `key` from the map section `section` through
+/// `config/map-key-delete`, as when `zeroclaw user remove` deletes a roster
+/// entry. A daemon that applies it ends the entry's bindings for established
+/// and new connections at once. One whose live configuration has no such
+/// entry answers that it deleted nothing, which is
+/// `Publication::DaemonUnchanged`.
+pub(crate) async fn commit_map_key_delete(
+    before: &AuthSnapshot,
+    staged: &Config,
+    section: &str,
+    key: &str,
+) -> anyhow::Result<Publication> {
+    let path = format!("{section}.{key}");
+    if !(before.changed_by(staged)? || is_auth_input_path(&path)) {
+        return Ok(Publication::NotAuthorizationEdit);
+    }
+    let params = serde_json::to_value(ConfigMapKeyDeleteParams {
+        path: section.to_owned(),
+        key: key.to_owned(),
+    })?;
+    commit(
+        before,
+        staged,
+        "config/map-key-delete",
+        params,
+        &path,
+        false,
+        false,
+        None,
+        |answer| answer.get("deleted").and_then(Value::as_bool) != Some(false),
+    )
+    .await
+}
+
+/// What the daemon serving a configuration showed of a map section's entries.
+#[derive(Debug)]
+pub(crate) enum LiveMapKeys {
+    /// No daemon would take an edit from this command: no recent heartbeat
+    /// names one, its endpoint is unreachable or not this configuration's, it
+    /// runs another release, its handshake failed, it refused this caller at
+    /// the handshake, or a check of which process serves its named pipe could
+    /// not be completed. A commit that follows reports why, and reaches no
+    /// daemon's roster.
+    NoDaemon,
+    /// The entry names the daemon holds.
+    Keys(Vec<String>),
+    /// The daemon bound this caller but did not show the entries: it refused
+    /// or rejected the read, never answered, or answered something else. A
+    /// commit could still reach its roster unseen.
+    Unread { detail: String },
+}
+
+/// The entries under the map section `section` that the daemon serving
+/// `config` holds live, asked of the daemon a recent heartbeat names. Unlike
+/// a commit, this never probes the ownership lock.
+pub(crate) async fn live_map_keys(config: &Config, section: &str) -> LiveMapKeys {
+    let Some(pid) = running_daemon(config) else {
+        return LiveMapKeys::NoDaemon;
+    };
+    let params = match serde_json::to_value(ConfigMapKeysParams {
+        path: section.to_owned(),
+    }) {
+        Ok(params) => params,
+        Err(error) => {
+            return LiveMapKeys::Unread {
+                detail: error.to_string(),
+            };
+        }
+    };
+    match send(config, pid, "config/map-keys", params).await {
+        Ok(answer) => match serde_json::from_value::<ConfigMapKeysResult>(answer) {
+            Ok(result) => LiveMapKeys::Keys(result.keys),
+            Err(error) => LiveMapKeys::Unread {
+                detail: error.to_string(),
+            },
+        },
+        Err(
+            DaemonCallError::RequestRefused { message, .. }
+            | DaemonCallError::Rejected { message, .. },
+        ) => LiveMapKeys::Unread { detail: message },
+        Err(DaemonCallError::NoAnswer { detail }) => LiveMapKeys::Unread { detail },
+        Err(_) => LiveMapKeys::NoDaemon,
+    }
 }
 
 /// The property a notice that a batch's outcome is unknown points at. The
@@ -839,7 +953,9 @@ fn nothing_listening(error: &DaemonCallError) -> bool {
 /// `config` is the CLI's config with the edit staged; `check_path` is the
 /// property a caller should inspect when the outcome is unknown;
 /// `uncheckable_test` is the property a batch's first `test` op checked on
-/// `config`, if any.
+/// `config`, if any; `changed` tells from the daemon's answer whether it
+/// changed anything, and an answer that it did not is
+/// `Publication::DaemonUnchanged`.
 async fn commit(
     before: &AuthSnapshot,
     config: &Config,
@@ -849,6 +965,7 @@ async fn commit(
     suggest_patch: bool,
     holds_config_ownership: bool,
     uncheckable_test: Option<&str>,
+    changed: fn(&Value) -> bool,
 ) -> anyhow::Result<Publication> {
     let pid = match daemon_presence(config, holds_config_ownership) {
         DaemonPresence::Running(pid) => pid,
@@ -873,7 +990,8 @@ async fn commit(
         .into());
     }
     let (reason, detail) = match send(config, pid, method, params).await {
-        Ok(_) => return Ok(Publication::Applied),
+        Ok(answer) if changed(&answer) => return Ok(Publication::Applied),
+        Ok(_) => return Ok(Publication::DaemonUnchanged),
         #[cfg(windows)]
         Err(DaemonCallError::UnverifiableEndpoint { detail }) => {
             (PendingReason::UnverifiedEndpoint, detail)
@@ -986,6 +1104,7 @@ mod tests {
                     UserConfig {
                         principal_id: None,
                         uid: Some(4242),
+                        password_hash: None,
                         permission_profiles: vec!["operator".into()],
                     },
                 );
@@ -1028,6 +1147,8 @@ mod tests {
             "permission_profiles",
             "permission_profiles.admin.admin",
             "security.trust_daemon_uid",
+            "security.password_auth",
+            "security.password_auth.enabled",
         ] {
             assert!(is_auth_input_path(path), "{path} is an authorization input");
         }
@@ -1037,6 +1158,7 @@ mod tests {
             "security",
             "security.trust_daemon_uid_extra",
             "security.sandbox.enabled",
+            "security.password_auth_extra",
             "usersx.me.uid",
             "oidc_providers.corp",
             "permission_profiles_extra",
@@ -1096,6 +1218,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4242),
+                password_hash: None,
                 permission_profiles: vec!["operator".into()],
             },
         );
@@ -1154,6 +1277,12 @@ mod tests {
                 .iter()
                 .any(|name| name == "security.trust_daemon_uid"),
             "security.trust_daemon_uid was not exercised: {exercised:?}"
+        );
+        assert!(
+            exercised
+                .iter()
+                .any(|name| name.starts_with("security.password_auth")),
+            "security.password_auth was not exercised: {exercised:?}"
         );
     }
 
@@ -1296,6 +1425,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4242),
+                password_hash: None,
                 permission_profiles: Vec::new(),
             },
         );
@@ -1315,6 +1445,7 @@ mod tests {
                 UserConfig {
                     principal_id: None,
                     uid: Some(uid),
+                    password_hash: None,
                     permission_profiles: vec!["operator".into()],
                 },
             );
@@ -1479,6 +1610,8 @@ mod tests {
     fn envelope_field_reports_whether_the_daemon_applied_the_edit() {
         assert_eq!(Publication::NotAuthorizationEdit.envelope_field(), None);
         assert_eq!(Publication::NoDaemon.envelope_field(), None);
+        assert_eq!(Publication::DaemonUnchanged.envelope_field(), None);
+        assert_eq!(Publication::DaemonUnchanged.notice(), None);
         assert_eq!(
             Publication::Applied.envelope_field(),
             Some(serde_json::json!({ "applied": true }))
@@ -2087,6 +2220,62 @@ mod tests {
         assert!(
             matches!(publication, Publication::NoDaemon),
             "a stale heartbeat: {publication:?}"
+        );
+    }
+
+    /// Without a running daemon, a delete is classified like a write: one
+    /// under the authorization inputs looks for the daemon, and finds none,
+    /// even when it changes nothing, and one outside them never looks.
+    #[tokio::test]
+    async fn deletes_are_classified_like_writes_without_a_daemon() {
+        let (_dir, config) = scratch_config();
+        let mut with_bob = config.clone();
+        with_bob.users.insert(
+            "bob".into(),
+            UserConfig {
+                principal_id: None,
+                uid: Some(4242),
+                password_hash: None,
+                permission_profiles: vec!["operator".into()],
+            },
+        );
+        let before = AuthSnapshot::capture(&with_bob).expect("encodes");
+
+        let publication = commit_map_key_delete(&before, &config, "users", "bob")
+            .await
+            .expect("classifies");
+        assert!(
+            matches!(publication, Publication::NoDaemon),
+            "removing a roster entry with no daemon: {publication:?}"
+        );
+        let publication = commit_delete(&before, &with_bob, "users.bob.password_hash")
+            .await
+            .expect("classifies");
+        assert!(
+            matches!(publication, Publication::NoDaemon),
+            "clearing a roster secret that changes nothing still looks: {publication:?}"
+        );
+
+        let publication = commit_delete(&before, &with_bob, "gateway.host")
+            .await
+            .expect("classifies");
+        assert!(
+            matches!(publication, Publication::NotAuthorizationEdit),
+            "{publication:?}"
+        );
+        let publication = commit_map_key_delete(&before, &with_bob, "agents", "helper")
+            .await
+            .expect("classifies");
+        assert!(
+            matches!(publication, Publication::NotAuthorizationEdit),
+            "{publication:?}"
+        );
+        assert!(
+            matches!(
+                live_map_keys(&with_bob, "users").await,
+                LiveMapKeys::NoDaemon
+            ),
+            "no heartbeat names a daemon to ask"
         );
     }
 
