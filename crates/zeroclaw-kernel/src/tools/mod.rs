@@ -50,7 +50,10 @@ pub use zeroclaw_tools::calculator::CalculatorTool;
 pub use zeroclaw_tools::canvas::{ALLOWED_CONTENT_TYPES, MAX_CONTENT_SIZE};
 pub use zeroclaw_tools::canvas::{CanvasStore, CanvasTool};
 #[cfg(feature = "tools-external")]
-pub use zeroclaw_tools::capability_status::{CapabilityStatusCallerHandle, CapabilityStatusTool};
+pub use zeroclaw_tools::capability_status::{
+    BrowserReadinessResolver, BrowserReadinessView, CapabilityStatusCallerHandle,
+    CapabilityStatusTool,
+};
 pub use zeroclaw_tools::channel_room::ChannelRoomTool;
 #[cfg(feature = "tool-claude-code")]
 pub use zeroclaw_tools::claude_code::ClaudeCodeTool;
@@ -1828,6 +1831,20 @@ pub use crate::plugin_runtime::plugin_host_services;
 #[cfg(all(test, feature = "plugins-wasm"))]
 use crate::plugin_runtime::plugin_tls_secret_properties;
 
+/// Resolve `[browser]` readiness facts from live config when the daemon
+/// published a handle, otherwise from the registry's owning root config.
+#[cfg(feature = "tools-external")]
+fn capability_status_settings_resolver(
+    live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+    root_config: Arc<Config>,
+) -> BrowserReadinessResolver {
+    if let Some(live) = live_config {
+        Arc::new(move || BrowserReadinessView::from_config(&live.read()))
+    } else {
+        Arc::new(move || BrowserReadinessView::from_config(&root_config))
+    }
+}
+
 /// Host services for a registry that serves `dispatch.wake`, plus the slot its
 /// tools read inherited capabilities from.
 ///
@@ -2587,15 +2604,14 @@ fn all_tools_with_runtime_on_thread(
     #[cfg(feature = "tools-external")]
     if select_tool!("capability_status") {
         let caller = CapabilityStatusCallerHandle::new();
+        let settings = capability_status_settings_resolver(
+            live_config.clone(),
+            Arc::clone(&root_config_shared),
+        );
         register_tool!(
             "capability_status",
             Arc::new(RateLimitedTool::new(
-                CapabilityStatusTool::new_with_caller(
-                    security.clone(),
-                    browser_config,
-                    root_config.tools.is_enabled("browser"),
-                    caller.clone(),
-                ),
+                CapabilityStatusTool::new_with_resolver(security.clone(), settings, caller.clone()),
                 security.clone(),
             ))
         );
@@ -6975,25 +6991,21 @@ permissions = ["http_client"]
         let mem: Arc<dyn Memory> =
             Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
 
-        let browser = BrowserConfig {
-            enabled: true,
-            automation_enabled: true,
-            allowed_domains: vec!["bad host".into()],
-            session_name: None,
-            ..BrowserConfig::default()
-        };
         let http = zeroclaw_config::schema::HttpRequestConfig::default();
-        let cfg = test_config(&tmp);
+        let mut cfg = test_config(&tmp);
+        cfg.browser.enabled = true;
+        cfg.browser.automation_enabled = true;
+        cfg.browser.allowed_domains = vec!["bad host".into()];
 
         let tools = all_tools(
-            Arc::new(test_config(&tmp)),
+            Arc::new(cfg.clone()),
             &security,
             &zeroclaw_config::schema::RiskProfileConfig::default(),
             "test-agent",
             mem,
             None,
             None,
-            &browser,
+            &cfg.browser,
             &http,
             &zeroclaw_config::schema::WebFetchConfig::default(),
             tmp.path(),
@@ -7118,6 +7130,105 @@ permissions = ["http_client"]
         assert_eq!(payload["state"], "policy_blocked");
         assert_eq!(payload["reason"], "browser_tool_excluded");
         assert_eq!(payload["grants_access"], false);
+    }
+
+    /// Factory-built `capability_status` must follow a later `[browser]`
+    /// publication instead of the settings copied at registry construction.
+    #[tokio::test]
+    #[cfg(feature = "tools-external")]
+    async fn capability_status_reads_live_browser_settings_at_query_time() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy::default());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
+        let mut cfg = test_config(&tmp);
+        cfg.browser.enabled = true;
+        cfg.browser.automation_enabled = false;
+        cfg.browser.allowed_domains = vec!["example.com".into()];
+        cfg.browser.backend = "agent_browser".into();
+        let live_config = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+        let runtime: Arc<dyn RuntimeAdapter> = Arc::new(NativeRuntime::new());
+        let built = all_tools_with_runtime(
+            Arc::new(cfg.clone()),
+            &security,
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            Arc::clone(&runtime),
+            mem,
+            None,
+            None,
+            &cfg.browser,
+            &cfg.http_request,
+            &cfg.web_fetch,
+            tmp.path(),
+            &cfg.agents,
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(live_config.handle()),
+        )
+        .expect("tool registry builds");
+        let assembled = crate::tools::scoped::ScopedToolRegistry::assemble(
+            crate::tools::scoped::ScopedAssembly {
+                interactive: false,
+                config: &cfg,
+                agent_alias: "test-agent",
+                security: &security,
+                built,
+                skills: &[],
+                runtime,
+                caller_allowed: None,
+                connect_mcp: false,
+                connect_peripherals: false,
+                exclude_memory: false,
+                acp_delivery: false,
+                list_deferred_mcp_specs: false,
+                emit_assembly_logs: false,
+                mcp_registry: None,
+            },
+        )
+        .await;
+        let status = assembled
+            .registry
+            .iter()
+            .find(|tool| tool.name() == "capability_status")
+            .expect("capability_status remains callable");
+        let first = status
+            .execute(serde_json::json!({"capability": "browser"}))
+            .await
+            .unwrap();
+        let first_payload = first
+            .output
+            .data()
+            .cloned()
+            .unwrap_or_else(|| serde_json::from_str(first.output.as_str()).unwrap());
+        assert_eq!(first_payload["state"], "disabled");
+
+        let mut enabled = live_config.snapshot();
+        enabled.browser.automation_enabled = true;
+        let revision = live_config.next_revision().unwrap();
+        live_config.publish(revision, enabled).unwrap();
+
+        let second = status
+            .execute(serde_json::json!({"capability": "browser"}))
+            .await
+            .unwrap();
+        let second_payload = second
+            .output
+            .data()
+            .cloned()
+            .unwrap_or_else(|| serde_json::from_str(second.output.as_str()).unwrap());
+        assert_ne!(second_payload["state"], "disabled");
+        assert_ne!(second_payload["reason"], "browser_automation_disabled");
     }
 
     /// The two flags gate independently: automation can be registered

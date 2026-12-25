@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use zeroclaw_api::tool::{Tool, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
-use zeroclaw_config::schema::BrowserConfig;
+use zeroclaw_config::schema::{BrowserConfig, Config};
 
 const CAPABILITY_BROWSER: &str = "browser";
 
@@ -74,6 +74,63 @@ pub struct CapabilityReadiness {
     pub destination_policy_applies: bool,
 }
 
+/// On-demand view of the `[browser]` facts this query needs.
+///
+/// The owning config remains the source of truth. Callers resolve this view
+/// at query time instead of copying those fields onto the tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserReadinessView {
+    pub automation_enabled: bool,
+    pub backend: String,
+    pub timeout_secs: u64,
+    pub native_headless: bool,
+    pub native_webdriver_url: String,
+    pub native_chrome_path: Option<String>,
+    pub allowed_domains: Vec<String>,
+    pub allowed_private_hosts: Vec<String>,
+    pub browser_selected: bool,
+}
+
+impl BrowserReadinessView {
+    /// Materialize the current `[browser]` facts and built-in selection.
+    pub fn from_config(config: &Config) -> Self {
+        Self::from_browser(&config.browser, config.tools.is_enabled("browser"))
+    }
+
+    /// Materialize one browser config plus the current built-in selection.
+    pub fn from_browser(browser: &BrowserConfig, browser_selected: bool) -> Self {
+        Self {
+            automation_enabled: browser.automation_enabled,
+            backend: browser.backend.clone(),
+            timeout_secs: browser.timeout_secs,
+            native_headless: browser.native_headless,
+            native_webdriver_url: browser.native_webdriver_url.clone(),
+            native_chrome_path: browser.native_chrome_path.clone(),
+            allowed_domains: browser.allowed_domains.clone(),
+            allowed_private_hosts: browser.allowed_private_hosts.clone(),
+            browser_selected,
+        }
+    }
+
+    /// Fail closed when no owning config is available to resolve.
+    pub fn unavailable() -> Self {
+        Self {
+            automation_enabled: false,
+            backend: String::new(),
+            timeout_secs: 0,
+            native_headless: true,
+            native_webdriver_url: String::new(),
+            native_chrome_path: None,
+            allowed_domains: Vec::new(),
+            allowed_private_hosts: Vec::new(),
+            browser_selected: false,
+        }
+    }
+}
+
+/// Resolves the current browser readiness facts from their owning config.
+pub type BrowserReadinessResolver = Arc<dyn Fn() -> BrowserReadinessView + Send + Sync>;
+
 /// Late-bound caller allowlist for this registry's `capability_status` tool.
 ///
 /// Factory construction does not receive `caller_allowed`; scoped assembly
@@ -105,15 +162,7 @@ impl CapabilityStatusCallerHandle {
 /// Read-only `capability_status` tool. V1 accepts only `browser`.
 pub struct CapabilityStatusTool {
     security: Arc<SecurityPolicy>,
-    automation_enabled: bool,
-    backend: String,
-    timeout_secs: u64,
-    native_headless: bool,
-    native_webdriver_url: String,
-    native_chrome_path: Option<String>,
-    allowed_domains: Vec<String>,
-    allowed_private_hosts: Vec<String>,
-    browser_selected: bool,
+    settings: BrowserReadinessResolver,
     caller: CapabilityStatusCallerHandle,
     /// Test-only override for the agent-browser binary path.
     agent_browser_bin: Option<std::path::PathBuf>,
@@ -142,17 +191,19 @@ impl CapabilityStatusTool {
         browser_selected: bool,
         caller: CapabilityStatusCallerHandle,
     ) -> Self {
+        let view = BrowserReadinessView::from_browser(browser, browser_selected);
+        Self::new_with_resolver(security, Arc::new(move || view.clone()), caller)
+    }
+
+    /// Construct with a getter that resolves `[browser]` facts at query time.
+    pub fn new_with_resolver(
+        security: Arc<SecurityPolicy>,
+        settings: BrowserReadinessResolver,
+        caller: CapabilityStatusCallerHandle,
+    ) -> Self {
         Self {
             security,
-            automation_enabled: browser.automation_enabled,
-            backend: browser.backend.clone(),
-            timeout_secs: browser.timeout_secs,
-            native_headless: browser.native_headless,
-            native_webdriver_url: browser.native_webdriver_url.clone(),
-            native_chrome_path: browser.native_chrome_path.clone(),
-            allowed_domains: browser.allowed_domains.clone(),
-            allowed_private_hosts: browser.allowed_private_hosts.clone(),
-            browser_selected,
+            settings,
             caller,
             agent_browser_bin: None,
         }
@@ -170,7 +221,8 @@ impl CapabilityStatusTool {
 
     /// Derive browser readiness from current owners. Never grants access.
     pub async fn browser_readiness(&self) -> CapabilityReadiness {
-        if !self.automation_enabled {
+        let settings = (self.settings)();
+        if !settings.automation_enabled {
             return readiness(
                 CapabilityReadinessState::Disabled,
                 reason::AUTOMATION_DISABLED,
@@ -178,7 +230,7 @@ impl CapabilityStatusTool {
             );
         }
 
-        if !self.browser_selected
+        if !settings.browser_selected
             || !self.security.is_tool_allowed("browser")
             || !self.caller.allows_browser()
         {
@@ -197,7 +249,10 @@ impl CapabilityStatusTool {
             );
         }
 
-        if !browser_destination_lists_valid(&self.allowed_domains, &self.allowed_private_hosts) {
+        if !browser_destination_lists_valid(
+            &settings.allowed_domains,
+            &settings.allowed_private_hosts,
+        ) {
             return readiness(
                 CapabilityReadinessState::MissingConfiguration,
                 reason::DESTINATION_LIST_INVALID,
@@ -205,7 +260,7 @@ impl CapabilityStatusTool {
             );
         }
 
-        if self.timeout_secs == 0 {
+        if settings.timeout_secs == 0 {
             return readiness(
                 CapabilityReadinessState::MissingConfiguration,
                 reason::TIMEOUT_INVALID,
@@ -213,7 +268,7 @@ impl CapabilityStatusTool {
             );
         }
 
-        let configured = match BrowserBackendKind::parse(&self.backend) {
+        let configured = match BrowserBackendKind::parse(&settings.backend) {
             Ok(kind) => kind,
             Err(_) => {
                 return readiness(
@@ -230,13 +285,19 @@ impl CapabilityStatusTool {
                 reason::COMPUTER_USE_UNRESOLVED,
                 Some(configured.as_str()),
             ),
-            BrowserBackendKind::RustNative => self.rust_native_readiness(configured).await,
+            BrowserBackendKind::RustNative => {
+                self.rust_native_readiness(configured, &settings).await
+            }
             BrowserBackendKind::AgentBrowser => self.agent_browser_readiness(configured).await,
-            BrowserBackendKind::Auto => self.auto_readiness().await,
+            BrowserBackendKind::Auto => self.auto_readiness(&settings).await,
         }
     }
 
-    async fn rust_native_readiness(&self, configured: BrowserBackendKind) -> CapabilityReadiness {
+    async fn rust_native_readiness(
+        &self,
+        configured: BrowserBackendKind,
+        settings: &BrowserReadinessView,
+    ) -> CapabilityReadiness {
         if !rust_native_backend_compiled() {
             return readiness(
                 CapabilityReadinessState::UnsupportedBuild,
@@ -244,12 +305,12 @@ impl CapabilityStatusTool {
                 Some(configured.as_str()),
             );
         }
-        if self.native_webdriver_url.trim().is_empty()
-            || !rust_native_webdriver_url_valid(&self.native_webdriver_url)
+        if settings.native_webdriver_url.trim().is_empty()
+            || !rust_native_webdriver_url_valid(&settings.native_webdriver_url)
         {
             return readiness(
                 CapabilityReadinessState::MissingConfiguration,
-                if self.native_webdriver_url.trim().is_empty() {
+                if settings.native_webdriver_url.trim().is_empty() {
                     reason::BACKEND_INVALID
                 } else {
                     reason::NATIVE_WEBDRIVER_URL_INVALID
@@ -258,9 +319,9 @@ impl CapabilityStatusTool {
             );
         }
         if rust_native_backend_available_async(
-            self.native_headless,
-            &self.native_webdriver_url,
-            self.native_chrome_path.as_deref(),
+            settings.native_headless,
+            &settings.native_webdriver_url,
+            settings.native_chrome_path.as_deref(),
         )
         .await
         {
@@ -298,13 +359,13 @@ impl CapabilityStatusTool {
         }
     }
 
-    async fn auto_readiness(&self) -> CapabilityReadiness {
+    async fn auto_readiness(&self, settings: &BrowserReadinessView) -> CapabilityReadiness {
         if rust_native_backend_compiled()
-            && rust_native_webdriver_url_valid(&self.native_webdriver_url)
+            && rust_native_webdriver_url_valid(&settings.native_webdriver_url)
             && rust_native_backend_available_async(
-                self.native_headless,
-                &self.native_webdriver_url,
-                self.native_chrome_path.as_deref(),
+                settings.native_headless,
+                &settings.native_webdriver_url,
+                settings.native_chrome_path.as_deref(),
             )
             .await
         {
@@ -656,6 +717,36 @@ mod tests {
         assert!(!result.success);
         let payload = result_json(&result);
         assert_eq!(payload["reason"], reason::UNSUPPORTED_CAPABILITY);
+    }
+
+    #[tokio::test]
+    async fn resolver_reads_browser_settings_at_query_time() {
+        let live = zeroclaw_config::live::LiveConfig::new(Config {
+            browser: BrowserConfig {
+                automation_enabled: false,
+                backend: "agent_browser".into(),
+                ..BrowserConfig::default()
+            },
+            ..Config::default()
+        });
+        let handle = live.handle();
+        let tool = CapabilityStatusTool::new_with_resolver(
+            Arc::new(SecurityPolicy::default()),
+            Arc::new(move || BrowserReadinessView::from_config(&handle.read())),
+            CapabilityStatusCallerHandle::new(),
+        );
+
+        let first = tool.browser_readiness().await;
+        assert_eq!(first.state, CapabilityReadinessState::Disabled);
+
+        let mut enabled = live.snapshot();
+        enabled.browser.automation_enabled = true;
+        let revision = live.next_revision().unwrap();
+        live.publish(revision, enabled).unwrap();
+
+        let second = tool.browser_readiness().await;
+        assert_ne!(second.state, CapabilityReadinessState::Disabled);
+        assert_ne!(second.reason, reason::AUTOMATION_DISABLED);
     }
 
     #[test]
