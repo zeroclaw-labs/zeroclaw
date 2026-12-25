@@ -2090,6 +2090,8 @@ mod tests {
             None,
             None,
             Some(admission),
+            // interactive: plugin wakes are unattended
+            false,
         )
         .await
         .expect("managed step assembles");

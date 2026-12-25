@@ -543,8 +543,8 @@ impl AccountedChatScope {
     }
 
     /// Record usage for a terminal stream response rejected by runtime semantic
-    /// validation. It preserves the physical leaf and changes only its usage
-    /// completeness to an interrupted lower bound.
+    /// validation. It preserves the physical leaf and valid lower-bound usage
+    /// without treating incomplete counters as reported zero.
     pub fn record_stream_semantic_rejection_usage(&self, usage: crate::traits::TokenUsage) {
         accounting::record_stream_semantic_rejection_usage(usage);
     }

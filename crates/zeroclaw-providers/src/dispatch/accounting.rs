@@ -1370,7 +1370,8 @@ pub(crate) fn record_stream_interruption_usage(usage: TokenUsage) {
 /// Reclassify the latest finalized stream leaf when runtime rejects an
 /// otherwise terminal transport result semantically. This is not a late stream
 /// event: the response can no longer be accepted, but its valid usage remains
-/// an interrupted lower bound.
+/// an interrupted lower bound. A native-incomplete leaf keeps the wire
+/// owner's classification.
 pub(crate) fn record_stream_semantic_rejection_usage(usage: TokenUsage) {
     let _ = ACTIVE_COLLECTOR.try_with(|collector| {
         let mut state = collector.lock();
@@ -1380,8 +1381,20 @@ pub(crate) fn record_stream_semantic_rejection_usage(usage: TokenUsage) {
         state.logical_success = false;
         if let Some(node) = state.nodes.iter_mut().rev().find(|node| !node.composite)
             && !node.native_incomplete
-            && !node.stream_usage_untrusted
         {
+            let usage = if node.stream_usage_untrusted {
+                // The final stream event can differ from the provider's retained
+                // observation. Validate what was measured, not the final event.
+                let Some(AttemptUsageOutcome::OutcomeUnknown {
+                    observed: Some(observed),
+                }) = &node.outcome
+                else {
+                    return;
+                };
+                observed.clone()
+            } else {
+                usage
+            };
             node.outcome = Some(match classify_usage(Some(usage)) {
                 AttemptUsageOutcome::Complete(usage) => AttemptUsageOutcome::OutcomeUnknown {
                     observed: Some(usage),
@@ -1565,6 +1578,70 @@ mod tests {
                 if matches!(attempt.outcome(), AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
                     if usage.input_tokens == Some(8) && usage.output_tokens == Some(3))));
         }
+    }
+
+    #[tokio::test]
+    async fn semantic_rejection_validates_untrusted_stream_counts() {
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for (input, output, invalid) in [
+            (Some(8), None, Some(InvalidUsageReason::MissingOutput)),
+            (None, Some(3), Some(InvalidUsageReason::MissingInput)),
+            (
+                Some(u64::MAX),
+                Some(1),
+                Some(InvalidUsageReason::TotalOverflow),
+            ),
+            (Some(8), Some(0), None),
+            (Some(8), Some(3), None),
+            (None, None, None),
+        ] {
+            for reject in [false, true] {
+                let collector = CallAccountingCollector::default();
+                collector
+                    .scope(async {
+                        let lease = AttemptLease::begin("provider".into(), "model".into()).unwrap();
+                        lease
+                            .poll_scope(NativeIncompleteObserver::current)
+                            .unwrap()
+                            .record_untrusted_stream_usage(
+                                (input.is_some() || output.is_some()).then_some(TokenUsage {
+                                    input_tokens: input,
+                                    output_tokens: output,
+                                    ..TokenUsage::default()
+                                }),
+                            );
+                        lease.finish_stream();
+                        if reject {
+                            record_stream_semantic_rejection_usage(TokenUsage {
+                                input_tokens: input.or(Some(0)),
+                                output_tokens: output,
+                                ..TokenUsage::default()
+                            });
+                        }
+                    })
+                    .await;
+                let (attempts, _) = collector.close();
+                let [attempt] = attempts.as_slice() else {
+                    panic!("expected one stream attempt: {attempts:?}");
+                };
+                let (observed, reason) = match attempt.outcome() {
+                    AttemptUsageOutcome::Invalid { observed, reason } => {
+                        (Some(observed), Some(*reason))
+                    }
+                    AttemptUsageOutcome::OutcomeUnknown { observed } => (observed.as_ref(), None),
+                    other => panic!("unexpected outcome: {other:?}"),
+                };
+                actual.push((
+                    reject,
+                    observed.and_then(|usage| usage.input_tokens),
+                    observed.and_then(|usage| usage.output_tokens),
+                    reason,
+                ));
+                expected.push((reject, input, output, invalid.filter(|_| reject)));
+            }
+        }
+        assert_eq!(actual, expected);
     }
 
     #[tokio::test]

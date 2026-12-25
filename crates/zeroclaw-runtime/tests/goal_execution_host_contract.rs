@@ -1943,6 +1943,7 @@ impl ScriptedLease {
         let registry = ScopedToolRegistry::assemble(ScopedAssembly {
             config: &config,
             agent_alias: "main",
+            interactive: false,
             security: &security,
             built: zeroclaw_runtime::tools::AllToolsResult::from_prebuilt_tools(vec![
                 Box::new(GoalReplayTool {
@@ -1997,6 +1998,7 @@ impl ScriptedLease {
                     true,
                     run_tool_call_loop(ToolLoop {
                         exec: ResolvedAgentExecution {
+                            live_sop_interactive: false,
                             model_access: ResolvedModelAccess {
                                 model_provider: &provider,
                                 provider_name: "fallback",
@@ -2286,6 +2288,7 @@ impl ScriptedLease {
         let tools = ScopedToolRegistry::assemble(ScopedAssembly {
             config: &config,
             agent_alias: "main",
+            interactive: false,
             security: &security,
             built: zeroclaw_runtime::tools::AllToolsResult::from_prebuilt_tools(Vec::new()),
             skills: &[],
