@@ -1548,9 +1548,8 @@ mod tests {
         params.is_ca = rcgen::IsCa::NoCa;
         params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-        let cert = params
-            .signed_by(&key, ca, ca_key)
-            .expect("sign client cert");
+        let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), ca_key).expect("load CA");
+        let cert = params.signed_by(&key, &issuer).expect("sign client cert");
         (cert.pem(), key.serialize_pem())
     }
 

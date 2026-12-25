@@ -497,7 +497,7 @@ fn ensure_canonical_session_id(session_id: &str) -> Result<(), JsonRpcError> {
 /// prompts and steering. A wildcard tool or agent selector does not grant
 /// ownership of other sessions, or authority for work that runs later, on
 /// another agent or as SOP steps without the caller's principal.
-fn principal_tool_posture(
+pub fn principal_tool_posture(
     grants: &zeroclaw_api::grants::ResolvedGrants,
 ) -> crate::agent::SteeringPosture {
     crate::agent::SteeringPosture {
@@ -37469,7 +37469,7 @@ mod tests {
     #[tokio::test]
     async fn cron_trigger_rpc_reports_degraded_status_and_broadcasts() {
         crate::cron::scheduler::register_delivery_fn(Box::new(
-            |_config, channel, _target, _thread_id, _unfurl, _output| {
+            |_config, channel, _target, _thread_id, _unfurl, _output, _addressing| {
                 Box::pin(async move {
                     if channel == "fail-delivery" {
                         anyhow::bail!("synthetic delivery failure");

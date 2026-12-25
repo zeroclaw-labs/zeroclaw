@@ -15,11 +15,21 @@ tool-backup = Create, list, verify, and restore shared data directory backups
 tool-browser = Web/browser automation with pluggable backends (agent-browser, rust-native, computer_use). Supports DOM actions plus optional OS-level actions (mouse_move, mouse_click, mouse_drag, key_type, key_press, screen_capture) through a computer-use sidecar. Use 'snapshot' to map interactive elements to refs (@e1, @e2). Enforces browser.allowed_domains for open actions.
 tool-browser-error-zero-timeout = browser.timeout_secs must be > 0
 tool-browser-error-action-timeout = agent-browser '{ $action }' timed out after { $seconds }s (browser.timeout_secs); the subprocess was killed
+tool-browser-error-probe-timeout = browser.backend='{ $backend }': agent-browser did not answer '--version' within { $seconds }s, so it was treated as unavailable. Check that `agent-browser --version` returns promptly on this host.
+tool-browser-error-auto-probe-timeout = browser.backend='auto' found no usable backend: agent-browser did not answer '--version' within { $seconds }s, and neither rust-native nor computer-use is available. Check that `agent-browser --version` returns promptly on this host.
+tool-browser-error-auto-probe-timeout-computer-use = browser.backend='auto' found no usable backend: agent-browser did not answer '--version' within { $seconds }s, rust-native is unavailable and computer-use is invalid ({ $error }). Check that `agent-browser --version` returns promptly on this host.
 
 tool-browser-delegate = Delegate browser-based tasks to a browser-capable CLI for interacting with web applications like Teams, Outlook, Jira, Confluence
 
 tool-browser-open = Open an approved HTTPS URL in the system browser. Security constraints: allowlist-only domains, no local/private hosts, no scraping.
 
+tool-canvas-rendered = Rendered { $content_type } content to canvas '{ $canvas_id }' (frame: { $frame_id })
+tool-canvas-cleared = Canvas '{ $canvas_id }' cleared
+tool-canvas-already-empty = Canvas '{ $canvas_id }' was already empty
+tool-canvas-eval-sent = Eval request sent to canvas '{ $canvas_id }' (frame: { $frame_id }). Result will be available to connected viewers.
+tool-canvas-snapshot-empty = Canvas '{ $canvas_id }' has no content: it was never rendered or has been cleared, so nothing is displayed. Render it again to show something.
+tool-canvas-render-not-saved = Canvas '{ $canvas_id }' shows content that could not be saved, so after a restart it may be empty or show older content.
+tool-canvas-clear-not-saved = Canvas '{ $canvas_id }' is empty now, but its saved copy could not be removed, so the old content may come back after a restart.
 tool-calculator-error-non-finite = Result is not a finite number ({ $value }); the inputs overflow or are outside the function's domain
 
 tool-channel-room = Create rooms and invite users through an active channel. Provide a channel key such as 'matrix.default', action 'create_room' or 'invite_user', and the action-specific room fields.
@@ -121,6 +131,7 @@ tool-file-write-error-parent-binding = Failed to resolve the file-write parent p
 tool-file-write-error-missing-name = Invalid path: missing file name
 tool-file-write-error-runtime-config = Runtime configuration files cannot be changed with file_write: '{ $path }'
 tool-file-write-error-capability-binding = Failed to bind the file-write parent to an authorized directory
+tool-identity-history-unavailable = Cannot preserve identity history. The file was not replaced.
 tool-file-write-error-symlink = Refusing to write through a symlink: '{ $path }'
 tool-filesystem-boundary-error-symlink = Refusing to follow a symlink at '{ $path }'
 tool-filesystem-boundary-error-contained = Path must be relative and contained: '{ $path }'
@@ -450,6 +461,12 @@ tool-native-ssh-exit-255 = SSH returned status 255; this may be a remote command
 tool-native-ssh-latched = This SSH transport already failed in this task and will not reconnect.
 tool-native-ssh-host-key = SSH host-key verification failed. Check the operator-managed known-hosts configuration.
 tool-native-ssh-authentication = SSH authentication failed. Check the configured service agent and identity.
+
+# send_via: external-peer routes
+tool-send-via-error-no-routed-peer = Peer group '{ $group }' has no routed external peer on '{ $channel }'. This channel identifies external peers by user, not by a place to post, so delivery needs an explicit route: add [peer_groups.{ $group }.routes."<peer>"] with destination = "<where to post>"
+tool-send-via-error-routes-unsupported = Peer group '{ $group }' sets routes, but '{ $channel }' does not support peer routes; remove [peer_groups.{ $group }.routes] or use a channel that supports them
+tool-send-via-error-several-routed-peers = Peer group '{ $group }' has several routed external peers on '{ $channel }' ({ $peers }), so send_via cannot choose one; use send_message_to_peer to address one peer
+tool-send-via-error-route-conflict = External peer '{ $peer }' is routed differently on '{ $channel }' by peer groups { $groups }; make those routes agree or keep the route in one group
 
 tool-send-via-error-no-active-reply = No active channel reply to redirect. To start or resume a conversation, call send_via with both `target` and a non-empty `body`.
 

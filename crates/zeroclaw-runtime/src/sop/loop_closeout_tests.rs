@@ -140,6 +140,7 @@ async fn run_loop_review_scenario_with_context_budget(
         parent_agent_alias: None,
         sop_reassembly: None,
         exec: ResolvedAgentExecution {
+            live_sop_interactive: false,
             model_access: ResolvedModelAccess {
                 model_provider: provider,
                 provider_name: "scripted",
