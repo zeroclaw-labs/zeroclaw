@@ -551,6 +551,23 @@ channel-telegram-unauthorized-allowlist =
 
     After the operator authorizes it, send your message again.
 
+# ── Matrix: owner notice for turned-away senders ──
+# Delivered as a DM to `channels.matrix.<alias>.owner_user_id` when the
+# sender allowlist turns an inbound message away. Unlike Telegram, Matrix
+# sends no public stub to the turned-away sender, so this notice is the only
+# signal about the attempt — there is deliberately no sender-echo guard.
+# The sender allowlist runs before room and mention filtering.
+# Limited to one notice per (sender, room) pair and one in total per alias
+# every five minutes. Owner changes apply after the listener is rebuilt.
+channel-matrix-unauthorized-owner-notice =
+    ⚠️ Unauthorized message turned away.
+
+    Sender: { $sender }
+    Room: { $room }
+    Preview: { $preview }
+
+    To authorize this sender, add their MXID to the channel's `peer_groups` `external_peers` (channel alias: { $alias }).
+
 # Onboarding — OpenAI auth picker
 onboard-openai-auth-note =
     OpenAI authentication:

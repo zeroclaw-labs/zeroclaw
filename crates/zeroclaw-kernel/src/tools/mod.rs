@@ -4495,6 +4495,7 @@ mod tests {
         assert!(built.poll_handle.is_none());
         assert!(built.ask_user_handle.is_none());
         let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: "lean",
             security: &security,
@@ -7067,6 +7068,7 @@ permissions = ["http_client"]
         let caller_allowed = vec!["capability_status".to_string()];
         let assembled = crate::tools::scoped::ScopedToolRegistry::assemble(
             crate::tools::scoped::ScopedAssembly {
+                interactive: false,
                 config: &cfg,
                 agent_alias: "test-agent",
                 security: &security,

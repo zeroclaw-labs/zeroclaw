@@ -35,6 +35,13 @@ test('approval preview renders proposed markup and attachment markers literally'
       assert.equal(dom.document.querySelectorAll('img, script, a').length, 0);
       assert.equal(dom.document.querySelectorAll('button').length, allowAlways ? 3 : 2);
     }
+    const options = [{ optionId: 'choice-0', name: 'Read draft' }, { optionId: 'choice-1', name: 'Edit draft' }];
+    dom.document.body.innerHTML = renderToStaticMarkup(createElement(ApprovalBanner, {
+      pending: { ...pending, options }, onRespond: () => {},
+    }));
+    const buttons = Array.from(dom.document.querySelectorAll('button'), (button) => button.textContent);
+    assert.equal(buttons.length, 3);
+    assert.deepEqual(buttons.slice(1), ['Read draft', 'Edit draft']);
   } finally {
     await dom.happyDOM.close();
     if (previousWindow) {
