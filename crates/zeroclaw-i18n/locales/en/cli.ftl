@@ -2090,6 +2090,7 @@ rpc-auth-inproc-token-required = In-process connections must present auth_token 
 rpc-auth-first-call-initialize = First call must be 'initialize'
 rpc-auth-revalidation-due = Credential revalidation due: re-initialize to revalidate
 rpc-auth-config-cascade-write-denied = Principal is not granted config write access to "{ $path }", which this change also rewrites
+rpc-auth-config-cascade-verb-denied = Principal is not granted config:{ $verb } (required by { $method } for { $path })
 rpc-auth-pairing-revoked = Pairing token revoked: re-pair and re-initialize
 rpc-plugin-webhook-local-ipc-only = { $method } is served only on the local IPC endpoint
 rpc-plugin-webhook-channel-not-granted = Principal is not granted the channel that owns this webhook path (required by plugin-webhook/dispatch)

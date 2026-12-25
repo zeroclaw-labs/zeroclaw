@@ -2065,9 +2065,14 @@ impl RpcDispatcher {
             if grants.permits(Resource::Config, verb) {
                 continue;
             }
-            let denied = AuthDenied::forbidden(format!(
-                "Principal is not granted config:{verb} (required by {} for {path})",
-                method.wire_name(),
+            let verb = verb.to_string();
+            let denied = AuthDenied::forbidden(crate::i18n::get_required_cli_string_with_args(
+                "rpc-auth-config-cascade-verb-denied",
+                &[
+                    ("verb", verb.as_str()),
+                    ("method", method.wire_name()),
+                    ("path", path),
+                ],
             ));
             self.audit_auth_denial(method, &denied);
             return Err(rpc_err(denied.code, denied.message));
@@ -44448,6 +44453,15 @@ mod tests {
         .await;
         assert_eq!(refused["error"]["code"], json!(FORBIDDEN), "{refused}");
         let message = refused["error"]["message"].as_str().unwrap_or_default();
+        let expected = crate::i18n::get_required_cli_string_with_args(
+            "rpc-auth-config-cascade-verb-denied",
+            &[
+                ("verb", "update"),
+                ("method", "config/map-key-delete"),
+                ("path", "permission_profiles.ops"),
+            ],
+        );
+        assert_eq!(message, expected, "{refused}");
         assert!(message.contains("config:update"), "{message}");
         assert!(message.contains("permission_profiles.ops"), "{message}");
         {
