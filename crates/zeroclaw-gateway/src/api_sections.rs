@@ -553,9 +553,11 @@ fn picker_items_for(
         | Section::EmbeddingRoutes => {
             PickerDispatch::Items(one_tier_alias_map_picker(cfg, section.as_str()))
         }
-        Section::Hardware | Section::Mcp | Section::Skills | Section::QuickstartState => {
-            PickerDispatch::DirectForm
-        }
+        Section::Hardware
+        | Section::Mcp
+        | Section::Skills
+        | Section::SessionPromptApproval
+        | Section::QuickstartState => PickerDispatch::DirectForm,
     }
 }
 
@@ -1144,7 +1146,11 @@ async fn select_section(
             };
             (prefix, selection_changed || defaults_changed)
         }
-        Section::Hardware | Section::Mcp | Section::Skills | Section::QuickstartState => {
+        Section::Hardware
+        | Section::Mcp
+        | Section::Skills
+        | Section::SessionPromptApproval
+        | Section::QuickstartState => {
             return error_response(
                 ConfigApiError::new(
                     ConfigApiCode::PathNotFound,
@@ -1664,7 +1670,7 @@ mod tests {
             #[cfg(feature = "webauthn")]
             webauthn: None,
             cancel_tokens: std::sync::Arc::new(std::sync::Mutex::new(
-                std::collections::HashMap::new(),
+                crate::GatewayCancellationRegistry::default(),
             )),
             pending_reload: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,

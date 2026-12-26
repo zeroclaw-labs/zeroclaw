@@ -24,9 +24,11 @@ use zeroclaw_commands::goal::GoalCommand;
 use crate::{
     accounting::{
         GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure, GoalOperationAccountingFactory,
+        GoalOrdinarySpendRefusal,
     },
     checkpoint::{GoalCheckpointClosed, GoalDeferredControlTicket, GoalParentTurnCheckpoint},
     task::{
+        GOAL_ACCOUNTING_INCOMPLETE_REASON, GOAL_ACCOUNTING_OUTCOME_UNKNOWN_REASON,
         GoalAccountingState, GoalBlocker, GoalBlockerKind, GoalPauseReason, GoalPauseState,
         GoalTaskRegistry, GoalTransitionResult,
     },
@@ -65,7 +67,9 @@ pub(super) const MAX_VERIFIER_BLOCKER_PAYLOAD_BYTES: usize = 4_096;
 pub enum GoalExecutionOutcome {
     Completed,
     VerifierBlocked,
-    /// The admitted operation settled after its exact task/epoch was fenced.
+    /// A fully accounted spend limit refused further work.
+    BudgetPaused,
+    /// A competing lifecycle transition fenced the exact task and execution epoch.
     Fenced,
 }
 
@@ -84,7 +88,7 @@ pub struct GoalExecutionSubmission {
     execution: Option<GoalExecutionRequest>,
     /// A replaced predecessor has been fenced durably, but must settle before
     /// the admitted successor can launch.
-    predecessor: Option<GoalExecutionScope>,
+    predecessor: Option<Box<GoalExecutionScope>>,
     lifecycle_receipt: Option<GoalLifecycleReceipt>,
     /// Retained so the surface can reacquire its command/liveness lease after
     /// waiting for a predecessor, without holding that lease across the wait.
@@ -458,12 +462,22 @@ enum GoalRunErrorReport {
     // The host attempted its native delivery, or this is a Goal-only
     // verdict whose lifecycle notice is the user-visible report.
     Surfaced(Option<GoalAccountingMetadata>),
+    // The host already attempted the native error. Only the new failure
+    // from checkpointing the refused turn belongs in the delivery slot.
+    CheckpointSupplement {
+        accounting: Option<GoalAccountingMetadata>,
+        diagnostic: anyhow::Error,
+    },
     Handed(anyhow::Error),
 }
 
-enum GoalSpendRefusalOutcome {
-    Fenced,
-    NotPaused(anyhow::Error),
+#[derive(Debug)]
+struct RefusedParentCheckpointFailure(anyhow::Error);
+
+impl std::fmt::Display for RefusedParentCheckpointFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
 }
 
 fn report_run_error(report: &mut Option<&mut GoalRunErrorReport>, outcome: GoalRunErrorReport) {
@@ -880,7 +894,7 @@ impl GoalExecutionSupervisor {
         GoalExecutionSubmission {
             response,
             execution,
-            predecessor,
+            predecessor: predecessor.map(Box::new),
             lifecycle_receipt,
             driver,
             ingress,
@@ -1140,6 +1154,7 @@ impl GoalExecutionSupervisor {
             ingress,
             &notice_checkpoint,
             &mut notice.publication,
+            false,
         )
         .await
         {
@@ -1824,12 +1839,13 @@ impl GoalExecutionSupervisor {
                 .await;
             return Ok(GoalLifecycleDrain::from_response(None));
         };
-        let cancelled_after_pause = current.status == TaskStatus::Cancelled
-            && scope.execution_epoch().checked_add(2) == Some(current.execution_epoch);
-        // Pause followed by cancel does not revoke custody of the operation
-        // admitted by this worker. Settlement still uses its exact old epoch.
+        let terminal_after_pause =
+            matches!(current.status, TaskStatus::Cancelled | TaskStatus::Failed)
+                && scope.execution_epoch().checked_add(2) == Some(current.execution_epoch);
+        // A terminal transition directly after pause does not revoke this
+        // worker's custody. Pending settlement still uses its exact old epoch.
         if current.id != scope.task_id()
-            || !(is_fenced_lifecycle_epoch(&current, scope) || cancelled_after_pause)
+            || !(is_fenced_lifecycle_epoch(&current, scope) || terminal_after_pause)
         {
             self.remove_worker_if_settled(scope.session_id(), &worker)
                 .await;
@@ -1889,12 +1905,26 @@ impl GoalExecutionSupervisor {
                 .await;
             return Ok(GoalLifecycleDrain::from_response(None));
         };
-        if current.id != scope.task_id() || !is_fenced_lifecycle_epoch(&current, scope) {
+        // The engine can already have committed an accounting failure over
+        // the immediately following pause. Finalize that exact epoch even
+        // if clearing its pending slot was the only write this drain made.
+        let classified_after_pause = terminal_after_pause
+            && is_failure_after_immediate_pause(&current, scope)
+            && matches!(
+                registry
+                    .terminal_reason_for_session_goal(scope.task_id(), scope.session_id())
+                    .await?
+                    .as_deref(),
+                Some(GOAL_ACCOUNTING_INCOMPLETE_REASON | GOAL_ACCOUNTING_OUTCOME_UNKNOWN_REASON)
+            );
+        if current.id != scope.task_id()
+            || !(is_fenced_lifecycle_epoch(&current, scope) || classified_after_pause)
+        {
             self.remove_worker_if_settled(scope.session_id(), &worker)
                 .await;
             return Ok(GoalLifecycleDrain::from_response(None));
         }
-        let mut classified_epoch = None;
+        let mut classified_epoch = classified_after_pause.then_some(current.execution_epoch);
         let pending_operation = goal.pending_call_id.is_some() || goal.pending_call_epoch.is_some();
         let incomplete_accounting = goal.accounting_state != GoalAccountingState::Complete;
         let durable_accounting = (pending_operation || incomplete_accounting)
@@ -2054,6 +2084,14 @@ fn is_fenced_lifecycle_epoch(task: &TaskRecord, scope: &GoalExecutionScope) -> b
                 .is_some_and(|epoch| task.execution_epoch == epoch)
 }
 
+/// A failure committed over the immediate pause belongs to the pause
+/// drainer, even when accounting has already consumed its pending slot.
+fn is_failure_after_immediate_pause(current: &TaskRecord, scope: &GoalExecutionScope) -> bool {
+    current.id == scope.task_id()
+        && current.status == TaskStatus::Failed
+        && scope.execution_epoch().checked_add(2) == Some(current.execution_epoch)
+}
+
 async fn publish_failure_notice_with_lease(
     engine: &GoalExecutionEngine,
     scope: &GoalExecutionScope,
@@ -2072,6 +2110,9 @@ async fn publish_failure_notice_with_lease(
         return Ok(());
     };
     if current.id != scope.task_id() || current.status != TaskStatus::Failed {
+        return Ok(());
+    }
+    if is_failure_after_immediate_pause(&current, scope) {
         return Ok(());
     }
     let reason = GoalFailureReason::from_terminal_reason(
@@ -2098,7 +2139,16 @@ async fn publish_failure_notice_if_terminal(
     publication: &Mutex<GoalFailurePublication>,
 ) -> Result<()> {
     let mut publication = publication.lock().await;
-    publish_failure_notice_body(engine, scope, driver, ingress, checkpoint, &mut publication).await
+    publish_failure_notice_body(
+        engine,
+        scope,
+        driver,
+        ingress,
+        checkpoint,
+        &mut publication,
+        true,
+    )
+    .await
 }
 
 async fn publish_failure_notice_body(
@@ -2108,6 +2158,7 @@ async fn publish_failure_notice_body(
     ingress: &GoalIngressContext,
     checkpoint: &GoalParentTurnCheckpoint,
     publication: &mut GoalFailurePublication,
+    worker_tail: bool,
 ) -> Result<()> {
     if publication.notice_published {
         return Ok(());
@@ -2125,6 +2176,9 @@ async fn publish_failure_notice_body(
         return Ok(());
     };
     if current.id != scope.task_id() || current.status != TaskStatus::Failed {
+        return Ok(());
+    }
+    if worker_tail && is_failure_after_immediate_pause(&current, scope) {
         return Ok(());
     }
 
@@ -2145,6 +2199,9 @@ async fn publish_failure_notice_body(
         return Ok(());
     };
     if current.id != scope.task_id() || current.status != TaskStatus::Failed {
+        return Ok(());
+    }
+    if worker_tail && is_failure_after_immediate_pause(&current, scope) {
         return Ok(());
     }
     let reason = GoalFailureReason::from_terminal_reason(
@@ -2223,9 +2280,9 @@ fn accounting_failure_metadata(error: &anyhow::Error) -> Option<(GoalAccountingS
 
 fn accounting_failure_reason(state: GoalAccountingState, pending: bool) -> &'static str {
     if pending || state == GoalAccountingState::OutcomeUnknown {
-        "accounting_outcome_unknown"
+        GOAL_ACCOUNTING_OUTCOME_UNKNOWN_REASON
     } else {
-        "accounting_missing_or_invalid"
+        GOAL_ACCOUNTING_INCOMPLETE_REASON
     }
 }
 
@@ -2244,6 +2301,27 @@ fn merge_accounting_metadata(
         )),
         (first, second) => first.or(second),
     }
+}
+
+fn spend_refusal_clean_tool_phase(error: &anyhow::Error) -> Option<bool> {
+    use zeroclaw_api::turn_stop::{TurnStopCode, turn_stop};
+
+    if !matches!(turn_stop(error), Some(stop) if stop.code == TurnStopCode::BudgetExhausted)
+        || is_accounting_failure(error)
+    {
+        return None;
+    }
+    let marker = error.downcast_ref::<GoalOrdinarySpendRefusal>();
+    let mut found = marker.is_some();
+    let mut clean = marker.is_none_or(GoalOrdinarySpendRefusal::clean_tool_phase);
+    for marker in error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<GoalOrdinarySpendRefusal>())
+    {
+        found = true;
+        clean &= marker.clean_tool_phase();
+    }
+    found.then_some(clean)
 }
 
 #[derive(Debug)]
@@ -2289,7 +2367,7 @@ impl GoalExecutionEngine {
         self
     }
 
-    /// Run one admitted Goal epoch to a verified completion or verifier pause.
+    /// Run one admitted Goal epoch to verified completion, pause, or fencing.
     /// Every accepted parent candidate is durably appended to the canonical
     /// session before verification; verifier feedback stays process-local.
     /// Every model call uses the runtime's per-scope accountant.
@@ -2300,9 +2378,12 @@ impl GoalExecutionEngine {
     /// acquisition or its config refusal, resume-response append, and history
     /// access—make no durable lifecycle change. The owning caller must settle
     /// the exact execution epoch when such an error follows a transition.
-    /// After the first parent operation, errors either record a guarded Failed
-    /// disposition or leave a competing transition intact. The original error
-    /// is retained; restart reconciliation owns an epoch the store cannot write.
+    /// After the first parent operation, a fully accounted refusal by the Goal
+    /// budget or an ordinary spend limit pauses the exact Goal. If tool work
+    /// began, the host must first checkpoint the refused parent turn. A
+    /// competing transition during that refusal returns `Fenced`. Other errors
+    /// record a guarded Failed disposition or leave a competing transition
+    /// intact. Restart reconciliation owns an epoch the store cannot write.
     pub async fn run(
         &self,
         source: &GoalHostSettingsSource,
@@ -2336,7 +2417,11 @@ impl GoalExecutionEngine {
         let Some(objective) = self.current_objective(&scope).await? else {
             return Ok(GoalExecutionOutcome::Fenced);
         };
-        let accountant = self.accounting_factory.for_scope(scope.clone());
+        let accountant = self.accounting_factory.for_scope(
+            scope
+                .clone()
+                .for_session(request.submission().ingress().session_key())?,
+        );
         let acquired = {
             let config = source.snapshot();
             match source.settings(&config) {
@@ -2416,6 +2501,16 @@ impl GoalExecutionEngine {
                         merge_accounting_metadata(publication.accounting, accounting);
                     if matches!(publication.core_error, GoalCoreErrorPublication::Absent) {
                         publication.core_error = GoalCoreErrorPublication::RunErrorRendered;
+                    }
+                }
+                GoalRunErrorReport::CheckpointSupplement {
+                    accounting,
+                    diagnostic,
+                } => {
+                    publication.accounting =
+                        merge_accounting_metadata(publication.accounting, accounting);
+                    if matches!(publication.core_error, GoalCoreErrorPublication::Absent) {
+                        publication.core_error = GoalCoreErrorPublication::Parked(diagnostic);
                     }
                 }
                 GoalRunErrorReport::Handed(error) => {
@@ -2565,18 +2660,17 @@ impl GoalExecutionEngine {
                     {
                         return Ok(outcome);
                     }
-                    let error = match self
-                        .ordinary_spend_refusal_outcome(
-                            error,
-                            scope,
-                            accountant.as_ref(),
-                            &mut error_report,
-                        )
-                        .await?
-                    {
-                        GoalSpendRefusalOutcome::Fenced => return Ok(GoalExecutionOutcome::Fenced),
-                        GoalSpendRefusalOutcome::NotPaused(error) => error,
-                    };
+                    if let Some(clean) = spend_refusal_clean_tool_phase(&error) {
+                        let disposition = self
+                            .pause_spend_refusal(
+                                scope,
+                                accountant.as_ref(),
+                                error,
+                                (!clean).then_some(&mut *lease),
+                            )
+                            .await;
+                        return Self::report_spend_pause(disposition, &mut error_report);
+                    }
                     let (reason, error) = self
                         .classify_operation_failure(
                             scope,
@@ -2672,18 +2766,31 @@ impl GoalExecutionEngine {
                     {
                         return Ok(outcome);
                     }
-                    let error = match self
-                        .ordinary_spend_refusal_outcome(
-                            error,
+                    if spend_refusal_clean_tool_phase(&error) == Some(true) {
+                        let disposition = self
+                            .pause_spend_refusal(scope, accountant.as_ref(), error, None)
+                            .await;
+                        let action = match &disposition {
+                            Ok(GoalExecutionOutcome::BudgetPaused) => "paused_for_budget",
+                            Ok(GoalExecutionOutcome::Fenced) => "execution_fenced",
+                            Ok(_) => "transition_reported",
+                            Err(_) => "operation_error_reported",
+                        };
+                        log_verifier_diagnostic(
+                            self.diagnostic_text_guard.as_deref(),
                             scope,
-                            accountant.as_ref(),
-                            &mut error_report,
-                        )
-                        .await?
-                    {
-                        GoalSpendRefusalOutcome::Fenced => return Ok(GoalExecutionOutcome::Fenced),
-                        GoalSpendRefusalOutcome::NotPaused(error) => error,
-                    };
+                            &candidate_fingerprint,
+                            None,
+                            "operation_refused",
+                            None,
+                            Some(DiagnosticReason::Fixed(
+                                "Verifier operation was refused by a spend limit before a decision was available.",
+                            )),
+                            action,
+                            "after_controller_action",
+                        );
+                        return Self::report_spend_pause(disposition, &mut error_report);
+                    }
                     let (reason, error) = self
                         .classify_operation_failure(
                             scope,
@@ -2996,82 +3103,157 @@ impl GoalExecutionEngine {
         Ok(Some(GoalExecutionOutcome::Fenced))
     }
 
-    /// Ordinary spend refusal is resumable only with positive local phase
-    /// evidence, complete canonical accounting, and the exact execution fence.
-    async fn ordinary_spend_refusal_outcome(
+    async fn pause_spend_refusal(
         &self,
-        error: anyhow::Error,
         scope: &GoalExecutionScope,
         accountant: &dyn crate::accounting::GoalOperationAccounting,
-        error_report: &mut Option<&mut GoalRunErrorReport>,
-    ) -> Result<GoalSpendRefusalOutcome> {
-        use crate::accounting::GoalOrdinarySpendRefusal;
-        use zeroclaw_api::turn_stop::{TurnStopCode, turn_stop};
-
-        if turn_stop(&error).is_none_or(|stop| stop.code != TurnStopCode::BudgetExhausted)
-            || accounting_failure_metadata(&error).is_some()
+        error: anyhow::Error,
+        checkpoint: Option<&mut dyn GoalSessionExecutionLease>,
+    ) -> Result<GoalExecutionOutcome> {
+        if let Err(accounting_error) = self
+            .require_complete_accounting(scope, accountant, &mut None)
+            .await
         {
-            return Ok(GoalSpendRefusalOutcome::NotPaused(error));
+            return Err(GoalAccountingFailure::preserving_primary_error(
+                error,
+                accounting_error,
+            ));
         }
-        let mut checked_clean = false;
-        let mut non_clean = false;
-        if let Some(refusal) = error.downcast_ref::<GoalOrdinarySpendRefusal>() {
-            non_clean |= !refusal.clean_tool_phase();
-            checked_clean = true;
-        }
-        for refusal in error
-            .chain()
-            .filter_map(|cause| cause.downcast_ref::<GoalOrdinarySpendRefusal>())
+        let running = match self
+            .registry
+            .current_goal_for_session(scope.session_id())
+            .await
         {
-            non_clean |= !refusal.clean_tool_phase();
-            checked_clean = true;
-        }
-        if !checked_clean || non_clean {
-            return Ok(GoalSpendRefusalOutcome::NotPaused(error));
-        }
-
-        // This guard may fail the exact Goal. Combine its original failure
-        // before handing anything to the supervised publication owner once.
-        let transition = async {
-            self.require_complete_accounting(scope, accountant, &mut None)
-                .await?;
-            if self.exact_running_task_or_fenced(scope).await?.is_none() {
-                return Ok(true);
+            Ok(task) => task.is_some_and(|task| {
+                task.id == scope.task_id()
+                    && task.status == TaskStatus::Running
+                    && task.execution_epoch == scope.execution_epoch()
+            }),
+            Err(read_error) => {
+                return Err(self
+                    .fail_with(
+                        scope,
+                        LIFECYCLE_PERSISTENCE_FAILED,
+                        error.context(format!("failed to read Goal lifecycle: {read_error:#}")),
+                    )
+                    .await);
             }
-            let message = "An ordinary daily or monthly cost limit refused the next Goal call. Wait for the ordinary limit to reset or raise it, then explicitly resume.";
-            let pause = GoalPauseState {
-                reason: GoalPauseReason::BudgetExhausted,
-                description: Some(message.to_owned()),
-                blockers: vec![GoalBlocker {
-                    kind: GoalBlockerKind::Budget,
-                    message: message.to_owned(),
-                    payload: None,
-                }],
-            };
-            match self.registry.pause_session_goal(
+        };
+        if !running {
+            return Ok(GoalExecutionOutcome::Fenced);
+        }
+        if let Some(lease) = checkpoint
+            && let Err(checkpoint_error) = lease.checkpoint_refused_parent_turn(scope).await
+        {
+            let diagnostic = self
+                .fail_with(
+                    scope,
+                    "parent_checkpoint_failed",
+                    checkpoint_error.context("failed to checkpoint refused Goal turn"),
+                )
+                .await;
+            return Err(error.context(RefusedParentCheckpointFailure(diagnostic)));
+        }
+        let own_budget = error.is::<crate::accounting::GoalBudgetExhausted>()
+            || error
+                .chain()
+                .any(|cause| cause.is::<crate::accounting::GoalBudgetExhausted>());
+        let pause = GoalPauseState {
+            reason: GoalPauseReason::BudgetExhausted,
+            description: own_budget
+                .then(|| "Goal usage has reached its effective budget".to_owned()),
+            blockers: vec![GoalBlocker {
+                kind: GoalBlockerKind::Budget,
+                message: if own_budget {
+                    "Increase the Goal budget, then resume explicitly.".to_owned()
+                } else {
+                    zeroclaw_api::turn_stop::turn_stop(&error)
+                        .map_or_else(|| error.to_string(), |stop| stop.detail.clone())
+                },
+                payload: None,
+            }],
+        };
+        match self
+            .registry
+            .pause_session_goal(
                 scope.task_id(),
                 scope.session_id(),
                 scope.execution_epoch(),
                 pause,
-            ).await? {
-                GoalTransitionResult::Applied => Ok(true),
-                GoalTransitionResult::Stale | GoalTransitionResult::Missing => {
-                    // A lost CAS is not a pause. Adopt only a committed winner
-                    // that actually discharges this original execution epoch.
-                    Ok(self.exact_running_task_or_fenced(scope).await?.is_none())
+            )
+            .await
+        {
+            Ok(GoalTransitionResult::Applied) => Ok(GoalExecutionOutcome::BudgetPaused),
+            Ok(GoalTransitionResult::Stale | GoalTransitionResult::Missing) => {
+                match self
+                    .registry
+                    .current_goal_for_session(scope.session_id())
+                    .await
+                {
+                    Ok(task)
+                        if !task.as_ref().is_some_and(|task| {
+                            task.id == scope.task_id()
+                                && task.status == TaskStatus::Running
+                                && task.execution_epoch == scope.execution_epoch()
+                        }) =>
+                    {
+                        Ok(GoalExecutionOutcome::Fenced)
+                    }
+                    Ok(_) => Err(self
+                        .fail_with(
+                            scope,
+                            LIFECYCLE_PERSISTENCE_FAILED,
+                            error.context("Goal budget pause lost its execution fence"),
+                        )
+                        .await),
+                    Err(read_error) => Err(self
+                        .fail_with(
+                            scope,
+                            LIFECYCLE_PERSISTENCE_FAILED,
+                            error.context(format!(
+                                "failed to recheck Goal lifecycle: {read_error:#}"
+                            )),
+                        )
+                        .await),
                 }
             }
-        }.await;
-        match transition {
-            Ok(true) => {
+            Err(write_error) => Err(self
+                .fail_with(
+                    scope,
+                    LIFECYCLE_PERSISTENCE_FAILED,
+                    error.context(format!(
+                        "failed to record Goal budget pause: {write_error:#}"
+                    )),
+                )
+                .await),
+        }
+    }
+
+    fn report_spend_pause(
+        outcome: Result<GoalExecutionOutcome>,
+        error_report: &mut Option<&mut GoalRunErrorReport>,
+    ) -> Result<GoalExecutionOutcome> {
+        match outcome {
+            Ok(outcome) => {
                 report_run_error(error_report, GoalRunErrorReport::Surfaced(None));
-                Ok(GoalSpendRefusalOutcome::Fenced)
+                Ok(outcome)
             }
-            Ok(false) => Ok(GoalSpendRefusalOutcome::NotPaused(error)),
-            Err(secondary) => Err(report_transition_error(
-                error_report,
-                GoalAccountingFailure::preserving_primary_error(error, secondary),
-            )),
+            Err(error) => {
+                if error_report.is_some()
+                    && let Some(diagnostic) = error.downcast_ref::<RefusedParentCheckpointFailure>()
+                {
+                    let combined = format!("{error:#}");
+                    report_run_error(
+                        error_report,
+                        GoalRunErrorReport::CheckpointSupplement {
+                            accounting: accounting_failure_metadata(&error),
+                            diagnostic: anyhow::Error::msg(diagnostic.to_string()),
+                        },
+                    );
+                    return Err(anyhow::Error::msg(combined));
+                }
+                Err(report_transition_error(error_report, error))
+            }
         }
     }
 
@@ -3104,7 +3286,7 @@ impl GoalExecutionEngine {
                 let error = self
                     .fail_with(
                         scope,
-                        "accounting_missing_or_invalid",
+                        GOAL_ACCOUNTING_INCOMPLETE_REASON,
                         with_visible_context(
                             error,
                             "failed to read Goal accounting after an operation",
@@ -3147,8 +3329,11 @@ impl GoalExecutionEngine {
                     return Err(verdict);
                 }
                 Err(error) if is_accounting_failure(&error) => (
-                    "accounting_missing_or_invalid",
-                    error.context("failed to read Goal accounting after an operation"),
+                    GOAL_ACCOUNTING_INCOMPLETE_REASON,
+                    with_visible_context(
+                        error,
+                        "failed to read Goal accounting after an operation",
+                    ),
                 ),
                 Err(error) => (
                     "pricing_unavailable",
@@ -3777,6 +3962,37 @@ mod tests {
     }
 
     #[test]
+    fn spend_refusal_classification_preserves_tool_phase_and_outer_stop() {
+        use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode, tag};
+
+        let budget = || anyhow::Error::new(TurnStop::fatal(TurnStopCode::BudgetExhausted, "spent"));
+        assert_eq!(spend_refusal_clean_tool_phase(&budget()), None);
+        assert_eq!(
+            spend_refusal_clean_tool_phase(&anyhow::Error::new(GoalOrdinarySpendRefusal::new(
+                budget(),
+                true
+            ))),
+            Some(true)
+        );
+        assert_eq!(
+            spend_refusal_clean_tool_phase(&anyhow::Error::new(GoalOrdinarySpendRefusal::new(
+                budget(),
+                false
+            ))),
+            Some(false)
+        );
+        let mixed = anyhow::Error::new(GoalOrdinarySpendRefusal::new(budget(), false));
+        let mixed = anyhow::Error::new(GoalOrdinarySpendRefusal::new(mixed, true));
+        assert_eq!(spend_refusal_clean_tool_phase(&mixed), Some(false));
+        let clean = anyhow::Error::new(GoalOrdinarySpendRefusal::new(budget(), true));
+        let capped = tag(
+            clean,
+            TurnStop::close_out(TurnStopCode::MaxIterations, "limit"),
+        );
+        assert_eq!(spend_refusal_clean_tool_phase(&capped), None);
+    }
+
+    #[test]
     fn accounting_failures_are_classified_by_type_through_context_layers() {
         #[derive(Debug)]
         struct ForeignWrapper(GoalAccountingFailure);
@@ -3970,16 +4186,11 @@ mod tests {
                 true,
             ));
             let mut report = GoalRunErrorReport::Unreported;
-            let returned = engine
-                .ordinary_spend_refusal_outcome(
-                    original,
-                    &scope,
-                    &UnusedAccountant,
-                    &mut Some(&mut report),
-                )
-                .await
-                .err()
-                .unwrap();
+            let outcome = engine
+                .pause_spend_refusal(&scope, &UnusedAccountant, original, None)
+                .await;
+            let returned = GoalExecutionEngine::report_spend_pause(outcome, &mut Some(&mut report))
+                .unwrap_err();
             let GoalRunErrorReport::Handed(original) = report else {
                 panic!("combined guard error must be handed once, not marked already surfaced");
             };

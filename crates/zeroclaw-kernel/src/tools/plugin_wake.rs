@@ -463,6 +463,14 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
             return Err(AgentWakeError::AccessDenied);
         }
 
+        // Detached wake turns do not inherit Goal accounting. Restore this
+        // path only when Goal policy permits it and child usage is accounted.
+        if zeroclaw_providers::dispatch::goal_tool_usage_required()
+            || crate::agent::cost::goal_operation_accounting_is_scoped()
+        {
+            return Err(AgentWakeError::AccessDenied);
+        }
+
         let depth = zeroclaw_spawn::current_plugin_wake_depth();
         if depth >= MAX_PLUGIN_WAKE_DEPTH {
             return Err(AgentWakeError::AccessDenied);
@@ -1350,6 +1358,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn goal_scoped_wake_is_refused_before_registering_or_claiming_a_slot() {
+        use zeroclaw_goal::accounting::GoalOperationAccountingFactory;
+
+        let workspace = tempfile::TempDir::new().expect("temp data dir");
+        let mut config = base_config(workspace.path());
+        config.plugins.entries = vec![entry(&instance_key(), &["recipient"], None)];
+        let control_plane = ControlPlaneHandle::open(workspace.path()).expect("control plane");
+        let store = Arc::clone(&control_plane.store);
+        let coordinator = Arc::new(SharedWakeCoordinator::new());
+        let backend = RuntimeAgentWakeBackend::for_tests(
+            Arc::new(config),
+            None,
+            None,
+            Some(control_plane),
+            Arc::clone(&coordinator),
+        );
+
+        let result = zeroclaw_providers::dispatch::scope_goal_tool_usage(backend.wake(
+            &scope(),
+            Some("sender"),
+            "recipient",
+            "work",
+        ))
+        .await;
+        assert_eq!(result, Err(AgentWakeError::AccessDenied));
+
+        let (_goal_store, factory, _tracker, goal_scope, _directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let result = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(factory.for_scope(goal_scope)),
+                backend.wake(&scope(), Some("sender"), "recipient", "work"),
+            )
+            .await;
+        assert_eq!(result, Err(AgentWakeError::AccessDenied));
+        assert_eq!(coordinator.slot_count(), 0);
+        assert!(tasks_for(store.as_ref(), "recipient").await.is_empty());
+    }
+
+    #[tokio::test]
     async fn live_config_update_allows_subsequent_wake_without_rebuild() {
         let workspace = tempfile::TempDir::new().expect("temp data dir");
         let key = instance_key();
@@ -2042,6 +2090,8 @@ mod tests {
             None,
             None,
             Some(admission),
+            // interactive: plugin wakes are unattended
+            false,
         )
         .await
         .expect("managed step assembles");

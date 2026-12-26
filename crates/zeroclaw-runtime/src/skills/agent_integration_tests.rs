@@ -162,6 +162,7 @@ async fn native_memory_registry(
     )
     .unwrap();
     crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
+        interactive: false,
         config: &config,
         agent_alias: "default",
         security: &security,

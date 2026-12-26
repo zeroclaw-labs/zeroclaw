@@ -604,6 +604,13 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
         Ok(())
     }
 
+    /// Whether a write replaces the row found by an owner-scoped key lookup.
+    /// Opt in only if that row can reuse its slot in each unchanged quota
+    /// scope. Scope counting is independent (see [`Self::count_in_scope`]).
+    fn upserts_by_owner_and_key(&self) -> bool {
+        false
+    }
+
     /// Count rows within a namespace/category scope.
     ///
     /// Default is zero so quota enforcement remains opt-in until a backend

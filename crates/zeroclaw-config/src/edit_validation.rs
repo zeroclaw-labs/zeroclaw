@@ -292,7 +292,7 @@ mod tests {
     use crate::providers::{ChannelRef, ModelProviderRef};
     use crate::schema::{
         AliasedAgentConfig, LarkConfig, OpenAIModelProviderConfig, PluginEntryConfig,
-        RiskProfileConfig, SignalConfig, TelegramConfig,
+        RiskProfileConfig, SignalConfig, TelegramConfig, ToolCostRates,
     };
 
     fn validate_without_mutation(
@@ -324,6 +324,34 @@ mod tests {
         assert_eq!(error.code, code);
         assert_eq!(error.path.as_deref(), path);
         error
+    }
+
+    #[test]
+    fn cost_rate_error_is_retained_only_for_unrelated_edits() {
+        let path = "cost.rates.tools.web_search.per_call";
+        let mut baseline = Config::default();
+        baseline.cost.rates.tools.insert(
+            "web_search".to_string(),
+            ToolCostRates {
+                per_call: Some(-1.0),
+            },
+        );
+
+        let mut unrelated = baseline.clone();
+        unrelated.mark_dirty("gateway.websocket_ping_interval_secs");
+        let warnings = validate_without_mutation(&unrelated, &baseline)
+            .expect("an unrelated edit must retain the baseline rate error");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, PRE_EXISTING_VALIDATION_ERROR);
+        assert_eq!(warnings[0].path, path);
+
+        let mut related = baseline.clone();
+        related.mark_dirty(path);
+        assert_error(
+            validate_without_mutation(&related, &baseline),
+            ConfigApiCode::InvalidNumericRange,
+            Some(path),
+        );
     }
 
     #[test]

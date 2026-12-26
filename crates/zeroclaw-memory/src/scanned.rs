@@ -57,6 +57,11 @@ enum OnHit {
     BlockOnRead,
 }
 
+enum WriteOwner<'a> {
+    Agent(Option<&'a str>),
+    Principal(&'a PrincipalScope),
+}
+
 /// Decorator that scans, redacts, and policy-gates durable memory
 /// content at the write and recall boundaries.
 pub struct ScannedMemory<M: Memory> {
@@ -225,12 +230,38 @@ impl<M: Memory> ScannedMemory<M> {
         key: &str,
         namespace: Option<&str>,
         category: &MemoryCategory,
+        owner: WriteOwner<'_>,
     ) -> anyhow::Result<PolicyEnforcer> {
         let namespace = namespace.unwrap_or("default");
         let enforcer = PolicyEnforcer::new(&self.policy);
-        crate::policy_gate::validate_store(&self.inner, &enforcer, namespace, category)
-            .await
-            .map_err(|e| e.store_error(key, namespace))?;
+        // SQLite and Postgres upsert by owner and key. An unscoped lookup
+        // could credit another agent's row. Only SQLite reports scope counts
+        // at preflight and rechecks the active row under the write lock.
+        // Only scopes that grow need a free slot. Postgres has neither count check.
+        let existing = if (enforcer.limits_namespaces() || enforcer.limits_categories())
+            && !enforcer.is_read_only(namespace)
+            && self.inner.upserts_by_owner_and_key()
+        {
+            match owner {
+                WriteOwner::Agent(Some(id)) => self.inner.get_for_agent(key, id).await?,
+                WriteOwner::Agent(None) => {
+                    let id = self.inner.ensure_agent_uuid("default").await?;
+                    self.inner.get_for_agent(key, &id).await?
+                }
+                WriteOwner::Principal(scope) => self.inner.get_for_principal(scope, key).await?,
+            }
+        } else {
+            None
+        };
+        crate::policy_gate::validate_upsert(
+            &self.inner,
+            &enforcer,
+            namespace,
+            category,
+            existing.as_ref(),
+        )
+        .await
+        .map_err(|e| e.store_error(key, namespace))?;
         Ok(enforcer)
     }
 
@@ -311,7 +342,7 @@ impl<M: Memory> Memory for ScannedMemory<M> {
         session_id: Option<&str>,
     ) -> anyhow::Result<()> {
         let content = self.process_content(key, content, None)?;
-        self.enforce_policy(key, None, &category)
+        self.enforce_policy(key, None, &category, WriteOwner::Agent(None))
             .await?
             .run_store(self.inner.store(key, &content, category, session_id))
             .await
@@ -350,7 +381,7 @@ impl<M: Memory> Memory for ScannedMemory<M> {
         // as shared writes.
         let namespace = scope.namespace.as_deref();
         let content = self.process_content(key, content, namespace)?;
-        self.enforce_policy(key, namespace, &category)
+        self.enforce_policy(key, namespace, &category, WriteOwner::Principal(scope))
             .await?
             .run_store(
                 self.inner
@@ -550,6 +581,10 @@ impl<M: Memory> Memory for ScannedMemory<M> {
         self.inner.store_procedural(&processed, session_id).await
     }
 
+    fn upserts_by_owner_and_key(&self) -> bool {
+        self.inner.upserts_by_owner_and_key()
+    }
+
     async fn count_in_scope(
         &self,
         namespace: Option<&str>,
@@ -603,7 +638,7 @@ impl<M: Memory> Memory for ScannedMemory<M> {
         importance: Option<f64>,
     ) -> anyhow::Result<()> {
         let content = self.process_content(key, content, namespace)?;
-        self.enforce_policy(key, namespace, &category)
+        self.enforce_policy(key, namespace, &category, WriteOwner::Agent(None))
             .await?
             .run_store(
                 self.inner.store_with_metadata(
@@ -622,13 +657,18 @@ impl<M: Memory> Memory for ScannedMemory<M> {
         options: StoreOptions,
     ) -> anyhow::Result<()> {
         let content = self.process_content(key, content, options.namespace.as_deref())?;
-        self.enforce_policy(key, options.namespace.as_deref(), &category)
-            .await?
-            .run_store(
-                self.inner
-                    .store_with_options(key, &content, category, session_id, options),
-            )
-            .await
+        self.enforce_policy(
+            key,
+            options.namespace.as_deref(),
+            &category,
+            WriteOwner::Agent(None),
+        )
+        .await?
+        .run_store(
+            self.inner
+                .store_with_options(key, &content, category, session_id, options),
+        )
+        .await
     }
 
     async fn store_with_options_and_agent(
@@ -641,12 +681,19 @@ impl<M: Memory> Memory for ScannedMemory<M> {
         agent_id: Option<&str>,
     ) -> anyhow::Result<()> {
         let content = self.process_content(key, content, options.namespace.as_deref())?;
-        self.enforce_policy(key, options.namespace.as_deref(), &category)
-            .await?
-            .run_store(self.inner.store_with_options_and_agent(
+        self.enforce_policy(
+            key,
+            options.namespace.as_deref(),
+            &category,
+            WriteOwner::Agent(agent_id),
+        )
+        .await?
+        .run_store(
+            self.inner.store_with_options_and_agent(
                 key, &content, category, session_id, options, agent_id,
-            ))
-            .await
+            ),
+        )
+        .await
     }
 
     async fn store_with_agent(
@@ -660,7 +707,7 @@ impl<M: Memory> Memory for ScannedMemory<M> {
         agent_id: Option<&str>,
     ) -> anyhow::Result<()> {
         let content = self.process_content(key, content, namespace)?;
-        self.enforce_policy(key, namespace, &category)
+        self.enforce_policy(key, namespace, &category, WriteOwner::Agent(agent_id))
             .await?
             .run_store(self.inner.store_with_agent(
                 key, &content, category, session_id, namespace, importance, agent_id,
@@ -742,6 +789,194 @@ mod tests {
         assert_eq!(entry.content, "favorite color is teal");
         let hits = mem.recall("teal", 10, None, None, None).await.unwrap();
         assert_eq!(hits.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn quota_update_only_credits_the_same_agent_and_key() -> anyhow::Result<()> {
+        for (category_limit, namespace_limit) in [(1, 0), (0, 1)] {
+            let tmp = TempDir::new()?;
+            let mem = Arc::new(scanned(
+                &tmp,
+                &MemoryPolicyConfig {
+                    max_entries_per_category: category_limit,
+                    max_entries_per_namespace: namespace_limit,
+                    ..Default::default()
+                },
+            ));
+            let owner_id = mem.ensure_agent_uuid("owner").await?;
+            let peer_id = mem.ensure_agent_uuid("peer").await?;
+            let owner = crate::AgentScopedMemory::new(mem.clone(), &owner_id, []);
+            let peer = crate::AgentScopedMemory::new(mem.clone(), peer_id, [owner_id]);
+
+            owner
+                .store("plan", "first", MemoryCategory::Core, None)
+                .await?;
+            assert!(
+                peer.store("plan", "peer", MemoryCategory::Core, None)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                owner
+                    .store("new", "other", MemoryCategory::Core, None)
+                    .await
+                    .is_err()
+            );
+            owner
+                .store("plan", "second", MemoryCategory::Core, None)
+                .await?;
+            assert_eq!(owner.get("plan").await?.unwrap().content, "second");
+            assert_eq!(mem.count().await?, 1);
+        }
+        Ok(())
+    }
+
+    async fn check_lowered_quota(
+        scope: Option<PrincipalScope>,
+        namespace_limit: usize,
+        category_limit: usize,
+    ) -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        let write = async |mem: &ScannedMemory<SqliteMemory>, key: &str, value: &str| match &scope {
+            Some(owner) => {
+                mem.store_for_principal(owner, key, value, MemoryCategory::Core, None)
+                    .await
+            }
+            None => mem.store(key, value, MemoryCategory::Core, None).await,
+        };
+        {
+            let mem = scanned(&tmp, &MemoryPolicyConfig::default());
+            write(&mem, "k0", "original").await?;
+            write(&mem, "k1", "other").await?;
+        }
+        let mem = scanned(
+            &tmp,
+            &MemoryPolicyConfig {
+                max_entries_per_namespace: namespace_limit,
+                max_entries_per_category: category_limit,
+                ..Default::default()
+            },
+        );
+        write(&mem, "k0", "updated").await?;
+        let err = write(&mem, "new", "extra").await.unwrap_err();
+        assert!(err.to_string().contains("quota exceeded"), "{err}");
+        let stored = match &scope {
+            Some(owner) => mem.get_for_principal(owner, "k0").await?,
+            None => mem.get("k0").await?,
+        };
+        assert_eq!(stored.unwrap().content, "updated");
+        assert_eq!(mem.count_in_scope(Some("default"), None).await?, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quota_update_shared_above_namespace_limit() -> anyhow::Result<()> {
+        check_lowered_quota(None, 1, 0).await
+    }
+
+    #[tokio::test]
+    async fn quota_update_shared_above_category_limit() -> anyhow::Result<()> {
+        check_lowered_quota(None, 0, 1).await
+    }
+
+    #[tokio::test]
+    async fn quota_update_private_above_namespace_limit() -> anyhow::Result<()> {
+        check_lowered_quota(Some(PrincipalScope::new("private")), 1, 0).await
+    }
+
+    #[tokio::test]
+    async fn quota_update_private_above_category_limit() -> anyhow::Result<()> {
+        check_lowered_quota(Some(PrincipalScope::new("private")), 0, 1).await
+    }
+
+    #[tokio::test]
+    async fn quota_update_checks_only_the_dimension_that_grows() -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        let seed = scanned(&tmp, &MemoryPolicyConfig::default());
+        for key in ["plan", "extra"] {
+            seed.store_with_metadata(key, "note", MemoryCategory::Core, None, Some("left"), None)
+                .await?;
+        }
+        drop(seed);
+        let mut mem = scanned(
+            &tmp,
+            &MemoryPolicyConfig {
+                max_entries_per_category: 1,
+                max_entries_per_namespace: 1,
+                ..Default::default()
+            },
+        );
+        let write = |key, namespace: &str, category| {
+            mem.store_with_options(
+                key,
+                "note",
+                category,
+                None,
+                StoreOptions {
+                    namespace: Some(namespace.to_owned()),
+                    ..Default::default()
+                },
+            )
+        };
+        write("other", "right", MemoryCategory::Daily).await?;
+
+        let error = write("plan", "left", MemoryCategory::Daily)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("category quota"), "{error}");
+        let error = write("plan", "right", MemoryCategory::Core)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("namespace quota"), "{error}");
+
+        write("plan", "free", MemoryCategory::Core).await?;
+        write("plan", "free", MemoryCategory::Conversation).await?;
+        assert_eq!(mem.count().await?, 3);
+
+        mem.policy.read_only_namespaces.push("free".into());
+        let error = mem
+            .store_with_metadata(
+                "plan",
+                "changed",
+                MemoryCategory::Conversation,
+                None,
+                Some("free"),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("read-only"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quota_update_keeps_private_and_shared_keys_separate() -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        let mem = scanned(
+            &tmp,
+            &MemoryPolicyConfig {
+                max_entries_per_category: 1,
+                ..Default::default()
+            },
+        );
+        let scope = PrincipalScope::new("private");
+        mem.store_for_principal(&scope, "plan", "first", MemoryCategory::Core, None)
+            .await?;
+        assert!(
+            mem.store("plan", "public", MemoryCategory::Core, None)
+                .await
+                .is_err()
+        );
+        mem.store_for_principal(&scope, "plan", "second", MemoryCategory::Core, None)
+            .await?;
+        assert_eq!(
+            mem.get_for_principal(&scope, "plan")
+                .await?
+                .unwrap()
+                .content,
+            "second"
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -1047,9 +1282,12 @@ mod tests {
         assert_eq!(exported[0].key, "held");
     }
 
+    #[derive(Default)]
     struct OrderedMemory {
         entries: Vec<MemoryEntry>,
         limits: Arc<Mutex<Vec<usize>>>,
+        upserts: bool,
+        lookups: Mutex<Vec<String>>,
     }
 
     impl ::zeroclaw_api::attribution::Attributable for OrderedMemory {
@@ -1068,6 +1306,23 @@ mod tests {
     impl Memory for OrderedMemory {
         fn name(&self) -> &str {
             "ordered"
+        }
+
+        fn upserts_by_owner_and_key(&self) -> bool {
+            self.upserts
+        }
+
+        async fn count_in_scope(
+            &self,
+            namespace: Option<&str>,
+            category: Option<&MemoryCategory>,
+        ) -> anyhow::Result<u64> {
+            Ok(self
+                .entries
+                .iter()
+                .filter(|e| namespace.is_none_or(|ns| e.namespace == ns))
+                .filter(|e| category.is_none_or(|cat| &e.category == cat))
+                .count() as u64)
         }
 
         async fn store(
@@ -1092,8 +1347,9 @@ mod tests {
             Ok(self.entries.iter().take(limit).cloned().collect())
         }
 
-        async fn get(&self, _key: &str) -> anyhow::Result<Option<MemoryEntry>> {
-            Ok(None)
+        async fn get(&self, key: &str) -> anyhow::Result<Option<MemoryEntry>> {
+            self.lookups.lock().unwrap().push(key.to_owned());
+            Ok(self.entries.iter().find(|entry| entry.key == key).cloned())
         }
 
         async fn list(
@@ -1168,6 +1424,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quota_update_requires_opt_in_and_a_limit() -> anyhow::Result<()> {
+        async fn check(mem: &ScannedMemory<OrderedMemory>) -> anyhow::Result<()> {
+            mem.enforce_policy("plan", None, &MemoryCategory::Core, WriteOwner::Agent(None))
+                .await?;
+            Ok(())
+        }
+
+        assert!(!crate::NoneMemory::default().upserts_by_owner_and_key());
+        let mut entry = test_entry("plan", "first");
+        entry.agent_id = Some("default".into());
+        let mut mem = ScannedMemory::new(
+            OrderedMemory {
+                entries: vec![entry],
+                ..Default::default()
+            },
+            &MemoryPolicyConfig {
+                max_entries_per_category: 1,
+                ..Default::default()
+            },
+        );
+        let err = check(&mem).await.unwrap_err();
+        assert!(err.to_string().contains("category quota exceeded"));
+        assert!(mem.inner.lookups.lock().unwrap().is_empty());
+
+        mem.inner.upserts = true;
+        mem.policy.max_entries_per_category = 0;
+        check(&mem).await?;
+        assert!(mem.inner.lookups.lock().unwrap().is_empty());
+
+        mem.policy.max_entries_per_category = 1;
+        check(&mem).await?;
+        assert_eq!(*mem.inner.lookups.lock().unwrap(), ["plan"]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn recall_refills_after_filtering_flagged_rows() {
         let limits = Arc::new(Mutex::new(Vec::new()));
         let inner = OrderedMemory {
@@ -1176,6 +1468,7 @@ mod tests {
                 test_entry("safe", "safe gadget note"),
             ],
             limits: limits.clone(),
+            ..Default::default()
         };
         let mem = ScannedMemory::new(inner, &policy("on", "block-on-read"));
 

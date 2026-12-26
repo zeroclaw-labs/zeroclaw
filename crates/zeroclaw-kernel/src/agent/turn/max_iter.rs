@@ -174,6 +174,9 @@ pub(crate) async fn finish_after_max_iterations(
             .with_attrs(::serde_json::json!({"limit": format!("{limit:?}")})),
         "Iteration allowance exhausted, requesting final summary"
     );
+    // A cap can stop the loop before its next request assembles system
+    // notes, including a repetition advisory from the last tool round.
+    crate::agent::history::normalize_system_messages(history);
     let tool_calls_stripped =
         crate::agent::history_pruner::strip_orphaned_tool_calls_from_assistants(history);
     let tool_messages_removed =
@@ -507,6 +510,7 @@ pub(crate) async fn finish_after_max_iterations(
             return Err(summary_timeout_stop().into());
         }
         SummaryCall::Done(Err(e)) => {
+            emit_summary_attempt_usage(event_tx, &summary_attempts).await;
             let timed_out = e.chain().any(|cause| {
                 matches!(
                     cause.downcast_ref::<ModelQueryInterruption>(),
@@ -521,6 +525,12 @@ pub(crate) async fn finish_after_max_iterations(
                     })
                 })
                 .map(|failure| (failure.accounting_state(), failure.has_pending_operation()));
+            // A proven Goal spend refusal is an admission result, not a
+            // failed summary. Keep its budget stop visible to the Goal owner;
+            // the caller adds the turn's tool-phase state before returning it.
+            if preserve_goal_summary_spend_refusal(&e, timed_out) {
+                return Err(crate::agent::cost::with_visible_context(e, &exhaustion));
+            }
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -535,12 +545,6 @@ pub(crate) async fn finish_after_max_iterations(
                     })),
                 "final summary LLM call failed after iteration exhaustion; bailing"
             );
-            emit_summary_attempt_usage(event_tx, &summary_attempts).await;
-            // A refused Goal summary made no provider call. Keep its decisive
-            // native budget cause rather than replacing it with the cap tag.
-            if preserve_goal_summary_spend_refusal(&e, timed_out) {
-                return Err(e.context(exhaustion));
-            }
             // The provider error stays the source; the stop rides alongside
             // it so the exit is typed without losing what actually failed.
             let stop = if timed_out {
@@ -725,6 +729,7 @@ mod graceful_summary_metering_tests {
                     output_tokens: Some(20),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -1135,6 +1140,7 @@ mod graceful_summary_metering_tests {
                         output_tokens: Some(5),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 });
@@ -1560,6 +1566,84 @@ mod graceful_summary_metering_tests {
             zeroclaw_api::turn_stop::turn_stop(&error).unwrap().code,
             zeroclaw_api::turn_stop::TurnStopCode::MaxIterations
         );
+    }
+
+    #[tokio::test]
+    async fn graceful_summary_goal_budget_refusal_preserves_budget_stop() {
+        use zeroclaw_goal::accounting::{
+            GoalOperationAccountingFactory, GoalOperationRequest, GoalOperationSettlement,
+            GoalUsageEvent, GoalUsagePricing,
+        };
+        use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry, GoalTransitionResult};
+
+        let (store, factory, _tracker, scope, _directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        accountant
+            .settle(GoalOperationSettlement {
+                issues: Vec::new(),
+                accounting_state: GoalAccountingState::Complete,
+                events: vec![GoalUsageEvent {
+                    provider_ref: "fallback".into(),
+                    model: "model".into(),
+                    usage: TokenUsage {
+                        input_tokens: Some(10),
+                        output_tokens: Some(2),
+                        cached_input_tokens: Some(0),
+                        cache_creation_input_tokens: Some(0),
+                        ..Default::default()
+                    },
+                    pricing: GoalUsagePricing::RateSheet,
+                }],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .update_session_goal_limits(
+                    scope.task_id(),
+                    scope.session_id(),
+                    scope.execution_epoch(),
+                    Some(1),
+                    None
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = CountingUsageProvider {
+            calls: Arc::clone(&calls),
+            delay: Duration::ZERO,
+        };
+        for limit in [
+            CompletionLimit::LocalIterations(2),
+            CompletionLimit::ExecutionTree,
+            CompletionLimit::LoopDetected,
+        ] {
+            let error = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                .scope(
+                    Some(accountant.clone()),
+                    run_summary_with_limit(&provider, String::new(), None, None, limit, None),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                zeroclaw_api::turn_stop::turn_stop(&error).unwrap().code,
+                zeroclaw_api::turn_stop::TurnStopCode::BudgetExhausted
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let task = store
+            .current_goal_for_session(scope.session_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.status, zeroclaw_api::task::TaskStatus::Running);
     }
 
     #[tokio::test]
@@ -2124,6 +2208,7 @@ mod graceful_summary_metering_tests {
                     output_tokens: Some(20),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: Some("internal reasoning".to_string()),
             })
@@ -2470,6 +2555,7 @@ mod graceful_summary_metering_tests {
                     output_tokens: Some(5),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })

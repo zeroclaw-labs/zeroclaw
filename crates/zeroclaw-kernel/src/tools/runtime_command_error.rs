@@ -1,4 +1,24 @@
 use zeroclaw_config::platform::docker::DockerWorkspaceMountError;
+use zeroclaw_config::policy::CommandExecutionError;
+
+pub fn format_command_policy_error(error: CommandExecutionError) -> String {
+    match error {
+        CommandExecutionError::Policy(message) => message,
+        CommandExecutionError::CwdShadow { command, file } => {
+            crate::i18n::get_required_cli_string_with_args(
+                "tool-shell-cwd-shadow",
+                &[("command", command.as_str()), ("file", file.as_str())],
+            )
+        }
+        CommandExecutionError::CwdShadowProbe { command, source } => {
+            let cause = source.to_string();
+            crate::i18n::get_required_cli_string_with_args(
+                "tool-shell-cwd-shadow-probe-failed",
+                &[("command", command.as_str()), ("cause", cause.as_str())],
+            )
+        }
+    }
+}
 
 pub fn memory_watchdog_support_error(
     memory_mb: u64,
@@ -81,6 +101,27 @@ pub fn format_runtime_command_error(error: &anyhow::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_policy_error_renders_shadow_and_probe_details() {
+        let command = "fixture-command".to_string();
+        let shadow = format_command_policy_error(CommandExecutionError::CwdShadow {
+            command: command.clone(),
+            file: "fixture-command.bat".to_string(),
+        });
+        assert!(shadow.contains(&command));
+        assert!(shadow.contains("fixture-command.bat"));
+        let probe = format_command_policy_error(CommandExecutionError::CwdShadowProbe {
+            command,
+            source: std::io::Error::other("fixture probe cause"),
+        });
+        assert!(probe.contains("fixture-command"));
+        assert!(probe.contains("fixture probe cause"));
+        assert_eq!(
+            format_command_policy_error(CommandExecutionError::Policy("legacy refusal".into())),
+            "legacy refusal"
+        );
+    }
 
     #[test]
     fn docker_allowed_root_error_preserves_path_and_os_cause_through_context() {

@@ -843,6 +843,7 @@ async fn drive_step_with_audit(
         parent_tools,
         observer,
         true,
+        false,
         None,
         // security: no policy on the test path
         None,
@@ -1645,6 +1646,7 @@ async fn goal_settlement_live_sop_refusal_stops_same_and_reassembled_steps_and_q
                                     &tools,
                                     &NoopObserver,
                                     true,
+                                    false,
                                     None,
                                     None,
                                     &zeroclaw_config::schema::MultimodalConfig::default(),
@@ -1694,12 +1696,14 @@ async fn goal_settlement_live_sop_refusal_stops_same_and_reassembled_steps_and_q
                     .filter_map(|source| source.downcast_ref::<GoalOrdinarySpendRefusal>())
                     .map(GoalOrdinarySpendRefusal::clean_tool_phase)
                     .collect();
+                // Admission and the enclosing tool phase both saw no work.
+                // A failed SOP terminal write prepends a negative proof.
                 assert_eq!(
                     proofs,
                     if terminal_write_failure {
-                        vec![false, true]
+                        vec![false, true, true]
                     } else {
-                        vec![true]
+                        vec![true, true]
                     }
                 );
                 assert!(parent_requests.lock().unwrap().is_empty());

@@ -17,6 +17,8 @@ pub mod goal;
 pub mod helpers;
 pub mod live;
 pub mod migration;
+mod model_edit;
+pub use model_edit::ModelEditError;
 pub mod multi_agent;
 pub mod opt_in_tools;
 pub mod pairing;
@@ -26,6 +28,7 @@ pub mod policy;
 pub mod presets;
 pub mod provider_aliases;
 pub mod providers;
+pub mod runtime_defaults;
 pub mod scattered_types;
 pub mod schema;
 #[cfg(feature = "schema-export")]

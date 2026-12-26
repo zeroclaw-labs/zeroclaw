@@ -592,6 +592,7 @@ fn characterize_channel_ingress_context() {
             trust: TrustClass::Untrusted,
             origin: TurnOrigin::Channel,
             internal_principal: None,
+            thread_ts: None,
         },
         "channel_ingress_context output for an aliased message with a platform sender id (C)"
     );

@@ -96,6 +96,7 @@ async fn assemble_real_children_pipeline(
         caller_allowed: Some(&caller),
         connect_mcp: false,
         connect_peripherals: false,
+        interactive: false,
         exclude_memory: false,
         acp_delivery: false,
         list_deferred_mcp_specs: false,
@@ -396,132 +397,56 @@ struct GoalPipelineProbe {
     calls: Arc<AtomicUsize>,
 }
 
-struct GoalParallelContextProbe {
-    name: &'static str,
-    accountant: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting>,
-    handle: crate::control_plane::ControlPlaneHandle,
-    deadline: tokio::time::Instant,
-    barrier: Arc<tokio::sync::Barrier>,
-    in_flight: Arc<AtomicUsize>,
-    maximum: Arc<AtomicUsize>,
-    tokens: Arc<std::sync::Mutex<Vec<tokio_util::sync::CancellationToken>>>,
-}
-
-zeroclaw_api::mock_tool_attribution!(GoalParallelContextProbe);
-
-impl GoalParallelContextProbe {
-    fn observe(&self) -> anyhow::Result<()> {
-        let context = crate::goal_accounting::GoalForegroundContext::current_for_child()?.unwrap();
-        anyhow::ensure!(
-            context.depth() == 0
-                && context.scope_identity().task_id() == "pipeline-goal"
-                && context.scope_identity().session_id() == "pipeline-session"
-                && context.scope_identity().execution_epoch() == 1,
-            "wrong parallel Goal identity"
-        );
-        anyhow::ensure!(
-            Arc::ptr_eq(&context.control_plane().store, &self.handle.store),
-            "wrong parallel Goal store"
-        );
-        anyhow::ensure!(
-            context.deadline() == self.deadline && !context.token().is_cancelled(),
-            "wrong parallel Goal lifetime"
-        );
-        anyhow::ensure!(
-            zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
-                .try_with(|active| active
-                    .as_ref()
-                    .is_some_and(|active| Arc::ptr_eq(active, &self.accountant)))
-                .unwrap_or(false),
-            "wrong parallel Goal accountant"
-        );
-        let api = zeroclaw_api::tool::ToolExecutionContext::current()
-            .ok_or_else(|| anyhow::Error::msg("missing API context"))?;
-        anyhow::ensure!(api.is_goal_foreground(), "missing API Goal participation");
-        let api_token = api
-            .cancellation_token()
-            .ok_or_else(|| anyhow::Error::msg("missing API cancellation token"))?;
-        let mut tokens = self.tokens.lock().unwrap();
-        tokens.push(context.token().clone());
-        tokens.push(api_token.clone());
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl Tool for GoalParallelContextProbe {
-    fn name(&self) -> &str {
-        self.name
-    }
-    fn description(&self) -> &str {
-        "Observe child-free parallel Goal context."
-    }
-    fn parameters_schema(&self) -> serde_json::Value {
-        serde_json::json!({"type":"object"})
-    }
-    async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<ToolResult> {
-        self.observe()?;
-        let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-        self.maximum.fetch_max(active, Ordering::SeqCst);
-        self.barrier.wait().await;
-        self.observe()?;
-        self.in_flight.fetch_sub(1, Ordering::SeqCst);
-        Ok(ToolResult {
-            success: true,
-            output: self.name.to_string().into(),
-            error: None,
-        })
-    }
+fn assert_goal_parallel_refusal(result: &ToolResult) {
+    let expected = crate::i18n::get_required_tool_string("tool-pipeline-goal-parallel-unavailable");
+    assert!(!result.success);
+    assert_eq!(result.error.as_deref(), Some(expected.as_str()));
+    assert!(result.output.as_str().is_empty());
 }
 
 #[tokio::test]
-async fn registered_goal_child_free_parallel_steps_overlap_and_keep_real_context() {
+async fn registered_goal_child_free_parallel_steps_refuse_before_execution() {
     use zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING;
-    // Each retained token is tested in a fresh run: cancelling any one
-    // must cancel the root and every other observed token, not merely a child.
-    for token_index in 0..8 {
+    for mode in ["all", "last"] {
         let fixture = registered_goal_fixture().await;
-        let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        let active = Arc::new(AtomicUsize::new(0));
-        let maximum = Arc::new(AtomicUsize::new(0));
-        let tokens = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let tools: Vec<Arc<dyn Tool>> = ["parallel_one", "parallel_two"]
-            .into_iter()
-            .map(|name| {
-                Arc::new(GoalParallelContextProbe {
-                    name,
-                    accountant: fixture.accountant.clone(),
-                    handle: fixture.handle.clone(),
-                    deadline: fixture.root.deadline(),
-                    barrier: barrier.clone(),
-                    in_flight: active.clone(),
-                    maximum: maximum.clone(),
-                    tokens: tokens.clone(),
-                }) as Arc<dyn Tool>
-            })
-            .collect();
-        let assembled =
-            assemble_real_children_pipeline(tools, Arc::new(AtomicUsize::new(0)), &[]).await;
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        let assembled = assemble_real_children_pipeline(
+            vec![
+                Arc::new(CountingTool {
+                    name: "parallel_one",
+                    calls: first_calls.clone(),
+                }),
+                Arc::new(CountingTool {
+                    name: "parallel_two",
+                    calls: second_calls.clone(),
+                }),
+            ],
+            Arc::new(AtomicUsize::new(0)),
+            &[],
+        )
+        .await;
         let pipeline = assembled
             .registry
             .iter()
             .find(|tool| tool.name() == tools::PipelineTool::NAME)
             .unwrap();
-        let mode = if token_index % 2 == 0 { "all" } else { "last" };
+        let request = serde_json::json!({
+            "parallel": true, "result": mode, "steps": [
+                {"tool":"parallel_one","args":{}}, {"tool":"parallel_two","args":{}}
+            ]
+        });
+        assert!(!pipeline.may_invoke_agent_child(&request));
         let output = GOAL_OPERATION_ACCOUNTING
             .scope(
                 Some(fixture.accountant.clone()),
                 fixture.root.scope(async {
                     let result = tokio::time::timeout(
                         std::time::Duration::from_secs(5),
-                        pipeline.execute(serde_json::json!({
-                            "parallel": true, "result": mode, "steps": [
-                                {"tool":"parallel_one","args":{}}, {"tool":"parallel_two","args":{}}
-                            ]
-                        })),
+                        pipeline.execute(request.clone()),
                     )
                     .await
-                    .expect("child-free steps must overlap")
+                    .expect("child-free Goal pipeline must be refused before execution")
                     .unwrap();
                     assert_eq!(
                         crate::goal_accounting::GoalForegroundContext::current()
@@ -546,16 +471,10 @@ async fn registered_goal_child_free_parallel_steps_overlap_and_keep_real_context
                 }),
             )
             .await;
-        assert!(output.success, "{:?}", output.error);
-        if mode == "all" {
-            let results: serde_json::Value = serde_json::from_str(output.output.as_str()).unwrap();
-            assert_eq!(results[0]["tool"], "parallel_one");
-            assert_eq!(results[1]["tool"], "parallel_two");
-        } else {
-            assert_eq!(output.output.as_str(), "parallel_two");
-        }
-        assert_eq!(maximum.load(Ordering::SeqCst), 2);
-        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_goal_parallel_refusal(&output);
+        assert_eq!(first_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(second_calls.load(Ordering::SeqCst), 0);
+        assert!(!fixture.root.token().is_cancelled());
         assert!(crate::goal_accounting::GoalForegroundContext::current().is_none());
         assert!(zeroclaw_api::tool::ToolExecutionContext::current().is_none());
         assert!(GOAL_OPERATION_ACCOUNTING.try_with(|_| ()).is_err());
@@ -572,6 +491,7 @@ async fn registered_goal_child_free_parallel_steps_overlap_and_keep_real_context
             zeroclaw_goal::GoalAccountingState::Complete
         );
         assert!(goal.pending_call_id.is_none());
+        assert!(goal.pending_call_epoch.is_none());
         assert_eq!(
             fixture
                 .tracker
@@ -580,15 +500,18 @@ async fn registered_goal_child_free_parallel_steps_overlap_and_keep_real_context
                 .0,
             0
         );
-        let observed = tokens.lock().unwrap();
-        assert_eq!(observed.len(), 8);
-        observed[token_index].cancel();
-        assert!(fixture.root.token().is_cancelled());
-        assert!(
-            observed
-                .iter()
-                .all(tokio_util::sync::CancellationToken::is_cancelled)
-        );
+        let ordinary = pipeline.execute(request).await.unwrap();
+        assert!(ordinary.success, "{:?}", ordinary.error);
+        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+        if mode == "all" {
+            let results: serde_json::Value =
+                serde_json::from_str(ordinary.output.as_str()).unwrap();
+            assert_eq!(results[0]["tool"], "parallel_one");
+            assert_eq!(results[1]["tool"], "parallel_two");
+        } else {
+            assert_eq!(ordinary.output.as_str(), "ran");
+        }
     }
 }
 
@@ -1214,16 +1137,13 @@ async fn registered_goal_parallel_child_refuses_before_any_sibling_effect() {
             )
             .await
             .unwrap();
-        assert!(!result.success);
-        assert!(
-            result
-                .error
-                .unwrap()
-                .contains("Goal Mode permits only synchronous foreground child execution.")
-        );
+        assert_goal_parallel_refusal(&result);
     }
     assert_eq!(effects.load(Ordering::SeqCst), 0);
     assert!(server.received_requests().await.unwrap().is_empty());
+    let rows = fixture.handle.store.list_by_agent("main").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, fixture.identity.task_id());
     let goal = fixture
         .handle
         .goal_store()
@@ -1233,6 +1153,11 @@ async fn registered_goal_parallel_child_refuses_before_any_sibling_effect() {
         .unwrap()
         .unwrap();
     assert!(goal.pending_call_id.is_none());
+    assert!(goal.pending_call_epoch.is_none());
+    assert_eq!(
+        goal.accounting_state,
+        zeroclaw_goal::GoalAccountingState::Complete
+    );
     assert_eq!(
         fixture
             .tracker
@@ -1815,6 +1740,13 @@ impl zeroclaw_goal::GoalSessionDriver for RegisteredPipelineEngineDriver {
 
 #[async_trait]
 impl zeroclaw_goal::GoalSessionExecutionLease for RegisteredPipelineEngineDriver {
+    async fn checkpoint_refused_parent_turn(
+        &mut self,
+        _scope: &zeroclaw_goal::GoalExecutionScope,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("fixture does not own a refused parent checkpoint")
+    }
+
     fn session_key(&self) -> &zeroclaw_goal::GoalSessionKey {
         &self.key
     }
@@ -1885,6 +1817,7 @@ impl zeroclaw_goal::GoalSessionExecutionLease for RegisteredPipelineEngineDriver
                     tools_registry: &self.registry,
                     observer: &observer,
                     silent: true,
+                    live_sop_interactive: false,
                     approval: Some(&approval),
                     security: Some(&security),
                     multimodal_config: &multimodal,
@@ -2468,11 +2401,7 @@ async fn registered_goal_parallel_spawn_and_locked_skill_child_refuse_before_eff
                     )
                     .await
                     .unwrap();
-                assert!(!result.success);
-                assert_eq!(result.error.as_deref(), Some(format!(
-                    "Step {} ({child}) failed: Goal Mode permits only synchronous foreground child execution.",
-                    usize::from(ordinary_first),
-                ).as_str()));
+                assert_goal_parallel_refusal(&result);
                 assert_eq!(effects.load(Ordering::SeqCst), 0);
                 assert!(!security.tracker.is_limited_for_current(1));
                 assert!(server.received_requests().await.unwrap().is_empty());

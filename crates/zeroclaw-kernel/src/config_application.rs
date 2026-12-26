@@ -105,6 +105,24 @@ impl ConfigApplicationLedger {
         }
     }
 
+    /// A session took an explicit binding before adopting the inherited one.
+    /// This is neither an application nor a refusal by a retired session.
+    pub(crate) fn withdraw_pending(
+        &mut self,
+        revision: ConfigRevision,
+        target: &ConfigApplicationTarget,
+        paths: &[Vec<String>],
+    ) {
+        for path in paths {
+            let key = (path.clone(), target.clone());
+            if self.records.get(&key).is_some_and(|result| {
+                result.revision == revision && result.outcome == ConfigApplicationOutcome::Pending
+            }) {
+                self.records.remove(&key);
+            }
+        }
+    }
+
     pub(crate) fn retire_targets(&mut self, current: impl Fn(&ConfigApplicationTarget) -> bool) {
         self.records.retain(|(_, target), _| current(target));
     }
@@ -218,6 +236,36 @@ mod tests {
                 .iter()
                 .all(|record| record.target != a)
         );
+    }
+
+    #[test]
+    fn config_application_withdrawal_only_removes_the_matching_pending_attempt() {
+        let live = LiveConfig::new(Config::default());
+        let old = next(&live);
+        let current = next(&live);
+        let target = ConfigApplicationTarget::Session {
+            id: "s".into(),
+            generation: 2,
+        };
+        let path = vec!["agents".into(), "worker".into(), "model_provider".into()];
+        let paths = std::slice::from_ref(&path);
+        let mut ledger = ConfigApplicationLedger::default();
+        ledger.published(current, Some(paths), &[(target.clone(), paths.to_vec())]);
+        ledger.withdraw_pending(old, &target, paths);
+        ledger.complete(current, &target, paths, true);
+        ledger.withdraw_pending(current, &target, paths);
+        let status = ledger.status(current, |owner| owner == &target);
+        assert_eq!(status.records.len(), 1);
+        assert_eq!(
+            status.records[0].outcome,
+            ConfigApplicationOutcome::AppliedLive
+        );
+        let newer = next(&live);
+        ledger.published(newer, Some(paths), &[(target.clone(), paths.to_vec())]);
+        ledger.withdraw_pending(newer, &target, paths);
+        let status = ledger.status(newer, |_| true);
+        assert_eq!(status.records.len(), 1);
+        assert_eq!(status.records[0].target, ConfigApplicationTarget::Daemon);
     }
 
     #[test]

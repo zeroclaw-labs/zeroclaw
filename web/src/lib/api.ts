@@ -37,7 +37,7 @@ import {
   type AuthFailureReason,
 } from "./authSession";
 import { apiOrigin, basePath } from "./basePath";
-import { announceConfigWarnings, captureConfigWarningAuthority } from "./configWarningEvents";
+import { announceConfigWarnings, captureConfigWarningAuthority, type ConfigWarningTarget } from "./configWarningEvents";
 
 // ---------------------------------------------------------------------------
 // Base fetch wrapper
@@ -119,7 +119,7 @@ export class HttpError extends Error {
  * the behaviour that depends on the code.
  */
 export type ConfigApiCode = components["schemas"]["ConfigApiCode"];
-export type PluginCatalogEntry = components["schemas"]["PluginCatalogEntry"];
+export type PluginCatalogEntry = components["schemas"]["OriginPluginCatalogEntry"];
 export type PluginCatalogIssue = components["schemas"]["PluginCatalogIssue"];
 export type PluginsResponse = components["schemas"]["PluginsResponse"];
 export const ConfigApiCodes = {
@@ -650,17 +650,21 @@ export function getProp(path: string): Promise<PropResponse> {
   );
 }
 
-async function withConfigWarningAuthority<T extends { warnings?: ValidationWarning[] }>(
+async function withConfigWarningAuthority<T extends { saved?: boolean; warnings?: ValidationWarning[] }>(
   operation: () => Promise<T>,
-  announce = true,
+  warningTarget?: ConfigWarningTarget,
 ): Promise<T> {
   const authority = captureConfigWarningAuthority();
   try {
     const result = await operation();
-    const current = authority.isCurrent();
-    const safeResult = current ? result : { ...result, warnings: [] };
-    if (current) announceConfigWarnings(safeResult.warnings, announce);
-    return safeResult;
+    if (!authority.isCurrent()) return { ...result, warnings: [] };
+    if (result.saved !== false && authority.claimReport()) {
+      const warnings = result.warnings ?? [];
+      const onWarnings = warningTarget?.();
+      announceConfigWarnings(warnings, onWarnings === undefined);
+      onWarnings?.(warnings);
+    }
+    return result;
   } finally {
     authority.dispose();
   }
@@ -701,8 +705,8 @@ export async function patchConfig(
      *  path (otherwise that returns 409 `config_changed_externally`). Use only
      *  after the operator has chosen to overwrite a known drift. */
     overrideDrift?: boolean;
-    /** The caller renders the returned warnings itself. */
-    warningsHandledLocally?: boolean;
+    /** Prefer the original editor if it is still mounted when this save reports. */
+    warningTarget?: ConfigWarningTarget;
   },
 ): Promise<PatchResponse> {
   const result = await withConfigWarningAuthority(() => apiFetch<PatchResponse>("/api/config", {
@@ -711,7 +715,7 @@ export async function patchConfig(
     ...(opts?.overrideDrift
       ? { headers: { "X-ZeroClaw-Override-Drift": "true" } }
       : {}),
-  }), !opts?.warningsHandledLocally);
+  }), opts?.warningTarget);
   // A post-save property list must not join a GET that started before commit.
   if (result.saved) invalidateInFlightGet("/api/config/list", true);
   // Config structure changed: notify listeners (e.g. the ⌘K search index)
@@ -1371,6 +1375,35 @@ export interface MapKeyResponse {
   key: string;
   /** false for idempotent re-add on Map kinds; true on first creation. */
   created: boolean;
+}
+
+export type HttpCredentialKind = "user_password" | "api_key";
+export type HttpCredentialRow = {
+  name: string;
+  origin: string;
+  kind: HttpCredentialKind;
+  header?: "bearer" | "x_api_key" | "token" | null;
+  http_use_allowed: boolean;
+  revision: string;
+};
+type HttpCredentialAuth =
+  | { kind: "user_password"; username: string; password: string }
+  | { kind: "api_key"; value: string; header: "bearer" | "x_api_key" | "token" };
+
+const httpCredentialsPath = "/api/config/http-credentials";
+
+export function listHttpCredentials() {
+  return apiFetch<{ encryption_enabled: boolean; credentials: HttpCredentialRow[]; unavailable_credentials?: string[] }>(
+    httpCredentialsPath,
+  );
+}
+
+export function changeHttpCredential(mutation:
+  | { name: string; operation: "create" | "replace"; credential: { origin: string; auth: HttpCredentialAuth } }
+  | { name: string; operation: "replace"; permissions: { expected_revision: string; http_use_allowed: boolean } }
+  | { name: string; operation: "delete" }
+) {
+  return apiFetch<void>(httpCredentialsPath, { method: "POST", body: JSON.stringify(mutation) });
 }
 
 export interface PluginTlsCredential {

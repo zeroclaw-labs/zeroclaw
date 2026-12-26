@@ -73,6 +73,33 @@ impl GoalParentTurnInput {
         ChatMessage::user(self.objective.clone())
     }
 
+    /// Rebuild the base policy for an in-turn route switch while retaining
+    /// runtime notes after the exact objective block in the previous row.
+    ///
+    /// The previous row is the controller-owned system row, not stored
+    /// session history or an agent reply. Never use this for a new parent
+    /// turn, which must start without the previous turn's notes.
+    pub fn recompose_goal_system_row_for_switch(
+        &self,
+        base_system_prompt: &str,
+        previous_system_row: &ChatMessage,
+    ) -> ChatMessage {
+        let mut row = self.compose_goal_system_row(base_system_prompt);
+        let objective_block = format!("{OBJECTIVE_OPEN}{}{OBJECTIVE_CLOSE}", self.objective);
+        if previous_system_row.role == "system"
+            && let Some((_, notes)) = previous_system_row.content.rsplit_once(&objective_block)
+        {
+            row.content.push_str(notes);
+        } else {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                "Goal route switch could not recover the previous runtime notes"
+            );
+        }
+        row
+    }
+
     /// Assemble an epoch from ordinary canonical rows without mutating them.
     ///
     /// Rejects system rows in the prefix and removes only its leading orphan
@@ -180,6 +207,34 @@ mod tests {
             .iter()
             .map(|row| (row.role.as_str(), row.content.as_str()))
             .collect()
+    }
+
+    #[test]
+    fn route_switch_keeps_runtime_suffix_not_the_previous_base_or_objective_lookalikes() {
+        let objective = "Repair the fixture.\n---\nAn objective-authored note.";
+        let input = input(GoalParentTurnKind::Start, objective);
+        let mut old = input.compose_goal_system_row("Old provider policy.");
+        old.content.push_str("\n\nTrusted recovery note.");
+        let replacement = input.recompose_goal_system_row_for_switch(BASE, &old);
+        assert_eq!(
+            replacement.content,
+            format!(
+                "{}\n\nTrusted recovery note.",
+                input.compose_goal_system_row(BASE).content
+            )
+        );
+    }
+
+    #[test]
+    fn route_switch_does_not_copy_from_an_unmatched_system_row() {
+        let input = input(GoalParentTurnKind::Start, OBJECTIVE);
+        let unexpected = ChatMessage::system("Old system contents without its objective block.");
+        assert_eq!(
+            input
+                .recompose_goal_system_row_for_switch(BASE, &unexpected)
+                .content,
+            input.compose_goal_system_row(BASE).content
+        );
     }
 
     #[test]

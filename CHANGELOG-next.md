@@ -216,6 +216,7 @@ Plus trusted Telegram groups and topics, Antigravity CLI, eight new model and se
 | Providers | Azure OpenAI honours output caps (#12861) and receives user images (#12874) |
 | Providers | MiniMax M4 receives the configured reasoning effort (#13189) |
 | Providers | Anthropic requests with thinking no longer fail after history is shortened (#12479) or after a reply cut off mid-thought (#12509) |
+| Providers | Native Anthropic replies cut short by the output token limit are reported as incomplete. To allow longer replies, raise `max_tokens` on the provider profile (#9447) |
 | Providers | Tool-result images reach the model on OpenAI Responses (#12105, closes #12104) and OpenRouter (#12780, closes #12774) |
 | Providers | Replayed history pairs damaged tool results with the right call and name (#12781, #12704, closes #12665) |
 | Providers | The model is told when a follow-up carries no new image (#11875, closes #11554) |

@@ -195,8 +195,10 @@ pub enum TurnEvent {
         period: BudgetWarningPeriod,
     },
     /// Per-attempt token usage and cost. A turn may emit several events for a
-    /// call when the provider reports server-side fallback attempts. `None`
-    /// means "unavailable for this attempt", not zero.
+    /// call when the provider reports server-side fallback attempts. Missing
+    /// token counts are unavailable, not zero. A zero event cost can mean
+    /// either known zero or unpriced usage; the event alone cannot distinguish
+    /// them. A missing event cost is unavailable.
     /// The `provider_ref` and `model` identify the attempt for cost
     /// attribution; context limits remain those of the dispatched route.
     ///
