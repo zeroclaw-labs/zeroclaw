@@ -3030,12 +3030,16 @@ impl GitOperationsTool {
                     .get("include_untracked")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let paths_raw = args
-                    .get("paths")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
+                // A non-string `paths` (e.g. a JSON array) must not fall
+                // through to an unscoped `git stash push`, which would stash
+                // the whole working tree instead of the requested paths.
+                let paths_raw = match args.get("paths") {
+                    None | Some(serde_json::Value::Null) => String::new(),
+                    Some(serde_json::Value::String(s)) => s.trim().to_string(),
+                    Some(other) => anyhow::bail!(
+                        "'paths' must be a space-separated string of paths, got: {other}"
+                    ),
+                };
                 // Sanitize once so the preflight checks exactly the pathspec
                 // that execution passes to Git.
                 let pathspec = self.sanitize_git_args(&paths_raw)?;
@@ -3127,7 +3131,16 @@ impl GitOperationsTool {
                     .await
             }
             "drop" => {
-                let index_raw = args.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
+                // Only default to stash@{0} when `index` is absent; a value
+                // like "2" or -1 must not silently drop the newest stash.
+                let index_raw = match args.get("index") {
+                    None | Some(serde_json::Value::Null) => 0,
+                    Some(v) => v.as_u64().ok_or_else(|| {
+                        anyhow::Error::msg(format!(
+                            "stash index must be a non-negative integer, got: {v}"
+                        ))
+                    })?,
+                };
                 let index = i32::try_from(index_raw).map_err(|_| {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -7096,6 +7109,74 @@ mod tests {
         assert!(
             status_out.contains("b.txt"),
             "b.txt should remain modified, status: {status_out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stash_push_rejects_non_string_paths_instead_of_stashing_everything() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["a.txt", "b.txt"]).await;
+
+        std::fs::write(tmp.path().join("a.txt"), "a-modified").unwrap();
+        std::fs::write(tmp.path().join("b.txt"), "b-modified").unwrap();
+
+        let tool = test_tool(tmp.path());
+        let result = tool
+            .execute(json!({
+                "operation": "stash",
+                "action": "push",
+                "paths": ["a.txt"],
+            }))
+            .await;
+        assert!(
+            result.is_err(),
+            "array paths should be rejected, got: {result:?}"
+        );
+
+        let status = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        let status_out = String::from_utf8_lossy(&status.stdout).to_string();
+        assert!(
+            status_out.contains("a.txt") && status_out.contains("b.txt"),
+            "nothing should have been stashed, status: {status_out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stash_drop_rejects_non_integer_index_instead_of_dropping_newest() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["a.txt"]).await;
+        let tool = test_tool(tmp.path());
+
+        for msg in ["first", "second"] {
+            std::fs::write(tmp.path().join("a.txt"), msg).unwrap();
+            let pushed = tool
+                .execute(json!({"operation": "stash", "action": "push", "message": msg}))
+                .await
+                .unwrap();
+            assert!(pushed.success, "stash push failed: {:?}", pushed.error);
+        }
+
+        let result = tool
+            .execute(json!({"operation": "stash", "action": "drop", "index": "1"}))
+            .await;
+        assert!(
+            result.is_err(),
+            "string index should be rejected, got: {result:?}"
+        );
+
+        let list = std::process::Command::new("git")
+            .args(["stash", "list"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        let list_out = String::from_utf8_lossy(&list.stdout).to_string();
+        assert!(
+            list_out.contains("first") && list_out.contains("second"),
+            "both stashes should remain, list: {list_out:?}"
         );
     }
 
