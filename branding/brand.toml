@@ -1,0 +1,9 @@
+name = "0x1337Claw"
+repository = "pierelucas/0x1337Claw"
+logo = "docs/assets/0x1337claw.svg"
+
+[colors]
+primary = "#93ffbd"
+secondary = "#00cada"
+accent = "#ff9859"
+background = "#091421"

@@ -82,19 +82,10 @@ credentials.json
 .worktrees/
 .zeroclaw/*
 
-# Claude Code project settings (machine-specific directory config)
-.claude/settings.json
+# Coding agent skill eval workspaces (test outputs, transcripts, grading)
+.agents/skills/*-workspace/
 
-# Skill eval workspaces (test outputs, transcripts, grading)
-.claude/skills/*-workspace/
-
-# Claude Code agent worktrees (temporary isolated workspaces)
-.claude/worktrees/
-
-# Claude Code scheduled-task lock (machine-local runtime state)
-.claude/scheduled_tasks.lock
-
-# Claude Code skill session state (review handoffs, changelog drafts, review bodies)
+# Coding agent skill session state (review handoffs, changelog drafts, review bodies)
 tmp/
 
 # Local state backups

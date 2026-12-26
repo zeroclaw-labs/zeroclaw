@@ -56,7 +56,7 @@ fn registry() -> Vec<Surface> {
     vec![
         Surface {
             name: "review-skill",
-            file: ".claude/skills/github-pr-review-session/SKILL.md",
+            file: ".agents/skills/github-pr-review-session/SKILL.md",
             render: render_skill,
         },
         Surface {

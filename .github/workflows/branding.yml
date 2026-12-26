@@ -1,0 +1,53 @@
+name: 0x1337Claw distribution
+on:
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -r branding/requirements.txt
+          bash -n branding/install.sh
+          bash -n branding/launcher.sh
+          .venv/bin/python branding/check.py
+
+  linux:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+      - run: |
+          python3 -m venv .venv
+          source .venv/bin/activate
+          pip install -r branding/requirements.txt
+          ./branding/install.sh "$RUNNER_TEMP/package"
+          cd "$RUNNER_TEMP/package"
+          ./0x1337claw --help
+          tar -czf "$GITHUB_WORKSPACE/0x1337claw-linux-x86_64.tar.gz" .
+          cd "$GITHUB_WORKSPACE"
+          sha256sum 0x1337claw-linux-x86_64.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: 0x1337claw-linux-x86_64
+          path: |
+            0x1337claw-linux-x86_64.tar.gz
+            SHA256SUMS
+          if-no-files-found: error

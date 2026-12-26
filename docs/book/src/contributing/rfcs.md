@@ -135,7 +135,7 @@ These shape everything else. Read them before proposing cross-cutting changes:
 
 RFC authorship by AI assistants (with a human sponsor) is explicitly permitted per RFC #5615. If an RFC was drafted with AI help:
 
-- Mark it clearly in the body ("drafted with Claude, reviewed by @maintainer")
+- Mark it clearly in the body ("drafted with an AI coding agent, reviewed by @maintainer")
 - The sponsoring human is responsible for accuracy and for responding to review
 - Only current Core Team members cast binding ballots. Sponsoring an AI-drafted RFC does not create voting authority, and an AI-assisted origin does not by itself change whether a proposal meets the RFC trigger
 

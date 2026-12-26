@@ -96,7 +96,6 @@
 /.githooks/**              @JordanTheJet @Audacity88
 /.gitignore                @JordanTheJet @Audacity88
 /.markdownlint-cli2.yaml   @JordanTheJet @Audacity88
-/.vscode/**                @JordanTheJet @Audacity88
 /CNAME                     @JordanTheJet @Audacity88
 
 # ---------------------------------------------------------------------------
@@ -117,7 +116,7 @@
 /crates/zeroclaw-runtime/src/skills/**     @JordanTheJet @Audacity88
 /src/plugins/**                            @JordanTheJet @Audacity88
 /src/skills/**                             @JordanTheJet @Audacity88
-/.claude/skills/**                         @JordanTheJet @Audacity88
+/.agents/**                               @JordanTheJet @Audacity88
 
 # ---------------------------------------------------------------------------
 # Desktop app (Tauri)
@@ -216,7 +215,6 @@ Cargo.lock @JordanTheJet
 # Other top-level Markdown, license, notice files (legacy stewardship)
 # ---------------------------------------------------------------------------
 /README.md          @JordanTheJet
-/CLAUDE.md          @JordanTheJet
 /CHANGELOG-next.md  @JordanTheJet
 /NOTICE             @JordanTheJet
 /LICENSE-APACHE     @JordanTheJet

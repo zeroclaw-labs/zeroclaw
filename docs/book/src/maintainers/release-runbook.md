@@ -33,7 +33,7 @@ external bump remains stale.
 ## Step 1: Generate CHANGELOG-next.md
 
 Run the `changelog-generation` skill to produce `CHANGELOG-next.md`. Its full
-procedure lives at `.claude/skills/changelog-generation/SKILL.md`.
+procedure lives at `.agents/skills/changelog-generation/SKILL.md`.
 
 The skill generates the changelog from the git log between the last stable tag
 and HEAD, resolves contributors via GitHub GraphQL, and writes the file. Commit

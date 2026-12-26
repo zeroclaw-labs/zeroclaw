@@ -552,7 +552,6 @@ The root of the repository becomes clean:
 README.md
 AGENTS.md
 CHANGELOG.md
-CLAUDE.md
 CODE_OF_CONDUCT.md
 CONTRIBUTING.md
 SECURITY.md
