@@ -26,9 +26,11 @@ impl AgentMemorySource {
         match backend {
             Backend::Markdown => Self::WorkspaceMarkdown,
             Backend::None => Self::Disabled,
-            Backend::Sqlite | Backend::Turso | Backend::Postgres | Backend::Qdrant => {
-                Self::InstallWide
-            }
+            Backend::Sqlite
+            | Backend::Turso
+            | Backend::Postgres
+            | Backend::Mariadb
+            | Backend::Qdrant => Self::InstallWide,
         }
     }
 }
@@ -98,6 +100,12 @@ mod tests {
             backend.check_install_store("scribe", "turso")?;
         }
         Backend::Postgres.check_install_store("scribe", "sqlite")?;
+        Backend::Mariadb.check_install_store("scribe", "mariadb")?;
+        assert!(
+            Backend::Mariadb
+                .check_install_store("scribe", "turso")
+                .is_err()
+        );
         Backend::Turso.check_install_store("scribe", "turso")?;
         Ok(())
     }

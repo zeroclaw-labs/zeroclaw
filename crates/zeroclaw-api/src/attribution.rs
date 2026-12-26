@@ -386,6 +386,7 @@ pub enum MemoryKind {
     AgentScoped,
     Qdrant,
     Postgres,
+    Mariadb,
     None,
     Plugin,
 }

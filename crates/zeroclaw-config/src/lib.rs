@@ -17,6 +17,8 @@ pub mod helpers;
 pub mod live;
 pub mod memory_backend;
 pub mod migration;
+mod model_edit;
+pub use model_edit::ModelEditError;
 pub mod multi_agent;
 pub mod opt_in_tools;
 pub mod pairing;

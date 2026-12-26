@@ -812,6 +812,30 @@ model = "z-ai/glm-5.3"
 api_key = "..."
 ```
 
+**TrustedRouter**: slot `trustedrouter`. An OpenAI-compatible LLM gateway
+exposing multi-vendor models and routing pools through one endpoint,
+`https://api.trustedrouter.com/v1`, with bearer-token auth. Model IDs include
+vendor-prefixed IDs (for example `anthropic/claude-sonnet-4.6` or
+`openai/gpt-5.4-mini`) and TrustedRouter routing pools (`trustedrouter/auto`,
+`trustedrouter/zdr`, `trustedrouter/e2e`, `trustedrouter/fast`,
+`trustedrouter/cheap`, `trustedrouter/free`). The `/v1/models` endpoint is
+public (`PUBLIC_MODEL_LISTING`), so model discovery and per-token pricing load
+live without a credential. Inference requires an API key from
+[trustedrouter.com](https://trustedrouter.com); current models and pricing are
+listed at [trustedrouter.com/models](https://trustedrouter.com/models). Use the
+canonical `trustedrouter` slot only; `trusted-router` and `trusted_router` are
+not runtime aliases.
+
+```toml
+[providers.models.trustedrouter.default]
+model = "trustedrouter/auto"
+api_key = "..."
+```
+
+To bridge an existing `TRUSTEDROUTER_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__trustedrouter__default__api_key="$TRUSTEDROUTER_API_KEY"`.
+
 **Inference.net**: slot `inference_net`. OpenAI-compatible endpoint
 `https://api.inference.net/v1` with bearer-token auth.
 `GET https://api.inference.net/v1/models` lists available model IDs without a
@@ -868,6 +892,25 @@ key. Model IDs carry a vendor prefix, for example `deepseek/deepseek-v4-flash`.
 model = "deepseek/deepseek-v4-flash"
 api_key = "..."
 ```
+
+**GMI Cloud**: slot `gmicloud`. GMI Cloud's serverless inference API, with
+open-weight and proprietary models behind one OpenAI-compatible endpoint. The
+endpoint is `https://api.gmi-serving.com/v1` with bearer-token auth. Model IDs
+carry the publisher prefix, for example `deepseek-ai/DeepSeek-V4-Flash`,
+`zai-org/GLM-5.2-FP8` or `MiniMaxAI/MiniMax-M3`. `GET /v1/models` requires a
+key, so the model picker stays empty until you paste a credential. Once a key
+is set, ZeroClaw lists models from GMI Cloud's live `/models` endpoint. Key
+from [console.gmicloud.ai](https://console.gmicloud.ai).
+
+```toml
+[providers.models.gmicloud.default]
+model = "deepseek-ai/DeepSeek-V4-Flash"
+api_key = "..."
+```
+
+To bridge an existing `GMI_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__gmicloud__default__api_key="$GMI_API_KEY"`.
 
 > Credentials come only from config (`api_key`) or the `--credential` override at run
 > time, these slots do **not** read a per-provider `*_API_KEY` environment variable.

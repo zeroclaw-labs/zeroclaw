@@ -6184,6 +6184,7 @@ pub(crate) mod tests {
     fn session_shortcut_targets_follow_visible_code_then_chat_order() {
         let summary = |pane_kind, session_id: &str| chat::SidebarSessionSummary {
             session_id: session_id.to_string(),
+            session_name: None,
             agent_alias: "test".to_string(),
             message_count: 0,
             status: chat::SidebarStatus::Ready,
@@ -6235,6 +6236,7 @@ pub(crate) mod tests {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
         let summary = |pane_kind, session_id: &str| chat::SidebarSessionSummary {
             session_id: session_id.to_string(),
+            session_name: None,
             agent_alias: "test".to_string(),
             message_count: 0,
             status: chat::SidebarStatus::Ready,

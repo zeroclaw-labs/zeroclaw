@@ -14,6 +14,7 @@ zeroclaw-api.workspace = true
 zeroclaw-providers.workspace = true
 zeroclaw-spawn.workspace = true
 zeroclaw-config = { workspace = true, default-features = false }
+zeroclaw-infra.workspace = true
 anyhow = "1.0"
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
@@ -25,9 +26,10 @@ rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 serde = { version = "1.0", default-features = false, features = ["derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 sha2 = "0.10"
-tokio = { version = "1.50", default-features = false, features = ["fs", "io-util", "macros", "process", "sync", "time"] }
+tokio = { version = "1.50", default-features = false, features = ["fs", "io-util", "macros", "net", "process", "sync", "time"] }
 uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
 postgres = { version = "0.19", features = ["with-chrono-0_4"], optional = true }
+mysql = { version = "28", default-features = false, features = ["chrono", "default-rust", "rustls-tls-ring"], optional = true }
 turso = { version = "=0.9.0-pre.6", default-features = false, features = ["fts"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -36,6 +38,7 @@ libc = "0.2"
 [features]
 memory-turso = ["dep:turso", "zeroclaw-config/memory-turso", "zeroclaw-providers/local-direct-embedding"]
 memory-postgres = ["dep:postgres", "zeroclaw-config/memory-postgres", "tokio/rt"]
+memory-mariadb = ["dep:mysql", "tokio/rt"]
 
 [dev-dependencies]
 wiremock = "0.6"
