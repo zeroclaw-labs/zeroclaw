@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use zeroclaw_config::live::{LiveConfigHandle, LiveConfigReadGuard};
 
@@ -319,7 +319,15 @@ impl KnowledgeScope {
 /// SQLite-backed knowledge graph.
 pub struct KnowledgeGraph {
     conn: Mutex<Connection>,
-    max_nodes: usize,
+    node_limit: NodeLimit,
+}
+
+enum NodeLimit {
+    Fixed(usize),
+    Published {
+        opened_path: PathBuf,
+        config: LiveConfigHandle,
+    },
 }
 
 impl KnowledgeGraph {
@@ -331,6 +339,22 @@ impl KnowledgeGraph {
     /// Pre-existing rows keep `NULL` owners until
     /// [`Self::prepare_legacy_ownership`] assigns them.
     pub fn new(db_path: &Path, max_nodes: usize) -> anyhow::Result<Self> {
+        Self::new_with_live_config(db_path, max_nodes, None)
+    }
+
+    /// Bind a retained graph to the installation's published node limit.
+    /// Without a live handle, preserve the constructor's fixed limit.
+    pub fn new_with_live_config(
+        db_path: &Path,
+        max_nodes: usize,
+        live: Option<LiveConfigHandle>,
+    ) -> anyhow::Result<Self> {
+        if let Some(handle) = &live {
+            anyhow::ensure!(
+                handle.read_recursive().knowledge.resolved_db_path() == db_path,
+                "knowledge database path changed, reload before opening the graph"
+            );
+        }
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -423,7 +447,13 @@ impl KnowledgeGraph {
 
         Ok(Self {
             conn: Mutex::new(conn),
-            max_nodes,
+            node_limit: match live {
+                Some(config) => NodeLimit::Published {
+                    opened_path: db_path.to_owned(),
+                    config,
+                },
+                None => NodeLimit::Fixed(max_nodes),
+            },
         })
     }
 
@@ -819,15 +849,27 @@ impl KnowledgeGraph {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .context("failed to begin atomic knowledge node admission")?;
+        // Sample the quota after securing the writer slot. Release the config
+        // guard before counting rows and reject a changed database path.
+        let max_nodes = match &self.node_limit {
+            NodeLimit::Fixed(limit) => *limit,
+            NodeLimit::Published {
+                opened_path,
+                config,
+            } => {
+                let current = config.read_recursive();
+                anyhow::ensure!(
+                    current.knowledge.resolved_db_path() == *opened_path,
+                    "knowledge database path changed, reload the graph before adding nodes"
+                );
+                current.knowledge.max_nodes
+            }
+        };
         let resolved_scope = scope.resolve()?;
         let scope = &*resolved_scope;
         let count: usize = tx.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
-        if count >= self.max_nodes {
-            anyhow::bail!(
-                "knowledge graph node limit reached ({}/{})",
-                count,
-                self.max_nodes
-            );
+        if count >= max_nodes {
+            anyhow::bail!("knowledge graph node limit reached ({count}/{max_nodes})");
         }
 
         tx.execute(
@@ -2198,6 +2240,51 @@ mod tests {
         assert_eq!(experts.len(), 1);
         assert_eq!(experts[0].node.title, "zeroclaw_user");
         assert!((experts[0].score - 2.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn live_node_limit_is_scoped_to_the_open_graph() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("original.db");
+        let next_path = tmp.path().join("replacement.db");
+        let mut cfg = zeroclaw_config::schema::Config::default();
+        cfg.knowledge.enabled = true;
+        cfg.knowledge.db_path = path.display().to_string();
+        cfg.knowledge.max_nodes = 1;
+        let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+        let stale = tmp.path().join("stale").join("other.db");
+        assert!(KnowledgeGraph::new_with_live_config(&stale, 1, Some(live.handle())).is_err());
+        assert!(!stale.parent().unwrap().exists());
+        let graph = KnowledgeGraph::new_with_live_config(&path, 1, Some(live.handle())).unwrap();
+        let scope = agent(TEST_AGENT);
+        let capture = || graph.add_node(&scope, NodeType::Lesson, "example", "note", &[], None);
+
+        capture().unwrap();
+        cfg.knowledge.max_nodes = 2;
+        let stale = live.published_revision();
+        assert!(live.publish(stale, cfg.clone()).is_err());
+        assert!(capture().unwrap_err().to_string().contains("(1/1)"));
+
+        cfg.knowledge.db_path = next_path.display().to_string();
+        live.publish(live.next_revision().unwrap(), cfg.clone())
+            .unwrap();
+        assert!(
+            capture()
+                .unwrap_err()
+                .to_string()
+                .contains("database path changed")
+        );
+        assert!(!next_path.exists());
+        assert_eq!(graph.stats(&scope).unwrap().total_nodes, 1);
+
+        cfg.knowledge.db_path = path.display().to_string();
+        live.publish(live.next_revision().unwrap(), cfg.clone())
+            .unwrap();
+        capture().unwrap();
+        cfg.knowledge.max_nodes = 1;
+        live.publish(live.next_revision().unwrap(), cfg).unwrap();
+        assert!(capture().unwrap_err().to_string().contains("(2/1)"));
+        assert_eq!(graph.stats(&scope).unwrap().total_nodes, 2);
     }
 
     #[test]

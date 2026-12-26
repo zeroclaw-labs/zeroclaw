@@ -1,14 +1,20 @@
 //! Per-turn output routing tool (`send_via`).
 
+use crate::helpers::outbound_attachment::read_workspace_attachment;
 use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use zeroclaw_api::channel::{Channel, SendMessage};
+use zeroclaw_api::channel::{Channel, RoutedPeer, SendMessage};
+use zeroclaw_api::media::MediaAttachment;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, ToolSpec};
 use zeroclaw_config::multi_agent::OutputModality;
 use zeroclaw_config::multi_agent::PeerGroupConfig;
+use zeroclaw_config::multi_agent::{
+    PeerRouteLookup, ResolvedPeerRoute, lookup_peer_route, routed_peers_of_group,
+};
 use zeroclaw_config::policy::{SecurityPolicy, ToolOperation};
+use zeroclaw_config::schema::SendViaToolConfig;
 
 /// Per-tool channel-map handle — matches `zeroclaw_runtime::tools::PerToolChannelHandle`.
 pub type PerToolChannelHandle = Arc<parking_lot::RwLock<HashMap<String, Arc<dyn Channel>>>>;
@@ -18,13 +24,71 @@ pub type PerToolChannelHandle = Arc<parking_lot::RwLock<HashMap<String, Arc<dyn 
 /// `output_modality`) takes effect without rebuilding the tool registry.
 pub type AgentPeerGroupResolver = Arc<dyn Fn() -> HashMap<String, PeerGroupConfig> + Send + Sync>;
 
+/// Resolves the attachment count and size limits, read live from config at
+/// call time so a config reload takes effect on the next send and in the
+/// advertised schema without rebuilding the tool registry.
+pub type SendViaLimitsResolver = Arc<dyn Fn() -> SendViaToolConfig + Send + Sync>;
+
 tokio::task_local! {
     pub static TURN_ROUTING: Option<TurnRoutingHandle>;
 }
 
 /// Return type of [`SendViaTool::resolve_target`]: resolved channel key, channel arc,
-/// modality, and optional explicit recipient.
-type ResolvedTarget = Result<(String, Arc<dyn Channel>, OutputModality, Option<String>), String>;
+/// modality, optional explicit recipient, and the peer group that granted the target.
+type ResolvedTarget = Result<
+    (
+        String,
+        Arc<dyn Channel>,
+        OutputModality,
+        Option<Recipient>,
+        ResolvedPeerGroup,
+    ),
+    String,
+>;
+
+/// The peer group a target resolved through, as far as attachments need it.
+struct ResolvedPeerGroup {
+    name: String,
+    attachments_enabled: bool,
+}
+
+impl ResolvedPeerGroup {
+    fn new(name: &str, pg: &PeerGroupConfig) -> Self {
+        Self {
+            name: name.to_string(),
+            attachments_enabled: pg.attachments_enabled,
+        }
+    }
+}
+
+/// Where a `send_via` message is addressed on the resolved channel.
+#[derive(Debug, Clone)]
+struct Recipient {
+    /// Channel-native address the message is posted to.
+    address: String,
+    /// The peer route that supplied `address`, when a configured route did.
+    peer_route: Option<ResolvedPeerRoute>,
+}
+
+/// The routed peer a message posted on `route` is sent for, with the peer as
+/// written in the route key; the channel renders its mention and applies its
+/// own ID format (see [`SendMessage::with_routed_peer`]).
+#[must_use]
+pub fn routed_peer(route: &ResolvedPeerRoute) -> RoutedPeer {
+    RoutedPeer {
+        peer: route.peer.trim().to_string(),
+        mention: route.mention,
+    }
+}
+
+/// The `send_via` rejection for a peer group without one eligible routed
+/// external peer on a channel that needs routes.
+fn no_routed_peer_error(group_name: &str, channel_key: &str) -> String {
+    crate::i18n::get_required_tool_string_with_args(
+        "tool-send-via-error-no-routed-peer",
+        &[("group", group_name), ("channel", channel_key)],
+    )
+}
 
 /// A single per-turn routing instruction written by `send_via` in no-body mode.
 /// The orchestrator reads this after `run_tool_call_loop` returns.
@@ -36,6 +100,18 @@ pub struct TurnRoutingEntry {
     pub modality: OutputModality,
     /// Explicit recipient override. `None` = inherit from `msg.reply_target`.
     pub recipient: Option<String>,
+    /// The external peer route that supplied `recipient`, if any. A routed
+    /// reply is posted for that peer; see [`TurnRoutingEntry::routed_peer`].
+    pub peer_route: Option<ResolvedPeerRoute>,
+}
+
+impl TurnRoutingEntry {
+    /// The peer a reply on this route is posted for, to attach with
+    /// [`SendMessage::with_routed_peer`]; `None` when no peer route applies.
+    #[must_use]
+    pub fn routed_peer(&self) -> Option<RoutedPeer> {
+        self.peer_route.as_ref().map(routed_peer)
+    }
 }
 
 /// Handle to one turn's routing state. The orchestrator creates a fresh handle
@@ -104,6 +180,20 @@ fn schema_for_current_turn() -> serde_json::Value {
     schema_for_routing(has_turn_routing())
 }
 
+/// Carry the `attachments` parameter the tool advertised into a re-projected
+/// schema. Its limits are read live by the tool itself, which these
+/// projections cannot reach, so they keep the advertised one rather than
+/// dropping the parameter.
+fn with_advertised_attachments(
+    spec: &ToolSpec,
+    mut schema: serde_json::Value,
+) -> serde_json::Value {
+    if let Some(attachments) = spec.parameters["properties"].get("attachments") {
+        schema["properties"]["attachments"] = attachments.clone();
+    }
+    schema
+}
+
 /// Re-project deferred discovery at read time, without changing a catalog shared
 /// by concurrent turns. The send tool remains the owner of its metadata.
 pub(crate) fn contextual_discovery_spec(spec: &ToolSpec) -> Option<ToolSpec> {
@@ -112,7 +202,7 @@ pub(crate) fn contextual_discovery_spec(spec: &ToolSpec) -> Option<ToolSpec> {
     }
     let mut current = spec.clone();
     current.description = description_for_current_turn().to_string();
-    current.parameters = Arc::new(schema_for_current_turn());
+    current.parameters = Arc::new(with_advertised_attachments(spec, schema_for_current_turn()));
     Some(current)
 }
 
@@ -159,6 +249,9 @@ pub struct SendViaTool {
     channel_map: PerToolChannelHandle,
     /// Resolves the active agent's peer groups live from config at call time.
     agent_peer_groups: AgentPeerGroupResolver,
+    /// Resolves the count and size limits for files attached to an immediate
+    /// send live from config at call time.
+    attachment_limits: SendViaLimitsResolver,
 }
 
 impl SendViaTool {
@@ -171,7 +264,8 @@ impl SendViaTool {
         }
         let mut projected = spec.clone();
         projected.description = description_for_routing(true).to_string();
-        projected.parameters = Arc::new(schema_for_routing(true));
+        projected.parameters =
+            Arc::new(with_advertised_attachments(spec, schema_for_routing(true)));
         Some(projected)
     }
 
@@ -184,7 +278,15 @@ impl SendViaTool {
             security,
             channel_map,
             agent_peer_groups,
+            attachment_limits: Arc::new(SendViaToolConfig::default),
         }
+    }
+
+    /// Replace the default attachment limits with a resolver over the
+    /// configured ones.
+    pub fn with_attachment_limits(mut self, limits: SendViaLimitsResolver) -> Self {
+        self.attachment_limits = limits;
+        self
     }
 
     /// Returns `true` if the peer group's `channel` field covers `channel_key`.
@@ -197,6 +299,103 @@ impl SendViaTool {
             channel_key.split('.').next() == Some(pg_channel)
         } else {
             false
+        }
+    }
+
+    /// The recipient for a send to peer group `group_name` on `channel_key`.
+    ///
+    /// On a channel that supports peer routes (see
+    /// [`Channel::supports_peer_routes`]) a peer entry identifies a user, not
+    /// somewhere to post, so the recipient comes only from a configured route:
+    /// exactly one external peer of the group must have an eligible route, and
+    /// routes for that peer in the agent's other groups covering the channel
+    /// must agree. On any other channel the group's first external peer is the
+    /// recipient, and a route in the group is refused rather than ignored. A
+    /// group with no external peers has no recipient on any channel, as before.
+    fn group_recipient(
+        group_name: &str,
+        group: &PeerGroupConfig,
+        channel_key: &str,
+        supports_peer_routes: bool,
+        agent_peer_groups: &HashMap<String, PeerGroupConfig>,
+    ) -> Result<Option<Recipient>, String> {
+        if !supports_peer_routes {
+            // Names the group whose routes table the operator must remove.
+            let routes_unsupported = |offending: &str| {
+                crate::i18n::get_required_tool_string_with_args(
+                    "tool-send-via-error-routes-unsupported",
+                    &[("group", offending), ("channel", channel_key)],
+                )
+            };
+            if !group.routes.is_empty() {
+                return Err(routes_unsupported(group_name));
+            }
+            let Some(peer) = group.external_peers.first() else {
+                return Ok(None);
+            };
+            // A route for the same peer in another of the agent's groups
+            // covering this channel is refused too, never ignored.
+            let scope = agent_peer_groups
+                .iter()
+                .map(|(name, group)| (name.as_str(), group));
+            if !matches!(
+                lookup_peer_route(scope, channel_key, peer.as_str()),
+                PeerRouteLookup::Unrouted
+            ) {
+                // On a channel without peer routes every routes table covering
+                // it is misconfigured, so naming the first one is accurate.
+                let mut offending: Vec<&str> = agent_peer_groups
+                    .iter()
+                    .filter(|(_, g)| !g.routes.is_empty() && g.covers_channel(channel_key))
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                offending.sort_unstable();
+                return Err(routes_unsupported(
+                    offending.first().copied().unwrap_or(group_name),
+                ));
+            }
+            return Ok(Some(Recipient {
+                address: peer.as_str().to_string(),
+                peer_route: None,
+            }));
+        }
+        if group.external_peers.is_empty() {
+            return Ok(None);
+        }
+        let routed = routed_peers_of_group(group, agent_peer_groups.values(), channel_key);
+        let peer = match routed.as_slice() {
+            [peer] => peer,
+            [] => return Err(no_routed_peer_error(group_name, channel_key)),
+            several => {
+                return Err(crate::i18n::get_required_tool_string_with_args(
+                    "tool-send-via-error-several-routed-peers",
+                    &[
+                        ("group", group_name),
+                        ("channel", channel_key),
+                        ("peers", &several.join(", ")),
+                    ],
+                ));
+            }
+        };
+        let scope = agent_peer_groups
+            .iter()
+            .map(|(name, group)| (name.as_str(), group));
+        match lookup_peer_route(scope, channel_key, peer) {
+            PeerRouteLookup::Routed(route) => Ok(Some(Recipient {
+                address: route.destination.clone(),
+                peer_route: Some(route),
+            })),
+            PeerRouteLookup::Conflict(groups) => {
+                Err(crate::i18n::get_required_tool_string_with_args(
+                    "tool-send-via-error-route-conflict",
+                    &[
+                        ("peer", peer.as_str()),
+                        ("channel", channel_key),
+                        ("groups", &groups.join(", ")),
+                    ],
+                ))
+            }
+            PeerRouteLookup::Unrouted => Err(no_routed_peer_error(group_name, channel_key)),
         }
     }
 
@@ -223,11 +422,23 @@ impl SendViaTool {
                     .map(|ch| (default_key, Arc::clone(ch)))
             };
 
-            // Recipient: first external peer configured in this group, if any.
-            let recipient = pg.external_peers.first().map(|p| p.as_str().to_string());
-
             return match resolved {
-                Some((key, ch)) => Ok((key, ch, pg.output_modality, recipient)),
+                Some((key, ch)) => {
+                    let recipient = Self::group_recipient(
+                        target,
+                        pg,
+                        &key,
+                        ch.supports_peer_routes(),
+                        &agent_peer_groups,
+                    )?;
+                    Ok((
+                        key,
+                        ch,
+                        pg.output_modality,
+                        recipient,
+                        ResolvedPeerGroup::new(target, pg),
+                    ))
+                }
                 None => Err(format!(
                     "Peer group '{target}' specifies channel '{pg_channel}' \
                      but no matching channel is registered (a bare type resolves \
@@ -267,9 +478,21 @@ impl SendViaTool {
                 "Channel '{channel_key}' is not within any peer group this agent belongs to"
             )),
             1 => {
-                let (_, pg) = matching.remove(0);
-                let recipient = pg.external_peers.first().map(|p| p.as_str().to_string());
-                Ok((channel_key, channel, pg.output_modality, recipient))
+                let (name, pg) = matching.remove(0);
+                let recipient = Self::group_recipient(
+                    name,
+                    pg,
+                    &channel_key,
+                    channel.supports_peer_routes(),
+                    &agent_peer_groups,
+                )?;
+                Ok((
+                    channel_key,
+                    channel,
+                    pg.output_modality,
+                    recipient,
+                    ResolvedPeerGroup::new(name, pg),
+                ))
             }
             _ => {
                 let mut names: Vec<&str> = matching.iter().map(|(name, _)| name.as_str()).collect();
@@ -281,6 +504,140 @@ impl SendViaTool {
                 ))
             }
         }
+    }
+
+    /// Check that `channel` may carry attachments to this peer group, then load
+    /// every path within the configured limits. All or nothing: the first
+    /// refusal is returned and no attachment is kept. The file reads run on one
+    /// blocking task so a slow filesystem never stalls the async worker.
+    async fn load_attachments(
+        &self,
+        channel_key: &str,
+        channel: &dyn Channel,
+        peer_group: &ResolvedPeerGroup,
+        paths: &[String],
+    ) -> Result<Vec<MediaAttachment>, String> {
+        if !channel.supports_outbound_attachments() {
+            return Err(crate::i18n::get_required_tool_string_with_args(
+                "tool-send-via-error-channel-no-attachments",
+                &[("channel", channel_key)],
+            ));
+        }
+        if !peer_group.attachments_enabled {
+            return Err(crate::i18n::get_required_tool_string_with_args(
+                "tool-send-via-error-attachments-disabled",
+                &[("peer_group", &peer_group.name)],
+            ));
+        }
+
+        let limits = (self.attachment_limits)();
+        let max_attachments = usize::try_from(limits.max_attachments).unwrap_or(usize::MAX);
+        if paths.len() > max_attachments {
+            return Err(crate::i18n::get_required_tool_string_with_args(
+                "tool-send-via-error-too-many-attachments",
+                &[
+                    ("count", &paths.len().to_string()),
+                    ("limit", &max_attachments.to_string()),
+                ],
+            ));
+        }
+
+        let security = Arc::clone(&self.security);
+        let paths = paths.to_vec();
+        let max_attachment_bytes = limits.max_attachment_bytes;
+        let max_total_attachment_bytes = limits.max_total_attachment_bytes;
+        tokio::task::spawn_blocking(move || {
+            read_attachments(
+                &security,
+                &paths,
+                max_attachment_bytes,
+                max_total_attachment_bytes,
+            )
+        })
+        .await
+        .unwrap_or_else(|join_error| {
+            Err(crate::i18n::get_required_tool_string_with_args(
+                "tool-send-via-error-attachments-load-failed",
+                &[("err", &join_error.to_string())],
+            ))
+        })
+    }
+}
+
+/// Read every path from the workspace, refusing the whole set as soon as one
+/// file is refused or the running total passes `max_total_attachment_bytes`.
+/// Blocking: call it from a blocking task.
+fn read_attachments(
+    security: &SecurityPolicy,
+    paths: &[String],
+    max_attachment_bytes: u64,
+    max_total_attachment_bytes: u64,
+) -> Result<Vec<MediaAttachment>, String> {
+    let mut total: u64 = 0;
+    let mut attachments = Vec::with_capacity(paths.len());
+    for path in paths {
+        let attachment = read_workspace_attachment(security, path, max_attachment_bytes)?;
+        total = total.saturating_add(attachment.data.len() as u64);
+        if total > max_total_attachment_bytes {
+            return Err(crate::i18n::get_required_tool_string_with_args(
+                "tool-send-via-error-attachments-total-too-large",
+                &[
+                    ("limit", &max_total_attachment_bytes.to_string()),
+                    ("path", path),
+                ],
+            ));
+        }
+        attachments.push(attachment);
+    }
+    Ok(attachments)
+}
+
+/// Read the optional `attachments` argument as a list of path strings. Absent or
+/// `null` means none.
+fn attachment_paths(args: &serde_json::Value) -> Result<Vec<String>, String> {
+    match args.get("attachments") {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_string).ok_or_else(|| {
+                    crate::i18n::get_required_tool_string(
+                        "tool-send-via-error-attachments-not-array",
+                    )
+                })
+            })
+            .collect(),
+        Some(_) => Err(crate::i18n::get_required_tool_string(
+            "tool-send-via-error-attachments-not-array",
+        )),
+    }
+}
+
+impl SendViaTool {
+    /// The `attachments` parameter, with the limits read live from config.
+    fn attachments_schema(&self) -> serde_json::Value {
+        let limits = (self.attachment_limits)();
+        json!({
+            "type": "array",
+            "items": { "type": "string" },
+            "description": crate::i18n::get_required_tool_string_with_args(
+                "tool-send-via-param-attachments",
+                &[
+                    (
+                        "max_attachments",
+                        &limits.max_attachments.to_string(),
+                    ),
+                    (
+                        "max_attachment_bytes",
+                        &limits.max_attachment_bytes.to_string(),
+                    ),
+                    (
+                        "max_total_attachment_bytes",
+                        &limits.max_total_attachment_bytes.to_string(),
+                    ),
+                ],
+            )
+        })
     }
 }
 
@@ -335,7 +692,9 @@ impl Tool for SendViaTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
-        schema_for_current_turn()
+        let mut schema = schema_for_current_turn();
+        schema["properties"]["attachments"] = self.attachments_schema();
+        schema
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
@@ -372,6 +731,20 @@ impl Tool for SendViaTool {
             }
         });
 
+        let attachment_paths = match attachment_paths(&args) {
+            Ok(paths) => paths,
+            Err(reason) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::json(json!({
+                        "status": "rejected",
+                        "reason": reason
+                    })),
+                    error: None,
+                });
+            }
+        };
+
         // ── Immediate send mode (body present) ───────────────────────────────
         if let Some(body) = body {
             let target_key = match target {
@@ -388,7 +761,7 @@ impl Tool for SendViaTool {
                 }
             };
 
-            let (channel_key, channel, pg_modality, recipient) =
+            let (channel_key, channel, pg_modality, recipient, peer_group) =
                 match self.resolve_target(&target_key) {
                     Ok(v) => v,
                     Err(reason) => {
@@ -422,24 +795,72 @@ impl Tool for SendViaTool {
                 }
             };
 
-            let modality = explicit_modality.unwrap_or(pg_modality);
-            let message = match modality {
-                OutputModality::Voice => SendMessage::new(&body, &recipient).force_voice(),
-                OutputModality::Text => SendMessage::new(&body, &recipient).suppress_voice(),
-                OutputModality::Mirror => SendMessage::new(&body, &recipient),
+            // Every attachment is checked and loaded before anything is sent, so
+            // a refused file never leaves a partial delivery behind.
+            let attachments = if attachment_paths.is_empty() {
+                Vec::new()
+            } else {
+                match self
+                    .load_attachments(
+                        &channel_key,
+                        channel.as_ref(),
+                        &peer_group,
+                        &attachment_paths,
+                    )
+                    .await
+                {
+                    Ok(attachments) => attachments,
+                    Err(reason) => {
+                        return Ok(ToolResult {
+                            success: false,
+                            output: ToolOutput::json(json!({
+                                "target": target_key,
+                                "status": "rejected",
+                                "reason": reason
+                            })),
+                            error: None,
+                        });
+                    }
+                }
             };
+            let attachment_names: Vec<String> = attachments
+                .iter()
+                .map(|attachment| attachment.file_name.clone())
+                .collect();
+
+            let modality = explicit_modality.unwrap_or(pg_modality);
+            // A message on a peer route is posted for that peer; the channel
+            // renders the mention and the route limits who may be pinged.
+            let message = SendMessage::new(&body, &recipient.address)
+                .with_routed_peer(recipient.peer_route.as_ref().map(routed_peer));
+            let message = match modality {
+                OutputModality::Voice => message.force_voice(),
+                OutputModality::Text => message.suppress_voice(),
+                OutputModality::Mirror => message,
+            }
+            .with_attachments(attachments)
+            .with_inline_attachments(false);
 
             return match channel.send(&message).await {
-                Ok(()) => Ok(ToolResult {
-                    success: true,
-                    output: ToolOutput::json(json!({
+                Ok(()) => {
+                    let mut output = json!({
                         "target": channel_key,
                         "mode": "immediate",
                         "resolved_modality": modality_str(modality),
                         "status": "ok"
-                    })),
-                    error: None,
-                }),
+                    });
+                    if !attachment_names.is_empty() {
+                        output["attachments"] = json!(attachment_names);
+                    }
+                    if recipient.peer_route.is_some() {
+                        output["destination"] = json!(recipient.address);
+                    }
+                    Ok(ToolResult {
+                        success: true,
+                        output: ToolOutput::json(output),
+                        error: None,
+                    })
+                }
                 Err(e) => Ok(ToolResult {
                     success: false,
                     output: ToolOutput::json(json!({
@@ -453,6 +874,19 @@ impl Tool for SendViaTool {
         }
 
         // ── Routing instruction mode (no body) ───────────────────────────────
+        if !attachment_paths.is_empty() {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::json(json!({
+                    "status": "rejected",
+                    "reason": crate::i18n::get_required_tool_string(
+                        "tool-send-via-error-attachments-need-immediate-send"
+                    )
+                })),
+                error: None,
+            });
+        }
+
         if !has_turn_routing() {
             return Ok(ToolResult {
                 success: false,
@@ -478,7 +912,7 @@ impl Tool for SendViaTool {
         let (resolved_channel, resolved_modality, resolved_recipient) = if let Some(ref t) = target
         {
             match self.resolve_target(t) {
-                Ok((key, _ch, pg_modality, recipient)) => {
+                Ok((key, _ch, pg_modality, recipient, _peer_group)) => {
                     // Fail closed: a cross-channel redirect must have a concrete recipient
                     // from external_peers so the orchestrator can address the target channel.
                     // (Modality-only routing with no target uses msg.reply_target instead.)
@@ -528,10 +962,19 @@ impl Tool for SendViaTool {
             (None, modality, None)
         };
 
+        let (recipient, peer_route) = match resolved_recipient {
+            Some(Recipient {
+                address,
+                peer_route,
+            }) => (Some(address), peer_route),
+            None => (None, None),
+        };
+        let destination = peer_route.as_ref().map(|route| route.destination.clone());
         let entry = TurnRoutingEntry {
             channel: resolved_channel.clone(),
             modality: resolved_modality,
-            recipient: resolved_recipient,
+            recipient,
+            peer_route,
         };
 
         // Write to the current turn's routing handle. Each turn scopes its own
@@ -561,14 +1004,18 @@ impl Tool for SendViaTool {
             });
         }
 
+        let mut output = json!({
+            "target": resolved_channel.as_deref().unwrap_or("<originating>"),
+            "mode": "routing",
+            "resolved_modality": modality_str(resolved_modality),
+            "status": "queued"
+        });
+        if let Some(destination) = destination {
+            output["destination"] = json!(destination);
+        }
         Ok(ToolResult {
             success: true,
-            output: ToolOutput::json(json!({
-                "target": resolved_channel.as_deref().unwrap_or("<originating>"),
-                "mode": "routing",
-                "resolved_modality": modality_str(resolved_modality),
-                "status": "queued"
-            })),
+            output: ToolOutput::json(output),
             error: None,
         })
     }
@@ -593,6 +1040,9 @@ mod tests {
     struct StubChannel {
         name: String,
         sent: Arc<parking_lot::RwLock<Vec<SendMessage>>>,
+        /// What `supports_outbound_attachments` reports.
+        attachments: bool,
+        peer_routes: bool,
     }
 
     impl StubChannel {
@@ -600,6 +1050,24 @@ mod tests {
             Self {
                 name: name.to_string(),
                 sent: Arc::new(parking_lot::RwLock::new(Vec::new())),
+                attachments: false,
+                peer_routes: false,
+            }
+        }
+
+        fn with_attachments(name: &str) -> Self {
+            Self {
+                attachments: true,
+                ..Self::new(name)
+            }
+        }
+
+        /// A channel that declares peer routes, like one that identifies
+        /// external peers by user ID.
+        fn with_peer_routes(name: &str) -> Self {
+            Self {
+                peer_routes: true,
+                ..Self::new(name)
             }
         }
     }
@@ -621,6 +1089,12 @@ mod tests {
         async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
             self.sent.write().push(message.clone());
             Ok(())
+        }
+        fn supports_peer_routes(&self) -> bool {
+            self.peer_routes
+        }
+        fn supports_outbound_attachments(&self) -> bool {
+            self.attachments
         }
         async fn listen(
             &self,
@@ -1412,6 +1886,907 @@ mod tests {
         assert!(
             matches!(after.modality, OutputModality::Voice),
             "reloaded output_modality must take effect live"
+        );
+    }
+
+    const BOT: &str = "111111111111111111";
+    const OPERATOR: &str = "222222222222222222";
+    const THREAD: &str = "333333333333333333";
+
+    /// A peer group on `chat.main`, a channel that declares peer routes, with
+    /// `peers`, routing each `(peer, destination, mention)`.
+    fn routed_pg(peers: &[&str], routes: &[(&str, &str, bool)]) -> PeerGroupConfig {
+        let mut group = pg_with_peers("chat.main", &["elisa"], peers);
+        group.routes = routes
+            .iter()
+            .map(|(peer, destination, mention)| {
+                (
+                    (*peer).to_string(),
+                    zeroclaw_config::multi_agent::PeerRouteConfig {
+                        destination: (*destination).to_string(),
+                        mention: *mention,
+                    },
+                )
+            })
+            .collect();
+        group
+    }
+
+    fn routed_tool(
+        groups: Vec<(&str, PeerGroupConfig)>,
+    ) -> (
+        TestTool,
+        TurnRoutingHandle,
+        Arc<parking_lot::RwLock<Vec<SendMessage>>>,
+    ) {
+        let ch = Arc::new(StubChannel::with_peer_routes("chat.main"));
+        let sent = Arc::clone(&ch.sent);
+        let groups = groups
+            .into_iter()
+            .map(|(name, group)| (name.to_string(), group))
+            .collect();
+        let (tool, routing) = make_tool(vec![("chat.main", ch as Arc<dyn Channel>)], groups);
+        (tool, routing, sent)
+    }
+
+    #[tokio::test]
+    async fn routed_send_uses_the_one_routed_peer_regardless_of_peer_order() {
+        for peers in [[OPERATOR, BOT], [BOT, OPERATOR]] {
+            let (tool, _, sent) =
+                routed_tool(vec![("bots", routed_pg(&peers, &[(BOT, THREAD, false)]))]);
+            let result = tool
+                .execute(json!({"target": "bots", "body": "hello"}))
+                .await
+                .unwrap();
+            assert!(result.success, "{peers:?}: {}", result.output);
+            let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+            assert_eq!(
+                out["destination"], THREAD,
+                "the result names the destination"
+            );
+            let sent = sent.read();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(
+                sent[0].recipient, THREAD,
+                "{peers:?}: posts to the route, not a peer"
+            );
+            assert_eq!(sent[0].content, "hello");
+            assert_eq!(
+                sent[0].allowed_mentions,
+                Some(Vec::new()),
+                "a routed message without `mention` pings nobody"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn routed_send_mentions_only_the_routed_peer() {
+        let (tool, _, sent) =
+            routed_tool(vec![("bots", routed_pg(&[BOT], &[(BOT, THREAD, true)]))]);
+        let result = tool
+            .execute(json!({"target": "chat.main", "body": "hi @everyone and <@999>"}))
+            .await
+            .unwrap();
+        assert!(result.success, "{}", result.output);
+        let sent = sent.read();
+        assert_eq!(
+            sent[0].content, "hi @everyone and <@999>",
+            "the channel renders the mention, not send_via"
+        );
+        assert_eq!(
+            sent[0].routed_peer,
+            Some(RoutedPeer {
+                peer: BOT.to_string(),
+                mention: true
+            })
+        );
+        assert_eq!(sent[0].allowed_mentions, Some(vec![BOT.to_string()]));
+    }
+
+    #[tokio::test]
+    async fn routed_send_without_a_single_routed_peer_fails_closed() {
+        for (name, group) in [
+            ("unrouted", routed_pg(&[BOT, OPERATOR], &[])),
+            (
+                "several",
+                routed_pg(
+                    &[BOT, OPERATOR],
+                    &[(BOT, THREAD, false), (OPERATOR, THREAD, false)],
+                ),
+            ),
+        ] {
+            let (tool, routing, sent) = routed_tool(vec![(name, group)]);
+            for args in [
+                json!({"target": name, "body": "hello"}),
+                json!({"target": name}),
+            ] {
+                let result = tool.execute(args).await.unwrap();
+                assert!(!result.success, "{name}: {}", result.output);
+                let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+                assert_eq!(out["status"], "rejected");
+                assert!(out["reason"].as_str().unwrap().contains(name), "{out}");
+            }
+            assert!(sent.read().is_empty(), "{name}: nothing may be sent");
+            assert!(
+                routing.lock().unwrap().is_empty(),
+                "{name}: no route may be queued"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn routed_send_excludes_a_peer_another_of_the_agents_groups_ignores() {
+        // The routed peer is ignored by another of the agent's groups on the
+        // channel, so the group has no eligible routed peer.
+        let mut deny = routed_pg(&[], &[]);
+        deny.ignore = vec![PeerUsername::new(BOT)];
+        let (tool, _, sent) = routed_tool(vec![
+            ("bots", routed_pg(&[BOT], &[(BOT, THREAD, false)])),
+            ("deny", deny),
+        ]);
+        let result = tool
+            .execute(json!({"target": "bots", "body": "hello"}))
+            .await
+            .unwrap();
+        assert!(!result.success, "{}", result.output);
+        assert!(sent.read().is_empty());
+    }
+
+    #[tokio::test]
+    async fn routed_agent_only_group_keeps_the_no_external_peers_rejection() {
+        let (tool, routing, sent) = routed_tool(vec![("agents", routed_pg(&[], &[]))]);
+        for args in [
+            json!({"target": "agents", "body": "hello"}),
+            json!({"target": "agents"}),
+        ] {
+            let result = tool.execute(args.clone()).await.unwrap();
+            assert!(!result.success, "{args}: {}", result.output);
+            let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+            let reason = out["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("no external_peers configured"),
+                "{args}: {reason}"
+            );
+        }
+        assert!(sent.read().is_empty());
+        assert!(routing.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn routed_send_rejects_conflicting_routes_across_the_agents_groups() {
+        let mut typed = routed_pg(&[BOT], &[(BOT, "444444444444444444", false)]);
+        typed.channel = "chat".into();
+        let (tool, _, sent) = routed_tool(vec![
+            ("bots", routed_pg(&[BOT], &[(BOT, THREAD, false)])),
+            ("typed", typed),
+        ]);
+        let result = tool
+            .execute(json!({"target": "bots", "body": "hello"}))
+            .await
+            .unwrap();
+        assert!(!result.success, "{}", result.output);
+        let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        let reason = out["reason"].as_str().unwrap();
+        assert!(reason.contains("bots, typed"), "{reason}");
+        assert!(sent.read().is_empty());
+    }
+
+    #[tokio::test]
+    async fn routing_instruction_carries_the_route() {
+        let (tool, routing, _) = routed_tool(vec![(
+            "bots",
+            routed_pg(&[OPERATOR, BOT], &[(BOT, THREAD, true)]),
+        )]);
+        let result = tool.execute(json!({"target": "bots"})).await.unwrap();
+        assert!(result.success, "{}", result.output);
+        let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(out["destination"], THREAD);
+        let entry = routing.lock().unwrap()[0].clone();
+        assert_eq!(entry.recipient.as_deref(), Some(THREAD));
+        assert_eq!(
+            entry.routed_peer(),
+            Some(RoutedPeer {
+                peer: BOT.to_string(),
+                mention: true
+            })
+        );
+    }
+
+    #[test]
+    fn unrouted_entries_leave_content_and_mentions_alone() {
+        let entry = TurnRoutingEntry {
+            channel: Some("telegram.default".to_string()),
+            modality: OutputModality::Text,
+            recipient: Some("@amaury".to_string()),
+            peer_route: None,
+        };
+        assert_eq!(entry.routed_peer(), None);
+    }
+
+    #[tokio::test]
+    async fn a_route_on_a_channel_without_peer_routes_is_refused() {
+        let ch = Arc::new(StubChannel::new("plain.main"));
+        let sent = Arc::clone(&ch.sent);
+        let mut group = routed_pg(&[BOT], &[(BOT, THREAD, false)]);
+        group.channel = "plain.main".into();
+        let (tool, routing) = make_tool(
+            vec![("plain.main", ch as Arc<dyn Channel>)],
+            [("bots".to_string(), group)].into_iter().collect(),
+        );
+        for args in [
+            json!({"target": "bots", "body": "hello"}),
+            json!({"target": "bots"}),
+        ] {
+            let result = tool.execute(args).await.unwrap();
+            assert!(!result.success, "{}", result.output);
+            let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+            let reason = out["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("bots") && reason.contains("plain.main"),
+                "{reason}"
+            );
+        }
+        assert!(sent.read().is_empty(), "a route is never silently ignored");
+        assert!(routing.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_route_in_a_sibling_group_on_a_channel_without_peer_routes_is_refused() {
+        let ch = Arc::new(StubChannel::new("plain.main"));
+        let sent = Arc::clone(&ch.sent);
+        let mut dotted = routed_pg(&[BOT], &[]);
+        dotted.channel = "plain.main".into();
+        let mut typed = routed_pg(&[BOT], &[(BOT, THREAD, false)]);
+        typed.channel = "plain".into();
+        let (tool, routing) = make_tool(
+            vec![("plain.main", ch as Arc<dyn Channel>)],
+            [("dotted".to_string(), dotted), ("typed".to_string(), typed)]
+                .into_iter()
+                .collect(),
+        );
+        for args in [
+            json!({"target": "dotted", "body": "hello"}),
+            json!({"target": "dotted"}),
+        ] {
+            let result = tool.execute(args).await.unwrap();
+            assert!(!result.success, "{}", result.output);
+            let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+            let reason = out["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("[peer_groups.typed.routes]") && !reason.contains("'dotted'"),
+                "the refusal names the group that sets the route: {reason}"
+            );
+        }
+        assert!(sent.read().is_empty(), "a route is never silently ignored");
+        assert!(routing.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_routed_peer_keeps_the_route_key_as_written() {
+        let route = ResolvedPeerRoute {
+            peer: " @alice:example.org ".to_string(),
+            destination: THREAD.to_string(),
+            mention: false,
+        };
+        assert_eq!(
+            routed_peer(&route),
+            RoutedPeer {
+                peer: "@alice:example.org".to_string(),
+                mention: false
+            },
+            "the channel, not send_via, applies its own ID format"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_channel_without_peer_routes_keeps_the_first_external_peer() {
+        let ch = Arc::new(StubChannel::new("plain.main"));
+        let sent = Arc::clone(&ch.sent);
+        let mut group = routed_pg(&[OPERATOR, BOT], &[]);
+        group.channel = "plain.main".into();
+        let (tool, _) = make_tool(
+            vec![("plain.main", ch as Arc<dyn Channel>)],
+            [("bots".to_string(), group)].into_iter().collect(),
+        );
+        let result = tool
+            .execute(json!({"target": "bots", "body": "hello"}))
+            .await
+            .unwrap();
+        assert!(result.success, "{}", result.output);
+        let sent = sent.read();
+        assert_eq!(sent[0].recipient, OPERATOR);
+        assert_eq!(sent[0].routed_peer, None);
+        assert_eq!(sent[0].allowed_mentions, None);
+    }
+
+    // ── Attachments ───────────────────────────────────────────────────────────
+
+    /// A canonical workspace inside a temp root, plus a sibling directory
+    /// outside the workspace.
+    struct AttachmentFixture {
+        _root: tempfile::TempDir,
+        workspace: std::path::PathBuf,
+        outside: std::path::PathBuf,
+    }
+
+    impl AttachmentFixture {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = root.path().join("workspace");
+            let outside = root.path().join("outside");
+            std::fs::create_dir(&workspace).unwrap();
+            std::fs::create_dir(&outside).unwrap();
+            Self {
+                workspace: workspace.canonicalize().unwrap(),
+                outside: outside.canonicalize().unwrap(),
+                _root: root,
+            }
+        }
+
+        fn write(&self, relative: &str, bytes: &[u8]) {
+            let path = self.workspace.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        fn security(&self) -> SecurityPolicy {
+            SecurityPolicy {
+                workspace_dir: self.workspace.clone(),
+                ..SecurityPolicy::default()
+            }
+        }
+    }
+
+    fn mail_group(attachments_enabled: bool) -> HashMap<String, PeerGroupConfig> {
+        HashMap::from([(
+            "mail".to_string(),
+            PeerGroupConfig {
+                attachments_enabled,
+                ..pg_with_peers("email", &["elisa"], &["ana@example.com"])
+            },
+        )])
+    }
+
+    fn attachment_tool(
+        security: SecurityPolicy,
+        channel: Arc<StubChannel>,
+        peer_groups: HashMap<String, PeerGroupConfig>,
+        limits: SendViaToolConfig,
+    ) -> (TestTool, TurnRoutingHandle) {
+        attachment_tool_with_limits(
+            security,
+            channel,
+            peer_groups,
+            Arc::new(move || limits.clone()),
+        )
+    }
+
+    fn attachment_tool_with_limits(
+        security: SecurityPolicy,
+        channel: Arc<StubChannel>,
+        peer_groups: HashMap<String, PeerGroupConfig>,
+        limits: SendViaLimitsResolver,
+    ) -> (TestTool, TurnRoutingHandle) {
+        let map: PerToolChannelHandle = Arc::new(parking_lot::RwLock::new(HashMap::new()));
+        map.write()
+            .insert("email.default".to_string(), channel as Arc<dyn Channel>);
+        let routing: TurnRoutingHandle = Arc::new(Mutex::new(Vec::new()));
+        let groups = Arc::new(peer_groups);
+        let inner = SendViaTool::new(Arc::new(security), map, Arc::new(move || (*groups).clone()))
+            .with_attachment_limits(limits);
+        let tool = TestTool {
+            inner,
+            routing: Arc::clone(&routing),
+        };
+        (tool, routing)
+    }
+
+    fn send_with(attachments: serde_json::Value) -> serde_json::Value {
+        json!({
+            "target": "mail",
+            "body": "see attached",
+            "attachments": attachments
+        })
+    }
+
+    /// Assert a rejection whose reason contains `needle`, with nothing sent.
+    fn assert_refused(
+        result: &ToolResult,
+        sent: &parking_lot::RwLock<Vec<SendMessage>>,
+        needle: &str,
+    ) {
+        assert!(!result.success);
+        let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(out["status"], "rejected");
+        let reason = out["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(needle),
+            "reason must contain {needle:?}: {reason}"
+        );
+        assert!(sent.read().is_empty(), "a refused call must send nothing");
+    }
+
+    #[tokio::test]
+    async fn attachments_are_sent_through_a_capable_opted_in_channel() {
+        let fx = AttachmentFixture::new();
+        let pdf = b"%PDF-1.7\n%fixture\n";
+        fx.write("out/report.bin", pdf);
+        fx.write("notes.csv", b"a,b\n1,2\n");
+        let ch = Arc::new(StubChannel::with_attachments("email"));
+        let sent = Arc::clone(&ch.sent);
+        let (tool, routing) = attachment_tool(
+            fx.security(),
+            ch,
+            mail_group(true),
+            SendViaToolConfig::default(),
+        );
+
+        let result = tool
+            .execute(send_with(json!(["out/report.bin", "notes.csv"])))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{}", result.output);
+        let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(out["status"], "ok");
+        assert_eq!(out["attachments"], json!(["report.bin", "notes.csv"]));
+        let sent = sent.read();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].recipient, "ana@example.com");
+        assert_eq!(sent[0].content, "see attached");
+        let attachments = &sent[0].attachments;
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(attachments[0].file_name, "report.bin");
+        assert_eq!(attachments[0].data, pdf);
+        // Content sniffing wins over the misleading extension.
+        assert_eq!(attachments[0].mime_type.as_deref(), Some("application/pdf"));
+        assert!(attachments[0].marker.is_none());
+        assert_eq!(attachments[1].file_name, "notes.csv");
+        assert_eq!(attachments[1].mime_type.as_deref(), Some("text/csv"));
+        assert!(routing.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_attachments_list_sends_plain_message() {
+        let fx = AttachmentFixture::new();
+        // No capability and no opt-in: an empty list must not trip either check.
+        let ch = Arc::new(StubChannel::new("email"));
+        let sent = Arc::clone(&ch.sent);
+        let (tool, _routing) = attachment_tool(
+            fx.security(),
+            ch,
+            mail_group(false),
+            SendViaToolConfig::default(),
+        );
+
+        let result = tool.execute(send_with(json!([]))).await.unwrap();
+
+        assert!(result.success, "{}", result.output);
+        let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert!(out.get("attachments").is_none());
+        assert_eq!(sent.read().len(), 1);
+        assert!(sent.read()[0].attachments.is_empty());
+    }
+
+    // The capability and opt-in tests name a missing file: loading it would
+    // fail with a different reason, so the expected one proves the check runs
+    // before any path is read.
+
+    #[tokio::test]
+    async fn attachments_refused_when_channel_cannot_carry_them() {
+        let fx = AttachmentFixture::new();
+        let ch = Arc::new(StubChannel::new("email"));
+        let sent = Arc::clone(&ch.sent);
+        let (tool, _routing) = attachment_tool(
+            fx.security(),
+            ch,
+            mail_group(true),
+            SendViaToolConfig::default(),
+        );
+
+        let result = tool
+            .execute(send_with(json!(["missing.txt"])))
+            .await
+            .unwrap();
+
+        assert_refused(&result, &sent, "Channel 'email.default' cannot deliver");
+    }
+
+    #[tokio::test]
+    async fn attachments_refused_without_peer_group_opt_in() {
+        let fx = AttachmentFixture::new();
+        let ch = Arc::new(StubChannel::with_attachments("email"));
+        let sent = Arc::clone(&ch.sent);
+        let (tool, _routing) = attachment_tool(
+            fx.security(),
+            ch,
+            mail_group(false),
+            SendViaToolConfig::default(),
+        );
+
+        let result = tool
+            .execute(send_with(json!(["missing.txt"])))
+            .await
+            .unwrap();
+
+        assert_refused(&result, &sent, "not enabled for peer group 'mail'");
+    }
+
+    /// Naming the channel alias instead of the peer group reaches the same
+    /// group, so its opt-in decides in both directions.
+    #[tokio::test]
+    async fn attachments_via_channel_alias_follow_the_peer_group_opt_in() {
+        let fx = AttachmentFixture::new();
+        fx.write("a.txt", b"a");
+        let by_alias = json!({
+            "target": "email.default",
+            "body": "see attached",
+            "attachments": ["a.txt"]
+        });
+
+        let ch = Arc::new(StubChannel::with_attachments("email"));
+        let sent = Arc::clone(&ch.sent);
+        let (tool, _routing) = attachment_tool(
+            fx.security(),
+            ch,
+            mail_group(false),
+            SendViaToolConfig::default(),
+        );
+        let result = tool.execute(by_alias.clone()).await.unwrap();
+        assert_refused(&result, &sent, "not enabled for peer group 'mail'");
+
+        let ch = Arc::new(StubChannel::with_attachments("email"));
+        let sent = Arc::clone(&ch.sent);
+        let (tool, _routing) = attachment_tool(
+            fx.security(),
+            ch,
+            mail_group(true),
+            SendViaToolConfig::default(),
+        );
+        let result = tool.execute(by_alias).await.unwrap();
+        assert!(result.success, "{}", result.output);
+        let sent = sent.read();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].recipient, "ana@example.com");
+        assert_eq!(sent[0].attachments.len(), 1);
+        assert_eq!(sent[0].attachments[0].file_name, "a.txt");
+        assert_eq!(sent[0].attachments[0].data, b"a");
+    }
+
+    /// An immediate send turns off the channel's inline attachments, so a
+    /// file marker or a bare path in `body` arrives as text and only
+    /// `attachments` can carry files.
+    #[tokio::test]
+    async fn immediate_send_delivers_body_as_text_without_inline_attachments() {
+        for body in [
+            "report [FILE:/x]",
+            "see [ image : chart.png ]",
+            "[IMA<tool></tool>GE:chart.png]",
+            "out/report.pdf",
+        ] {
+            let fx = AttachmentFixture::new();
+            let ch = Arc::new(StubChannel::with_attachments("email"));
+            let sent = Arc::clone(&ch.sent);
+            let (tool, _routing) = attachment_tool(
+                fx.security(),
+                ch,
+                mail_group(true),
+                SendViaToolConfig::default(),
+            );
+
+            let result = tool
+                .execute(json!({ "target": "mail", "body": body }))
+                .await
+                .unwrap();
+
+            assert!(result.success, "{body}: {}", result.output);
+            let sent = sent.read();
+            assert_eq!(sent.len(), 1, "{body}");
+            assert_eq!(sent[0].content, body);
+            assert!(sent[0].attachments.is_empty(), "{body}");
+            assert!(!sent[0].inline_attachments, "{body}");
+        }
+    }
+    #[tokio::test]
+    async fn attachments_refused_in_routing_mode() {
+        let fx = AttachmentFixture::new();
+        fx.write("a.txt", b"a");
+        let ch = Arc::new(StubChannel::with_attachments("email"));
+        let sent = Arc::clone(&ch.sent);
+        let (tool, routing) = attachment_tool(
+            fx.security(),
+            ch,
+            mail_group(true),
+            SendViaToolConfig::default(),
+        );
+
+        let result = tool
+            .execute(json!({ "target": "mail", "attachments": ["a.txt"] }))
+            .await
+            .unwrap();
+
+        assert_refused(&result, &sent, "need an immediate send");
+        assert!(routing.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn attachments_must_be_an_array_of_strings() {
+        let fx = AttachmentFixture::new();
+        let ch = Arc::new(StubChannel::with_attachments("email"));
+        let sent = Arc::clone(&ch.sent);
+        let (tool, _routing) = attachment_tool(
+            fx.security(),
+            ch,
+            mail_group(true),
+            SendViaToolConfig::default(),
+        );
+
+        for bad in [json!("a.txt"), json!([1]), json!([["a.txt"]])] {
+            let result = tool.execute(send_with(bad)).await.unwrap();
+            assert_refused(&result, &sent, "array of file path strings");
+        }
+    }
+
+    #[tokio::test]
+    async fn attachment_paths_are_refused_by_the_read_policy() {
+        let fx = AttachmentFixture::new();
+        fx.write("ok.txt", b"fine");
+        std::fs::create_dir(fx.workspace.join("folder")).unwrap();
+        std::fs::write(fx.outside.join("secret.txt"), b"secret").unwrap();
+        let outside_file = fx.outside.join("secret.txt").display().to_string();
+        let ch = Arc::new(StubChannel::with_attachments("email"));
+        let sent = Arc::clone(&ch.sent);
+        let (tool, _routing) = attachment_tool(
+            fx.security(),
+            ch,
+            mail_group(true),
+            SendViaToolConfig::default(),
+        );
+
+        // A valid file first: a later refusal must still send nothing.
+        for (path, needle) in [
+            (outside_file.as_str(), "not allowed by security policy"),
+            ("../outside/secret.txt", "'..' path components are refused"),
+            ("folder", "not a regular file"),
+            ("missing.txt", "cannot be resolved"),
+        ] {
+            let result = tool
+                .execute(send_with(json!(["ok.txt", path])))
+                .await
+                .unwrap();
+            assert_refused(&result, &sent, needle);
+            let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+            assert!(
+                out["reason"].as_str().unwrap().contains(path),
+                "the refusal must name the path as given: {}",
+                out["reason"]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attachment_symlink_pointing_outside_is_refused() {
+        let fx = AttachmentFixture::new();
+        std::fs::write(fx.outside.join("secret.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(fx.outside.join("secret.txt"), fx.workspace.join("link.txt"))
+            .unwrap();
+        let ch = Arc::new(StubChannel::with_attachments("email"));
+        let sent = Arc::clone(&ch.sent);
+        let (tool, _routing) = attachment_tool(
+            fx.security(),
+            ch,
+            mail_group(true),
+            SendViaToolConfig::default(),
+        );
+
+        let result = tool.execute(send_with(json!(["link.txt"]))).await.unwrap();
+
+        assert_refused(
+            &result,
+            &sent,
+            "'link.txt' is outside the readable workspace",
+        );
+    }
+
+    #[tokio::test]
+    async fn attachment_runtime_config_file_is_refused() {
+        let fx = AttachmentFixture::new();
+        fx.write("config.toml", b"[secrets]\n");
+        let security = SecurityPolicy {
+            config_path: Some(fx.workspace.join("config.toml")),
+            ..fx.security()
+        };
+        let ch = Arc::new(StubChannel::with_attachments("email"));
+        let sent = Arc::clone(&ch.sent);
+        let (tool, _routing) =
+            attachment_tool(security, ch, mail_group(true), SendViaToolConfig::default());
+
+        let result = tool
+            .execute(send_with(json!(["config.toml"])))
+            .await
+            .unwrap();
+
+        assert_refused(&result, &sent, "runtime configuration file");
+    }
+
+    #[tokio::test]
+    async fn attachment_limits_refuse_with_nothing_sent() {
+        let fx = AttachmentFixture::new();
+        fx.write("ten-a.txt", &[b'a'; 10]);
+        fx.write("ten-b.txt", &[b'b'; 10]);
+        fx.write("eleven.txt", &[b'c'; 11]);
+        let limits = SendViaToolConfig {
+            max_attachments: 2,
+            max_attachment_bytes: 10,
+            max_total_attachment_bytes: 15,
+        };
+
+        let cases = [
+            // Per-file cap.
+            (
+                json!(["ten-a.txt", "eleven.txt"]),
+                "'eleven.txt' is too large",
+            ),
+            // Combined cap: each file fits, together they do not.
+            (
+                json!(["ten-a.txt", "ten-b.txt"]),
+                "combined limit of 15 bytes",
+            ),
+            // Count cap, checked before any file is read.
+            (
+                json!(["ten-a.txt", "ten-a.txt", "ten-a.txt"]),
+                "Too many attachments: 3 (limit: 2",
+            ),
+        ];
+        for (paths, needle) in cases {
+            let ch = Arc::new(StubChannel::with_attachments("email"));
+            let sent = Arc::clone(&ch.sent);
+            let (tool, _routing) =
+                attachment_tool(fx.security(), ch, mail_group(true), limits.clone());
+            let result = tool.execute(send_with(paths)).await.unwrap();
+            assert_refused(&result, &sent, needle);
+        }
+
+        // Within every limit the same tool settings send.
+        let ch = Arc::new(StubChannel::with_attachments("email"));
+        let sent = Arc::clone(&ch.sent);
+        let (tool, _routing) = attachment_tool(fx.security(), ch, mail_group(true), limits);
+        let result = tool.execute(send_with(json!(["ten-a.txt"]))).await.unwrap();
+        assert!(result.success, "{}", result.output);
+        assert_eq!(sent.read()[0].attachments.len(), 1);
+    }
+
+    #[test]
+    fn schema_documents_attachments_with_configured_limits() {
+        let fx = AttachmentFixture::new();
+        let (tool, _routing) = attachment_tool(
+            fx.security(),
+            Arc::new(StubChannel::with_attachments("email")),
+            HashMap::new(),
+            SendViaToolConfig {
+                max_attachments: 3,
+                max_attachment_bytes: 100,
+                max_total_attachment_bytes: 200,
+            },
+        );
+        let schema = tool.inner.parameters_schema();
+        let attachments = &schema["properties"]["attachments"];
+        assert_eq!(attachments["type"], "array");
+        assert_eq!(attachments["items"]["type"], "string");
+        let description = attachments["description"].as_str().unwrap();
+        assert!(description.contains("At most 3 files, 100 bytes per file, 200 bytes"));
+        assert!(description.contains("file_read"));
+    }
+
+    /// The channel prompt and deferred discovery re-project the schema per
+    /// turn; both keep the attachments parameter the tool advertised, and
+    /// both descriptions mention it.
+    #[tokio::test]
+    async fn re_projected_schemas_keep_the_advertised_attachments() {
+        let fx = AttachmentFixture::new();
+        let (tool, routing) = attachment_tool(
+            fx.security(),
+            Arc::new(StubChannel::with_attachments("email")),
+            HashMap::new(),
+            SendViaToolConfig {
+                max_attachments: 3,
+                max_attachment_bytes: 100,
+                max_total_attachment_bytes: 200,
+            },
+        );
+        let spec = tool.inner.spec();
+        let advertised = spec.parameters["properties"]["attachments"].clone();
+        assert_eq!(advertised["type"], "array");
+
+        let prompt = SendViaTool::channel_prompt_spec(&spec).unwrap();
+        assert_eq!(prompt.parameters["properties"]["attachments"], advertised);
+        assert!(prompt.description.contains("attachments"));
+
+        let background = contextual_discovery_spec(&spec).unwrap();
+        assert_eq!(
+            background.parameters["properties"]["attachments"],
+            advertised
+        );
+        assert_eq!(background.parameters["required"], json!(["target", "body"]));
+        assert!(background.description.contains("attachments"));
+
+        TURN_ROUTING
+            .scope(Some(routing), async {
+                let routed = contextual_discovery_spec(&spec).unwrap();
+                assert_eq!(routed.parameters["properties"]["attachments"], advertised);
+                assert!(routed.parameters.get("required").is_none());
+            })
+            .await;
+    }
+
+    /// The same long-lived tool applies limits changed in the live config on
+    /// its next send and advertises them in its schema, without a rebuild.
+    #[tokio::test]
+    async fn attachment_limits_follow_live_config_changes() {
+        let fx = AttachmentFixture::new();
+        fx.write("ten-a.txt", &[b'a'; 10]);
+        fx.write("ten-b.txt", &[b'b'; 10]);
+        let live = Arc::new(parking_lot::RwLock::new(SendViaToolConfig::default()));
+        let resolver: SendViaLimitsResolver = {
+            let live = Arc::clone(&live);
+            Arc::new(move || live.read().clone())
+        };
+        let ch = Arc::new(StubChannel::with_attachments("email"));
+        let sent = Arc::clone(&ch.sent);
+        let (tool, _routing) =
+            attachment_tool_with_limits(fx.security(), ch, mail_group(true), resolver);
+        let advertised = |tool: &TestTool| {
+            tool.inner.parameters_schema()["properties"]["attachments"]["description"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let defaults = SendViaToolConfig::default();
+        assert!(advertised(&tool).contains(&format!(
+            "At most {} files, {} bytes per file, {} bytes in total",
+            defaults.max_attachments,
+            defaults.max_attachment_bytes,
+            defaults.max_total_attachment_bytes
+        )));
+        let result = tool
+            .execute(send_with(json!(["ten-a.txt", "ten-b.txt"])))
+            .await
+            .unwrap();
+        assert!(result.success, "{}", result.output);
+        sent.write().clear();
+
+        // Reload: a lower count limit refuses the same call.
+        live.write().max_attachments = 1;
+        let result = tool
+            .execute(send_with(json!(["ten-a.txt", "ten-b.txt"])))
+            .await
+            .unwrap();
+        assert_refused(
+            &result,
+            &sent,
+            "Too many attachments: 2 (limit: 1 per call)",
+        );
+
+        // Reload: lower byte limits refuse a single file and show in the schema.
+        *live.write() = SendViaToolConfig {
+            max_attachments: 1,
+            max_attachment_bytes: 5,
+            max_total_attachment_bytes: 5,
+        };
+        let result = tool.execute(send_with(json!(["ten-a.txt"]))).await.unwrap();
+        assert_refused(
+            &result,
+            &sent,
+            "attachment 'ten-a.txt' is too large: 10 bytes (limit: 5 bytes per file)",
+        );
+        assert!(
+            advertised(&tool).contains("At most 1 files, 5 bytes per file, 5 bytes in total"),
+            "the schema must advertise the reloaded limits: {}",
+            advertised(&tool)
         );
     }
 }

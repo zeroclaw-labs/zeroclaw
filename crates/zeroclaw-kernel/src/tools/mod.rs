@@ -127,7 +127,7 @@ pub use zeroclaw_tools::report_template_tool::ReportTemplateTool;
 #[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::screenshot::ScreenshotTool;
 pub use zeroclaw_tools::send_via::{
-    AgentPeerGroupResolver, SendViaTool, TURN_ROUTING, TurnRoutingHandle,
+    AgentPeerGroupResolver, SendViaLimitsResolver, SendViaTool, TURN_ROUTING, TurnRoutingHandle,
 };
 pub use zeroclaw_tools::sessions::{
     AcpSessionReadView, SessionDeleteTool, SessionPromptDeleteTool, SessionPromptListTool,
@@ -142,7 +142,7 @@ pub use zeroclaw_tools::weather_tool::WeatherTool;
 pub use zeroclaw_tools::web_fetch::WebFetchTool;
 #[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::web_search_tool::WebSearchTool;
-pub use zeroclaw_tools::wrappers::{PathGuardedTool, RateLimitedTool};
+pub use zeroclaw_tools::wrappers::{PathAccessMode, PathGuardedTool, RateLimitedTool};
 
 use crate::live_config_authority::AgentExecutionCapability;
 pub(crate) use zeroclaw_api::SESSION_PROMPT_TOOL_NAMES;
@@ -174,6 +174,7 @@ pub const REENTRANT_AGENT_TOOLS: &[&str] = &[SpawnSubagentTool::NAME, DelegateTo
 
 use crate::platform::{NativeRuntime, RuntimeAdapter};
 use crate::ports::sop::{SopAuditHandle, SopEngineHandle};
+use crate::security::policy::SandboxPolicy;
 use crate::security::{Sandbox, SecurityPolicy, create_sandbox};
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -182,7 +183,7 @@ use std::ffi::OsStr;
 use std::sync::Arc;
 use zeroclaw_api::memory_traits::{
     ExportFilter, MemoryCategory, MemoryEntry, MemoryStats, PrincipalScope, ProceduralMessage,
-    StoreOptions,
+    RecallOptions, StoreOptions,
 };
 use zeroclaw_config::schema::{AliasedAgentConfig, Config};
 use zeroclaw_memory::Memory;
@@ -294,6 +295,27 @@ fn any_coding_cli_tool_enabled(root_config: &Config) -> bool {
     (cfg!(feature = "tool-claude-code") && root_config.claude_code.enabled)
         || (cfg!(feature = "tool-codex-cli") && root_config.codex_cli.enabled)
         || (cfg!(feature = "tool-opencode-cli") && root_config.opencode_cli.enabled)
+}
+
+// Use the executor's resolved sandbox, including any fallback from "auto".
+// Only consult the requested backend to explain the choice to the operator.
+fn coding_cli_registration_warning(
+    sandbox: &dyn Sandbox,
+    risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
+) -> Option<String> {
+    let reason = sandbox.coding_cli_unsupported_reason()?;
+    let selection = if matches!(
+        risk_profile.sandbox_config().backend,
+        zeroclaw_config::schema::SandboxBackend::Auto
+    ) {
+        "auto-selected"
+    } else {
+        "selected"
+    };
+    Some(format!(
+        "coding_cli: skipped registration because {selection} sandbox '{}' cannot run coding CLI tools: {reason}",
+        sandbox.name()
+    ))
 }
 
 /// Whether the Composio tool is registered for `config`: compiled in and
@@ -517,17 +539,23 @@ pub fn default_tools_with_runtime(
             PathGuardedTool::new(
                 FileReadTool::new_with_persistence(security.clone(), persistent_writes),
                 security.clone(),
+                PathAccessMode::Read,
             ),
             security.clone(),
         )),
         Box::new(RateLimitedTool::new(
-            PathGuardedTool::new(DeliverFileTool::new(security.clone()), security.clone()),
+            PathGuardedTool::new(
+                DeliverFileTool::new(security.clone()),
+                security.clone(),
+                PathAccessMode::Read,
+            ),
             security.clone(),
         )),
         Box::new(RateLimitedTool::new(
             PathGuardedTool::new(
                 FileWriteTool::new_with_persistence(security.clone(), persistent_writes),
                 security.clone(),
+                PathAccessMode::Write,
             ),
             security.clone(),
         )),
@@ -535,15 +563,24 @@ pub fn default_tools_with_runtime(
             PathGuardedTool::new(
                 FileEditTool::new_with_persistence(security.clone(), persistent_writes),
                 security.clone(),
+                PathAccessMode::Write,
             ),
             security.clone(),
         )),
         Box::new(RateLimitedTool::new(
-            PathGuardedTool::new(GlobSearchTool::new(security.clone()), security.clone()),
+            PathGuardedTool::new(
+                GlobSearchTool::new(security.clone()),
+                security.clone(),
+                PathAccessMode::Legacy,
+            ),
             security.clone(),
         )),
         Box::new(RateLimitedTool::new(
-            PathGuardedTool::new(ContentSearchTool::new(security.clone()), security.clone()),
+            PathGuardedTool::new(
+                ContentSearchTool::new(security.clone()),
+                security.clone(),
+                PathAccessMode::Legacy,
+            ),
             security,
         )),
     ];
@@ -1001,6 +1038,16 @@ impl Memory for NativeMemoryBinding {
     ) -> anyhow::Result<Vec<MemoryEntry>> {
         let actual = self.begin_operation();
         actual.recall(query, limit, session_id, since, until).await
+    }
+
+    async fn recall_with_options(
+        &self,
+        query: &str,
+        limit: usize,
+        options: RecallOptions<'_>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual.recall_with_options(query, limit, options).await
     }
 
     async fn get(&self, key: &str) -> anyhow::Result<Option<MemoryEntry>> {
@@ -1767,13 +1814,38 @@ fn runtime_shell_assembly(
     root_config: &Config,
 ) -> RuntimeShellAssembly {
     let sandbox_cfg = risk_profile.sandbox_config();
+    let sandbox_policy = SandboxPolicy::from_risk_profile(risk_profile, &security.workspace_dir);
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
+    let forbidden = security
+        .forbidden_paths
+        .iter()
+        .map(|raw| {
+            if let Some(rest) = raw.strip_prefix("~/") {
+                match &home {
+                    Some(home) => home.join(rest),
+                    None => std::path::PathBuf::from(raw),
+                }
+            } else if raw == "~" {
+                home.clone()
+                    .unwrap_or_else(|| std::path::PathBuf::from(raw))
+            } else {
+                // Relative deny entries resolve against the workspace, as
+                // the application-layer policy resolves them.
+                security.workspace_dir.join(raw)
+            }
+        })
+        .collect();
     let sandbox_extra_roots = crate::security::SandboxExtraRoots {
         read_write: security.allowed_roots.clone(),
         read_only: security.allowed_roots_read_only.clone(),
         write_only: security.allowed_roots_write_only.clone(),
+        forbidden,
     };
     let sandbox = create_sandbox(
         &sandbox_cfg,
+        &sandbox_policy,
         root_config.runtime.kind,
         Some(&security.workspace_dir),
         &sandbox_extra_roots,
@@ -2192,7 +2264,6 @@ fn all_tools_with_runtime_on_thread(
     let browser_config = _browser_config;
     let has_shell_access = runtime.has_shell_access();
     let persistent_writes = runtime.has_filesystem_access();
-    let register_coding_cli_tools = has_shell_access && persistent_writes;
     let RuntimeShellAssembly {
         shell_tool,
         sandbox,
@@ -2290,6 +2361,7 @@ fn all_tools_with_runtime_on_thread(
             PathGuardedTool::new(
                 FileReadTool::new_with_persistence(security.clone(), persistent_writes),
                 security.clone(),
+                PathAccessMode::Read
             ),
             security.clone(),
         ))
@@ -2297,7 +2369,11 @@ fn all_tools_with_runtime_on_thread(
     register_tool!(
         "deliver_file",
         Arc::new(RateLimitedTool::new(
-            PathGuardedTool::new(DeliverFileTool::new(security.clone()), security.clone()),
+            PathGuardedTool::new(
+                DeliverFileTool::new(security.clone()),
+                security.clone(),
+                PathAccessMode::Read
+            ),
             security.clone(),
         ))
     );
@@ -2307,6 +2383,7 @@ fn all_tools_with_runtime_on_thread(
             PathGuardedTool::new(
                 FileWriteTool::new_with_persistence(security.clone(), persistent_writes),
                 security.clone(),
+                PathAccessMode::Write
             ),
             security.clone(),
         ))
@@ -2317,6 +2394,7 @@ fn all_tools_with_runtime_on_thread(
             PathGuardedTool::new(
                 FileEditTool::new_with_persistence(security.clone(), persistent_writes),
                 security.clone(),
+                PathAccessMode::Write
             ),
             security.clone(),
         ))
@@ -2324,14 +2402,22 @@ fn all_tools_with_runtime_on_thread(
     register_tool!(
         "glob_search",
         Arc::new(RateLimitedTool::new(
-            PathGuardedTool::new(GlobSearchTool::new(security.clone()), security.clone()),
+            PathGuardedTool::new(
+                GlobSearchTool::new(security.clone()),
+                security.clone(),
+                PathAccessMode::Legacy
+            ),
             security.clone(),
         ))
     );
     register_tool!(
         "content_search",
         Arc::new(RateLimitedTool::new(
-            PathGuardedTool::new(ContentSearchTool::new(security.clone()), security.clone()),
+            PathGuardedTool::new(
+                ContentSearchTool::new(security.clone()),
+                security.clone(),
+                PathAccessMode::Legacy
+            ),
             security.clone(),
         ))
     );
@@ -2983,15 +3069,27 @@ fn all_tools_with_runtime_on_thread(
         );
     }
 
+    let runtime_supports_coding_cli = has_shell_access && persistent_writes;
+    let sandbox_warning = if runtime_supports_coding_cli && any_coding_cli_tool_enabled(root_config)
+    {
+        coding_cli_registration_warning(sandbox.as_ref(), risk_profile)
+    } else {
+        None
+    };
+    let register_coding_cli_tools = runtime_supports_coding_cli && sandbox_warning.is_none();
     if any_coding_cli_tool_enabled(root_config) && !register_coding_cli_tools {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                 .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-            "coding_cli: skipped registration because runtime shell or filesystem access is unavailable"
+            sandbox_warning.as_deref().unwrap_or(
+                "coding_cli: skipped registration because runtime shell or filesystem access is unavailable"
+            )
         );
     }
 
+    // select_tool! reserves the built-in name even when the runtime or
+    // sandbox prevents construction. Keep it before the registration gate.
     // Claude Code delegation tool
     #[cfg(not(feature = "tool-claude-code"))]
     warn_tool_compiled_out(
@@ -2999,7 +3097,7 @@ fn all_tools_with_runtime_on_thread(
         zeroclaw_config::opt_in_tools::OptInTool::ClaudeCode,
     );
     #[cfg(feature = "tool-claude-code")]
-    if root_config.claude_code.enabled && register_coding_cli_tools && select_tool!("claude_code") {
+    if root_config.claude_code.enabled && select_tool!("claude_code") && register_coding_cli_tools {
         register_tool!(
             "claude_code",
             Arc::new(RateLimitedTool::new(
@@ -3045,7 +3143,7 @@ fn all_tools_with_runtime_on_thread(
         zeroclaw_config::opt_in_tools::OptInTool::CodexCli,
     );
     #[cfg(feature = "tool-codex-cli")]
-    if root_config.codex_cli.enabled && register_coding_cli_tools && select_tool!("codex_cli") {
+    if root_config.codex_cli.enabled && select_tool!("codex_cli") && register_coding_cli_tools {
         register_tool!(
             "codex_cli",
             Arc::new(RateLimitedTool::new(
@@ -3066,7 +3164,7 @@ fn all_tools_with_runtime_on_thread(
         zeroclaw_config::opt_in_tools::OptInTool::OpenCodeCli,
     );
     #[cfg(feature = "tool-opencode-cli")]
-    if root_config.opencode_cli.enabled && register_coding_cli_tools && select_tool!("opencode_cli")
+    if root_config.opencode_cli.enabled && select_tool!("opencode_cli") && register_coding_cli_tools
     {
         register_tool!(
             "opencode_cli",
@@ -3090,7 +3188,11 @@ fn all_tools_with_runtime_on_thread(
     register_tool!(
         "image_info",
         Arc::new(RateLimitedTool::new(
-            PathGuardedTool::new(ImageInfoTool::new(security.clone()), security.clone()),
+            PathGuardedTool::new(
+                ImageInfoTool::new(security.clone()),
+                security.clone(),
+                PathAccessMode::Read
+            ),
             security.clone(),
         ))
     );
@@ -3098,7 +3200,11 @@ fn all_tools_with_runtime_on_thread(
     register_tool!(
         "read_image",
         Arc::new(RateLimitedTool::new(
-            PathGuardedTool::new(ReadImageTool::new(security.clone()), security.clone()),
+            PathGuardedTool::new(
+                ReadImageTool::new(security.clone()),
+                security.clone(),
+                PathAccessMode::Read
+            ),
             security.clone(),
         ))
     );
@@ -3418,13 +3524,18 @@ fn all_tools_with_runtime_on_thread(
             let snapshot = filter_agent_peer_groups(root_config, agent_alias);
             Arc::new(move || snapshot.clone())
         };
+        let attachment_limits: SendViaLimitsResolver = if let Some(live) = live_config.clone() {
+            Arc::new(move || live.read().tools.send_via.clone())
+        } else {
+            let snapshot = root_config.tools.send_via.clone();
+            Arc::new(move || snapshot.clone())
+        };
         register_tool!(
             "send_via",
-            Arc::new(SendViaTool::new(
-                security.clone(),
-                ask_user_tool_handle,
-                agent_peer_groups,
-            ))
+            Arc::new(
+                SendViaTool::new(security.clone(), ask_user_tool_handle, agent_peer_groups)
+                    .with_attachment_limits(attachment_limits)
+            )
         );
     }
 
@@ -3534,9 +3645,10 @@ fn all_tools_with_runtime_on_thread(
         #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
         late_tool_search_observer::record("knowledge-open", "actual", 0, 0);
         let db_path = root_config.knowledge.resolved_db_path();
-        match zeroclaw_memory::knowledge_graph::KnowledgeGraph::new(
+        match zeroclaw_memory::knowledge_graph::KnowledgeGraph::new_with_live_config(
             &db_path,
             root_config.knowledge.max_nodes,
+            live_config.clone(),
         ) {
             Ok(graph) => {
                 let enabled_agents: Vec<&str> = root_config
@@ -4111,6 +4223,132 @@ mod tests {
         );
     }
 
+    /// RFC 6996 canonical boundary coverage: every tool in the default
+    /// registry whose arguments name filesystem paths, with one DENIED and
+    /// one ALLOWED probe per boundary. `shell` is intentionally absent — it
+    /// owns its own dialect-aware command validation and must not be wrapped
+    /// in the generic POSIX `PathGuardedTool` (see `default_tools`).
+    ///
+    /// This list doubles as the CI guard: a tool added to `default_tools`
+    /// whose name is missing here fails
+    /// `default_registry_names_are_all_classified`, and a probe whose
+    /// policy-denied path stops being denied fails the coverage loop — a new
+    /// tool cannot ship without a conscious boundary classification.
+    /// Config-gated tools with their own internal canonical checks
+    /// (`file_upload`, `file_upload_bundle`, `file_download`,
+    /// `git_operations`, `image_info`) enforce the same resolver at their own
+    /// operation boundary and are covered by their per-tool tests.
+    fn boundary_probes() -> Vec<(&'static str, serde_json::Value, serde_json::Value)> {
+        vec![
+            (
+                "file_read",
+                serde_json::json!({"path": "/outside/secret.txt"}),
+                serde_json::json!({"path": "probe.txt"}),
+            ),
+            (
+                "deliver_file",
+                serde_json::json!({"path": "/outside/secret.txt"}),
+                serde_json::json!({"path": "probe.txt"}),
+            ),
+            (
+                "file_write",
+                serde_json::json!({"path": "/outside/new.txt", "content": "x"}),
+                serde_json::json!({"path": "out.txt", "content": "x"}),
+            ),
+            (
+                "file_edit",
+                serde_json::json!({"path": "/outside/edit.txt", "old_string": "a", "new_string": "b"}),
+                serde_json::json!({"path": "edit.txt", "old_string": "hello", "new_string": "world"}),
+            ),
+            (
+                "glob_search",
+                serde_json::json!({"pattern": "*.txt", "path": "/outside"}),
+                serde_json::json!({"pattern": "*.txt"}),
+            ),
+            (
+                "content_search",
+                serde_json::json!({"pattern": "x", "path": "/outside"}),
+                serde_json::json!({"pattern": "hello"}),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn default_registry_path_boundaries_enforce_canonical_policy() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("probe.txt"), "hello probe").unwrap();
+        std::fs::write(tmp.path().join("edit.txt"), "hello").unwrap();
+
+        let profile = zeroclaw_config::schema::RiskProfileConfig {
+            workspace_only: true,
+            ..zeroclaw_config::schema::RiskProfileConfig::default()
+        };
+        let security = Arc::new(SecurityPolicy::from_profiles(&profile, None, tmp.path()));
+        let tools = default_tools(security);
+
+        for (name, denied_args, allowed_args) in boundary_probes() {
+            let tool = tools.iter().find(|t| t.name() == name).unwrap_or_else(|| {
+                panic!("boundary probe tool {name} missing from default registry")
+            });
+
+            // DENIED: the canonical resolver must refuse the out-of-workspace
+            // path before the tool runs.
+            let denied = tool
+                .execute(denied_args.clone())
+                .await
+                .expect("policy denial is a ToolResult, not an Err");
+            assert!(
+                !denied.success
+                    && denied
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.to_lowercase().contains("polic")),
+                "{name}: expected a policy denial for {denied_args}, got success={} error={:?}",
+                denied.success,
+                denied.error
+            );
+
+            // ALLOWED: the in-workspace probe must NOT be policy-denied (the
+            // tool may still fail for its own reasons — missing context,
+            // schema strictness — but never with a policy error).
+            let allowed = tool.execute(allowed_args.clone()).await;
+            let policy_blocked = match &allowed {
+                Ok(r) => {
+                    !r.success
+                        && r.error
+                            .as_deref()
+                            .is_some_and(|e| e.to_lowercase().contains("polic"))
+                }
+                Err(e) => e.to_string().to_lowercase().contains("polic"),
+            };
+            assert!(
+                !policy_blocked,
+                "{name}: in-workspace probe {allowed_args} must not be policy-denied, got {allowed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_registry_names_are_all_classified() {
+        let profile = zeroclaw_config::schema::RiskProfileConfig::default();
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy::from_profiles(&profile, None, tmp.path()));
+        let tools = default_tools(security);
+
+        let mut known: Vec<&str> = boundary_probes().iter().map(|(name, _, _)| *name).collect();
+        known.push("shell"); // own dialect-aware validation, see `default_tools`.
+        for tool in &tools {
+            assert!(
+                known.contains(&tool.name()),
+                "tool `{}` is registered in `default_tools` but has no RFC 6996 boundary \
+                 classification: either add a deny+allow probe to `boundary_probes` (and a \
+                 guard, if it names filesystem paths) or document why it is not a \
+                 filesystem boundary",
+                tool.name()
+            );
+        }
+    }
+
     #[test]
     fn git_write_boundary_rejects_docker_runtime_writes() {
         const KEY: &str = "tool-git-operations-error-docker-runtime-write-unsupported";
@@ -4395,6 +4633,7 @@ mod tests {
     fn optional_builtin_is_not_constructed_or_exposed_until_selected() {
         let mut selection = zeroclaw_config::builtin_tools::BuiltinToolsConfig {
             optional: Vec::new(),
+            ..zeroclaw_config::builtin_tools::BuiltinToolsConfig::default()
         };
         let constructions = std::cell::Cell::new(0);
         let mut registry = Vec::new();
@@ -4434,6 +4673,7 @@ mod tests {
         let mut config = Config {
             tools: zeroclaw_config::builtin_tools::BuiltinToolsConfig {
                 optional: Vec::new(),
+                ..zeroclaw_config::builtin_tools::BuiltinToolsConfig::default()
             },
             data_dir: tmp.path().join("data"),
             config_path: tmp.path().join("config.toml"),
@@ -4485,6 +4725,7 @@ mod tests {
         assert!(built.poll_handle.is_none());
         assert!(built.ask_user_handle.is_none());
         let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: "lean",
             security: &security,
@@ -4520,6 +4761,7 @@ mod tests {
         Config {
             tools: zeroclaw_config::builtin_tools::BuiltinToolsConfig {
                 optional: vec!["*".into()],
+                ..zeroclaw_config::builtin_tools::BuiltinToolsConfig::default()
             },
             data_dir: tmp.path().join("data"),
             config_path: tmp.path().join("config.toml"),
@@ -4797,12 +5039,12 @@ x-secret = true
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(vec!["test-ca".into()]).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca = params.self_signed(&ca_key).unwrap();
+        let ca = rcgen::CertifiedIssuer::self_signed(params, &ca_key).unwrap();
         let client = |name: &str| {
             let key = rcgen::KeyPair::generate().unwrap();
             let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
             params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-            let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+            let cert = params.signed_by(&key, &ca).unwrap();
             (cert, key)
         };
         let (cert_a, key_a) = client("identity-a");
@@ -4811,7 +5053,7 @@ x-secret = true
         let server_cert =
             rcgen::CertificateParams::new(vec!["a.example".into(), "b.example".into()])
                 .unwrap()
-                .signed_by(&server_key, &ca, &ca_key)
+                .signed_by(&server_key, &ca)
                 .unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = rustls::RootCertStore::empty();
@@ -5890,6 +6132,39 @@ permissions = ["http_client"]
         }
     }
 
+    #[test]
+    fn coding_cli_registration_checks_resolved_sandbox_even_for_auto() {
+        // Supply the result of selection directly so this does not depend on
+        // which isolation programs happen to be installed on the test host.
+        let docker = task_ssh_sandbox::TaskSshSandbox::new(Arc::new(
+            crate::security::docker::DockerSandbox::default(),
+        ));
+        for requested in ["auto", "docker"] {
+            let risk = zeroclaw_config::schema::RiskProfileConfig {
+                sandbox_enabled: Some(true),
+                sandbox_backend: Some(requested.into()),
+                ..Default::default()
+            };
+            let warning = coding_cli_registration_warning(&docker, &risk).unwrap();
+            assert!(warning.contains(docker.name()));
+            assert!(warning.contains(docker.coding_cli_unsupported_reason().unwrap()));
+            assert_eq!(warning.contains("auto-selected"), requested == "auto");
+            // A requested backend can fall back. Never gate on its name.
+            assert!(
+                coding_cli_registration_warning(&crate::security::NoopSandbox, &risk).is_none()
+            );
+        }
+    }
+
+    #[cfg(feature = "sandbox-bubblewrap")]
+    #[test]
+    fn coding_cli_registration_checks_bubblewrap() {
+        let backend = crate::security::bubblewrap::BubblewrapSandbox;
+        let warning = coding_cli_registration_warning(&backend, &Default::default()).unwrap();
+        assert!(warning.contains(backend.name()));
+        assert!(warning.contains(backend.coding_cli_unsupported_reason().unwrap()));
+    }
+
     #[cfg(all(
         feature = "tool-claude-code",
         feature = "tool-codex-cli",
@@ -6011,6 +6286,28 @@ permissions = ["http_client"]
     ))]
     #[tokio::test]
     async fn docker_without_workspace_mount_does_not_register_coding_cli_tools() {
+        assert_coding_cli_tools_omitted(false, "none");
+    }
+
+    #[cfg(all(
+        feature = "sandbox-bubblewrap",
+        feature = "tool-claude-code",
+        feature = "tool-codex-cli",
+        feature = "tool-opencode-cli"
+    ))]
+    #[tokio::test]
+    async fn bubblewrap_omits_coding_cli_tools_with_writable_workspace() {
+        if crate::security::bubblewrap::BubblewrapSandbox.is_available() {
+            assert_coding_cli_tools_omitted(true, "bubblewrap");
+        }
+    }
+
+    #[cfg(all(
+        feature = "tool-claude-code",
+        feature = "tool-codex-cli",
+        feature = "tool-opencode-cli"
+    ))]
+    fn assert_coding_cli_tools_omitted(mount_workspace: bool, backend: &str) {
         let tmp = TempDir::new().unwrap();
         let security = Arc::new(SecurityPolicy {
             autonomy: crate::security::AutonomyLevel::Full,
@@ -6029,17 +6326,17 @@ permissions = ["http_client"]
         };
         let mut cfg = test_config(&tmp);
         cfg.runtime.kind = zeroclaw_config::schema::RuntimeKind::Docker;
-        cfg.runtime.docker.mount_workspace = false;
+        cfg.runtime.docker.mount_workspace = mount_workspace;
         cfg.claude_code.enabled = true;
         cfg.codex_cli.enabled = true;
         cfg.opencode_cli.enabled = true;
         let risk = zeroclaw_config::schema::RiskProfileConfig {
-            sandbox_enabled: Some(false),
-            sandbox_backend: Some("none".to_string()),
+            sandbox_enabled: Some(backend != "none"),
+            sandbox_backend: Some(backend.to_string()),
             ..zeroclaw_config::schema::RiskProfileConfig::default()
         };
 
-        let tools = all_tools_with_runtime(
+        let registry = all_tools_with_runtime(
             Arc::new(cfg.clone()),
             &security,
             &risk,
@@ -6064,14 +6361,17 @@ permissions = ["http_client"]
             None,
             None,
         )
-        .expect("tool registry builds")
-        .tools;
-        let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+        .expect("tool registry builds");
+        let names: Vec<&str> = registry.tools.iter().map(|tool| tool.name()).collect();
 
         for tool_name in ["claude_code", "codex_cli", "opencode_cli"] {
             assert!(
+                registry.reserved_host_names.contains(tool_name),
+                "{tool_name} must remain reserved when omitted"
+            );
+            assert!(
                 !names.contains(&tool_name),
-                "{tool_name} must not register without runtime filesystem access"
+                "{tool_name} must not register with mount_workspace={mount_workspace} and sandbox={backend}"
             );
         }
         assert!(
@@ -7098,6 +7398,84 @@ permissions = ["http_client"]
         assert!(names.contains(&"proxy_config"));
     }
 
+    #[tokio::test]
+    async fn installed_knowledge_tool_observes_node_limits_without_reopening_the_graph() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = test_config(&tmp);
+        cfg.knowledge.enabled = true;
+        cfg.agents
+            .insert("test-agent".into(), AliasedAgentConfig::default());
+        // Only the connection that wrote them can see these rows.
+        cfg.knowledge.db_path = ":memory:".into();
+        cfg.knowledge.max_nodes = 2;
+        let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let built = all_tools_with_runtime(
+            Arc::new(cfg.clone()),
+            &Arc::new(SecurityPolicy::default()),
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            Arc::new(NativeRuntime::new()),
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap()),
+            None,
+            None,
+            &BrowserConfig::default(),
+            &zeroclaw_config::schema::HttpRequestConfig::default(),
+            &zeroclaw_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(live.handle()),
+        )
+        .unwrap();
+        let tool = built
+            .tools
+            .iter()
+            .find(|t| t.name() == "knowledge")
+            .unwrap();
+        let capture = |title| {
+            serde_json::json!({
+                "action": "capture", "node_type": "lesson", "title": title, "content": "Example"
+            })
+        };
+        assert!(tool.execute(capture("first")).await.unwrap().success);
+        cfg.knowledge.max_nodes = 1;
+        live.publish(live.next_revision().unwrap(), cfg.clone())
+            .unwrap();
+        let blocked = tool.execute(capture("second")).await.unwrap();
+        assert!(!blocked.success, "a retained tool must observe a lower cap");
+        assert!(blocked.error.unwrap().contains("node limit reached (1/1)"));
+        cfg.knowledge.max_nodes = 3;
+        live.publish(live.next_revision().unwrap(), cfg.clone())
+            .unwrap();
+        assert!(tool.execute(capture("second")).await.unwrap().success);
+        assert!(tool.execute(capture("third")).await.unwrap().success);
+        let new_path = tmp.path().join("next.db");
+        cfg.knowledge.db_path = new_path.display().to_string();
+        cfg.knowledge.max_nodes = 10;
+        live.publish(live.next_revision().unwrap(), cfg.clone())
+            .unwrap();
+        let blocked = tool.execute(capture("wrong database")).await.unwrap();
+        assert!(!blocked.success);
+        assert!(blocked.error.unwrap().contains("database path changed"));
+        assert!(!new_path.exists());
+        cfg.knowledge.db_path = ":memory:".into();
+        cfg.knowledge.max_nodes = 3;
+        live.publish(live.next_revision().unwrap(), cfg).unwrap();
+        let blocked = tool.execute(capture("fourth")).await.unwrap();
+        assert!(!blocked.success);
+        assert!(blocked.error.unwrap().contains("node limit reached (3/3)"));
+    }
+
     #[test]
     fn all_tools_registers_knowledge_when_db_path_contains_non_prefix_tilde() {
         let tmp = TempDir::new().unwrap();
@@ -7323,6 +7701,94 @@ permissions = ["http_client"]
         assert!(names.contains(&"file_edit"));
         assert!(names.contains(&"glob_search"));
         assert!(names.contains(&"content_search"));
+    }
+
+    #[tokio::test]
+    async fn registered_file_read_wrapper_denies_absolute_workspace_deny_read_target() {
+        // Through the actual registered stack (RateLimitedTool(PathGuardedTool(
+        // FileReadTool))). `FileReadTool` also re-checks `deny_read` internally
+        // at its own read boundary, so this is a defense-in-depth/non-regression
+        // proof for the full pipeline, not proof of the wrapper's own decision
+        // in isolation — see `wrappers::tests::path_guard_read_mode_denies_*`
+        // in `zeroclaw-tools` for that (there, the mock inner tool has no
+        // internal check, so only the wrapper's own logic can produce the
+        // denial).
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("secret.txt"), "top secret").unwrap();
+        std::fs::write(tmp.path().join("public.txt"), "hello").unwrap();
+
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: tmp.path().to_path_buf(),
+            forbidden_paths: vec!["secret.txt".to_string()],
+            ..SecurityPolicy::default()
+        });
+        let tools = default_tools(security);
+        let file_read = tools
+            .iter()
+            .find(|t| t.name() == "file_read")
+            .expect("file_read must be registered");
+
+        let denied = file_read
+            .execute(serde_json::json!({"path": tmp.path().join("secret.txt").to_str().unwrap()}))
+            .await
+            .unwrap();
+        assert!(
+            !denied.success,
+            "a deny_read target must be refused through the registered wrapper"
+        );
+
+        let allowed = file_read
+            .execute(serde_json::json!({"path": tmp.path().join("public.txt").to_str().unwrap()}))
+            .await
+            .unwrap();
+        assert!(
+            allowed.success,
+            "an unrelated file must still be readable: {:?}",
+            allowed.error
+        );
+    }
+
+    #[tokio::test]
+    async fn registered_glob_search_wrapper_still_finds_files_under_deny_read() {
+        // `glob_search` is registered in `PathAccessMode::Legacy` (its argument
+        // is a glob pattern, not a literal path) but still enforces `deny_read`
+        // internally per matched file — this proves the Legacy wrapper mode
+        // does not itself break that enforcement.
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("secret")).unwrap();
+        std::fs::write(tmp.path().join("secret").join("a.txt"), "hidden").unwrap();
+        std::fs::write(tmp.path().join("public.txt"), "hello").unwrap();
+
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: tmp.path().to_path_buf(),
+            forbidden_paths: vec!["secret".to_string()],
+            ..SecurityPolicy::default()
+        });
+        let tools = default_tools(security);
+        let glob_search = tools
+            .iter()
+            .find(|t| t.name() == "glob_search")
+            .expect("glob_search must be registered");
+
+        let result = glob_search
+            .execute(serde_json::json!({"pattern": "**/*.txt"}))
+            .await
+            .unwrap();
+        assert!(
+            result.success,
+            "glob_search call must succeed: {:?}",
+            result.error
+        );
+        assert!(
+            !result.output.contains("secret"),
+            "a deny_read directory must not appear in results: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("public.txt"),
+            "an unrelated file must still be found: {}",
+            result.output
+        );
     }
 
     #[test]
@@ -7856,6 +8322,87 @@ permissions = ["http_client"]
         );
     }
 
+    /// The registered send_via reads its attachment limits from the live
+    /// config, so a reload reaches the same tool instance without a rebuild.
+    /// Enforcement shares that resolver with the schema.
+    #[test]
+    fn send_via_attachment_limits_follow_live_config_reload() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: tmp.path().to_path_buf(),
+            ..SecurityPolicy::default()
+        });
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        let root_config = test_config(&tmp);
+        let live_config = zeroclaw_config::live::LiveConfig::new(root_config.clone());
+
+        let tools = all_tools_with_runtime(
+            Arc::new(root_config.clone()),
+            &security,
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            Arc::new(NativeRuntime::new()),
+            mem,
+            None,
+            None,
+            &BrowserConfig::default(),
+            &zeroclaw_config::schema::HttpRequestConfig::default(),
+            &zeroclaw_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &root_config,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(live_config.handle()),
+        )
+        .expect("tool registry should build")
+        .tools;
+        let send_via = tools
+            .iter()
+            .find(|tool| tool.name() == "send_via")
+            .expect("send_via must be registered when selected");
+        let advertised = || {
+            send_via.spec().parameters["properties"]["attachments"]["description"]
+                .as_str()
+                .expect("attachments must carry a description")
+                .to_string()
+        };
+
+        let defaults = &root_config.tools.send_via;
+        let initial = format!(
+            "At most {} files, {} bytes per file, {} bytes in total",
+            defaults.max_attachments,
+            defaults.max_attachment_bytes,
+            defaults.max_total_attachment_bytes
+        );
+        assert!(advertised().contains(&initial), "{}", advertised());
+
+        let mut reloaded = live_config.snapshot();
+        reloaded.tools.send_via = zeroclaw_config::schema::SendViaToolConfig {
+            max_attachments: 1,
+            max_attachment_bytes: 5,
+            max_total_attachment_bytes: 5,
+        };
+        live_config
+            .publish(live_config.next_revision().unwrap(), reloaded)
+            .unwrap();
+
+        assert!(
+            advertised().contains("At most 1 files, 5 bytes per file, 5 bytes in total"),
+            "the registered tool must advertise the reloaded limits: {}",
+            advertised()
+        );
+    }
+
     #[test]
     fn every_reentrant_agent_tool_is_inventoried() {
         let missing: Vec<&str> = REENTRANT_AGENT_TOOLS
@@ -8152,6 +8699,23 @@ mod native_memory_binding_tests {
             assert_eq!(since, Some("sentinel"));
             assert_eq!(until, Some("sentinel"));
             self.calls.lock().push("recall");
+            Ok(Vec::new())
+        }
+
+        async fn recall_with_options(
+            &self,
+            query: &str,
+            limit: usize,
+            options: RecallOptions<'_>,
+        ) -> anyhow::Result<Vec<MemoryEntry>> {
+            assert_eq!(query, "sentinel");
+            assert_eq!(limit, 3);
+            assert_eq!(
+                options.search_mode,
+                Some(zeroclaw_api::memory_traits::SearchMode::Bm25)
+            );
+            assert_eq!(options.allowed_agent_ids, Some(["sentinel"].as_slice()));
+            self.calls.lock().push("recall_with_options");
             Ok(Vec::new())
         }
 
@@ -8607,6 +9171,15 @@ mod native_memory_binding_tests {
                 .unwrap()
                 .is_empty()
         );
+        let options = RecallOptions {
+            search_mode: Some(zeroclaw_api::memory_traits::SearchMode::Bm25),
+            ..RecallOptions::default()
+        }
+        .for_agents(&["sentinel"]);
+        binding
+            .recall_with_options("sentinel", 3, options)
+            .await
+            .unwrap();
         assert!(binding.get("sentinel").await.unwrap().is_none());
         assert!(
             binding
@@ -8844,6 +9417,7 @@ mod native_memory_binding_tests {
                 "name",
                 "store",
                 "recall",
+                "recall_with_options",
                 "get",
                 "get_for_agent",
                 "list",

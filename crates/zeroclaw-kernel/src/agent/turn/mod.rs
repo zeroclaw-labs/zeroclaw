@@ -1448,6 +1448,39 @@ fn record_tool_context_collapse(
     );
 }
 
+/// Model-facing feedback for a withheld reply. The rejected text never enters
+/// history, so this is the only place the model learns what happened. When the
+/// payload named known tools it says which ones and that none of them ran, so a
+/// refusal cannot be mistaken for a completed action; otherwise it keeps the
+/// generic parse wording. Models without native tool calling do issue calls as
+/// text, so the wording names the format, never text as such, as the reason.
+fn tool_call_rejection_feedback(tools: &[String]) -> String {
+    if tools.is_empty() {
+        return format!(
+            "{}\n\
+             Your previous response looked like an internal tool-call protocol payload, \
+             but ZeroClaw could not parse it into a valid tool call, so nothing was \
+             executed. Use the supported tool-call schema, or answer in natural language \
+             if no tool is needed.",
+            crate::agent::history_trim::TOOL_CALL_PARSE_ERROR_PREFIX
+        );
+    }
+    let names = tools
+        .iter()
+        .map(|tool| format!("`{tool}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{}\n\
+         Your previous response was withheld: it contained a call to {names} that was not \
+         in the supported tool-call format, so {names} did not run and nothing it would \
+         have produced exists. If you need the tool, issue the call again in the supported \
+         tool-call format with no surrounding prose; otherwise answer in natural language. \
+         Do not tell the user the action was done.",
+        crate::agent::history_trim::TOOL_CALL_NOT_EXECUTED_PREFIX
+    )
+}
+
 fn record_reported_budget_trim(
     reported_input_tokens: usize,
     projected_input_tokens: u64,
@@ -2196,6 +2229,7 @@ async fn run_tool_call_loop_scoped<'a>(
         tools_registry,
         observer,
         silent,
+        live_sop_interactive,
         approval,
         security,
         multimodal_config,
@@ -2416,6 +2450,7 @@ async fn run_tool_call_loop_scoped<'a>(
             window_size: pacing.loop_detection_window_size,
             max_repeats: pacing.loop_detection_max_repeats,
             no_progress_min_calls: pacing.loop_detection_no_progress_min_calls,
+            ping_pong_min_cycles: pacing.loop_detection_ping_pong_min_cycles,
         },
     );
 
@@ -3467,6 +3502,7 @@ async fn run_tool_call_loop_scoped<'a>(
             policy,
             iteration,
             use_native_tools.then_some(iteration_tool_specs.tool_specs.as_slice()),
+            &iteration_tool_specs.known_tool_names,
         );
         let ProviderCallOutcome {
             chat_result,
@@ -3581,6 +3617,7 @@ async fn run_tool_call_loop_scoped<'a>(
             assistant_history_content,
             native_tool_calls,
             parse_issue_detected,
+            parse_issue_tools,
             protocol_suppressed,
             response_streamed_live,
             reported_input_tokens,
@@ -3606,6 +3643,7 @@ async fn run_tool_call_loop_scoped<'a>(
                     interpreted.assistant_history_content,
                     interpreted.native_tool_calls,
                     interpreted.parse_issue_detected,
+                    interpreted.parse_issue_tools,
                     streamed_protocol_suppressed,
                     streamed_live_deltas,
                     interpreted.input_tokens,
@@ -3640,15 +3678,21 @@ async fn run_tool_call_loop_scoped<'a>(
                 // A stream that died after caller-visible output: persist the
                 // partial with the interruption marker so wrappers/channels
                 // can commit what the consumer already saw.
-                if let Some(interrupted) = e.downcast_ref::<outcome::StreamInterruptedAfterOutput>()
-                    && !interrupted.partial_text.is_empty()
+                let mut e = e;
+                if let Some(interrupted) = e.downcast_mut::<outcome::StreamInterruptedAfterOutput>()
                 {
-                    let msg = ChatMessage::assistant(format!(
-                        "{}\n\n{}",
-                        interrupted.partial_text,
-                        crate::i18n::get_required_cli_string("turn-stream-interrupted")
-                    ));
-                    turn_state.push_dual(msg);
+                    // Prompt-only tools do not appear in the native request or
+                    // stream guard. Use the iteration's full tool projection
+                    // for recovery advice without changing provider exposure.
+                    interrupted.check_tool_effects |= !iteration_tool_specs.tool_specs.is_empty();
+                    if !interrupted.partial_text.is_empty() {
+                        let msg = ChatMessage::assistant(format!(
+                            "{}\n\n{}",
+                            interrupted.partial_text,
+                            crate::i18n::get_required_cli_string("turn-stream-interrupted")
+                        ));
+                        turn_state.push_dual(msg);
+                    }
                 }
                 // Same for a user cancel after visible streamed output —
                 // the pre-consolidation streaming engine committed the
@@ -3788,13 +3832,7 @@ async fn run_tool_call_loop_scoped<'a>(
             if malformed_tool_protocol_retries <= MAX_MALFORMED_TOOL_PROTOCOL_RETRIES {
                 // This is model feedback, not a tool result: malformed protocol
                 // output has no valid tool_call_id to attach a role=tool message to.
-                let msg = ChatMessage::user(format!(
-                    "{}\n\
-                     Your previous response looked like an internal tool-call protocol payload, \
-                     but ZeroClaw could not parse it into a valid tool call. Use the supported \
-                     tool-call schema, or answer in natural language if no tool is needed.",
-                    crate::agent::history_trim::RUNTIME_FEEDBACK_PREFIXES[0]
-                ));
+                let msg = ChatMessage::user(tool_call_rejection_feedback(&parse_issue_tools));
                 turn_state.push_dual(msg);
                 continue;
             }
@@ -4073,18 +4111,20 @@ async fn run_tool_call_loop_scoped<'a>(
         }
 
         // ── Progress: LLM responded ─────────────────────────────
-        // Emitted AFTER the narration relay above: draft updaters flush on
-        // Status boundaries, and flushing before the turn's narration Text is
-        // queued would deliver the pre-tool message a boundary late for
-        // multi_message channels.
+        // Emitted AFTER the narration relay above. The narration boundary and
+        // optional status line are separate events: suppressing status text
+        // must not move the completed pre-tool narration to a later boundary
+        // on multi_message channels.
         if let Some(ref tx) = on_delta {
-            let llm_secs = llm_started_at.elapsed().as_secs();
-            let _ = tx
-                .send(StreamDelta::Status(format!(
-                    "\u{1f4ac} Got {} tool call(s) ({llm_secs}s)\n",
-                    tool_calls.len()
-                )))
-                .await;
+            let _ = tx.send(StreamDelta::NarrationBoundary).await;
+            if let Some(status) = progress::render_tool_round_status(
+                knobs.tool_status_mode,
+                iteration,
+                tool_calls.len(),
+                llm_started_at.elapsed().as_secs(),
+            ) {
+                let _ = tx.send(StreamDelta::Status(status)).await;
+            }
         }
 
         // A cancel that lands while a call waits for approval ends preparation
@@ -4142,6 +4182,7 @@ async fn run_tool_call_loop_scoped<'a>(
                 excluded_tools,
                 model_switch_callback: model_switch_callback.as_ref(),
                 approval: ctx.approval,
+                interactive_authorization: false,
             };
             let mut retained_indices = Vec::new();
             let mut retained_calls = Vec::new();
@@ -4234,6 +4275,9 @@ async fn run_tool_call_loop_scoped<'a>(
                     excluded_tools,
                     model_switch_callback: model_switch_callback.as_ref(),
                     approval: ctx.approval,
+                    interactive_authorization: crate::tools::scoped::sign_in_interactive(
+                        live_sop_interactive,
+                    ),
                 };
                 execute_tools_parallel(
                     &executable_calls,
@@ -4254,6 +4298,9 @@ async fn run_tool_call_loop_scoped<'a>(
                     excluded_tools,
                     model_switch_callback: model_switch_callback.as_ref(),
                     approval: ctx.approval,
+                    interactive_authorization: crate::tools::scoped::sign_in_interactive(
+                        live_sop_interactive,
+                    ),
                 };
                 execute_tools_sequential(
                     &executable_calls,
@@ -4555,6 +4602,11 @@ async fn run_tool_call_loop_scoped<'a>(
                 tools_registry,
                 observer,
                 silent,
+                // The entry posture of the enclosing turn is carried by the
+                // driver input (`live_sop_interactive`), declared so a
+                // cross-agent SOP step's fresh MCP connections inherit the
+                // human-ownership decision rather than probing the TTY.
+                live_sop_interactive,
                 approval,
                 security,
                 multimodal_config,
@@ -4921,13 +4973,19 @@ pub(crate) async fn assemble_owned_execution(
         parent_approval,
         memory_owner,
         None,
+        false,
     )
     .await
 }
 
 /// [`assemble_owned_execution`] with the step agent's memory, provider and any
 /// source-supplied tools obtained from `capabilities`, and its provider
-/// resolved for `principal`, the enclosing turn's.
+/// resolved for `principal`, the enclosing turn's. The extra `interactive`
+/// parameter is an explicit entry-declared posture (see
+/// `ScopedAssembly::interactive`); the `too_many_arguments` allow matches the
+/// sibling `run*` entries this mirrors rather than folding the flag into an
+/// unrelated bool.
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub async fn assemble_owned_execution_with_capabilities(
     config: &zeroclaw_config::schema::Config,
@@ -4940,6 +4998,9 @@ pub async fn assemble_owned_execution_with_capabilities(
     parent_approval: Option<&crate::approval::ApprovalManager>,
     memory_owner: Option<&zeroclaw_api::memory_traits::PrincipalScope>,
     execution_admission: Option<AgentExecutionAdmission>,
+    // Entry-declared interactivity (see `ScopedAssembly::interactive`): only
+    // the foreground run paths pass true; unattended surfaces pass false.
+    interactive: bool,
 ) -> Result<OwnedAgentExecution> {
     if let Some(admission) = execution_admission.as_ref() {
         admission.revalidate().map_err(|error| {
@@ -5039,6 +5100,7 @@ pub async fn assemble_owned_execution_with_capabilities(
     // live daemon holds exclusively.
     let assembled = crate::tools::scoped::ScopedToolRegistry::assemble_prepared(
         crate::tools::scoped::ScopedAssembly {
+            interactive,
             config,
             agent_alias: alias,
             security: &security,
@@ -5218,6 +5280,10 @@ pub async fn drive_live_sop_actions(
     tools_registry: &crate::tools::scoped::ScopedToolRegistry,
     observer: &dyn crate::observability::Observer,
     silent: bool,
+    // Entry-declared interactivity for any MCP registry a cross-agent SOP
+    // step re-assembles here, carried from the enclosing turn's input (see
+    // `ResolvedIo::live_sop_interactive`); unattended surfaces carry false.
+    live_sop_interactive: bool,
     approval: Option<&crate::approval::ApprovalManager>,
     // The enclosing agent's filesystem policy, threaded from the turn loop's
     // execution context. Same-agent nested SOP steps run under it; a
@@ -5384,6 +5450,7 @@ pub async fn drive_live_sop_actions(
                                             approval,
                                             step_owner,
                                             execution_admission.clone(),
+                                            live_sop_interactive,
                                         )
                                         .await
                                     }
@@ -5399,6 +5466,7 @@ pub async fn drive_live_sop_actions(
                                             approval,
                                             step_owner,
                                             execution_admission.clone(),
+                                            live_sop_interactive,
                                         )
                                         .await
                                     }
@@ -5687,6 +5755,7 @@ pub async fn drive_live_sop_actions(
                                             tools_registry: eff_registry,
                                             observer,
                                             silent,
+                                            live_sop_interactive,
                                             approval: eff_approval,
                                             // Same-agent steps run under the
                                             // enclosing agent's policy; a
@@ -8248,6 +8317,7 @@ vision_model_provider = "custom.vision"
                     temperature: None,
                 },
                 ResolvedIo {
+                    live_sop_interactive: false,
                     tools_registry: &tools_registry,
                     observer: &observer,
                     silent: true,
@@ -9240,6 +9310,7 @@ mod sop_step_reassembly_tests {
                             temperature: None,
                         },
                         ResolvedIo {
+                            live_sop_interactive: false,
                             tools_registry: &tools,
                             observer: &crate::observability::NoopObserver,
                             silent: true,
@@ -9871,6 +9942,7 @@ mod sop_step_reassembly_tests {
                     temperature: None,
                 },
                 ResolvedIo {
+                    live_sop_interactive: false,
                     tools_registry: tools,
                     observer: &observer,
                     silent: true,
@@ -10951,6 +11023,7 @@ mod tool_lifecycle_abandonment_tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: provider,
                     provider_name: "scripted",
@@ -11105,6 +11178,7 @@ mod tool_lifecycle_abandonment_tests {
             parent_agent_alias: None,
             sop_reassembly: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: provider,
                     provider_name: "scripted",
@@ -12025,6 +12099,7 @@ mod tool_lifecycle_abandonment_tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "scripted",
