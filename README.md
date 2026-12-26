@@ -1,54 +1,78 @@
-# 0x1337Claw
+<p align="center">
+  <img src="docs/assets/0x1337claw.svg" width="168" alt="0x1337Claw logo">
+</p>
 
-**A lightweight, customizable, local-first AI agent forked from ZeroClaw.**
+<h1 align="center">0x1337Claw</h1>
 
-[![CI](https://github.com/pierelucas/0x1337Claw/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/pierelucas/0x1337Claw/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache%202.0-blue.svg)](LICENSE-MIT)
-[![Rust](https://img.shields.io/badge/rust-edition%202024-orange?logo=rust)](https://www.rust-lang.org)
+<p align="center">
+  <strong>My personal ZeroClaw fork for terminal-first AI workflows.</strong>
+</p>
 
-0x1337Claw is an independent agent runtime based on [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw). It keeps the Rust foundation and explicit security boundaries while providing a base for tailored defaults, integrations, and workflows.
+<p align="center">
+  <a href="#build-the-fork">Build</a> ·
+  <a href="#make-it-yours">Configure</a> ·
+  <a href="docs/book/src/architecture/overview.md">Architecture</a> ·
+  <a href="#security">Security</a>
+</p>
 
-The project is intended to stay small and understandable: run locally, choose providers and channels deliberately, and make agent actions visible and controllable.
+I want an agent I can run from a shell, point at a model I choose, and give just enough access for the task at hand. **0x1337Claw** is where I adapt [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw) to that setup.
 
-> **Independent fork:** 0x1337Claw is not affiliated with or endorsed by ZeroClaw Labs. ZeroClaw remains the upstream project and the source of the inherited implementation.
+For now, the fork has its own branding and keeps the upstream Rust runtime. My first priorities are provider defaults, the tools available to each agent, and which actions need my approval.
 
-## Project status
+## Build the fork
 
-The repository currently tracks the inherited ZeroClaw implementation. The executable, crate names, configuration directory, and installer still use `zeroclaw` and `~/.zeroclaw`. The commands below therefore use the names that exist in the code today. Fork-specific renames and behavior changes will be documented here as they land.
-
-## Goals
-
-- Keep the runtime lightweight, local, and easy to audit.
-- Adapt providers, channels, tools, and defaults to specific workflows.
-- Preserve approvals, workspace boundaries, and auditable tool execution.
-- Track upstream fixes deliberately and document fork-specific behavior.
-
-## Inherited capabilities
-
-The current baseline includes pluggable LLM providers, multiple communication channels, shell, browser and HTTP tools, an HTTP/WebSocket gateway, and configurable autonomy and sandboxing. These capabilities are inherited from ZeroClaw; they are not a claim that every component has already been trimmed or customized for this fork.
-
-## Build and quick start
-
-The current package requires Rust 1.96 or newer.
+Use Rust 1.96 or newer. Build from this checkout to run the fork.
 
 ```sh
 git clone https://github.com/pierelucas/0x1337Claw.git
 cd 0x1337Claw
 cargo build --release
-./target/release/zeroclaw quickstart
 ```
 
-After Quickstart, start an agent with the alias you configured:
+> [!IMPORTANT]
+> The executable is still called `zeroclaw`. If you already use ZeroClaw, back up `~/.zeroclaw/config.toml` before setup. Both builds use the same default configuration.
+
+Run the [setup wizard](docs/book/src/getting-started/quickstart.md) and choose a provider, model and risk profile. This example names the agent `assistant`.
 
 ```sh
-./target/release/zeroclaw agent -a <alias>
+./target/release/zeroclaw quickstart --agent assistant
 ```
 
-See the [Quick start guide](docs/book/src/getting-started/quickstart.md) for the inherited guided setup and provider configuration.
+Send a first message from the same directory.
 
-### Inherited Unix installer
+```sh
+./target/release/zeroclaw agent -a assistant -m "Explain the difference between a shell alias and a function."
+```
 
-The installer has not yet been rebranded. The generated block below still installs the upstream `zeroclaw` package and is retained for the current inherited installation path. Use the source build above to build this fork.
+For an interactive session, omit `-m` and the message.
+
+## Make it yours
+
+| What you want to change | Where to start |
+| --- | --- |
+| Run a local model or connect a hosted API | [Providers and models](docs/book/src/providers/configuration.md) |
+| Decide which actions require approval | [Security and sandboxing](docs/book/src/security/overview.md) |
+| Give the agent access to files, a shell or the web | [Tools](docs/book/src/tools/overview.md) |
+| Talk to the agent outside the terminal | [Messaging channels](docs/book/src/channels/overview.md) |
+
+For code changes, use the [architecture map](docs/book/src/contributing/architecture-map.md) to find the relevant crate and the [contribution guide](docs/book/src/contributing/how-to.md) for validation steps.
+
+## Security
+
+A hosted provider receives the prompts and context sent to it. Review tool permissions and workspace access before letting an agent work with sensitive files.
+
+[SECURITY.md](SECURITY.md) lists upstream reporting channels. Keep vulnerability details out of public issues.
+
+## Upstream and license
+
+Thanks to the ZeroClaw contributors for the runtime and documentation. This independent fork is unaffiliated with ZeroClaw Labs. The ZeroClaw name and logo belong to ZeroClaw Labs.
+
+Licensed under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option.
+
+<details>
+<summary>Upstream ZeroClaw installer (Unix only)</summary>
+
+This generated command installs upstream ZeroClaw. To run 0x1337Claw, follow [Build the fork](#build-the-fork).
 
 <!-- >>> generated:readme-unix-fast by `cargo generate installers` - do not edit <<< -->
 ```sh
@@ -57,33 +81,4 @@ curl -fsSL https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/insta
 ```
 <!-- >>> end generated:readme-unix-fast <<< -->
 
-## Configuration
-
-The current inherited configuration file is `~/.zeroclaw/config.toml`.
-
-- [Provider configuration](docs/book/src/providers/configuration.md)
-- [Channels overview](docs/book/src/channels/overview.md)
-- [Security overview](docs/book/src/security/overview.md)
-- [Architecture overview](docs/book/src/architecture/overview.md)
-
-## Documentation
-
-- [Quick start](docs/book/src/getting-started/quickstart.md)
-- [Architecture](docs/book/src/architecture/overview.md)
-- [Contributing guide](docs/book/src/contributing/how-to.md)
-- [Architecture and contribution map](docs/book/src/contributing/architecture-map.md)
-
-## Contributing
-
-Start with the inherited [contribution guide](docs/book/src/contributing/how-to.md) and the [architecture map](docs/book/src/contributing/architecture-map.md). Keep changes focused, document behavior and risk, and identify which parts are fork-specific rather than upstream behavior.
-
-## Security
-
-See the [security overview](docs/book/src/security/overview.md) and the inherited [SECURITY.md](SECURITY.md). The latter still references upstream reporting channels; fork-specific security reporting will be documented separately.
-
-## Upstream, license, and credits
-
-- **Upstream:** [zeroclaw-labs/zeroclaw](https://github.com/zeroclaw-labs/zeroclaw)
-- **License:** [MIT](LICENSE-MIT) OR [Apache 2.0](LICENSE-APACHE), as in the upstream project.
-- **Credits:** Built on ZeroClaw and the work of its contributors.
-- **Trademark:** The ZeroClaw name and logo are trademarks of ZeroClaw Labs. This independent fork does not claim affiliation with or endorsement by ZeroClaw Labs.
+</details>

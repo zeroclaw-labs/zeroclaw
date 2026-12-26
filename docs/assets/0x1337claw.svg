@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="name">
+  <title id="name">0x1337Claw — a claw around a terminal prompt</title>
+  <defs>
+    <linearGradient id="shell" x2="0" y2="1">
+      <stop stop-color="#93ffbd"/>
+      <stop offset="1" stop-color="#00cada"/>
+    </linearGradient>
+  </defs>
+  <path fill="#091421" stroke="#284055" stroke-width="4" d="M128 5 234 66v124l-106 61L22 190V66Z"/>
+  <path fill="url(#shell)" d="M47 81 128 34l64 37 17 42-49-33 3 14-35-20-45 26v56l45 26 35-20-3 14 49-33-17 42-64 37-81-47Z"/>
+  <path fill="none" stroke="#f4fbff" stroke-width="12" d="m103 107 21 21-21 21"/>
+  <path fill="#ff9859" d="M136 139h31v12h-31z"/>
+</svg>
