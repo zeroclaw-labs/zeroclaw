@@ -847,6 +847,18 @@ model = "deepseek-v4.1-flash-1017"
 api_key = "..."
 ```
 
+**Sidehop**: slot `sidehop`. OpenAI-compatible endpoint
+`https://api.sidehop.com/v1` with bearer-token auth.
+`GET https://api.sidehop.com/v1/models` lists available model IDs, prices and
+capabilities without a key. Create a key at
+[sidehop.com/dashboard/keys](https://sidehop.com/dashboard/keys/).
+
+```toml
+[providers.models.sidehop.default]
+model = "glm-5.3"
+api_key = "..."
+```
+
 **MartLLM**: slot `martllm`. OpenAI-compatible endpoint
 `https://api.martllm.com/v1` with bearer-token auth.
 `GET https://api.martllm.com/v1/models` lists available model IDs without a
@@ -882,6 +894,21 @@ model = "claude-sonnet-5.5"
 api_key = "..."
 ```
 
+**CommentLLM**: slot `commentllm`. Prepaid API access to abliterated
+open-weight models (GLM, DeepSeek, Kimi, Qwen, and Hy4) and one security
+build, for authorized security work, coding, and research under an
+[acceptable use policy](https://commentllm.com/legal/acceptable-use).
+OpenAI-compatible endpoint `https://api.commentllm.com/v1` with bearer-token
+auth. `GET https://api.commentllm.com/v1/models` lists available model IDs
+without a key. Browse the [models](https://commentllm.com/models) for limits
+and prices.
+
+```toml
+[providers.models.commentllm.default]
+model = "comment-deepseek-v4.1-flash"
+api_key = "..."
+```
+
 **Synap**: slot `synap402`. OpenAI-compatible endpoint
 `https://synap402.com/v1` with bearer-token auth.
 `GET https://synap402.com/v1/models` lists available model IDs without a
@@ -892,6 +919,25 @@ key. Model IDs carry a vendor prefix, for example `deepseek/deepseek-v4-flash`.
 model = "deepseek/deepseek-v4-flash"
 api_key = "..."
 ```
+
+**GMI Cloud**: slot `gmicloud`. GMI Cloud's serverless inference API, with
+open-weight and proprietary models behind one OpenAI-compatible endpoint. The
+endpoint is `https://api.gmi-serving.com/v1` with bearer-token auth. Model IDs
+carry the publisher prefix, for example `deepseek-ai/DeepSeek-V4-Flash`,
+`zai-org/GLM-5.2-FP8` or `MiniMaxAI/MiniMax-M3`. `GET /v1/models` requires a
+key, so the model picker stays empty until you paste a credential. Once a key
+is set, ZeroClaw lists models from GMI Cloud's live `/models` endpoint. Key
+from [console.gmicloud.ai](https://console.gmicloud.ai).
+
+```toml
+[providers.models.gmicloud.default]
+model = "deepseek-ai/DeepSeek-V4-Flash"
+api_key = "..."
+```
+
+To bridge an existing `GMI_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__gmicloud__default__api_key="$GMI_API_KEY"`.
 
 > Credentials come only from config (`api_key`) or the `--credential` override at run
 > time, these slots do **not** read a per-provider `*_API_KEY` environment variable.

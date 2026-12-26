@@ -1046,6 +1046,7 @@ impl TurnRelay {
             // Delegate child activity is a live TUI affordance; the dashboard
             // chat frame protocol has no slot for it yet.
             SessionUpdateEvent::DelegateActivity { .. } => return Relayed::Continue,
+            SessionUpdateEvent::PlanPersistence { .. } => return Relayed::Continue,
             SessionUpdateEvent::AgentMessageChunk { text, .. } => {
                 json!({ "type": "chunk", "content": text })
             }
@@ -1127,6 +1128,7 @@ fn event_session(event: &SessionUpdateEvent) -> &str {
         | SessionUpdateEvent::ContextUsage { session_id, .. }
         | SessionUpdateEvent::Plan { session_id, .. }
         | SessionUpdateEvent::DelegateActivity { session_id, .. }
+        | SessionUpdateEvent::PlanPersistence { session_id, .. }
         | SessionUpdateEvent::TurnComplete { session_id, .. }
         | SessionUpdateEvent::BudgetWarning { session_id, .. }
         | SessionUpdateEvent::HistoryTrimmed { session_id, .. } => session_id,

@@ -352,16 +352,20 @@ mod tests {
 
     #[test]
     fn delegation_retains_the_parent_ceiling_and_rejects_other_generations() {
-        let (_tmp, live, child) = fixture();
+        let (tmp, live, child) = fixture();
         let handle = live.handle();
         let mut config = handle.snapshot();
         config
             .agents
             .insert("child".into(), config.agents["worker"].clone());
+        // A child may only work inside a directory its parent can write.
+        config.agents.get_mut("child").unwrap().workspace.path =
+            Some(child.workspace_dir.join("child"));
+        let private = tmp.path().join("private").display().to_string();
         live.publish(live.next_revision().unwrap(), config).unwrap();
         let mut narrower = (*child).clone();
         narrower.allowed_commands = vec!["echo".into()];
-        narrower.forbidden_paths = vec!["private".into()];
+        narrower.forbidden_paths = vec![private.clone()];
         let parent = DispatchPolicy::pin(&handle, "worker", &Arc::new(narrower)).unwrap();
         assert!(
             matches!(
@@ -377,7 +381,7 @@ mod tests {
         let effective =
             DispatchPolicy::require(Some(&delegated), "child", parent.revision()).unwrap();
         assert_eq!(effective.allowed_commands, ["echo"]);
-        assert_eq!(effective.forbidden_paths, ["private"]);
+        assert_eq!(effective.forbidden_paths, [private]);
         let mut expanded = (*child).clone();
         expanded.max_actions_per_hour += 1;
         let broader = parent.delegate(&handle, "child", &Arc::new(expanded));
