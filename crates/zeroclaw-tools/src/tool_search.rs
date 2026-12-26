@@ -957,6 +957,26 @@ mod tests {
             "{}",
             cjk.output
         );
+        let mixed = tool
+            .execute(serde_json::json!({"query": "查询milestone"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            returned_schemas(&mixed)[0]["name"],
+            "issues__list",
+            "{}",
+            mixed.output
+        );
+        let single = tool
+            .execute(serde_json::json!({"query": "搜"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            returned_schemas(&single)[0]["name"],
+            "notes__search",
+            "{}",
+            single.output
+        );
     }
 
     #[tokio::test]
