@@ -1,6 +1,6 @@
 use super::policy::PolicyEnforcer;
 use super::traits::{
-    ExportFilter, Memory, MemoryCategory, MemoryEntry, MemoryStats, StoreOptions,
+    ExportFilter, Memory, MemoryCategory, MemoryEntry, MemoryStats, RecallOptions, StoreOptions,
     is_recent_recall_query,
 };
 use super::vector;
@@ -1200,11 +1200,15 @@ impl SqliteMemory {
         &self,
         query: &str,
         limit: usize,
-        session_id: Option<&str>,
-        since: Option<&str>,
-        until: Option<&str>,
-        allowed_agent_ids: Option<Vec<String>>,
+        options: RecallOptions<'_>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let RecallOptions {
+            session_id,
+            since,
+            until,
+            search_mode,
+            allowed_agent_ids,
+        } = options;
         let allowed_agent_ids = allowed_agent_ids.unwrap_or_default();
         // Time-only query: list by time range when no keywords.
         // Treat only a bare "*" as the same recent-entry request; keep
@@ -1227,7 +1231,7 @@ impl SqliteMemory {
                     entry
                         .agent_id
                         .as_deref()
-                        .is_some_and(|agent_id| allowed_agent_ids.iter().any(|id| id == agent_id))
+                        .is_some_and(|agent_id| allowed_agent_ids.contains(&agent_id))
                 })
                 .take(limit)
                 .collect());
@@ -1239,7 +1243,8 @@ impl SqliteMemory {
         // deployment without an embedder takes.
         let embedding_text =
             super::embeddings::query_embedding_text(self.query_prefix.as_deref(), query);
-        let query_embedding = match self.search_mode {
+        let search_mode = search_mode.unwrap_or(self.search_mode);
+        let query_embedding = match search_mode {
             SearchMode::Bm25 => None,
             SearchMode::Embedding => self.get_or_compute_embedding(&embedding_text).await?,
             SearchMode::Hybrid => match self.get_or_compute_embedding(&embedding_text).await {
@@ -1266,9 +1271,11 @@ impl SqliteMemory {
         let until_owned = until.map(String::from);
         let vector_weight = self.vector_weight;
         let keyword_weight = self.keyword_weight;
-        let search_mode = self.search_mode.clone();
         let keyword_global_reach = self.keyword_global_reach;
-        let allowed = allowed_agent_ids;
+        let allowed: Vec<String> = allowed_agent_ids
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
 
         tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<MemoryEntry>> {
             let conn = conn.lock();
@@ -1832,8 +1839,17 @@ impl Memory for SqliteMemory {
         since: Option<&str>,
         until: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        self.recall_scoped(query, limit, session_id, since, until, None)
+        self.recall_scoped(query, limit, RecallOptions::new(session_id, since, until))
             .await
+    }
+
+    async fn recall_with_options(
+        &self,
+        query: &str,
+        limit: usize,
+        options: RecallOptions<'_>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.recall_scoped(query, limit, options).await
     }
 
     async fn get(&self, key: &str) -> anyhow::Result<Option<MemoryEntry>> {
@@ -2931,13 +2947,8 @@ impl Memory for SqliteMemory {
         since: Option<&str>,
         until: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        if allowed_agent_ids.is_empty() {
-            return self.recall(query, limit, session_id, since, until).await;
-        }
-
-        let allowed: Vec<String> = allowed_agent_ids.iter().map(|s| (*s).to_string()).collect();
-        self.recall_scoped(query, limit, session_id, since, until, Some(allowed))
-            .await
+        let options = RecallOptions::new(session_id, since, until).for_agents(allowed_agent_ids);
+        self.recall_scoped(query, limit, options).await
     }
 
     async fn ensure_agent_uuid(&self, alias: &str) -> anyhow::Result<String> {

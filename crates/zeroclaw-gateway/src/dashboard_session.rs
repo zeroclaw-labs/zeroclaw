@@ -841,6 +841,16 @@ impl DashboardAuth {
         })
     }
 
+    pub(crate) fn chat_grants(&self, session: &SessionAuth) -> Option<ResolvedGrants> {
+        if session.ended_now().is_some() {
+            return None;
+        }
+        self.inbound
+            .current_grants(&session.connection)
+            .ok()
+            .filter(crate::dashboard_core::may_chat)
+    }
+
     /// Check again, from a long-lived socket, the session a request admitted
     /// earlier: the same checks as for a request.
     pub(crate) async fn recheck(&self, state: &AppState, session: &SessionAuth) -> DashboardCaller {
@@ -1403,6 +1413,7 @@ pub(crate) struct SessionWatch {
     /// grants a chat needs and that agent, as the upgrade checked them, or
     /// the socket closes as an administrator's does on demotion.
     chat_agent: Option<String>,
+    require_same_grants: bool,
     recheck: tokio::time::Interval,
     /// A recheck in progress. Kept here, not in a `lost` future, because
     /// a socket's loop drops that future whenever another branch fires: a
@@ -1440,6 +1451,7 @@ impl SessionWatch {
             session,
             require_admin,
             chat_agent: None,
+            require_same_grants: false,
             recheck,
             pending: None,
             stopping,
@@ -1460,6 +1472,17 @@ impl SessionWatch {
         watch
     }
 
+    pub(crate) fn for_acp_chat(
+        auth: Arc<DashboardAuth>,
+        session: Arc<SessionAuth>,
+        agent: &str,
+        state: &AppState,
+    ) -> Self {
+        let mut watch = Self::for_chat(auth, session, agent, state);
+        watch.require_same_grants = true;
+        watch
+    }
+
     pub(crate) fn principal_id(&self) -> &str {
         self.session.principal().id.as_str()
     }
@@ -1467,6 +1490,14 @@ impl SessionWatch {
     /// Whether this watch belongs to an admitted in-process operator socket.
     pub(crate) fn is_operator(&self) -> bool {
         self.require_admin && self.session.is_admin() && self.session.ended_now().is_none()
+    }
+
+    /// Snapshot handle that evaluates the same live operator check as
+    /// [`Self::is_operator`] for callbacks that outlive the borrow.
+    pub(crate) fn operator_check(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let require_admin = self.require_admin;
+        let session = Arc::clone(&self.session);
+        move || require_admin && session.is_admin() && session.ended_now().is_none()
     }
 
     /// The ends a stream can see by itself, without waiting for the task
@@ -1515,6 +1546,9 @@ impl SessionWatch {
     /// operator stream; for a scoped chat, the session grants a chat needs
     /// and its agent.
     fn still_admits(&self, session: &SessionAuth) -> bool {
+        if self.require_same_grants && self.session.grants != session.grants {
+            return false;
+        }
         if self.require_admin && !session.is_admin() {
             return false;
         }
@@ -2209,6 +2243,7 @@ mod tests {
             .route("/ws/canvas/{id}", get(crate::canvas::handle_ws_canvas))
             .route("/api/events", get(crate::sse::handle_sse_events))
             .route("/ws/sop/runs", get(crate::ws_sop_runs::handle_ws_sop_runs))
+            .route("/api/cost", get(crate::api::handle_api_cost))
             .with_state(state.clone())
             .layer(axum::middleware::from_fn_with_state(
                 DashboardLayer {
@@ -2724,6 +2759,21 @@ mod tests {
         let (status, body) = probe(&fixture, &[("cookie", &cookie)]).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["reason"], "operator_required");
+
+        // Nor the cost ledger, with or without a conversation filter.
+        for path in ["/api/cost", "/api/cost?conversation=someone-elses"] {
+            let response = send(
+                &fixture.router,
+                request(
+                    "GET",
+                    path,
+                    loopback(),
+                    &[("cookie", &cookie), ("sec-fetch-site", "same-origin")],
+                ),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        }
 
         // The config route group takes the session as the principal.
         let response = send(

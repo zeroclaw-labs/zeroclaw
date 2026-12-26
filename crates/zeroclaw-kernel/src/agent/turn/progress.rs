@@ -4,11 +4,29 @@
 //! display-only summary at emission time so start and completion lines stay
 //! correlated without storing duplicate call metadata.
 
+use super::events::thinking_status_text;
 use super::redact::scrub_credentials;
 use crate::util::truncate_with_ellipsis;
 use serde_json::Value;
+use zeroclaw_config::schema::ToolStatusMode;
 
 const MAX_PROGRESS_VALUE_CHARS: usize = 60;
+
+/// Build the configured tool-round progress status, or `None` when suppressed.
+pub(crate) fn render_tool_round_status(
+    mode: ToolStatusMode,
+    iteration: usize,
+    tool_count: usize,
+    llm_secs: u64,
+) -> Option<String> {
+    match mode {
+        ToolStatusMode::Detailed => Some(format!(
+            "\u{1f4ac} Got {tool_count} tool call(s) ({llm_secs}s)\n"
+        )),
+        ToolStatusMode::Thinking => Some(thinking_status_text(iteration)),
+        ToolStatusMode::Off => None,
+    }
+}
 
 pub(crate) fn render_tool_start_progress(tool: &str, args: &Value) -> String {
     match tool_argument_hint(tool, args) {
@@ -67,8 +85,34 @@ fn scrub_and_collapse_display(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{render_tool_completion_progress, render_tool_start_progress};
+    use super::{
+        render_tool_completion_progress, render_tool_round_status, render_tool_start_progress,
+    };
     use serde_json::json;
+    use zeroclaw_config::schema::ToolStatusMode;
+
+    #[test]
+    fn tool_round_status_modes_emit_expected_lines() {
+        assert_eq!(
+            render_tool_round_status(ToolStatusMode::Thinking, 0, 2, 4).as_deref(),
+            Some("\u{1f914} Thinking...\n")
+        );
+        assert_eq!(
+            render_tool_round_status(ToolStatusMode::Detailed, 0, 2, 4).as_deref(),
+            Some("\u{1f4ac} Got 2 tool call(s) (4s)\n")
+        );
+        assert_eq!(render_tool_round_status(ToolStatusMode::Off, 0, 2, 4), None);
+    }
+
+    #[test]
+    fn loop_knobs_default_tool_status_uses_schema_default() {
+        use crate::agent::turn::knobs::LoopKnobs;
+
+        assert_eq!(
+            LoopKnobs::default().tool_status_mode,
+            ToolStatusMode::default()
+        );
+    }
 
     #[test]
     fn legacy_progress_uses_one_tool_specific_start_hint_and_no_completion_hint() {
