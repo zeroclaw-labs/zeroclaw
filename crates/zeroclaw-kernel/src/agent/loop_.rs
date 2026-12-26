@@ -1929,7 +1929,7 @@ pub enum AgentCapabilitySource {
 /// caller's configuration. Resolve the source only after revalidation, alias
 /// checks and per-run restrictions, so it sees the same settings as the turn.
 #[allow(clippy::too_many_arguments)]
-pub fn run_with_capability_source(
+pub async fn run_with_capability_source(
     config: Config,
     source: AgentCapabilitySource,
     principal: Option<PrincipalId>,
@@ -1944,32 +1944,30 @@ pub fn run_with_capability_source(
     allowed_tools: Option<Vec<String>>,
     origin: TurnOrigin,
     overrides: AgentRunOverrides,
-) -> impl std::future::Future<Output = Result<String>> + '_ {
-    async move {
-        let request = AgentRunRequest {
-            agent_alias,
-            message,
-            model: crate::agent::agent::ModelOverrides {
-                provider: provider_override.as_deref(),
-                model: model_override.as_deref(),
-                temperature,
-            },
-            peripheral_overrides,
-            interactive,
-            session_state_file,
-            allowed_tools,
-            origin,
-            capabilities: None,
-        };
-        crate::agent::history_trim::without_breadcrumb_context(Box::pin(run_inner(
-            Arc::new(config),
-            request,
-            overrides,
-            Some(source),
-            principal,
-        )))
-        .await
-    }
+) -> Result<String> {
+    let request = AgentRunRequest {
+        agent_alias,
+        message,
+        model: crate::agent::agent::ModelOverrides {
+            provider: provider_override.as_deref(),
+            model: model_override.as_deref(),
+            temperature,
+        },
+        peripheral_overrides,
+        interactive,
+        session_state_file,
+        allowed_tools,
+        origin,
+        capabilities: None,
+    };
+    crate::agent::history_trim::without_breadcrumb_context(Box::pin(run_inner(
+        Arc::new(config),
+        request,
+        overrides,
+        Some(source),
+        principal,
+    )))
+    .await
 }
 
 async fn run_inner(

@@ -21,7 +21,9 @@ fn function<'a>(source: &'a str, name: &str) -> &'a str {
     // opening brace so the check remains independent of generic parameters.
     let marker = format!("fn {name}");
     let start = source
-        .find(&marker)
+        .match_indices(&marker)
+        .map(|(index, _)| index)
+        .find(|&index| source[index + marker.len()..].starts_with(['(', '<']))
         .unwrap_or_else(|| panic!("missing boundary function {name}"));
     let open = start + source[start..].find('{').unwrap();
     let mut depth = 0;
@@ -173,8 +175,8 @@ fn dependency_boundary() {
         "CLI_CHANNEL_FN.get",
         "load_peripheral_tools(",
     ];
-    // Only the legacy process_message adapter still constructs a config-backed
-    // set inside a checked boundary. The agent runner receives its source.
+    // Only allow each exact legacy fallback in the function that owns it.
+    // Supplied capabilities must bypass these config-backed defaults.
     const ADAPTER: &str = "letcapabilities=capabilities.unwrap_or_else(||RuntimeCapabilities::config_backed(&config));";
     const AGENT_ADAPTER: &str = "letbound=supplied_capabilities.clone().unwrap_or_else(||{crate::composition::BoundCapabilities{capabilities:crate::composition::RuntimeCapabilities::config_backed(config),principal:None,}});";
     let boundaries = [
@@ -188,7 +190,7 @@ fn dependency_boundary() {
         ),
         (
             "crates/zeroclaw-kernel/src/agent/agent.rs",
-            "build_with_capabilities",
+            "from_config_with_context_body",
         ),
         (
             "crates/zeroclaw-kernel/src/agent/turn/mod.rs",
@@ -197,6 +199,10 @@ fn dependency_boundary() {
         (
             "crates/zeroclaw-kernel/src/tools/delegate.rs",
             "independent_agentic_tools_for_target_from_config",
+        ),
+        (
+            "crates/zeroclaw-kernel/src/tools/delegate.rs",
+            "independent_agentic_tools_for_target_from_config_body",
         ),
     ];
     let mut violations = Vec::new();
@@ -207,14 +213,10 @@ fn dependency_boundary() {
             .chars()
             .filter(|character| !character.is_whitespace())
             .collect();
-        assert!(
-            compact.matches(ADAPTER).count() <= 1,
-            "{path}::{name}: more than one config-backed adapter statement"
-        );
-        let compact = if compact.contains(ADAPTER) {
-            compact.replacen(ADAPTER, "", 1)
-        } else {
-            compact.replacen(AGENT_ADAPTER, "", 1)
+        let compact = match name {
+            "process_message_inner" => compact.replacen(ADAPTER, "", 1),
+            "from_config_with_context_body" => compact.replacen(AGENT_ADAPTER, "", 1),
+            _ => compact,
         };
         for constructor in forbidden {
             if compact.contains(constructor) {
