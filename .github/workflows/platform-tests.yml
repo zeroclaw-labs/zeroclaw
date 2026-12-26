@@ -97,6 +97,13 @@ jobs:
           mkdir -p "$bin"
           tar zxf "$archive" -C "$bin"
           case ":$PATH:" in *":$bin:"*) ;; *) echo "$bin" >> "$GITHUB_PATH" ;; esac
+      # The Windows registry command tests need the native argv recorder
+      # example, which cargo nextest run does not build on its own. Without
+      # it they fail with 'build registry_argv_fixture example'.
+      - name: Build Windows registry argv fixture
+        if: matrix.name == 'Windows'
+        shell: bash
+        run: cargo build --locked -p zeroclaw-plugins --example registry_argv_fixture
       - name: Run tests
         shell: bash
         run: cargo nextest run --locked --workspace --exclude zeroclaw-desktop --no-fail-fast

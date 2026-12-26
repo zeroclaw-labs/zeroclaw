@@ -743,7 +743,10 @@ fn namespace_prefix_match_depth(
     namespace: PathMatchNamespace,
 ) -> Option<usize> {
     match namespace {
-        PathMatchNamespace::Configured => prefix_match_depth(prefix, target),
+        PathMatchNamespace::Configured => prefix_match_depth(
+            strip_verbatim_prefix_for_lexical_match(prefix).as_ref(),
+            strip_verbatim_prefix_for_lexical_match(target).as_ref(),
+        ),
         PathMatchNamespace::Resolved => resolve_symlinked_path(prefix)
             .and_then(|resolved_prefix| prefix_match_depth(&resolved_prefix, target)),
     }
@@ -5009,6 +5012,28 @@ fn generic_segment_risk(
     }
 }
 
+/// Drop the Windows verbatim prefix that `canonicalize` adds (`\\?\C:\...`
+/// becomes `C:\...`, and `\\?\UNC\server\share` becomes `\\server\share`) so a
+/// lexical policy comparison does not depend on whether either side was
+/// canonicalized. Other platforms, and paths without the prefix, are returned
+/// unchanged.
+fn strip_verbatim_prefix_for_lexical_match(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    {
+        if let Some(rest) = path
+            .as_os_str()
+            .to_str()
+            .and_then(|text| text.strip_prefix(r"\\?\"))
+        {
+            return match rest.strip_prefix(r"UNC\") {
+                Some(unc) => std::borrow::Cow::Owned(PathBuf::from(format!(r"\\{unc}"))),
+                None => std::borrow::Cow::Owned(PathBuf::from(rest)),
+            };
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
 impl SecurityPolicy {
     // ── Risk Classification ──────────────────────────────────────────────
     // Risk is assessed per-segment (split on shell operators), and the
@@ -6241,28 +6266,31 @@ impl SecurityPolicy {
 
         // Expand "~" for consistent matching with forbidden paths and allowlists.
         let expanded_path = expand_user_path(path);
+        // Compare lexical spellings without the Windows verbatim prefix:
+        // materialized attachment paths drop it while a canonicalized
+        // workspace_dir keeps it, and the two name the same location.
+        let expanded_path = strip_verbatim_prefix_for_lexical_match(&expanded_path);
+        let expanded_path = expanded_path.as_ref();
 
         // The host null device is always permitted regardless of workspace or
         // forbidden-path config (`/dev/null` on Unix, `nul` on Windows); the
         // rest of /dev remains blocked as usual.
-        if is_null_device(&expanded_path) {
+        if is_null_device(expanded_path) {
             return true;
         }
 
         if expanded_path.is_absolute() {
-            let in_workspace = expanded_path.starts_with(&self.workspace_dir);
-            let in_allowed_root = self
-                .allowed_roots
-                .iter()
-                .any(|root| expanded_path.starts_with(root));
-            let in_read_only_root = self
-                .allowed_roots_read_only
-                .iter()
-                .any(|root| expanded_path.starts_with(root));
-            let in_write_only_root = self
-                .allowed_roots_write_only
-                .iter()
-                .any(|root| expanded_path.starts_with(root));
+            let in_workspace = expanded_path
+                .starts_with(strip_verbatim_prefix_for_lexical_match(&self.workspace_dir).as_ref());
+            let in_allowed_root = self.allowed_roots.iter().any(|root| {
+                expanded_path.starts_with(strip_verbatim_prefix_for_lexical_match(root).as_ref())
+            });
+            let in_read_only_root = self.allowed_roots_read_only.iter().any(|root| {
+                expanded_path.starts_with(strip_verbatim_prefix_for_lexical_match(root).as_ref())
+            });
+            let in_write_only_root = self.allowed_roots_write_only.iter().any(|root| {
+                expanded_path.starts_with(strip_verbatim_prefix_for_lexical_match(root).as_ref())
+            });
 
             if in_workspace || in_allowed_root || in_read_only_root || in_write_only_root {
                 // Deny-before-allow when a `forbidden_paths` entry is at least
@@ -6271,18 +6299,18 @@ impl SecurityPolicy {
                 // blocks. A broad default forbidden root (e.g. `/home`) does
                 // not override a more specific operator allowlist entry.
                 let allow_depth = deepest_allow_depth(
-                    &self.workspace_dir,
+                    &strip_verbatim_prefix_for_lexical_match(&self.workspace_dir),
                     &[
                         &self.allowed_roots,
                         &self.allowed_roots_read_only,
                         &self.allowed_roots_write_only,
                     ],
-                    &expanded_path,
+                    expanded_path,
                     PathMatchNamespace::Configured,
                 );
                 let forbidden_depth = deepest_forbidden_depth(
                     &self.forbidden_paths,
-                    &expanded_path,
+                    expanded_path,
                     PathMatchNamespace::Configured,
                 );
                 if forbidden_overrides_allow(forbidden_depth, allow_depth) {
@@ -6301,7 +6329,9 @@ impl SecurityPolicy {
         // Block forbidden paths using path-component-aware matching
         for forbidden in &self.forbidden_paths {
             let forbidden_path = expand_user_path(forbidden);
-            if expanded_path.starts_with(forbidden_path) {
+            if expanded_path
+                .starts_with(strip_verbatim_prefix_for_lexical_match(&forbidden_path).as_ref())
+            {
                 return false;
             }
         }
