@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use crate::autonomy::AutonomyLevel;
 use crate::autonomy::{DelegationMode, DelegationPolicy};
 use crate::policy::{default_allowed_commands, default_forbidden_paths};
-use crate::schema::{RiskProfileConfig, RuntimeProfileConfig, SkillsPromptInjectionMode};
+use crate::schema::{
+    RiskProfileConfig, RuntimeProfileConfig, SandboxPolicyConfig, SkillsPromptInjectionMode,
+};
 
 // ─────────────────────────────────────────────────────────────────────
 // Risk presets
@@ -95,6 +97,7 @@ fn locked_down_risk() -> RiskProfileConfig {
         sandbox_backend: None,
         sandbox_image: None,
         firejail_args: vec![],
+        sandbox_policy: SandboxPolicyConfig::default(),
         file_read_allowed_patterns: vec![],
     }
 }
@@ -125,6 +128,7 @@ fn balanced_risk() -> RiskProfileConfig {
         sandbox_backend: None,
         sandbox_image: None,
         firejail_args: vec![],
+        sandbox_policy: SandboxPolicyConfig::default(),
         file_read_allowed_patterns: vec![],
     }
 }
@@ -155,6 +159,7 @@ fn yolo_risk() -> RiskProfileConfig {
         sandbox_backend: None,
         sandbox_image: None,
         firejail_args: vec![],
+        sandbox_policy: SandboxPolicyConfig::default(),
         file_read_allowed_patterns: vec![],
     }
 }
