@@ -107,6 +107,9 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         // CommentLLM also serves a no-auth OpenAI-compatible `/models`
         // endpoint, handled in `list_models_for_family`.
         "commentllm" => (None, None),
+        // DropRouter also serves a no-auth OpenAI-compatible `/models`
+        // endpoint, handled in `list_models_for_family`.
+        "droprouter" => (None, None),
         // Synap serves a no-auth OpenAI-compatible `/models` endpoint,
         // handled in `list_models_for_family`.
         "synap402" => (None, None),
@@ -286,6 +289,13 @@ pub async fn list_models_for_family(family: &str) -> Result<Vec<String>> {
         let url = format!(
             "{}/models",
             zeroclaw_config::schema::CommentLlmEndpoint::DEFAULT_URI
+        );
+        return list_public_openai_models(&url).await;
+    }
+    if family == "droprouter" {
+        let url = format!(
+            "{}/models",
+            zeroclaw_config::schema::DropRouterEndpoint::DEFAULT_URI
         );
         return list_public_openai_models(&url).await;
     }
@@ -689,6 +699,13 @@ mod tests {
     #[test]
     fn commentllm_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("commentllm").expect("commentllm is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn droprouter_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("droprouter").expect("droprouter is canonical");
         assert_eq!(md, None);
         assert_eq!(or, None);
     }
