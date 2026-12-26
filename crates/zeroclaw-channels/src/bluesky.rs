@@ -355,7 +355,7 @@ impl BlueskyChannel {
             reply_target,
             content: text.to_string(),
             channel: "bluesky".to_string(),
-            channel_alias: None,
+            channel_alias: Some(self.alias.clone()),
             timestamp,
             thread_ts: Some(notif.uri.clone()),
             interruption_scope_id: None,
@@ -689,8 +689,12 @@ mod tests {
     }
 
     fn make_channel_with_peers(peers: Vec<String>) -> BlueskyChannel {
+        make_channel_with_alias("testbot", peers)
+    }
+
+    fn make_channel_with_alias(alias: &str, peers: Vec<String>) -> BlueskyChannel {
         let ch = BlueskyChannel::new(
-            "testbot".into(),
+            alias.into(),
             "testbot.bsky.social".into(),
             "app-password".into(),
             Arc::new(move || peers.clone()),
@@ -1066,6 +1070,41 @@ mod tests {
                 "at://did:plc:user1/app.bsky.feed.post/root1",
                 "bafyreiroot",
             ]
+        );
+    }
+
+    /// Two configured bots can be addressed in the same thread by the same
+    /// person. Their histories have to stay apart, which needs the alias on
+    /// the parsed message.
+    #[test]
+    fn thread_history_key_is_shared_per_alias_and_split_across_aliases() {
+        use crate::orchestrator::conversation_history_key;
+
+        let reply_with_id = |rkey: &str| {
+            let mut notif = make_thread_reply_notification();
+            notif.uri = format!("at://did:plc:user2/app.bsky.feed.post/{rkey}");
+            notif.cid = format!("bafyrei{rkey}");
+            notif
+        };
+        let first = reply_with_id("post1");
+        let second = reply_with_id("post2");
+
+        let main = make_channel_with_alias("main", default_peers());
+        let work = make_channel_with_alias("work", default_peers());
+        let main_first = main.parse_notification(&first).unwrap();
+        let main_second = main.parse_notification(&second).unwrap();
+        let work_second = work.parse_notification(&second).unwrap();
+
+        assert_eq!(main_first.channel_alias.as_deref(), Some("main"));
+        assert_eq!(work_second.channel_alias.as_deref(), Some("work"));
+        assert_ne!(main_first.reply_target, main_second.reply_target);
+        assert_eq!(
+            conversation_history_key(&main_first),
+            conversation_history_key(&main_second)
+        );
+        assert_ne!(
+            conversation_history_key(&main_second),
+            conversation_history_key(&work_second)
         );
     }
 
