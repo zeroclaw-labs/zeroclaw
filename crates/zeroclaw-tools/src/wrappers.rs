@@ -174,13 +174,16 @@ impl<T: Tool> PathGuardedTool<T> {
             return Some(raw.to_string());
         }
         let candidate = self.security.resolve_tool_path(raw);
-        let resolved = match tokio::fs::canonicalize(&candidate).await {
-            Ok(p) => p,
-            Err(_) => canonicalize_best_effort(&candidate),
-        };
         let allowed = match self.mode {
-            PathAccessMode::Read => self.security.is_resolved_path_readable(&resolved),
-            PathAccessMode::Write => self.security.is_resolved_path_allowed(&resolved),
+            // The policy checks both the named entry and its followed target.
+            PathAccessMode::Read => self.security.is_resolved_path_readable(&candidate),
+            PathAccessMode::Write => {
+                let resolved = match tokio::fs::canonicalize(&candidate).await {
+                    Ok(p) => p,
+                    Err(_) => canonicalize_best_effort(&candidate),
+                };
+                self.security.is_resolved_path_allowed(&resolved)
+            }
             PathAccessMode::Legacy => unreachable!("check_canonical is not called in Legacy mode"),
         };
         if allowed { None } else { Some(raw.to_string()) }
@@ -563,6 +566,27 @@ mod tests {
             0,
             "inner must not be called when the wrapper denies the read"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn path_guard_read_mode_checks_the_symlink_entry_before_dispatch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("private")).unwrap();
+        std::fs::write(root.join("public.txt"), "public").unwrap();
+        std::os::unix::fs::symlink("../public.txt", root.join("private/link")).unwrap();
+        let mut profile = zeroclaw_config::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec!["private".into()]);
+        let security = Arc::new(SecurityPolicy::from_risk_profile(&profile, root));
+        let (inner, counter) = CountingTool::new();
+        let tool = PathGuardedTool::new(inner, security, PathAccessMode::Read);
+        let result = tool
+            .execute(serde_json::json!({"path": "private/link"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

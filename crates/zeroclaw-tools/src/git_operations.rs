@@ -1380,7 +1380,37 @@ impl GitOperationsTool {
             stash_commit,
         ];
         let (root, paths) = self.list_git_paths(&args, working_dir, &operation).await?;
-        self.ensure_git_paths_allowed(&paths, &root, GitAccess::Write, &operation)
+        self.ensure_git_paths_allowed(&paths, &root, GitAccess::Write, &operation)?;
+
+        // Stash apply merges against the current index. A path removed
+        // since the stash base may have moved, so the stash listing alone
+        // cannot prove the merge destinations. Include staged renames too.
+        let base = format!("{stash_commit}^1");
+        let args = [
+            "--no-optional-locks",
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--no-relative",
+            "--no-renames",
+            "--diff-filter=DT",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=dirty",
+            "--end-of-options",
+            &base,
+            "--",
+        ];
+        let (_, removed) = self.list_git_paths(&args, working_dir, &operation).await?;
+        if !removed.is_empty() {
+            return Err(anyhow::Error::new(PolicyDenial(
+                crate::i18n::get_required_tool_string(
+                    "tool-git-operations-error-stash-base-changed",
+                ),
+            )));
+        }
+        Ok(())
     }
 
     /// Check a stash action's mutation set against `deny_write`. `push`/`save`
@@ -8907,6 +8937,30 @@ mod tests {
             .await
             .unwrap();
         assert_pop_kept_both_entries(&root, &result, &boundary, &checked, &unrelated).await;
+    }
+
+    #[tokio::test]
+    async fn stash_pop_rejects_a_denied_destination_renamed_since_the_stash() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["notes.txt"]).await;
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::write(root.join("notes.txt"), "stashed").unwrap();
+        run_git(&root, &["stash", "push"]);
+        let stash = run_git(&root, &["rev-parse", "refs/stash"]);
+        run_git(&root, &["mv", "notes.txt", "restricted.txt"]);
+        run_git(&root, &["commit", "-m", "move notes"]);
+
+        let result = deny_write_git_tool(&root, "restricted.txt")
+            .execute(json!({"operation": "stash", "action": "pop"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            std::fs::read_to_string(root.join("restricted.txt")).unwrap(),
+            "initial"
+        );
+        assert_eq!(run_git(&root, &["rev-parse", "refs/stash"]), stash);
+        assert!(run_git(&root, &["status", "--porcelain"]).is_empty());
     }
 
     #[tokio::test]

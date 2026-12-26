@@ -135,9 +135,12 @@ impl FileReadTool {
             }
         };
 
-        // Read access: workspace + read-write allowlist + read-only allowlist
-        // + universal POSIX device files (/dev/null, etc.).
-        if !self.security.is_resolved_path_readable(&resolved_path) {
+        // Check the named entry as well as the exact target used below,
+        // even if the link changes between resolution and authorization.
+        if !self.security.is_resolved_path_readable(&full_path)
+            || (full_path != resolved_path
+                && !self.security.is_resolved_path_readable(&resolved_path))
+        {
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
@@ -792,6 +795,23 @@ mod tests {
             result.error
         );
         assert!(result.output.contains("1: prefixed content"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_read_refuses_denied_symlink_even_with_a_readable_target() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("private")).unwrap();
+        std::fs::write(root.join("public.txt"), "public").unwrap();
+        std::os::unix::fs::symlink("../public.txt", root.join("private/link")).unwrap();
+        let mut profile = zeroclaw_config::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec!["private".into()]);
+        let tool = FileReadTool::new(Arc::new(SecurityPolicy::from_risk_profile(&profile, root)));
+        let direct = tool.execute(json!({"path": "public.txt"})).await.unwrap();
+        assert!(direct.success);
+        let denied = tool.execute(json!({"path": "private/link"})).await.unwrap();
+        assert!(!denied.success);
     }
 
     #[cfg(unix)]

@@ -176,6 +176,7 @@ tool-git-operations-error-branch-moved = branch '{ $branch }' moved or vanished 
 tool-git-operations-error-branch-occupied = branch '{ $branch }' is already checked out in worktree at '{ $holder }'; refusing to attach HEAD — the working tree stays detached at the pinned commit '{ $pinned }'
 tool-git-operations-error-remote-ref-moved = { $operation } failed: remote-tracking ref '{ $refname }' moved between resolution and execution ('{ $tip }' is not the pinned commit '{ $pinned }'); refusing to create '{ $branch }' anywhere but at the pinned commit
 tool-git-operations-error-stash-empty = No stash entries found.
+tool-git-operations-error-stash-base-changed = Stash pop blocked because tracked paths were removed or changed type since the stash was created. Git may restore files to unchecked destinations. The stash is unchanged.
 tool-git-operations-note-stash-kept = Restored stash entry '{ $commit }'. It stays in the stash list: Git can drop a stash entry only by position, which another Git process can change, so removing it is left to you (the stash drop action, or git stash drop).
 
 tool-git-forge-error-requires-field = { $resource }.{ $action } requires '{ $field }'.
