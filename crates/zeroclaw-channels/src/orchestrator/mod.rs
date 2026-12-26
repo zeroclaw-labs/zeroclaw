@@ -58,6 +58,9 @@ pub use crate::notion::NotionChannel;
 pub use crate::qq::QQChannel;
 #[cfg(feature = "channel-reddit")]
 pub use crate::reddit::RedditChannel;
+#[cfg(feature = "channel-sendblue")]
+pub use crate::sendblue::SendblueChannel;
+
 #[cfg(feature = "channel-signal")]
 pub use crate::signal::SignalChannel;
 #[cfg(feature = "channel-slack")]
@@ -602,6 +605,7 @@ const OPENRC_RESTART_ARGS: [&str; 2] = ["zeroclaw", "restart"];
 #[derive(Clone, Copy)]
 struct InterruptOnNewMessageConfig {
     telegram: bool,
+    sendblue: bool,
     slack: bool,
     discord: bool,
     mattermost: bool,
@@ -614,6 +618,7 @@ impl InterruptOnNewMessageConfig {
     fn enabled_for_channel(self, channel: &str) -> bool {
         match channel {
             "telegram" => self.telegram,
+            "sendblue" => self.sendblue,
             "slack" => self.slack,
             "discord" => self.discord,
             "mattermost" => self.mattermost,
@@ -636,6 +641,10 @@ fn interrupt_on_new_message_config(
             .telegram
             .values()
             .any(|tg| tg.interrupt_on_new_message),
+        sendblue: channels
+            .sendblue
+            .values()
+            .any(|sb| sb.interrupt_on_new_message),
         slack: channels
             .slack
             .values()
@@ -682,6 +691,12 @@ fn interrupt_on_new_message_enabled(
             .prompt_config
             .channels
             .telegram
+            .get(alias)
+            .is_some_and(|config| config.interrupt_on_new_message),
+        "sendblue" => ctx
+            .prompt_config
+            .channels
+            .sendblue
             .get(alias)
             .is_some_and(|config| config.interrupt_on_new_message),
         "slack" => ctx
@@ -7480,10 +7495,11 @@ async fn run_draft_updater_with_leak_detection(
                 )
                 .await;
             }
-            StreamDelta::Status(text) => {
+            event @ (StreamDelta::NarrationBoundary | StreamDelta::Status(_)) => {
                 // Publish the completed narration turn through outbound policy
-                // before the progress edit, so the permanent send crosses the same
-                // hook + leak-detection boundary as the final reply.
+                // before any progress edit, so the permanent send crosses the same
+                // hook + leak-detection boundary as the final reply. A narration
+                // boundary owns this flush even when status text is suppressed.
                 if turn_flush_narration {
                     // Permanent narration crosses an external channel boundary,
                     // so it must get the same registered-tool-protocol
@@ -7557,17 +7573,22 @@ async fn run_draft_updater_with_leak_detection(
                     }
                 }
                 speech_phase_start = accumulated.len();
-                let visible = sanitize_streaming_draft_text(&text, &known_tool_names);
-                if let Err(e) = channel
-                    .update_draft_progress(&reply_target, &draft_id, &visible)
-                    .await
-                {
-                    ::zeroclaw_log::record!(
-                        DEBUG,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                if let StreamDelta::Status(text) = event {
+                    let visible = sanitize_streaming_draft_text(&text, &known_tool_names);
+                    if let Err(e) = channel
+                        .update_draft_progress(&reply_target, &draft_id, &visible)
+                        .await
+                    {
+                        ::zeroclaw_log::record!(
+                            DEBUG,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
                             .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                        "Draft progress update failed"
-                    );
+                            "Draft progress update failed"
+                        );
+                    }
                 }
             }
             // Structured tool events remain visible to ordinary draft
@@ -10398,7 +10419,10 @@ fn matrix_progress_text(
         StreamDelta::Reasoning(text) => Some(DraftProgress::reasoning(matrix_scrub_progress_text(
             &format!("{REASONING_FULL_PREFIX}{text}"),
         ))),
-        StreamDelta::Text(_) | StreamDelta::Lifecycle(_) | StreamDelta::FlushBarrier(_) => None,
+        StreamDelta::Text(_)
+        | StreamDelta::Lifecycle(_)
+        | StreamDelta::NarrationBoundary
+        | StreamDelta::FlushBarrier(_) => None,
     }?;
 
     // Every dynamic component has its own presentation/structured redaction,
@@ -12201,7 +12225,10 @@ async fn process_channel_message_body(
             collector: std::sync::Arc::clone(&tool_receipts_collector),
         }
     });
-    let mut loop_knobs = LoopKnobs::default();
+    let mut loop_knobs = LoopKnobs {
+        tool_status_mode: ctx.live_config.read().channels.tool_status_mode,
+        ..LoopKnobs::default()
+    };
     if matrix_single_message_streaming {
         loop_knobs.draft_reasoning = matrix_stream_reasoning(ctx.as_ref(), &msg);
     } else if stream_reasoning != zeroclaw_config::schema::StreamReasoningMode::Off {
@@ -15420,7 +15447,7 @@ impl std::fmt::Display for UnknownChannelId {
             f,
             "Unknown channel '{channel_id}'. Supported: telegram, discord, slack, mattermost, \
             msteams, zulip, signal, matrix, whatsapp, qq, lark, feishu, dingtalk, wecom, wecom_ws, \
-            nextcloud_talk, linq, email, gmail_push, git, twitter, mochat, imessage, line, \
+            nextcloud_talk, linq, sendblue, email, gmail_push, git, twitter, mochat, imessage, line, \
             voice-call"
         )
     }
@@ -15461,6 +15488,7 @@ fn build_channel_by_id(
             feature = "channel-nextcloud",
             feature = "channel-msteams",
             feature = "channel-qq",
+            feature = "channel-sendblue",
             feature = "channel-signal",
             feature = "channel-slack",
             feature = "channel-telegram",
@@ -16193,6 +16221,62 @@ fn build_channel_by_id(
         #[cfg(not(feature = "channel-linq"))]
         x if x.starts_with("linq") => {
             anyhow::bail!("Linq channel requires the `channel-linq` feature");
+        }
+        #[cfg(feature = "channel-sendblue")]
+        "sendblue" => {
+            let sb = config
+                .channels
+                .sendblue
+                .get("default")
+                .context("Sendblue channel is not configured")?;
+            let alias = "default".to_string();
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.clone();
+                Arc::new(move || cfg_arc.read().channel_external_peers("sendblue", &alias))
+            };
+            Ok(Arc::new(
+                SendblueChannel::with_poll_interval(
+                    sb.api_key_id.clone(),
+                    sb.api_secret_key.clone(),
+                    sb.from_number.clone(),
+                    alias,
+                    peer_resolver,
+                    SendblueChannel::poll_interval_from_secs(sb.poll_interval_secs),
+                )
+                .with_read_receipts(sb.read_receipts),
+            ))
+        }
+        #[cfg(feature = "channel-sendblue")]
+        x if x.starts_with("sendblue.") => {
+            let alias = x
+                .strip_prefix("sendblue.")
+                .context("invalid sendblue channel id")?;
+            let sb = config
+                .channels
+                .sendblue
+                .get(alias)
+                .with_context(|| format!("Sendblue alias '{alias}' not configured"))?;
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.to_string();
+                Arc::new(move || cfg_arc.read().channel_external_peers("sendblue", &alias))
+            };
+            Ok(Arc::new(
+                SendblueChannel::with_poll_interval(
+                    sb.api_key_id.clone(),
+                    sb.api_secret_key.clone(),
+                    sb.from_number.clone(),
+                    alias.to_string(),
+                    peer_resolver,
+                    SendblueChannel::poll_interval_from_secs(sb.poll_interval_secs),
+                )
+                .with_read_receipts(sb.read_receipts),
+            ))
+        }
+        #[cfg(not(feature = "channel-sendblue"))]
+        x if x.starts_with("sendblue") => {
+            anyhow::bail!("Sendblue channel requires the `channel-sendblue` feature");
         }
         #[cfg(feature = "channel-email")]
         "email" => {
@@ -17186,6 +17270,7 @@ fn collect_configured_channels_with_authority(
             feature = "channel-msteams",
             feature = "channel-qq",
             feature = "channel-reddit",
+            feature = "channel-sendblue",
             feature = "channel-signal",
             feature = "channel-slack",
             feature = "channel-telegram",
@@ -17949,6 +18034,47 @@ fn collect_configured_channels_with_authority(
                 .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
             "Linq channel is configured but this build was compiled without \
              `channel-linq`; skipping Linq."
+        );
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    for (alias, sb) in &config.channels.sendblue {
+        if !active_channel_aliases.contains(&format!("sendblue.{alias}")) {
+            continue;
+        }
+        if !sb.enabled {
+            continue;
+        }
+        let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || cfg_arc.read().channel_external_peers("sendblue", &alias))
+        };
+        channels.push(ConfiguredChannel {
+            display_name: "Sendblue",
+            alias: Some(alias.clone()),
+            channel: Arc::new(
+                SendblueChannel::with_poll_interval(
+                    sb.api_key_id.clone(),
+                    sb.api_secret_key.clone(),
+                    sb.from_number.clone(),
+                    alias.clone(),
+                    peer_resolver,
+                    SendblueChannel::poll_interval_from_secs(sb.poll_interval_secs),
+                )
+                .with_read_receipts(sb.read_receipts),
+            ),
+        });
+    }
+
+    #[cfg(not(feature = "channel-sendblue"))]
+    if !config.channels.sendblue.is_empty() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            "Sendblue channel is configured but this build was compiled without \
+             `channel-sendblue`; skipping Sendblue."
         );
     }
 
@@ -21146,6 +21272,7 @@ fn concurrent_persist_lock_serialization() {
         scope_overrides: Arc::new(Mutex::new(HashMap::new())),
         reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
         interrupt_on_new_message: InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: false,
             slack: false,
             discord: false,
@@ -21329,6 +21456,7 @@ fn test_channel_ctx_with_backend(
         scope_overrides: Arc::new(Mutex::new(HashMap::new())),
         reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
         interrupt_on_new_message: InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: false,
             slack: false,
             discord: false,
@@ -21453,6 +21581,7 @@ fn test_channel_ctx_with_backend_channel_and_provider(
         scope_overrides: Arc::new(Mutex::new(HashMap::new())),
         reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
         interrupt_on_new_message: InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: false,
             slack: false,
             discord: false,
@@ -27091,6 +27220,7 @@ temperature = 0.3
             scope_overrides: Arc::new(Mutex::new(HashMap::new())),
             reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -28114,6 +28244,7 @@ temperature = 0.3
             scope_overrides: Arc::new(Mutex::new(HashMap::new())),
             reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -28762,6 +28893,7 @@ api_key = "anthropic-key"
             scope_overrides: Arc::new(Mutex::new(HashMap::new())),
             reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -28871,6 +29003,7 @@ api_key = "anthropic-key"
             scope_overrides: Arc::new(Mutex::new(HashMap::new())),
             reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -29404,6 +29537,7 @@ api_key = "anthropic-key"
             scope_overrides: Arc::new(Mutex::new(HashMap::new())),
             reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -29535,6 +29669,7 @@ api_key = "anthropic-key"
             scope_overrides: Arc::new(Mutex::new(HashMap::new())),
             reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -31054,6 +31189,9 @@ api_key = "anthropic-key"
         turn_flush_capable: bool,
         /// Text handed to `discard_draft_turn`, in order.
         discarded_turns: tokio::sync::Mutex<Vec<String>>,
+        /// Chronological `("flush", text)` / `("progress", text)` events for
+        /// asserting narration flush ordering against tool progress.
+        narration_boundary_events: tokio::sync::Mutex<Vec<(&'static str, String)>>,
     }
 
     struct ExpiringTypingChannel {
@@ -31091,6 +31229,7 @@ api_key = "anthropic-key"
                 flushed_turns: tokio::sync::Mutex::new(Vec::new()),
                 turn_flush_capable: false,
                 discarded_turns: tokio::sync::Mutex::new(Vec::new()),
+                narration_boundary_events: tokio::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -31757,6 +31896,10 @@ api_key = "anthropic-key"
             text: &str,
         ) -> anyhow::Result<()> {
             self.flushed_turns.lock().await.push(text.to_string());
+            self.narration_boundary_events
+                .lock()
+                .await
+                .push(("flush", text.to_string()));
             Ok(())
         }
 
@@ -31777,6 +31920,10 @@ api_key = "anthropic-key"
             text: &str,
         ) -> anyhow::Result<()> {
             self.progress_messages.lock().await.push(text.to_string());
+            self.narration_boundary_events
+                .lock()
+                .await
+                .push(("progress", text.to_string()));
             Ok(())
         }
 
@@ -33091,6 +33238,146 @@ runtime_profile = "hinted"
             events.last(),
             Some(&zeroclaw_runtime::agent::loop_::ProgressEvent::FinalizingResponse),
             "a completed turn must end on FinalizingResponse, got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_tool_round_status_follows_live_config_mode() {
+        use zeroclaw_config::schema::ToolStatusMode;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let mut runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            channel,
+            Arc::new(ToolCallingModelProvider),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(MockPriceTool)],
+        );
+        let live_config =
+            zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default());
+        Arc::make_mut(&mut runtime_ctx).live_config = live_config.handle();
+
+        for (index, mode) in [
+            ToolStatusMode::Thinking,
+            ToolStatusMode::Detailed,
+            ToolStatusMode::Off,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 {
+                let mut updated = live_config.snapshot();
+                updated.channels.tool_status_mode = mode;
+                live_config
+                    .publish(live_config.next_revision().unwrap(), updated)
+                    .expect("live config publishes");
+            }
+            channel_impl.progress_messages.lock().await.clear();
+            let mut msg = message_sent_hook_test_message();
+            msg.id = format!("tool-status-{index}");
+            msg.sender = format!("alice-{index}");
+            msg.reply_target = format!("chat-{index}");
+
+            process_channel_message(runtime_ctx.clone(), msg, CancellationToken::new()).await;
+
+            let progress = channel_impl.progress_messages.lock().await.clone();
+            let tool_round_thinking = progress
+                .iter()
+                .filter(|text| *text == "\u{1f914} Thinking...")
+                .count();
+            let detailed = progress
+                .iter()
+                .any(|text| text.starts_with("\u{1f4ac} Got 1 tool call(s) ("));
+
+            match mode {
+                ToolStatusMode::Thinking => {
+                    assert_eq!(
+                        tool_round_thinking, 2,
+                        "{mode:?}: tool round adds a second liveness line: {progress:?}"
+                    );
+                    assert!(
+                        !detailed,
+                        "{mode:?} must not expose tool counts: {progress:?}"
+                    );
+                }
+                ToolStatusMode::Detailed => {
+                    assert_eq!(
+                        tool_round_thinking, 1,
+                        "{mode:?}: detailed replaces the tool-round liveness line: {progress:?}"
+                    );
+                    assert!(
+                        detailed,
+                        "{mode:?}: detailed must expose the legacy tool-round summary: {progress:?}"
+                    );
+                }
+                ToolStatusMode::Off => {
+                    assert_eq!(
+                        tool_round_thinking, 1,
+                        "{mode:?}: off must not add a tool-round liveness line: {progress:?}"
+                    );
+                    assert!(
+                        !detailed,
+                        "{mode:?} must not expose tool counts: {progress:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_off_mode_flushes_narration_before_tool_progress() {
+        use zeroclaw_config::schema::ToolStatusMode;
+
+        let channel_impl = Arc::new(DraftRecordingChannel {
+            turn_flush_capable: true,
+            ..DraftRecordingChannel::new(false, false)
+        });
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.tool_status_mode = ToolStatusMode::Off;
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            channel,
+            Arc::new(NarratingNativeToolProvider {
+                calls: AtomicUsize::new(0),
+            }),
+            config,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(MockPriceTool)],
+        );
+        let mut msg = message_sent_hook_test_message();
+        msg.content = "run the tool".to_string();
+
+        process_channel_message(runtime_ctx, msg, CancellationToken::new()).await;
+
+        let events = channel_impl.narration_boundary_events.lock().await.clone();
+        let narration_flush = events
+            .iter()
+            .position(|(kind, text)| {
+                *kind == "flush" && text.contains("Понял, запускаю инструмент")
+            })
+            .unwrap_or_else(|| {
+                panic!("off mode must still flush completed pre-tool narration: events={events:?}")
+            });
+        let tool_progress = events
+            .iter()
+            .position(|(kind, text)| *kind == "progress" && text.contains("mock_price"))
+            .unwrap_or_else(|| panic!("tool progress should still be emitted: events={events:?}"));
+        assert!(
+            narration_flush < tool_progress,
+            "narration flush ({narration_flush}) must occur before tool progress ({tool_progress}): events={events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|(_, text)| text.contains("Got 1 tool call(s)")),
+            "off mode must suppress the tool-round status text: events={events:?}"
         );
     }
 
@@ -34763,13 +35050,11 @@ runtime_profile = "hinted"
 
     /// Native-tools provider that narrates before requesting a tool call
     /// (first turn), then finishes with plain text (second turn). Drives the
-    /// multi_message approval-order regression test end to end.
-    #[cfg(feature = "channel-telegram")]
+    /// multi_message approval-order and narration-boundary regression tests.
     struct NarratingNativeToolProvider {
         calls: AtomicUsize,
     }
 
-    #[cfg(feature = "channel-telegram")]
     #[async_trait::async_trait]
     impl ModelProvider for NarratingNativeToolProvider {
         async fn chat_with_system(
@@ -34834,7 +35119,6 @@ runtime_profile = "hinted"
         }
     }
 
-    #[cfg(feature = "channel-telegram")]
     impl ::zeroclaw_api::attribution::Attributable for NarratingNativeToolProvider {
         fn role(&self) -> ::zeroclaw_api::attribution::Role {
             ::zeroclaw_api::attribution::Role::Provider(
@@ -36967,6 +37251,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -37547,6 +37832,7 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -38277,6 +38563,7 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -38483,6 +38770,7 @@ BTC is currently around $65,000 based on latest tool output."#
             live_config: zeroclaw_config::live::LiveConfig::new(prompt_config).handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -38675,6 +38963,7 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -38876,6 +39165,7 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -39459,6 +39749,7 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -39611,6 +39902,7 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -40008,6 +40300,7 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -40170,6 +40463,7 @@ BTC is currently around $65,000 based on latest tool output."#
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
                 telegram: false,
+                sendblue: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
@@ -40486,6 +40780,7 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -40623,6 +40918,7 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -40782,6 +41078,7 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -40940,6 +41237,7 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -41067,6 +41365,7 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -41209,6 +41508,7 @@ BTC is currently around $65,000 based on latest tool output."#
             live_config: zeroclaw_config::live::LiveConfig::new(prompt_config).handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -41784,6 +42084,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -41989,6 +42290,7 @@ api_key = "other-key"
                 .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -43091,6 +43393,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -43213,6 +43516,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -43345,6 +43649,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -44840,6 +45145,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -45051,6 +45357,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: true,
                 slack: false,
                 discord: false,
@@ -45228,6 +45535,7 @@ api_key = "other-key"
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
                 telegram: false,
+                sendblue: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
@@ -45472,6 +45780,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -45643,6 +45952,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -45809,6 +46119,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: true,
                 discord: false,
@@ -46261,6 +46572,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: true,
                 slack: false,
                 discord: false,
@@ -46407,6 +46719,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -47103,6 +47416,7 @@ api_key = "other-key"
             live_config: zeroclaw_config::live::LiveConfig::new(live_config).handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -47669,6 +47983,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -47812,6 +48127,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -47947,6 +48263,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -48082,6 +48399,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -48504,6 +48822,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -50543,6 +50862,7 @@ api_key = "other-key"
             live_config: zeroclaw_config::live::LiveConfig::new(prompt_config).handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: true,
                 slack: false,
                 discord: false,
@@ -52411,6 +52731,7 @@ api_key = "other-key"
         Arc::get_mut(&mut ctx)
             .expect("the freshly built context has no other handles yet")
             .interrupt_on_new_message = InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: true,
             slack: false,
             discord: false,
@@ -55900,6 +56221,7 @@ api_key = "other-key"
             ctx.hooks = Some(Arc::new(hook_runner));
         }
         ctx.interrupt_on_new_message = InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: interrupt_telegram,
             slack: false,
             discord: false,
@@ -57905,6 +58227,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -58109,6 +58432,7 @@ api_key = "other-key"
             live_config: zeroclaw_config::live::LiveConfig::new(config.clone()).handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -58699,6 +59023,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -59197,6 +59522,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -59376,6 +59702,7 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -63601,6 +63928,7 @@ This is an example JSON object for profile settings."#;
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -63738,6 +64066,7 @@ This is an example JSON object for profile settings."#;
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -63915,6 +64244,7 @@ This is an example JSON object for profile settings."#;
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -64263,6 +64593,7 @@ This is an example JSON object for profile settings."#;
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -64428,6 +64759,7 @@ This is an example JSON object for profile settings."#;
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -64585,6 +64917,7 @@ This is an example JSON object for profile settings."#;
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -64762,6 +65095,7 @@ This is an example JSON object for profile settings."#;
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
@@ -65507,6 +65841,7 @@ This is an example JSON object for profile settings."#;
     #[test]
     fn interrupt_on_new_message_enabled_for_mattermost_when_true() {
         let cfg = InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: false,
             slack: false,
             discord: false,
@@ -65521,6 +65856,7 @@ This is an example JSON object for profile settings."#;
     #[test]
     fn interrupt_on_new_message_disabled_for_mattermost_by_default() {
         let cfg = InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: false,
             slack: false,
             discord: false,
@@ -65535,6 +65871,7 @@ This is an example JSON object for profile settings."#;
     #[test]
     fn interrupt_on_new_message_enabled_for_discord() {
         let cfg = InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: false,
             slack: false,
             discord: true,
@@ -65549,6 +65886,7 @@ This is an example JSON object for profile settings."#;
     #[test]
     fn interrupt_on_new_message_enabled_for_whatsapp() {
         let cfg = InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: false,
             slack: false,
             discord: false,
@@ -65582,6 +65920,38 @@ This is an example JSON object for profile settings."#;
     /// so `[channels.whatsapp.home]` must opt in exactly like a `default` one.
     /// This previously resolved to `false` because the lookup hardcoded the
     /// literal key `"default"`.
+    /// Enabling interrupts on one Sendblue alias must not enable them on
+    /// another alias that left the option off.
+    #[test]
+    fn interrupt_on_new_message_resolves_per_sendblue_alias() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        for (alias, interrupt) in [("on", true), ("off", false)] {
+            config.channels.sendblue.insert(
+                alias.to_string(),
+                zeroclaw_config::schema::SendblueConfig {
+                    interrupt_on_new_message: interrupt,
+                    ..Default::default()
+                },
+            );
+        }
+        let ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            Arc::new(RecordingChannel::default()),
+            Arc::new(DummyModelProvider),
+            config,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        let msg = |alias: &str| zeroclaw_api::channel::ChannelMessage {
+            channel: "sendblue".to_string(),
+            channel_alias: Some(alias.to_string()),
+            ..Default::default()
+        };
+
+        assert!(interrupt_on_new_message_enabled(&ctx, &msg("on")));
+        assert!(!interrupt_on_new_message_enabled(&ctx, &msg("off")));
+    }
+
     #[test]
     fn interrupt_on_new_message_config_reads_non_default_whatsapp_alias() {
         let mut channels = zeroclaw_config::schema::ChannelsConfig::default();
@@ -65715,6 +66085,7 @@ This is an example JSON object for profile settings."#;
     #[test]
     fn interrupt_on_new_message_disabled_for_discord_by_default() {
         let cfg = InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: false,
             slack: false,
             discord: false,
@@ -66169,6 +66540,7 @@ This is an example JSON object for profile settings."#;
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: true,
                 discord: false,
@@ -70786,6 +71158,7 @@ Done."#;
             "imessage",
             "matrix",
             "linq",
+            "sendblue",
             "nextcloud",
             "nextcloud-talk",
             "nextcloud_talk",

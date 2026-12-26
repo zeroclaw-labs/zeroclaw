@@ -1066,6 +1066,7 @@ cli-security-status-autonomy = Autonomy:   {$v}
 cli-security-status-approvals = Approvals:  medium-risk approval required: {$medium}, high-risk commands blocked: {$high}
 cli-security-status-sandbox = Sandbox:    requested {$requested}, active {$active} ({$description})
 cli-security-status-sandbox-description-docker-runtime = Docker runtime container isolation (runtime.kind = "docker"; no additional sandbox wrapper)
+cli-security-status-filesystem = Filesystem: application-layer enforcement active for {$covered}; backend consumes canonical policy: {$backend}; guardrails: {$guardrails} ({$exceptions} exception(s))
 cli-security-status-sandbox-description-firejail-args-rejected = Firejail selected, but firejail_args were rejected; commands are blocked ({$reason})
 cli-security-firejail-args-error-empty = firejail_args rejected: an entry is empty
 cli-security-firejail-args-error-whitespace = firejail_args rejected: {$arg} has leading or trailing whitespace
@@ -1081,6 +1082,7 @@ cli-security-status-warning-agent-disabled = agent is disabled
 cli-security-status-warning-sandbox-disabled = sandboxing is disabled for this agent risk profile
 cli-security-status-warning-optional-sandbox-disabled-docker-runtime = additional OS sandboxing is disabled; Docker runtime containment remains active
 cli-security-status-warning-sandbox-none = active sandbox is application-layer only
+cli-security-status-warning-filesystem-app-layer-only = filesystem policy is enforced at the application layer for the covered file/repository tools only; arbitrary shell or child-process I/O is not confined, and no OS sandbox backend consumes sandbox_policy yet (RFC 6996 Phase 2)
 cli-security-status-warning-sandbox-fallback = requested sandbox backend `{$requested}` fell back to `{$active}`
 cli-security-status-warning-workspace-not-restricted = workspace-only filesystem policy is disabled
 cli-security-status-warning-shell-env-passthrough = {$count} shell environment variable(s) are passed through
@@ -1350,6 +1352,7 @@ cli-config-secret-set = {$path} is set (encrypted secret — value not displayed
 cli-config-secret-unset = {$path} is not set (encrypted secret)
 cli-config-value-prompt = Enter value for {$path}
 cli-config-updated = {$path} updated.
+cli-config-pre-existing-validation-warning = warning: config still has a pre-existing validation error: {$error}
 cli-config-auth-applied = Authorization change applied to the running daemon.
 cli-config-auth-pending = Saved to config.toml, but the running daemon still enforces the previous authorization policy: {$reason}. It applies at the next daemon reload or restart.
 cli-config-auth-rejected = The running daemon rejected this edit; nothing was saved: {$reason}
@@ -2107,6 +2110,22 @@ delegate-owned-background-unavailable = Background delegation and task managemen
 rpc-config-set-many-empty = config/set-many requires at least one entry in `sets`
 rpc-config-set-many-limit = config/set-many accepts at most { $limit } entries in `sets`; got { $count }
 rpc-config-set-many-entry-rejected = config/set-many entry { $index } (`{ $prop }`) rejected; nothing was saved: { $reason }
+
+# Supervised agent model-edit refusals
+rpc-model-edit-environment-owned = cannot change a model selection owned by the environment
+rpc-model-edit-verify-disk = cannot verify current model settings on disk
+rpc-model-edit-parse-disk = cannot parse model settings on disk
+rpc-model-edit-agent-selection-drift = agent selection changed on disk, reload before editing
+rpc-model-edit-restore-settings = cannot restore original model settings
+rpc-model-edit-missing-config-dir = missing config directory
+rpc-model-edit-route-credentials = cannot verify model route credentials on disk
+rpc-model-edit-routes-drift = model routes changed on disk, reload before editing
+rpc-model-edit-provider-reference-drift = provider reference changed on disk, reload before editing
+rpc-model-edit-missing-provider-profile = missing provider profile
+rpc-model-edit-provider-credentials = cannot verify provider credentials on disk
+rpc-model-edit-provider-settings-drift = provider settings changed on disk, reload before editing
+rpc-model-edit-check-inputs = checking model edit inputs
+rpc-model-edit-compare-settings = cannot compare model settings
 rpc-cron-agent-principal-required = Agent cron jobs do not carry principal restrictions; only administrators may modify or trigger them.
 cron-rpc-requested-agent-forbidden = The principal is not entitled to the requested agent.
 

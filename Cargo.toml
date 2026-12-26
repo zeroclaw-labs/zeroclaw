@@ -29,6 +29,7 @@ members = [
   "crates/zeroclaw-sop-graph",
   "crates/zeroclaw-kernel",
   "crates/zeroclaw-runtime",
+  "crates/zeroclaw-goal",
   "crates/zeroclaw-eval",
   "apps/zerocode",
   "crates/zeroclaw-plugins",
@@ -97,6 +98,7 @@ zeroclaw-runtime = { path = "crates/zeroclaw-runtime", version = "0.9.1", defaul
 zeroclaw-eval = { path = "crates/zeroclaw-eval", version = "0.9.1" }
 zeroclaw-plugins = { path = "crates/zeroclaw-plugins", version = "0.9.1" }
 zeroclaw-gateway = { path = "crates/zeroclaw-gateway", version = "0.9.1" }
+zeroclaw-goal = { path = "crates/zeroclaw-goal", version = "0.9.1" }
 zeroclaw-hardware = { path = "crates/zeroclaw-hardware", version = "0.9.1" }
 zeroclaw-tool-call-parser = { path = "crates/zeroclaw-tool-call-parser", version = "0.9.1" }
 zeroclaw-macros = { path = "crates/zeroclaw-macros", version = "0.9.1" }
@@ -325,13 +327,17 @@ dist_extra_features = [
     "tools-compat",
 ]
 
-# Features whose build needs system C libraries or tooling the minimal static
-# container image (StageX, no system package manager) does not provide. Excluded
-# from the container kitchen-sink (Selection::All) so the all-features image
-# builds; still available via source --features or a nix override. Not derivable
-# from the feature graph, so it lives in the canonical registry.
+# Features kept out of the container kitchen-sink (Selection::All) and the
+# generated all-features install presets. `voice-wake` needs system C libraries
+# or tooling the minimal static container image (StageX, no system package
+# manager) does not provide. `memory-mariadb` is config-driven for now and is
+# not exposed through release presets until fresh onboarding can collect a
+# `db_url` and verify the compiled feature. Both remain available via source
+# `--features`, a nix override, and the `ci-all` build. Not derivable from the
+# feature graph, so the list lives in the canonical registry.
 container_excluded_features = [
     "voice-wake",
+    "memory-mariadb",
 ]
 
 # Features left out of the CLI-only build: the same features as the standard
@@ -404,7 +410,7 @@ channels-full = [
     "channel-mattermost", "channel-msteams", "channel-xmpp", "channel-zulip", "channel-imessage",
     "channel-dingtalk", "channel-qq", "channel-bluesky", "channel-git",
     "channel-twitter", "channel-reddit", "channel-notion", "channel-mqtt", "channel-amqp",
-    "channel-linq", "channel-nextcloud",
+    "channel-linq", "channel-sendblue", "channel-nextcloud",
     "channel-mochat", "channel-wecom", "channel-wecom-ws", "channel-clawdtalk",
     "channel-whatsapp-cloud", "channel-voice-call",
 ]
@@ -485,6 +491,7 @@ channel-mqtt = ["zeroclaw-channels/channel-mqtt"]
 channel-filesystem = ["zeroclaw-channels/channel-filesystem"]
 channel-amqp = ["zeroclaw-channels/channel-amqp"]
 channel-linq = ["zeroclaw-channels/channel-linq", "zeroclaw-gateway?/channel-linq"]
+channel-sendblue = ["zeroclaw-channels/channel-sendblue", "zeroclaw-gateway?/channel-sendblue"]
 channel-nextcloud = ["zeroclaw-channels/channel-nextcloud", "zeroclaw-gateway?/channel-nextcloud"]
 channel-mochat = ["zeroclaw-channels/channel-mochat"]
 channel-wechat = ["zeroclaw-channels/channel-wechat", "zeroclaw-gateway?/channel-wechat"]
@@ -502,6 +509,7 @@ channel-feishu = ["channel-lark"]
 whatsapp-web = ["zeroclaw-channels/whatsapp-web", "zeroclaw-gateway?/whatsapp-web"]
 voice-wake = ["zeroclaw-channels/voice-wake"]
 memory-postgres = ["zeroclaw-memory/memory-postgres"]
+memory-mariadb = ["zeroclaw-memory/memory-mariadb"]
 
 # Backends and platform flags — each forwards to ONE crate
 observability-prometheus = [
@@ -581,7 +589,7 @@ ci-all = [
     "sandbox-landlock", "sandbox-bubblewrap",
     "browser-native", "probe",
     "plugins-wasm", "plugins-wasm-cranelift",
-    "webauthn", "memory-postgres",
+    "webauthn", "memory-postgres", "memory-mariadb",
     "tools-saas", "tools-coding-cli", "tools-external",
 ]
 

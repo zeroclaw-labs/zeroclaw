@@ -1492,6 +1492,14 @@ impl SessionWatch {
         self.require_admin && self.session.is_admin() && self.session.ended_now().is_none()
     }
 
+    /// Snapshot handle that evaluates the same live operator check as
+    /// [`Self::is_operator`] for callbacks that outlive the borrow.
+    pub(crate) fn operator_check(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let require_admin = self.require_admin;
+        let session = Arc::clone(&self.session);
+        move || require_admin && session.is_admin() && session.ended_now().is_none()
+    }
+
     /// The ends a stream can see by itself, without waiting for the task
     /// that watches it: the session's own cancellation (sign-out, eviction,
     /// revocation) and its generation's stop. Neither holds anything of the
@@ -2235,6 +2243,7 @@ mod tests {
             .route("/ws/canvas/{id}", get(crate::canvas::handle_ws_canvas))
             .route("/api/events", get(crate::sse::handle_sse_events))
             .route("/ws/sop/runs", get(crate::ws_sop_runs::handle_ws_sop_runs))
+            .route("/api/cost", get(crate::api::handle_api_cost))
             .with_state(state.clone())
             .layer(axum::middleware::from_fn_with_state(
                 DashboardLayer {
@@ -2750,6 +2759,21 @@ mod tests {
         let (status, body) = probe(&fixture, &[("cookie", &cookie)]).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["reason"], "operator_required");
+
+        // Nor the cost ledger, with or without a conversation filter.
+        for path in ["/api/cost", "/api/cost?conversation=someone-elses"] {
+            let response = send(
+                &fixture.router,
+                request(
+                    "GET",
+                    path,
+                    loopback(),
+                    &[("cookie", &cookie), ("sec-fetch-site", "same-origin")],
+                ),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        }
 
         // The config route group takes the session as the principal.
         let response = send(

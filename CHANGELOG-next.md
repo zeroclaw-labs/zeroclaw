@@ -117,6 +117,7 @@ Plus trusted Telegram groups and topics, Antigravity CLI, eight new model and se
 
 ### Security
 
+- Ratify and implement the canonical `sandbox_policy` filesystem contract (RFC #6996, #7821): one resolver feeding application-layer path guards, legacy-field compatibility mapping, always-on default write guardrails with per-entry exceptions, subagent/bounded-delegation narrowing over effective capability sets, and removal of inert network fields. Legacy `allowed_roots` now derives a real write allowlist under unrestricted profiles, with a one-time upgrade warning naming the affected profile and the restoring edit.
 - **Shell path checks now cover arguments containing `://`.** The shell tool applies workspace and forbidden-path checks to those arguments. See [GHSA-c465-588p-7gpc](https://github.com/zeroclaw-labs/zeroclaw/security/advisories/GHSA-c465-588p-7gpc).
 - **Dependency advisories**
   - Wasmtime 48.0.11 addresses 17 advisories, including two critical ones (#13066). The earlier 48.0.9 and 48.0.10 updates covered RUSTSEC-2026-0566 through -0573 and RUSTSEC-2026-0587 (#12577, #12610). Rebuild precompiled `.cwasm` components for 48.0.11. The `.wasm` format is unchanged.
@@ -349,6 +350,12 @@ The config file still uses `schema_version = 4`. Review retired settings before 
 
 ### Checks that can stop a working setup
 
+- **Sandbox policy is now enforced at the application layer immediately (RFC #6996, #7821).** `sandbox_policy` on a risk profile is the canonical filesystem model: `deny_read`/`allow_read`/`deny_write` are checked by file, search, and Git tools even when no OS sandbox backend is active. Three intentional narrowing changes ship with it:
+  - **Default write guardrails are always on.** A default deny-write list (shell configs, Git control surfaces, `.env`, `.mcp.json`, editor/agent control directories, and ZeroClaw's own `config.toml`, `.secret_key`, `auth-profiles.json`, `IDENTITY.md`, `SOUL.md`, `shared/skills/`) blocks writes that previously succeeded. There is deliberately no switch that disables the whole list; relax one entry at a time with `sandbox_policy.guardrail_exceptions = [".vscode/settings.json"]` (a non-empty list emits a WARN).
+  - **Legacy `allowed_roots` now derives a write allowlist.** A profile with `workspace_only = false` (including `Full` autonomy) and a non-empty `allowed_roots` previously meant "extra roots, writes unrestricted elsewhere"; the canonical resolver now confines writes to the workspace, `/tmp`, and the listed roots. The first start after upgrade warns once, naming the profile; to restore the old behavior, remove `allowed_roots` or set an explicit `sandbox_policy.allow_write`.
+  - **Explicit `allow_write` is authoritative over `workspace_only`.** `workspace_only` now scopes only the implicit workspace grant; an explicit canonical `allow_write` (including an explicit `[]`) replaces it — name `"."` in the list to keep the workspace writable.
+  - Network-shaped `sandbox_policy` fields (`allowed_domains`, `denied_domains`, `allow_unix_sockets`, raw `bubblewrap_args`) are rejected at parse time instead of being silently ignored; they return with the separately reviewed network-policy RFC.
+  - Rollback for a blocked write: add the specific path to `guardrail_exceptions`, or revert the deployment — no persisted-data migration is involved.
 - **Unattended runs follow the risk profile's approvals** (#12809). On a supervised profile, cron jobs, heartbeats and `spawn_subagent` children cannot call tools outside `auto_approve`. An `always_ask` tool requires a person to approve it.
   - Review the tools required for each job and add only those intended for unattended use to `risk_profiles.<alias>.auto_approve`.
 - **The built-in `zeroclaw` documentation skill is off by default** (#13203, closes #13197).

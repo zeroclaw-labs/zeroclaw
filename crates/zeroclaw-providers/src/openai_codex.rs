@@ -859,16 +859,24 @@ pub(crate) fn parse_responses_usage(usage: Option<&Value>) -> Option<TokenUsage>
         .and_then(Value::as_object)
         .and_then(|details| details.get("cached_tokens"))
         .and_then(Value::as_u64);
+    let reasoning_tokens = usage
+        .get("output_tokens_details")
+        .and_then(Value::as_object)
+        .and_then(|details| details.get("reasoning_tokens"))
+        .and_then(Value::as_u64);
 
-    (input_tokens.is_some() || output_tokens.is_some() || cached_input_tokens.is_some()).then_some(
-        TokenUsage {
-            input_tokens,
-            output_tokens,
-            cached_input_tokens,
-            cache_creation_input_tokens: None,
-            ..Default::default()
-        },
-    )
+    (input_tokens.is_some()
+        || output_tokens.is_some()
+        || cached_input_tokens.is_some()
+        || reasoning_tokens.is_some())
+    .then_some(TokenUsage {
+        input_tokens,
+        output_tokens,
+        cached_input_tokens,
+        cache_creation_input_tokens: None,
+        reasoning_tokens,
+        ..Default::default()
+    })
 }
 
 fn record_responses_output_item(state: &mut ResponsesStreamState, item: Value) {
@@ -2738,6 +2746,27 @@ mod tests {
         assert_eq!(partial.output_tokens, Some(7));
         assert!(parse_responses_usage(None).is_none());
         assert!(parse_responses_usage(Some(&serde_json::json!({}))).is_none());
+    }
+
+    #[test]
+    fn parses_responses_usage_reasoning_tokens() {
+        let usage = parse_responses_usage(Some(&serde_json::json!({
+            "input_tokens": 50,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": 400,
+            "output_tokens_details": {"reasoning_tokens": 320},
+            "total_tokens": 450
+        })))
+        .expect("valid usage should be reported");
+        assert_eq!(usage.output_tokens, Some(400));
+        assert_eq!(usage.reasoning_tokens, Some(320));
+
+        let no_details = parse_responses_usage(Some(&serde_json::json!({
+            "input_tokens": 5,
+            "output_tokens": 7
+        })))
+        .expect("valid usage should be reported");
+        assert_eq!(no_details.reasoning_tokens, None);
     }
 
     #[test]
