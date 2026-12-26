@@ -621,8 +621,9 @@ pub struct Config {
     pub oidc: HashMap<String, OidcConfig>,
 
     /// Local user roster (`[users.<name>]`) for credential-to-principal
-    /// mapping of local auth providers (peer credentials today). OIDC
-    /// identities are NOT listed here; they are keyed by issuer + subject.
+    /// mapping of local auth providers (peer credentials and passwords).
+    /// OIDC identities are NOT listed here; they are keyed by issuer +
+    /// subject.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub users: HashMap<String, UserConfig>,
@@ -3246,6 +3247,42 @@ pub struct InferenceNetModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── Sidehop ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SidehopEndpoint {
+    #[default]
+    Default,
+}
+
+impl SidehopEndpoint {
+    /// Canonical Sidehop endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `SidehopModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.sidehop.com/v1";
+}
+
+impl ModelEndpoint for SidehopEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.sidehop"]
+pub struct SidehopModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── MartLLM ──
 
 #[derive(
@@ -4739,6 +4776,7 @@ impl_default_family_endpoint! {
     ObscurifyModelProviderConfig,
     TrustedRouterModelProviderConfig,
     InferenceNetModelProviderConfig,
+    SidehopModelProviderConfig,
     MartllmModelProviderConfig,
     AtmorouterModelProviderConfig,
     AigrowModelProviderConfig,
@@ -6468,6 +6506,12 @@ impl Config {
                 .get(alias)
                 .map(ActiveStorage::Postgres)
                 .unwrap_or(ActiveStorage::None),
+            "mariadb" | "mysql" => self
+                .storage
+                .mariadb
+                .get(alias)
+                .map(ActiveStorage::Mariadb)
+                .unwrap_or(ActiveStorage::None),
             "qdrant" => self
                 .storage
                 .qdrant
@@ -6497,6 +6541,8 @@ pub enum ActiveStorage<'a> {
     Sqlite(&'a SqliteStorageConfig),
     /// PostgreSQL storage instance.
     Postgres(&'a PostgresStorageConfig),
+    /// MariaDB/MySQL storage instance.
+    Mariadb(&'a MariadbStorageConfig),
     /// Qdrant storage instance.
     Qdrant(&'a QdrantStorageConfig),
     /// Markdown directory storage instance.
@@ -6511,6 +6557,7 @@ impl ActiveStorage<'_> {
             ActiveStorage::None => "none",
             ActiveStorage::Sqlite(_) => "sqlite",
             ActiveStorage::Postgres(_) => "postgres",
+            ActiveStorage::Mariadb(_) => "mariadb",
             ActiveStorage::Qdrant(_) => "qdrant",
             ActiveStorage::Markdown(_) => "markdown",
         }
@@ -8784,10 +8831,14 @@ pub struct CostConfig {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "cost.enforcement"]
 pub struct CostEnforcementConfig {
-    /// Enforcement mode: "warn", "block", or "route_down".
+    /// What happens when a shared daily or monthly limit is exceeded:
+    /// "block" (default) refuses the request, and "warn" logs a warning and
+    /// lets it through. "route_down" does not substitute a model yet and
+    /// refuses like "block", as does any other value. A delegated agent's
+    /// per-hop cost ceiling refuses that agent's own calls in every mode.
     #[serde(default = "default_cost_enforcement_mode")]
     pub mode: String,
-    /// Model hint to route to when budget is exceeded (used with "route_down" mode).
+    /// Model hint for "route_down" mode, which does not substitute it yet.
     #[serde(default)]
     pub route_down_model: Option<String>,
     /// Reserve this percentage of budget for critical operations.
@@ -8796,7 +8847,7 @@ pub struct CostEnforcementConfig {
 }
 
 fn default_cost_enforcement_mode() -> String {
-    "warn".to_string()
+    "block".to_string()
 }
 
 fn default_reserve_percent() -> u8 {
@@ -14543,7 +14594,8 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 /// parallel to `[providers.models.<type>.<alias>]`. Each backend has its own typed
 /// config struct. `MemoryConfig.backend` carries a dotted reference (`"sqlite.default"`,
 /// `"postgres.work"`) that resolves to one of these entries via
-/// [`Config::resolve_active_storage`].
+/// [`Config::resolve_active_storage`]. Supported kinds: SQLite (default),
+/// PostgreSQL, MariaDB/MySQL, Qdrant, and Markdown.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "storage"]
@@ -14556,6 +14608,11 @@ pub struct StorageConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub postgres: HashMap<String, PostgresStorageConfig>,
+    /// MariaDB/MySQL storage instances (`[storage.mariadb.<alias>]`).
+    /// Keyword recall only; embeddings/vector search are not stored.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub mariadb: HashMap<String, MariadbStorageConfig>,
     /// Qdrant storage instances (`[storage.qdrant.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -14620,6 +14677,50 @@ impl Default for PostgresStorageConfig {
     }
 }
 
+/// MariaDB/MySQL storage backend (`[storage.mariadb.<alias>]`).
+///
+/// Mirrors the PostgreSQL connection fields. Persists memory rows without
+/// embeddings: CRUD plus case-insensitive substring recall. `[memory]
+/// embedding_*`, `search_mode`, and vector settings have no effect while this
+/// backend is active. Native MariaDB `VECTOR` support is not implemented.
+/// Requires MariaDB 11.4.5+ (CI tests 11.8) or MySQL 8.0.17+ for the NO PAD
+/// collation used by exact keys and scope identifiers; recall also uses
+/// `CAST(... AS DOUBLE)`.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "storage_mariadb"]
+#[serde(default)]
+pub struct MariadbStorageConfig {
+    /// Connection URL (e.g. `"mysql://user:pass@host:3306/zeroclaw"`).
+    /// Accepts legacy aliases: dbURL, database_url, databaseUrl.
+    #[serde(alias = "dbURL", alias = "database_url", alias = "databaseUrl")]
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub db_url: Option<String>,
+    /// Optional database name. Empty uses the database from `db_url`;
+    /// the PostgreSQL default `"public"` is treated as unset for
+    /// MariaDB/MySQL compatibility.
+    pub schema: String,
+    /// Table name for memory entries.
+    pub table: String,
+    /// Optional connection timeout in seconds.
+    pub connect_timeout_secs: Option<u64>,
+    /// Require TLS for the connection.
+    pub tls: bool,
+}
+
+impl Default for MariadbStorageConfig {
+    fn default() -> Self {
+        Self {
+            db_url: None,
+            schema: String::new(),
+            table: default_storage_table(),
+            connect_timeout_secs: None,
+            tls: false,
+        }
+    }
+}
+
 /// Qdrant vector database backend (`[storage.qdrant.<alias>]`).
 ///
 /// URL, collection, and API key are typed config values. Use schema-mirror env
@@ -14677,18 +14778,10 @@ fn default_qdrant_collection() -> String {
     "zeroclaw_memories".into()
 }
 
-/// Search strategy for memory recall.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, zeroclaw_macros::ConfigEnum)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum SearchMode {
-    /// Pure keyword search (FTS5 BM25)
-    Bm25,
-    /// Pure vector/semantic search
-    Embedding,
-    /// Weighted combination of keyword + vector (default)
-    #[default]
-    Hybrid,
+pub use zeroclaw_api::memory_traits::SearchMode;
+
+impl HasPropKind for SearchMode {
+    const PROP_KIND: PropKind = PropKind::Enum;
 }
 
 /// Memory backend configuration (`[memory]` section).
@@ -17096,10 +17189,10 @@ fn is_scope_token(scope: &str) -> bool {
 }
 
 /// One local roster identity (`[users.<name>]`) for the local auth
-/// providers: peer credentials, and gateway pairing tokens the operator
-/// bound to the entry when minting their code (SSH keys and passwords are
-/// separately tracked extensions).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+/// providers: peer credentials, passwords, and gateway pairing tokens the
+/// operator bound to the entry when minting their code. Every credential
+/// an entry carries resolves to the same principal.
+#[derive(Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "user"]
 #[serde(default)]
@@ -17113,14 +17206,37 @@ pub struct UserConfig {
     /// new principal.
     pub principal_id: Option<String>,
     /// Unix uid accepted for this user over the local socket (peer
-    /// credential). Required today, also for a user who only connects
-    /// remotely with a bound pairing token: give such a user a uid no
-    /// account on the daemon host holds.
+    /// credential). An entry needs at least one credential: this uid, a
+    /// `password_hash`, or both.
     pub uid: Option<u32>,
+    /// Hash of this user's password, as a scrypt PHC string
+    /// (`$scrypt$ln=<log2 N>,r=8,p=<p>$<salt>$<hash>`); never the password
+    /// itself. A value that is not such a hash, or whose cost falls outside
+    /// the accepted bounds, fails validation. The `password` auth provider
+    /// checks it only while `security.password_auth.enabled` is on.
+    /// Encrypted at rest.
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub password_hash: Option<String>,
     /// The `[permission_profiles.<alias>]` entries granting this user's
     /// permissions, merged by deterministic union. Required; a user with
     /// no profile cannot authenticate.
     pub permission_profiles: Vec<String>,
+}
+
+impl std::fmt::Debug for UserConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserConfig")
+            .field("principal_id", &self.principal_id)
+            .field("uid", &self.uid)
+            .field(
+                "password_hash",
+                &self.password_hash.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("permission_profiles", &self.permission_profiles)
+            .finish()
+    }
 }
 
 impl UserConfig {
@@ -17149,11 +17265,21 @@ impl UserConfig {
                 "users.{name}.principal_id {id:?} is invalid: expected [A-Za-z0-9][A-Za-z0-9_-]* (max 64 chars)"
             );
         }
-        if self.uid.is_none() {
-            anyhow::bail!(
-                "users.{name}.uid is required: every roster entry needs a local peer \
-                 credential today, even one that only connects remotely with a bound \
-                 pairing token (give that user a uid no account on the daemon host holds)"
+        if self.uid.is_none() && self.password_hash.is_none() {
+            validation_bail!(
+                RequiredFieldEmpty,
+                format!("users.{name}"),
+                "users.{name} has no credential: set uid (a local peer credential), \
+                 password_hash, or both; an entry with no credential can never authenticate",
+            );
+        }
+        if let Some(hash) = &self.password_hash
+            && let Err(reason) = crate::password_hash::validate_phc(hash)
+        {
+            validation_bail!(
+                InvalidFormat,
+                format!("users.{name}.password_hash"),
+                "users.{name}.password_hash {reason}",
             );
         }
         if self.permission_profiles.iter().all(|p| p.trim().is_empty()) {
@@ -18895,6 +19021,11 @@ pub struct ChannelsConfig {
     /// not forwarded as individual channel messages. Default: `false`.
     #[serde(default = "default_false")]
     pub show_tool_calls: bool,
+    /// Controls the tool-round progress status emitted into streaming channel
+    /// drafts. Applies globally to orchestrated channels and CLI streaming,
+    /// and is read from live config at turn start.
+    #[serde(default)]
+    pub tool_status_mode: ToolStatusMode,
     /// Periodic plain-text liveness notices during channel turns. Zero disables
     /// them (default). Nonzero values are clamped to 15..3600 seconds. Notices
     /// contain no tool arguments, model reasoning or completion claims.
@@ -19503,6 +19634,7 @@ impl Default for ChannelsConfig {
             ack_reaction_done: default_ack_reaction_done(),
             ack_reaction_error: default_ack_reaction_error(),
             show_tool_calls: false,
+            tool_status_mode: ToolStatusMode::default(),
             message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -19619,6 +19751,23 @@ pub enum StreamReasoningMode {
     Status,
     /// Emit raw provider reasoning text into the Matrix progress draft.
     Full,
+}
+
+/// What the runtime emits as the tool-round progress status on streaming
+/// channel drafts after the model requests tool calls.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ToolStatusMode {
+    /// Emit the legacy tool-round summary with tool-call count and duration.
+    Detailed,
+    /// Emit the liveness-only thinking status line (default).
+    #[default]
+    Thinking,
+    /// Emit nothing for the tool-round status.
+    Off,
 }
 
 /// Base policy for Matrix single-message tool argument progress.
@@ -23333,6 +23482,13 @@ pub struct SecurityConfig {
     /// `[users.<name>].uid` or present a credential.
     #[serde(default = "default_true")]
     pub trust_daemon_uid: bool,
+
+    /// Local password verification against `[users.<name>].password_hash`.
+    /// See `[security.password_auth]`.
+    #[serde(default)]
+    #[nested]
+    pub password_auth: PasswordAuthConfig,
+
     /// Audit logging configuration
     #[serde(default)]
     #[nested]
@@ -23365,6 +23521,7 @@ impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
             trust_daemon_uid: default_true(),
+            password_auth: PasswordAuthConfig::default(),
             audit: AuditConfig::default(),
             leak_detection: LeakDetectionConfig::default(),
             otp: OtpConfig::default(),
@@ -23419,6 +23576,23 @@ impl Default for LeakDetectionConfig {
             high_entropy_tokens: default_leak_detection_high_entropy_tokens(),
         }
     }
+}
+
+/// Local password verification (`[security.password_auth]`).
+///
+/// Off by default. While it is off, `[users.<name>].password_hash` values
+/// are still validated, but no auth provider accepts a password.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "security.password_auth"]
+#[serde(default)]
+pub struct PasswordAuthConfig {
+    /// Register the `password` auth provider, which checks a roster
+    /// entry's name and password against its `password_hash`. Requires
+    /// `gateway.require_pairing`: the provider stays unregistered while
+    /// pairing is off. Default: false.
+    #[credential_class = "public_value"]
+    pub enabled: bool,
 }
 
 /// WebAuthn / FIDO2 hardware key authentication configuration (`[security.webauthn]`).
@@ -29274,6 +29448,18 @@ impl Config {
             );
         }
 
+        // With pairing off the gateway serves requests that present no
+        // credential at all, so a password could never be what grants
+        // access there; an operator enabling it would believe the dashboard
+        // is protected when it is not.
+        if self.security.password_auth.enabled && !self.gateway.require_pairing {
+            validation_bail!(
+                ValidationFailed,
+                "security.password_auth.enabled",
+                "security.password_auth.enabled requires gateway.require_pairing: with pairing off the gateway accepts requests that carry no credential, so a password would protect nothing",
+            );
+        }
+
         self.validate_dashboard_sign_in()?;
         self.validate_relay_dashboard()?;
 
@@ -30815,6 +31001,8 @@ impl Config {
     /// custom endpoint.
     ///
     /// This returns the same structured error used by [`Config::validate`].
+    /// Goal execution admission calls this against the current config at each
+    /// Start, Resume, and execution acquisition. Do not cache its result.
     pub fn validate_goal_config(&self) -> Result<()> {
         if let Err(error) = self.goal.validate() {
             match error {
@@ -35989,12 +36177,84 @@ allow_private_endpoint = true
         );
     }
 
+    /// A PHC string inside the password policy, with filler salt and output.
+    /// Validation never hashes, so it needs no real password.
+    const POLICY_SHAPED_HASH: &str = "$scrypt$ln=15,r=8,p=3$BwcHBwcHBwcHBwcHBwcHBw$\
+                                      CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk";
+
     #[::core::prelude::v1::test]
-    fn users_without_uid_fail_closed_at_load() {
+    fn users_without_any_credential_fail_closed_at_load() {
         let mut config = auth_config();
         config.users.get_mut("alice").unwrap().uid = None;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("users.alice.uid"), "got: {err}");
+        let err = config.validate().unwrap_err();
+        let api_err = crate::api_error::ConfigApiError::from_validation(err);
+        assert_eq!(api_err.path.as_deref(), Some("users.alice"));
+        assert!(api_err.message.contains("no credential"), "got: {api_err}");
+    }
+
+    #[::core::prelude::v1::test]
+    fn users_with_only_a_password_hash_are_valid() {
+        let mut config = auth_config();
+        let user = config.users.get_mut("alice").unwrap();
+        user.uid = None;
+        user.password_hash = Some(POLICY_SHAPED_HASH.to_string());
+        config
+            .validate()
+            .expect("a password hash is a credential on its own");
+    }
+
+    #[::core::prelude::v1::test]
+    fn users_password_hash_outside_the_policy_fails_without_echoing_it() {
+        for value in [
+            "zeroclaw-plain-password",
+            "$scrypt$ln=15,r=8,p=1$BwcHBwcHBwcHBwcHBwcHBw$CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
+        ] {
+            let mut config = auth_config();
+            config.users.get_mut("alice").unwrap().password_hash = Some(value.to_string());
+            let err = config.validate().unwrap_err();
+            let api_err = crate::api_error::ConfigApiError::from_validation(err);
+            assert_eq!(
+                api_err.path.as_deref(),
+                Some("users.alice.password_hash"),
+                "{value}"
+            );
+            assert!(!api_err.message.contains(value), "echoed: {api_err}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn password_auth_is_off_by_default_via_both_paths() {
+        assert!(!SecurityConfig::default().password_auth.enabled);
+        let parsed: Config = toml::from_str("[security]\n").unwrap();
+        assert!(!parsed.security.password_auth.enabled);
+        let parsed: Config = toml::from_str("[security.password_auth]\nenabled = true\n").unwrap();
+        assert!(parsed.security.password_auth.enabled);
+    }
+
+    #[::core::prelude::v1::test]
+    fn password_auth_requires_pairing() {
+        let mut config = auth_config();
+        config.security.password_auth.enabled = true;
+        config
+            .validate()
+            .expect("pairing is on by default, so enabling is valid");
+
+        config.gateway.require_pairing = false;
+        let err = config.validate().unwrap_err();
+        let api_err = crate::api_error::ConfigApiError::from_validation(err);
+        assert_eq!(
+            api_err.path.as_deref(),
+            Some("security.password_auth.enabled")
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn user_debug_redacts_password_hash() {
+        let mut config = auth_config();
+        config.users.get_mut("alice").unwrap().password_hash = Some(POLICY_SHAPED_HASH.to_string());
+        let dbg = format!("{:?}", config.users["alice"]);
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+        assert!(!dbg.contains("CQkJ"), "{dbg}");
     }
 
     #[::core::prelude::v1::test]
@@ -36026,6 +36286,7 @@ allow_private_endpoint = true
             UserConfig {
                 principal_id: Some("alice".to_string()),
                 uid: Some(2000),
+                password_hash: None,
                 permission_profiles: vec!["operator".to_string()],
             },
         );
@@ -40637,6 +40898,7 @@ auto_save = true
         let storage = StorageConfig::default();
         assert!(storage.sqlite.is_empty());
         assert!(storage.postgres.is_empty());
+        assert!(storage.mariadb.is_empty());
         assert!(storage.qdrant.is_empty());
         assert!(storage.markdown.is_empty());
     }
@@ -40667,6 +40929,59 @@ auto_save = true
         assert_eq!(pg.vector_dimensions, 1536);
         assert_eq!(pg.schema, "public");
         assert_eq!(pg.table, "memories");
+    }
+
+    #[test]
+    async fn storage_mariadb_defaults_and_roundtrip() {
+        let toml = r#"
+            [mariadb.default]
+            dbURL = "mysql://user:pw@host:3306/zeroclaw"
+        "#;
+        let parsed: StorageConfig = toml::from_str(toml).unwrap();
+        let db = parsed.mariadb.get("default").expect("alias present");
+        assert_eq!(
+            db.db_url.as_deref(),
+            Some("mysql://user:pw@host:3306/zeroclaw")
+        );
+        assert_eq!(db.schema, "");
+        assert_eq!(db.table, "memories");
+        assert!(!db.tls);
+
+        let toml = r#"
+            [mariadb.work]
+            db_url = "mysql://user:pw@host:3306/zeroclaw"
+            schema = "zeroclaw_mem"
+            table = "agent_memories"
+            connect_timeout_secs = 5
+            tls = true
+        "#;
+        let parsed: StorageConfig = toml::from_str(toml).unwrap();
+        let db = parsed.mariadb.get("work").expect("alias present");
+        assert_eq!(db.schema, "zeroclaw_mem");
+        assert_eq!(db.table, "agent_memories");
+        assert_eq!(db.connect_timeout_secs, Some(5));
+        assert!(db.tls);
+    }
+
+    #[test]
+    async fn resolve_active_storage_accepts_mariadb_and_mysql_names() {
+        let mut config = Config::default();
+        config
+            .storage
+            .mariadb
+            .insert("default".to_string(), MariadbStorageConfig::default());
+
+        config.memory.backend = "mariadb.default".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mariadb(_)
+        ));
+
+        config.memory.backend = "mysql.default".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mariadb(_)
+        ));
     }
 
     #[test]
@@ -40921,9 +41236,34 @@ auto_save = true
         assert!(c.discord.is_empty());
         assert!(c.wecom_ws.is_empty());
         assert!(!c.show_tool_calls);
+        assert_eq!(c.tool_status_mode, ToolStatusMode::Thinking);
         assert_eq!(
             c.max_concurrent_per_channel,
             default_channel_max_concurrent_per_channel()
+        );
+    }
+
+    #[test]
+    async fn channels_tool_status_mode_defaults_and_round_trips() {
+        let parsed: ChannelsConfig = toml::from_str("cli = true").unwrap();
+        assert_eq!(parsed.tool_status_mode, ToolStatusMode::Thinking);
+
+        for (raw, expected) in [
+            ("thinking", ToolStatusMode::Thinking),
+            ("detailed", ToolStatusMode::Detailed),
+            ("off", ToolStatusMode::Off),
+        ] {
+            let parsed: ChannelsConfig =
+                toml::from_str(&format!("cli = true\ntool_status_mode = \"{raw}\"")).unwrap();
+            assert_eq!(parsed.tool_status_mode, expected);
+            let reparsed: ChannelsConfig =
+                toml::from_str(&toml::to_string(&parsed).unwrap()).unwrap();
+            assert_eq!(reparsed.tool_status_mode, expected);
+        }
+
+        assert!(
+            toml::from_str::<ChannelsConfig>("cli = true\ntool_status_mode = \"internal\"")
+                .is_err()
         );
     }
 
@@ -41291,6 +41631,7 @@ auto_save = true
                 max_in_flight_messages: default_channel_max_in_flight_messages(),
                 ack_reactions: true,
                 show_tool_calls: true,
+                tool_status_mode: ToolStatusMode::default(),
                 message_progress_interval_secs: 0,
                 model_fallback_notice: ModelFallbackNotice::default(),
                 provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -44451,6 +44792,7 @@ access_token = "tok"
             max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: true,
+            tool_status_mode: ToolStatusMode::default(),
             message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -45142,6 +45484,7 @@ allowed_numbers = ["+1", "+2"]
             max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: true,
+            tool_status_mode: ToolStatusMode::default(),
             message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -54932,6 +55275,30 @@ channel = "notion"
             "{written}"
         );
 
+        // The same aliases for a MariaDB store's `db_url`, under a keyed alias.
+        for alias in ["dbURL", "database_url", "databaseUrl"] {
+            let (written, reloaded) = edit_incrementally(
+                &format!("{current}\n[storage.mariadb.main]\n{alias} = \"mysql://keep\"\n"),
+                |config| {
+                    config.storage.mariadb.get_mut("main").unwrap().db_url =
+                        Some("mysql://edited".to_string());
+                    vec!["storage.mariadb.main.db_url"]
+                },
+            )
+            .await;
+            assert_eq!(
+                reloaded.storage.mariadb["main"].db_url.as_deref(),
+                Some("mysql://edited"),
+                "alias `{alias}`:\n{written}"
+            );
+            let parsed: toml::Value = toml::from_str(&written).unwrap();
+            let main = parsed["storage"]["mariadb"]["main"].as_table().unwrap();
+            assert!(
+                main.contains_key("db_url") && !main.contains_key(alias),
+                "edit must replace alias `{alias}` with `db_url`:\n{written}"
+            );
+        }
+
         // `allowed_paths` for a risk profile's `allowed_roots`.
         let (written, reloaded) = edit_incrementally(
             &format!("{current}\n[risk_profiles.default]\nallowed_paths = [\"/srv/keep\"]\n"),
@@ -55512,21 +55879,26 @@ channel = "notion"
                 &format!("{section}.enabled"),
             ));
         }
-        for spellings in [
-            ["db_url", "dbURL"],
-            ["db_url", "database_url"],
-            ["db_url", "databaseUrl"],
-            ["dbURL", "database_url"],
-            ["dbURL", "databaseUrl"],
-            ["database_url", "databaseUrl"],
+        for (backend, values) in [
+            ("postgres", ["\"postgres://keep\"", "\"postgres://other\""]),
+            ("mariadb", ["\"mysql://keep\"", "\"mysql://other\""]),
         ] {
-            cases.push(spelling_case(
-                &["storage", "postgres", ANY_KEY],
-                "storage.postgres.work",
-                spellings,
-                ["\"postgres://keep\"", "\"postgres://other\""],
-                "storage.postgres.work.db_url",
-            ));
+            for spellings in [
+                ["db_url", "dbURL"],
+                ["db_url", "database_url"],
+                ["db_url", "databaseUrl"],
+                ["dbURL", "database_url"],
+                ["dbURL", "databaseUrl"],
+                ["database_url", "databaseUrl"],
+            ] {
+                cases.push(spelling_case(
+                    &["storage", backend, ANY_KEY],
+                    &format!("storage.{backend}.work"),
+                    spellings,
+                    values,
+                    &format!("storage.{backend}.work.db_url"),
+                ));
+            }
         }
         for (spellings, values) in [
             (
@@ -56866,7 +57238,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn cost_enforcement_config_defaults() {
         let config = CostEnforcementConfig::default();
-        assert_eq!(config.mode, "warn");
+        assert_eq!(config.mode, "block");
         assert_eq!(config.route_down_model, None);
         assert_eq!(config.reserve_percent, 10);
     }
@@ -56874,7 +57246,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn cost_config_includes_enforcement() {
         let config = CostConfig::default();
-        assert_eq!(config.enforcement.mode, "warn");
+        assert_eq!(config.enforcement.mode, "block");
         assert_eq!(config.enforcement.reserve_percent, 10);
     }
 
@@ -61285,6 +61657,10 @@ allowed_users = []
             "root [channels] settings should include show_tool_calls: {direct_channel_paths:?}"
         );
         assert!(
+            direct_channel_paths.contains(&"channels.tool_status_mode"),
+            "root [channels] settings should include tool_status_mode: {direct_channel_paths:?}"
+        );
+        assert!(
             direct_channel_paths.contains(&"channels.ack_reactions"),
             "root [channels] settings should include other global channel controls"
         );
@@ -61334,8 +61710,15 @@ allowed_users = []
             .storage
             .qdrant
             .insert("default".into(), QdrantStorageConfig::default());
+        config.users.insert("default".into(), UserConfig::default());
 
         let fields = config.prop_fields();
+        assert!(
+            fields
+                .iter()
+                .any(|field| field.name == "users.default.password_hash"),
+            "the roster fixture must reach the classification check"
+        );
         let missing: Vec<_> = fields
             .iter()
             .filter(|field| credential_shaped_prop_path(&field.name))

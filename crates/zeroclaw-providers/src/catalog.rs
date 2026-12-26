@@ -88,6 +88,9 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         // Inference.net serves a no-auth OpenAI-compatible `/models`
         // endpoint, handled in `list_models_for_family`.
         "inference_net" => (None, None),
+        // Sidehop serves a no-auth OpenAI-compatible `/models`
+        // endpoint, handled in `list_models_for_family`.
+        "sidehop" => (None, None),
         // LLMTR's public `/v1/models` is read by the constructed provider
         // (`PUBLIC_MODEL_LISTING`). No models.dev or OpenRouter fallback, and
         // no second live fetch in this table.
@@ -246,6 +249,13 @@ pub async fn list_models_for_family(family: &str) -> Result<Vec<String>> {
     }
     if family == "inference_net" {
         return list_public_openai_models(INFERENCE_NET_CATALOG_URL).await;
+    }
+    if family == "sidehop" {
+        let url = format!(
+            "{}/models",
+            zeroclaw_config::schema::SidehopEndpoint::DEFAULT_URI
+        );
+        return list_public_openai_models(&url).await;
     }
     if family == "martllm" {
         let url = format!(
@@ -668,6 +678,13 @@ mod tests {
     #[test]
     fn inference_net_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("inference_net").expect("inference_net is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn sidehop_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("sidehop").expect("sidehop is canonical");
         assert_eq!(md, None);
         assert_eq!(or, None);
     }

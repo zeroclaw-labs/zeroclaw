@@ -130,6 +130,14 @@ export function acpNotificationToWsMessage(notification: AcpNotification): WsMes
   return null;
 }
 
+/** Operator-only: the server omits it for everyone else, so leave it unset. */
+function codexUsageField(
+  meta: unknown,
+): Pick<WsMessage, 'codex_usage_available'> {
+  const available = record(record(meta)?.zeroclaw)?.codexUsageAvailable;
+  return typeof available === 'boolean' ? { codex_usage_available: available } : {};
+}
+
 export function acpPromptResultToWsMessage(result: AcpSessionPromptResult): WsMessage {
   const meta = record(record(result._meta)?.zeroclaw) ?? {};
   const message: WsMessage = {
@@ -144,6 +152,7 @@ export function acpPromptResultToWsMessage(result: AcpSessionPromptResult): WsMe
       : null,
     context_input_tokens: numberValue(meta.contextInputTokens),
     context_input_tokens_source: stringValue(meta.contextInputTokensSource),
+    ...codexUsageField(result._meta),
   };
   if (Object.prototype.hasOwnProperty.call(meta, 'lastInputTokens')) {
     message.last_input_tokens = typeof meta.lastInputTokens === 'number'
@@ -275,6 +284,7 @@ export class AcpChatSocket {
               code: 'PROVIDER_ERROR',
               message: stringValue(record(params.error)?.message),
               replayed_completion: true,
+              ...codexUsageField(record(record(params.error)?.data)?._meta),
             });
           } else if (params?.result) {
             const result = params.result as AcpSessionPromptResult;
@@ -369,6 +379,7 @@ export class AcpChatSocket {
         type: 'error',
         code,
         message: error instanceof Error ? error.message : String(error),
+        ...codexUsageField(error instanceof AcpError ? record(error.data)?._meta : undefined),
       });
     });
   }
@@ -456,12 +467,14 @@ export class AcpChatSocket {
       }
       let messageCount = 0;
       let resumedExisting = false;
+      let codexUsage: Pick<WsMessage, 'codex_usage_available'>;
       try {
         const resumed = await client.request<AcpSessionResumeResult>(
           'session/resume',
           { sessionId: this.sessionId },
         );
         messageCount = resumed.messageCount ?? 0;
+        codexUsage = codexUsageField(resumed._meta);
         resumedExisting = true;
       } catch (error) {
         if (!(error instanceof AcpError) || error.code !== ACP_SESSION_NOT_FOUND) throw error;
@@ -473,6 +486,7 @@ export class AcpChatSocket {
         if (created.sessionId !== this.sessionId) {
           throw new Error('ACP server did not preserve the requested WebChat session id');
         }
+        codexUsage = codexUsageField(created._meta);
       }
       if (this.generation !== generation) return;
       if (resumedExisting) {
@@ -503,6 +517,7 @@ export class AcpChatSocket {
         session_id: this.sessionId,
         resumed: messageCount > 0,
         message_count: messageCount,
+        ...codexUsage,
       });
     } catch (error) {
       if (this.generation !== generation) return;

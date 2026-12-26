@@ -1,7 +1,9 @@
 use async_trait::async_trait;
+use serde::Deserialize;
 use serde_json::json;
 use std::fmt::Write;
 use std::sync::Arc;
+use zeroclaw_api::memory_traits::{RecallOptions, SearchMode};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_memory::Memory;
 
@@ -48,8 +50,8 @@ impl Tool for MemoryRecallTool {
                 },
                 "search_mode": {
                     "type": "string",
-                    "enum": ["bm25", "embedding", "hybrid"],
-                    "description": "Search strategy: bm25 (keyword), embedding (semantic), or hybrid (both). Defaults to config value."
+                    "enum": [SearchMode::Bm25, SearchMode::Embedding, SearchMode::Hybrid],
+                    "description": crate::i18n::get_required_tool_string("tool-memory-recall-search-mode")
                 }
             }
         })
@@ -102,7 +104,24 @@ impl Tool for MemoryRecallTool {
             .and_then(serde_json::Value::as_u64)
             .map_or(5, |v| v as usize);
 
-        match self.memory.recall(query, limit, None, since, until).await {
+        let mut options = RecallOptions::new(None, since, until);
+        if let Some(value) = args.get("search_mode") {
+            let Some(mode) = value
+                .as_str()
+                .and_then(|_| SearchMode::deserialize(value).ok())
+            else {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(crate::i18n::get_required_tool_string(
+                        "tool-memory-recall-invalid-search-mode",
+                    )),
+                });
+            };
+            options.search_mode = Some(mode);
+        }
+
+        match self.memory.recall_with_options(query, limit, options).await {
             Ok(entries) if entries.is_empty() => Ok(ToolResult {
                 success: true,
                 output: "No memories found.".into(),
@@ -420,5 +439,27 @@ mod tests {
         assert!(enum_values.contains(&json!("bm25")));
         assert!(enum_values.contains(&json!("embedding")));
         assert!(enum_values.contains(&json!("hybrid")));
+    }
+
+    #[tokio::test]
+    async fn invalid_search_modes_fail_before_recall() {
+        let last_query = Arc::new(Mutex::new(None));
+        let tool = MemoryRecallTool::new(Arc::new(QueryEchoMemory {
+            last_query: last_query.clone(),
+        }));
+        for value in [
+            json!("other"),
+            json!(false),
+            json!(null),
+            json!({"bm25":null}),
+        ] {
+            let result = tool
+                .execute(json!({"query":"cobalt","search_mode":value}))
+                .await
+                .unwrap();
+            assert!(!result.success);
+            assert!(result.error.unwrap().contains("search_mode"));
+        }
+        assert!(last_query.lock().unwrap().is_none());
     }
 }
