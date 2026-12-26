@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 /// Events emitted by the terminal paste reader.
 pub(crate) enum PasteEvent {
     Line(String),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Interrupted,
 }
 
@@ -32,6 +32,8 @@ pub(crate) enum PasteEvent {
 pub(crate) struct StdinPasteGuard {
     #[cfg(unix)]
     _inner: unix::GuardInner,
+    #[cfg(windows)]
+    _inner: windows::GuardInner,
 }
 
 /// Forward terminal lines to the waiting flow until the flow stops
@@ -41,15 +43,23 @@ pub(crate) struct StdinPasteGuard {
 /// canonical buffer are preserved intact, authorization codes are not echoed
 /// back, and Ctrl-C (`0x03`) restores terminal settings cleanly before
 /// aborting; the returned guard restores the original terminal settings on
-/// drop regardless of how the flow ends.
-pub(crate) fn spawn_stdin_reader(tx: mpsc::Sender<PasteEvent>) -> StdinPasteGuard {
+/// drop regardless of how the flow ends. On Windows, console echo is disabled
+/// before the reader starts and the original console mode is restored on drop
+/// or when the reader exits.
+pub(crate) fn spawn_stdin_reader(tx: mpsc::Sender<PasteEvent>) -> anyhow::Result<StdinPasteGuard> {
     #[cfg(unix)]
     {
-        StdinPasteGuard {
+        Ok(StdinPasteGuard {
             _inner: unix::spawn_fd_reader(libc::STDIN_FILENO, tx),
-        }
+        })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        Ok(StdinPasteGuard {
+            _inner: windows::spawn_console_reader(tx)?,
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         std::thread::spawn(move || {
             use std::io::BufRead;
@@ -68,7 +78,166 @@ pub(crate) fn spawn_stdin_reader(tx: mpsc::Sender<PasteEvent>) -> StdinPasteGuar
                 }
             }
         });
-        StdinPasteGuard {}
+        Ok(StdinPasteGuard {})
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::PasteEvent;
+    use anyhow::{Result, bail};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::{
+        ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, GetConsoleMode, GetStdHandle,
+        STD_INPUT_HANDLE, SetConsoleMode,
+    };
+
+    struct SavedConsoleMode {
+        handle: usize,
+        mode: u32,
+    }
+
+    #[derive(Clone)]
+    struct ConsoleModeRestore(Arc<Mutex<Option<SavedConsoleMode>>>);
+
+    impl ConsoleModeRestore {
+        fn enter() -> Result<Self> {
+            // SAFETY: GetStdHandle has no pointer arguments and returns the
+            // process's current standard-input handle.
+            let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return Ok(Self(Arc::new(Mutex::new(None))));
+            }
+            let mut mode = 0;
+            // SAFETY: `mode` is writable storage for one CONSOLE_MODE and
+            // `handle` is the standard-input handle returned above.
+            if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+                // Redirected input is not a console and has no echo mode to
+                // change, so retain the ordinary line-reader behavior.
+                return Ok(Self(Arc::new(Mutex::new(None))));
+            }
+            let updated = mode & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT);
+            if updated == mode {
+                return Ok(Self(Arc::new(Mutex::new(None))));
+            }
+            // SAFETY: `updated` is a valid console mode derived from the mode
+            // returned by GetConsoleMode, with echo, line buffering, and
+            // processed Ctrl-C handling disabled.
+            if unsafe { SetConsoleMode(handle, updated) } == 0 {
+                bail!(
+                    "cannot disable Windows console echo and Ctrl-C handling before reading an OAuth paste"
+                );
+            }
+            Ok(Self(Arc::new(Mutex::new(Some(SavedConsoleMode {
+                handle: handle as usize,
+                mode,
+            })))))
+        }
+
+        fn restore(&self) {
+            let saved = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(saved) = saved {
+                // SAFETY: the handle and mode came from a successful
+                // GetConsoleMode/SetConsoleMode pair on this process's input.
+                unsafe {
+                    let _ = SetConsoleMode(saved.handle as HANDLE, saved.mode);
+                }
+            }
+        }
+    }
+
+    pub(super) struct GuardInner {
+        restore: ConsoleModeRestore,
+    }
+
+    impl Drop for GuardInner {
+        fn drop(&mut self) {
+            self.restore.restore();
+        }
+    }
+
+    pub(super) fn spawn_console_reader(tx: mpsc::Sender<PasteEvent>) -> Result<GuardInner> {
+        let restore = ConsoleModeRestore::enter()?;
+        let thread_restore = restore.clone();
+        let _ = std::thread::spawn(move || read_console_input(tx, thread_restore));
+        Ok(GuardInner { restore })
+    }
+
+    fn send_line(tx: &mpsc::Sender<PasteEvent>, line: &mut Vec<u8>) -> bool {
+        let bytes = std::mem::take(line);
+        if bytes.is_empty() {
+            return true;
+        }
+        let line = String::from_utf8_lossy(&bytes).into_owned();
+        tx.blocking_send(PasteEvent::Line(line)).is_ok()
+    }
+
+    fn read_console_input(tx: mpsc::Sender<PasteEvent>, restore: ConsoleModeRestore) {
+        use std::io::Read;
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        let mut line = Vec::new();
+        let mut buffer = [0u8; 1024];
+        let mut skip_lf = false;
+        let mut interrupted = false;
+        'read: while !interrupted {
+            match input.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    for &byte in &buffer[..count] {
+                        if skip_lf {
+                            skip_lf = false;
+                            if byte == b'\n' {
+                                continue;
+                            }
+                        }
+                        match byte {
+                            0x03 => {
+                                interrupted = true;
+                                break;
+                            }
+                            b'\r' => {
+                                if !send_line(&tx, &mut line) {
+                                    break 'read;
+                                }
+                                skip_lf = true;
+                            }
+                            b'\n' => {
+                                if !send_line(&tx, &mut line) {
+                                    break 'read;
+                                }
+                            }
+                            0x08 | 0x7f => {
+                                // With line input disabled, Windows delivers
+                                // Backspace as a byte. Remove one UTF-8 codepoint
+                                // instead of sending the control character or a
+                                // partially edited URL to the OAuth flow.
+                                while let Some(byte) = line.pop() {
+                                    if byte & 0xC0 != 0x80 {
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => line.push(byte),
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if !interrupted && !line.is_empty() {
+            let _ = send_line(&tx, &mut line);
+        }
+        restore.restore();
+        if interrupted {
+            let _ = tx.blocking_send(PasteEvent::Interrupted);
+        }
     }
 }
 

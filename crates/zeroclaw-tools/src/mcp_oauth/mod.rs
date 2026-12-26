@@ -56,7 +56,7 @@ pub use policy::{
 pub use refresh::RefreshCoordinator;
 pub use registration::{RegisteredClient, register_client};
 pub use resource::CanonicalResource;
-pub use store::{MCP_MODEL_PROVIDER, McpAuthorization, McpTokenStore, profile_name_for};
+pub use store::{GrantKey, MCP_MODEL_PROVIDER, McpAuthorization, McpTokenStore, profile_name_for};
 pub use tokens::{
     TokenEndpointError, TokenErrorKind, TokenSet, bearer_header_value, exchange_code,
     refresh_tokens,

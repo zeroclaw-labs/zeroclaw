@@ -115,6 +115,21 @@ impl CanonicalResource {
         let digest = Sha256::digest(self.resource.as_bytes());
         format!("oauth@{}", hex::encode(&digest[..16]))
     }
+
+    /// Stable credential-slot key. The protocol resource remains the RFC 8707
+    /// value above; the optional account only changes the local credential
+    /// identity. NUL separates the two inputs so query strings cannot collide
+    /// with an account suffix.
+    pub(crate) fn profile_key_for_account(&self, account: Option<&str>) -> String {
+        let Some(account) = account else {
+            return self.profile_key();
+        };
+        let mut input = self.resource.as_bytes().to_vec();
+        input.push(0);
+        input.extend_from_slice(account.as_bytes());
+        let digest = Sha256::digest(input);
+        format!("oauth@{}", hex::encode(&digest[..16]))
+    }
 }
 
 #[cfg(test)]
@@ -255,6 +270,31 @@ mod tests {
         // 16 hex bytes of SHA-256, enough to make collisions irrelevant while
         // keeping the profile id short.
         assert_eq!(a.profile_key().len(), "oauth@".len() + 32);
+    }
+
+    #[test]
+    fn profile_key_for_account_separates_slots_and_preserves_legacy_key() {
+        let resource = canonical("https://host/mcp");
+        assert_eq!(
+            resource.profile_key_for_account(None),
+            resource.profile_key()
+        );
+        assert_ne!(
+            resource.profile_key_for_account(Some("home")),
+            resource.profile_key_for_account(Some("work"))
+        );
+        assert_ne!(
+            resource.profile_key_for_account(Some("home")),
+            resource.profile_key()
+        );
+        assert_eq!(
+            resource.profile_key_for_account(Some("home")),
+            canonical("https://host/mcp/").profile_key_for_account(Some("home"))
+        );
+        assert_ne!(
+            resource.profile_key_for_account(Some("home")),
+            canonical("https://host/other").profile_key_for_account(Some("home"))
+        );
     }
 
     #[test]

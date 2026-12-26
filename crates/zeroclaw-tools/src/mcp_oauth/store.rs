@@ -2,8 +2,9 @@
 //!
 //! Canonical source of truth: the shared auth-profile store
 //! (`zeroclaw_providers::auth::profiles`), keyed by the canonical RFC 8707
-//! resource so a server rename cannot orphan a grant and a URL change
-//! cannot silently reuse one (the audience changed). Tokens live there and
+//! resource and optional `oauth_account` slot so a server rename cannot orphan
+//! a grant, a URL change cannot silently reuse one (the audience changed), and
+//! different accounts on one endpoint stay independent. Tokens live there and
 //! nowhere else — never in `config.toml`, never in logs.
 
 use anyhow::{Context, Result, bail};
@@ -22,9 +23,62 @@ pub const MCP_MODEL_PROVIDER: &str = "mcp";
 
 /// Metadata keys carried on the profile (public values; never tokens).
 pub const META_CLIENT_ID: &str = "client_id";
+pub const META_ACCOUNT: &str = "account";
 pub const META_GRANT_ID: &str = "grant_id";
 pub const META_ISSUER: &str = "issuer";
 pub const META_RESOURCE: &str = "resource";
+
+#[derive(Debug, thiserror::Error)]
+#[error("legacy MCP OAuth grant changed during identity adoption")]
+struct LegacyGrantNotCurrent;
+
+/// Local identity of one OAuth grant. The canonical RFC 8707 resource is
+/// deliberately kept separate from the optional account slot: the former is
+/// sent to authorization servers, while the latter only isolates local tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantKey {
+    pub(crate) canonical: CanonicalResource,
+    pub(crate) account: Option<String>,
+    profile_name: String,
+    state_key: String,
+}
+
+impl GrantKey {
+    pub fn new(canonical: CanonicalResource, account: Option<String>) -> Self {
+        let profile_name = canonical.profile_key_for_account(account.as_deref());
+        let state_key = match account.as_deref() {
+            None => canonical.resource().to_string(),
+            Some(account) => format!("{}\0{account}", canonical.resource()),
+        };
+        Self {
+            canonical,
+            account,
+            profile_name,
+            state_key,
+        }
+    }
+
+    pub fn canonical(&self) -> &CanonicalResource {
+        &self.canonical
+    }
+
+    pub fn account(&self) -> Option<&str> {
+        self.account.as_deref()
+    }
+
+    /// Profile name in the shared encrypted auth-profile store. An absent
+    /// account retains the original resource-only key byte for byte.
+    pub fn profile_name(&self) -> &str {
+        &self.profile_name
+    }
+
+    /// Live manager and refresh-coordinator key. Unlike the truncated storage
+    /// hash, this retains the full canonical resource and account so distinct
+    /// resources cannot collide in live state or refresh coordination.
+    pub fn state_key(&self) -> &str {
+        &self.state_key
+    }
+}
 
 /// A usable stored authorization: enough to refresh and to attach bearers.
 #[derive(Clone)]
@@ -58,18 +112,23 @@ impl std::fmt::Debug for McpAuthorization {
 
 /// One stable log shape for "the stored profile exists but cannot drive a
 /// refresh", so the reason is machine-readable and the human text is fixed.
-fn log_profile_unusable(resource: &str, reason: &str) {
+fn log_profile_unusable(key: &GrantKey, reason: &str) {
     ::zeroclaw_log::record!(
         WARN,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
             .with_attrs(::serde_json::json!({
                 "mcp_oauth": "profile-load",
-                "resource": resource,
+                "resource": key.canonical.resource(),
+                "oauth_account": key.account(),
                 "reason": reason,
             })),
         "MCP OAuth stored profile is unusable; re-authorizing"
     );
+}
+
+fn profile_account_matches(profile: &AuthProfile, key: &GrantKey) -> bool {
+    profile.metadata.get(META_ACCOUNT).map(String::as_str) == key.account()
 }
 
 /// Profile name for a canonical resource: stable across server renames,
@@ -144,8 +203,8 @@ impl McpTokenStore {
         Ok(())
     }
 
-    async fn load_profile(&self, canonical: &CanonicalResource) -> Result<Option<AuthProfile>> {
-        let id = profile_id(MCP_MODEL_PROVIDER, &profile_name_for(canonical));
+    async fn load_profile(&self, key: &GrantKey) -> Result<Option<AuthProfile>> {
+        let id = profile_id(MCP_MODEL_PROVIDER, key.profile_name());
         let data = self
             .store
             .load()
@@ -162,20 +221,35 @@ impl McpTokenStore {
         &self,
         canonical: &CanonicalResource,
     ) -> Result<Option<McpAuthorization>> {
-        let Some(profile) = self.load_profile(canonical).await? else {
+        self.load_authorization_for_key(&GrantKey::new(canonical.clone(), None))
+            .await
+    }
+
+    /// Load the grant for a resource and optional account slot. The account
+    /// metadata is checked as well as the profile id, so a malformed or
+    /// manually edited row cannot be used by a different slot.
+    pub async fn load_authorization_for_key(
+        &self,
+        key: &GrantKey,
+    ) -> Result<Option<McpAuthorization>> {
+        let Some(profile) = self.load_profile(key).await? else {
             return Ok(None);
         };
+        if !profile_account_matches(&profile, key) {
+            log_profile_unusable(key, "account metadata does not match the requested slot");
+            return Ok(None);
+        }
         let tokens = match profile.token_set {
             Some(tokens) if !tokens.access_token.is_empty() => tokens,
             _ => {
-                log_profile_unusable(canonical.resource(), "no usable token set");
+                log_profile_unusable(key, "no usable token set");
                 return Ok(None);
             }
         };
         let client_id = match profile.metadata.get(META_CLIENT_ID) {
             Some(id) if !id.is_empty() => id.clone(),
             _ => {
-                log_profile_unusable(canonical.resource(), "missing client_id metadata");
+                log_profile_unusable(key, "missing client_id metadata");
                 return Ok(None);
             }
         };
@@ -186,7 +260,7 @@ impl McpTokenStore {
         {
             Some(issuer) => issuer,
             None => {
-                log_profile_unusable(canonical.resource(), "unusable issuer metadata");
+                log_profile_unusable(key, "unusable issuer metadata");
                 return Ok(None);
             }
         };
@@ -217,6 +291,19 @@ impl McpTokenStore {
             .map(|_| ())
     }
 
+    /// Persist a freshly completed authorization for one credential slot.
+    pub async fn save_authorization_for_key(
+        &self,
+        key: &GrantKey,
+        client_id: &str,
+        issuer: &Url,
+        tokens: TokenSet,
+    ) -> Result<()> {
+        self.save_authorization_for_key_with_id(key, client_id, issuer, tokens)
+            .await
+            .map(|_| ())
+    }
+
     /// Persist a freshly completed authorization and return the stable id of
     /// this sign-in. Token rotation keeps that id; a replacement sign-in gets a
     /// new one, even when issuer and client id are unchanged.
@@ -227,10 +314,28 @@ impl McpTokenStore {
         issuer: &Url,
         tokens: TokenSet,
     ) -> Result<String> {
+        self.save_authorization_for_key_with_id(
+            &GrantKey::new(canonical.clone(), None),
+            client_id,
+            issuer,
+            tokens,
+        )
+        .await
+    }
+
+    /// Persist a freshly completed authorization for one credential slot and
+    /// return the stable id of this sign-in.
+    pub(crate) async fn save_authorization_for_key_with_id(
+        &self,
+        key: &GrantKey,
+        client_id: &str,
+        issuer: &Url,
+        tokens: TokenSet,
+    ) -> Result<String> {
         self.ensure_writable()?;
+        let canonical = key.canonical();
         let grant_id = uuid::Uuid::new_v4().to_string();
-        let mut profile =
-            AuthProfile::new_oauth(MCP_MODEL_PROVIDER, &profile_name_for(canonical), tokens);
+        let mut profile = AuthProfile::new_oauth(MCP_MODEL_PROVIDER, key.profile_name(), tokens);
         profile
             .metadata
             .insert(META_CLIENT_ID.to_string(), client_id.to_string());
@@ -243,6 +348,11 @@ impl McpTokenStore {
         profile
             .metadata
             .insert(META_RESOURCE.to_string(), canonical.resource().to_string());
+        if let Some(account) = key.account() {
+            profile
+                .metadata
+                .insert(META_ACCOUNT.to_string(), account.to_string());
+        }
         // The refusal above only binds writers this constructor sees. Grants
         // live in the profile store every other credential writes to, so the
         // requirement travels with the row: a provider token pasted, or a
@@ -262,6 +372,78 @@ impl McpTokenStore {
                 )
             })?;
         Ok(grant_id)
+    }
+
+    /// Give a pre-`grant_id` row a stable identity without changing its tokens.
+    /// Both token values must still match the live legacy grant, and the issuer,
+    /// client, and account must match as well. A replacement sign-in therefore
+    /// cannot be adopted accidentally. If another writer already adopted an id,
+    /// this returns `Ok(None)` so the caller can reload that grant rather than
+    /// replacing its identity.
+    ///
+    /// `Ok(None)` means the stored row is no longer the expected legacy grant.
+    /// I/O failures remain errors so the caller can retry before spending the
+    /// refresh token.
+    pub(crate) async fn adopt_legacy_grant_id_for_key(
+        &self,
+        key: &GrantKey,
+        client_id: &str,
+        issuer: &Url,
+        expected_access_token: &str,
+        expected_refresh_token: Option<&str>,
+    ) -> Result<Option<String>> {
+        self.ensure_writable()?;
+        let id = profile_id(MCP_MODEL_PROVIDER, key.profile_name());
+        let canonical = key.canonical();
+        let issuer = issuer.as_str();
+        let mut adopted = None;
+        let result = self
+            .store
+            .update_profile(&id, |profile| {
+                let same_party = profile
+                    .metadata
+                    .get(META_ISSUER)
+                    .is_some_and(|stored| stored == issuer)
+                    && profile
+                        .metadata
+                        .get(META_CLIENT_ID)
+                        .is_some_and(|stored| stored == client_id)
+                    && profile_account_matches(profile, key);
+                let tokens_match = profile.token_set.as_ref().is_some_and(|stored| {
+                    stored.access_token == expected_access_token
+                        && stored.refresh_token.as_deref() == expected_refresh_token
+                });
+                if !same_party || !tokens_match {
+                    return Err(LegacyGrantNotCurrent.into());
+                }
+                if profile
+                    .metadata
+                    .get(META_GRANT_ID)
+                    .is_some_and(|id| !id.is_empty())
+                {
+                    // Another writer already gave this row an identity. Do not
+                    // rewrite it or confuse a replacement with the legacy grant;
+                    // the caller must reload the stored grant instead.
+                    return Err(LegacyGrantNotCurrent.into());
+                }
+                let grant_id = uuid::Uuid::new_v4().to_string();
+                profile
+                    .metadata
+                    .insert(META_GRANT_ID.to_string(), grant_id.clone());
+                adopted = Some(grant_id);
+                Ok(())
+            })
+            .await;
+        match result {
+            Ok(_) => Ok(adopted),
+            Err(err) if err.downcast_ref::<LegacyGrantNotCurrent>().is_some() => Ok(adopted),
+            Err(err) => Err(err).with_context(|| {
+                format!(
+                    "cannot adopt a stable identity for the MCP OAuth grant at {}",
+                    canonical.resource()
+                )
+            }),
+        }
     }
 
     /// Rotate the stored tokens of `canonical`'s grant, but only while the
@@ -287,8 +469,31 @@ impl McpTokenStore {
         expected_grant_id: Option<&str>,
         expected_access_token: &str,
     ) -> Result<bool> {
+        self.save_refreshed_tokens_for_key(
+            &GrantKey::new(canonical.clone(), None),
+            tokens,
+            minted_by_client_id,
+            minted_by_issuer,
+            expected_grant_id,
+            expected_access_token,
+        )
+        .await
+    }
+
+    /// Rotate one credential slot's stored tokens, preserving the ownership
+    /// checks of the resource-only variant.
+    pub async fn save_refreshed_tokens_for_key(
+        &self,
+        key: &GrantKey,
+        tokens: TokenSet,
+        minted_by_client_id: &str,
+        minted_by_issuer: &Url,
+        expected_grant_id: Option<&str>,
+        expected_access_token: &str,
+    ) -> Result<bool> {
         self.ensure_writable()?;
-        let id = profile_id(MCP_MODEL_PROVIDER, &profile_name_for(canonical));
+        let canonical = key.canonical();
+        let id = profile_id(MCP_MODEL_PROVIDER, key.profile_name());
         let issuer = minted_by_issuer.as_str();
         let mut applied = false;
         self.store
@@ -300,7 +505,8 @@ impl McpTokenStore {
                     && profile
                         .metadata
                         .get(META_CLIENT_ID)
-                        .is_some_and(|stored| stored == minted_by_client_id);
+                        .is_some_and(|stored| stored == minted_by_client_id)
+                    && profile_account_matches(profile, key);
                 if !same_party {
                     return Ok(());
                 }
@@ -312,11 +518,16 @@ impl McpTokenStore {
                 let same_grant = match expected_grant_id {
                     Some(expected) => stored_grant_id == Some(expected),
                     // Legacy callers and pre-id live grants have no stronger
-                    // identity available than the carried access token.
-                    None => profile
-                        .token_set
-                        .as_ref()
-                        .is_some_and(|stored| stored.access_token == expected_access_token),
+                    // identity available than the carried access token. A row
+                    // that already has an id is a different grant generation,
+                    // even when its access token happens to match.
+                    None => {
+                        stored_grant_id.is_none()
+                            && profile
+                                .token_set
+                                .as_ref()
+                                .is_some_and(|stored| stored.access_token == expected_access_token)
+                    }
                 };
                 if !same_grant {
                     return Ok(());
@@ -363,13 +574,25 @@ impl McpTokenStore {
         canonical: &CanonicalResource,
         dead_access: &str,
     ) -> Result<bool> {
-        let id = profile_id(MCP_MODEL_PROVIDER, &profile_name_for(canonical));
+        self.clear_if_access_matches_for_key(&GrantKey::new(canonical.clone(), None), dead_access)
+            .await
+    }
+
+    /// Remove one credential slot only while it still holds the spent token.
+    pub async fn clear_if_access_matches_for_key(
+        &self,
+        key: &GrantKey,
+        dead_access: &str,
+    ) -> Result<bool> {
+        let canonical = key.canonical();
+        let id = profile_id(MCP_MODEL_PROVIDER, key.profile_name());
         self.store
             .remove_profile_if(&id, |profile| {
-                profile
-                    .token_set
-                    .as_ref()
-                    .is_some_and(|tokens| tokens.access_token == dead_access)
+                profile_account_matches(profile, key)
+                    && profile
+                        .token_set
+                        .as_ref()
+                        .is_some_and(|tokens| tokens.access_token == dead_access)
             })
             .await
             .with_context(|| {
@@ -386,7 +609,14 @@ impl McpTokenStore {
     /// should stop existing, so it removes the row unconditionally and
     /// reports whether a grant was there to remove.
     pub async fn remove_authorization(&self, canonical: &CanonicalResource) -> Result<bool> {
-        let id = profile_id(MCP_MODEL_PROVIDER, &profile_name_for(canonical));
+        self.remove_authorization_for_key(&GrantKey::new(canonical.clone(), None))
+            .await
+    }
+
+    /// Remove the grant belonging to one credential slot.
+    pub async fn remove_authorization_for_key(&self, key: &GrantKey) -> Result<bool> {
+        let canonical = key.canonical();
+        let id = profile_id(MCP_MODEL_PROVIDER, key.profile_name());
         self.store.remove_profile(&id).await.with_context(|| {
             format!(
                 "cannot remove the MCP OAuth grant for {}",
@@ -488,8 +718,8 @@ mod tests {
         let tmp = TempDir::new().expect("tmp");
         let store = McpTokenStore::new(tmp.path(), true).expect("store");
         let canonical = canonical("https://mcp.example.com/mcp");
-        store
-            .save_authorization(
+        let grant_id = store
+            .save_authorization_with_id(
                 &canonical,
                 "client-abc",
                 &Url::parse("https://auth.example.com").expect("url"),
@@ -506,7 +736,7 @@ mod tests {
                 rotated,
                 "client-abc",
                 &Url::parse("https://auth.example.com").expect("url"),
-                None,
+                Some(&grant_id),
                 "at-1",
             )
             .await
@@ -530,7 +760,7 @@ mod tests {
                 tokens("at-3"),
                 "client-abc",
                 &Url::parse("https://auth.example.com").expect("url"),
-                None,
+                Some(&grant_id),
                 "at-2",
             )
             .await
@@ -674,8 +904,8 @@ mod tests {
         let tmp = TempDir::new().expect("tmp");
         let store = McpTokenStore::new(tmp.path(), true).expect("store");
         let canonical = canonical("https://mcp.example.com/mcp");
-        store
-            .save_authorization(
+        let grant_id = store
+            .save_authorization_with_id(
                 &canonical,
                 "cid",
                 &Url::parse("https://auth.example.com").expect("url"),
@@ -690,7 +920,7 @@ mod tests {
                 tokens("rotated"),
                 "cid",
                 &Url::parse("https://auth.example.com").expect("url"),
-                None,
+                Some(&grant_id),
                 "old",
             )
             .await
@@ -739,7 +969,7 @@ mod tests {
                 tokens("nowhere"),
                 "cid",
                 &Url::parse("https://auth.example.com").expect("url"),
-                None,
+                Some(&grant_id),
                 "rotated",
             )
             .await
@@ -766,6 +996,17 @@ mod tests {
             .save_authorization(&canonical, "cid-b", &issuer_b, tokens("at-b"))
             .await
             .expect("operator signs in at B");
+        store
+            .store
+            .update_profile(
+                &profile_id(MCP_MODEL_PROVIDER, &profile_name_for(&canonical)),
+                |profile| {
+                    profile.metadata.remove(META_GRANT_ID);
+                    Ok(())
+                },
+            )
+            .await
+            .expect("make the replacement a legacy row");
 
         let applied = store
             .save_refreshed_tokens(
@@ -877,6 +1118,60 @@ mod tests {
             .expect("load")
             .expect("present");
         assert_eq!(loaded.tokens.access_token, "at-account-b2");
+    }
+
+    #[tokio::test]
+    async fn legacy_identity_adoption_requires_both_current_tokens() {
+        let tmp = TempDir::new().expect("tmp");
+        let store = McpTokenStore::new(tmp.path(), true).expect("store");
+        let canonical = canonical("https://mcp.example.com/mcp");
+        let issuer = Url::parse("https://auth.example").expect("url");
+        store
+            .save_authorization(&canonical, "cid", &issuer, tokens("at-old"))
+            .await
+            .expect("seed legacy grant");
+        store
+            .store
+            .update_profile(
+                &profile_id(MCP_MODEL_PROVIDER, &profile_name_for(&canonical)),
+                |profile| {
+                    profile.metadata.remove(META_GRANT_ID);
+                    Ok(())
+                },
+            )
+            .await
+            .expect("make a pre-grant-id row");
+
+        // A replacement with the same access token but a different refresh
+        // token must not be adopted as the legacy grant.
+        let mut replacement = tokens("at-old");
+        replacement.refresh_token = Some("refresh-replacement".to_string());
+        let replacement_id = store
+            .save_authorization_with_id(&canonical, "cid", &issuer, replacement)
+            .await
+            .expect("seed replacement");
+        let adopted = store
+            .adopt_legacy_grant_id_for_key(
+                &GrantKey::new(canonical.clone(), None),
+                "cid",
+                &issuer,
+                "at-old",
+                Some("refresh-at-old"),
+            )
+            .await
+            .expect("adoption verdict");
+        assert!(adopted.is_none());
+        let loaded = store
+            .load_authorization(&canonical)
+            .await
+            .expect("load replacement")
+            .expect("replacement present");
+        assert_eq!(loaded.tokens.access_token, "at-old");
+        assert_eq!(
+            loaded.tokens.refresh_token.as_deref(),
+            Some("refresh-replacement")
+        );
+        assert_eq!(loaded.grant_id.as_deref(), Some(replacement_id.as_str()));
     }
 
     #[tokio::test]
@@ -1085,5 +1380,169 @@ mod tests {
             .expect("surviving grant remains readable")
             .expect("surviving grant present");
         assert_eq!(surviving.tokens.access_token, "at-other-sealed");
+    }
+
+    #[tokio::test]
+    async fn account_slots_isolate_refresh_and_removal() {
+        let tmp = TempDir::new().expect("tmp");
+        let store = McpTokenStore::new(tmp.path(), true).expect("store");
+        let canonical = canonical("https://mcp.example.com/mcp");
+        let legacy = GrantKey::new(canonical.clone(), None);
+        let home = GrantKey::new(canonical.clone(), Some("home".to_string()));
+        let work = GrantKey::new(canonical.clone(), Some("work".to_string()));
+        let issuer = Url::parse("https://auth.example.com").expect("issuer");
+
+        assert_eq!(legacy.profile_name(), profile_name_for(&canonical));
+        assert_ne!(home.profile_name(), work.profile_name());
+        assert_ne!(home.profile_name(), legacy.profile_name());
+        assert_eq!(legacy.state_key(), canonical.resource());
+        assert_ne!(home.state_key(), work.state_key());
+        assert_ne!(home.state_key(), legacy.state_key());
+
+        let home_grant = store
+            .save_authorization_for_key_with_id(&home, "cid", &issuer, tokens("at-home"))
+            .await
+            .expect("save home");
+        store
+            .save_authorization_for_key(&work, "cid", &issuer, tokens("at-work"))
+            .await
+            .expect("save work");
+        store
+            .save_authorization_for_key(&legacy, "cid", &issuer, tokens("at-legacy"))
+            .await
+            .expect("save legacy");
+
+        let loaded_home = store
+            .load_authorization_for_key(&home)
+            .await
+            .expect("load home")
+            .expect("home grant");
+        assert_eq!(loaded_home.tokens.access_token, "at-home");
+        let rows = store.store.load().await.expect("load profiles");
+        let home_row = rows
+            .profiles
+            .get(&profile_id(MCP_MODEL_PROVIDER, home.profile_name()))
+            .expect("home profile row");
+        assert_eq!(
+            home_row.metadata.get(META_ACCOUNT).map(String::as_str),
+            Some("home")
+        );
+        assert_eq!(
+            store
+                .load_authorization_for_key(&work)
+                .await
+                .expect("load work")
+                .expect("work grant")
+                .tokens
+                .access_token,
+            "at-work"
+        );
+
+        let applied = store
+            .save_refreshed_tokens_for_key(
+                &home,
+                tokens("at-home-2"),
+                "cid",
+                &issuer,
+                Some(&home_grant),
+                "at-home",
+            )
+            .await
+            .expect("rotate home");
+        assert!(applied);
+        assert_eq!(
+            store
+                .load_authorization_for_key(&work)
+                .await
+                .expect("load work after home rotation")
+                .expect("work grant")
+                .tokens
+                .access_token,
+            "at-work"
+        );
+
+        assert!(
+            store
+                .clear_if_access_matches_for_key(&home, "at-home-2")
+                .await
+                .expect("clear home")
+        );
+        assert!(
+            store
+                .load_authorization_for_key(&home)
+                .await
+                .expect("load removed home")
+                .is_none()
+        );
+        assert!(
+            store
+                .remove_authorization_for_key(&work)
+                .await
+                .expect("remove work")
+        );
+        assert!(
+            store
+                .load_authorization_for_key(&legacy)
+                .await
+                .expect("load legacy")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_removes_only_the_requested_account_slot() {
+        let tmp = TempDir::new().expect("tmp");
+        let encrypted = McpTokenStore::new(tmp.path(), true).expect("encrypted store");
+        let canonical = canonical("https://mcp.example.com/mcp");
+        let home = GrantKey::new(canonical.clone(), Some("home".to_string()));
+        let work = GrantKey::new(canonical, Some("work".to_string()));
+        let issuer = Url::parse("https://auth.example.com").expect("issuer");
+        encrypted
+            .save_authorization_for_key(&home, "cid", &issuer, tokens("at-home"))
+            .await
+            .expect("save home");
+        encrypted
+            .save_authorization_for_key(&work, "cid", &issuer, tokens("at-work"))
+            .await
+            .expect("save work");
+        encrypted
+            .store
+            .upsert_profile(
+                AuthProfile::new_token("openai", "default", "provider-secret".to_string()),
+                true,
+            )
+            .await
+            .expect("seed provider");
+
+        let admin = McpTokenStore::open_for_admin(tmp.path(), false);
+        assert!(
+            admin
+                .remove_authorization_for_key(&home)
+                .await
+                .expect("admin removes home")
+        );
+        assert!(
+            admin
+                .load_authorization_for_key(&work)
+                .await
+                .expect("admin reads work")
+                .is_some()
+        );
+        assert!(
+            encrypted
+                .load_authorization_for_key(&home)
+                .await
+                .expect("reload home")
+                .is_none()
+        );
+        let raw = tokio::fs::read_to_string(admin.store.path())
+            .await
+            .expect("read store");
+        assert!(!raw.contains("at-work"), "work token was plaintext");
+        assert!(
+            !raw.contains("provider-secret"),
+            "provider token was plaintext"
+        );
+        assert!(raw.contains("enc2:"), "tokens must remain sealed");
     }
 }
