@@ -8832,7 +8832,7 @@ mod tests {
             (user_msg, recalls)
         }
 
-        // User-facing origin: preamble injected, one successful recall event.
+        // User-facing interactive origin: preamble injected before user text.
         let (msg, recalls) = run_case(
             &StaticRecallMemory,
             zeroclaw_api::ingress::TurnOrigin::Interactive,
@@ -8841,6 +8841,23 @@ mod tests {
         assert!(msg.starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN));
         assert!(msg.contains("remembered: the server is prod-3"));
         assert!(msg.ends_with("what server?"));
+        assert_eq!(recalls.len(), 1);
+        assert!(recalls[0].1, "recall event must report success");
+
+        // Channel origin: recalled memory appended after the stable user text
+        // so exact-prefix caches match the persisted user turn before diverging.
+        let (msg, recalls) = run_case(
+            &StaticRecallMemory,
+            zeroclaw_api::ingress::TurnOrigin::Channel,
+        )
+        .await;
+        assert!(
+            msg.starts_with("what server?\n\n"),
+            "channel turn must keep stable user text ahead of recalled memory: {msg}"
+        );
+        assert!(msg.contains(zeroclaw_memory::MEMORY_CONTEXT_OPEN));
+        assert!(msg.contains("remembered: the server is prod-3"));
+        assert!(msg.ends_with(zeroclaw_memory::MEMORY_CONTEXT_CLOSE));
         assert_eq!(recalls.len(), 1);
         assert!(recalls[0].1, "recall event must report success");
 

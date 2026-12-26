@@ -555,6 +555,16 @@ pub(crate) fn strip_memory_context_preamble<'a>(
         .unwrap_or(content)
 }
 
+/// Strip a trailing `render_memory_context` suffix off the end of `content`.
+/// Mirrors [`strip_memory_context_preamble`] for channel turns that place
+/// volatile recalled memory after the stable user message so exact-prefix
+/// caches match the persisted user turn before diverging.
+pub(crate) fn strip_memory_context_suffix<'a>(content: &'a str, suffix: Option<&str>) -> &'a str {
+    suffix
+        .and_then(|s| content.strip_suffix(s))
+        .unwrap_or(content)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2313,6 +2323,24 @@ mod tests {
         assert_eq!(
             strip_memory_context_preamble(clean, Some(&unrelated_preamble)),
             clean
+        );
+    }
+
+    #[test]
+    fn strip_memory_context_suffix_recovers_the_original_user_content() {
+        let existing = "[2026-12-26 14:00:00 UTC] what's the weather like?\n\n[turn-context] x";
+        let suffix =
+            format!("\n\n{MEMORY_CONTEXT_OPEN}\n- k: some recalled fact\n{MEMORY_CONTEXT_CLOSE}");
+        let with_suffix = format!("{existing}{suffix}");
+        assert_eq!(
+            strip_memory_context_suffix(&with_suffix, Some(&suffix)),
+            existing,
+            "must recover exactly the pre-injection user content"
+        );
+        assert_eq!(strip_memory_context_suffix(&with_suffix, None), with_suffix);
+        assert_eq!(
+            strip_memory_context_suffix("short reply", Some(&suffix)),
+            "short reply"
         );
     }
 
