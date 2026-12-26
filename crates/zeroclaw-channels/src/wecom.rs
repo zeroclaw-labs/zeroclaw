@@ -334,6 +334,19 @@ mod tests {
     }
 
     #[test]
+    fn split_text_chunks_handles_multibyte_text_without_newlines() {
+        let long = "界".repeat(1500);
+        let chunks = split_text_chunks(&long);
+        // 4500 bytes; 2048 falls inside a character, so each cut rounds down.
+        assert_eq!(chunks.len(), 3);
+        for chunk in &chunks {
+            assert!(chunk.len() <= WECOM_TEXT_MAX_BYTES);
+            assert!(std::str::from_utf8(chunk.as_bytes()).is_ok());
+        }
+        assert_eq!(chunks.concat(), long);
+    }
+
+    #[test]
     fn test_webhook_url() {
         let ch = WeComChannel::new("abc-123".into(), "wecom_test_alias", Arc::new(Vec::new));
         assert_eq!(
