@@ -1,5 +1,6 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Link, useLocation, useParams } from 'react-router-dom';
+import { workspaceFileFromHash } from './workspaceFileLink';
 import {
   ArrowLeft,
   ArrowUp,
@@ -161,12 +162,18 @@ function describeError(e: unknown): string {
 
 export default function AgentWorkspaceExplorer() {
   const { alias = '' } = useParams<{ alias: string }>();
-  const [cwd, setCwd] = useState('');
+  const file = workspaceFileFromHash(useLocation().hash);
+  return <WorkspaceBrowser key={`${alias}/${file ?? ''}`} alias={alias} initialFile={file} />;
+}
+
+function WorkspaceBrowser({ alias, initialFile }: { alias: string; initialFile: string | null }) {
+  const initialDir = initialFile ? initialFile.substring(0, initialFile.lastIndexOf('/')) : '';
+  const [cwd, setCwd] = useState(initialDir);
   const [entries, setEntries] = useState<BrowseEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState(initialFile);
   const [viewer, setViewer] = useState<AgentWorkspaceFileRead | null>(null);
   const [viewerLoading, setViewerLoading] = useState(false);
   const [viewerError, setViewerError] = useState<string | null>(null);
@@ -206,8 +213,7 @@ export default function AgentWorkspaceExplorer() {
     return idx <= 0 ? '' : cwd.slice(0, idx);
   }, [cwd]);
 
-  const openFile = async (name: string) => {
-    const full = cwd ? `${cwd}/${name}` : name;
+  const openFile = useCallback(async (full: string) => {
     const request = ++previewRequest.current;
     setSelected(full);
     setViewer(null);
@@ -221,7 +227,11 @@ export default function AgentWorkspaceExplorer() {
     } finally {
       if (request === previewRequest.current) setViewerLoading(false);
     }
-  };
+  }, [alias]);
+
+  useEffect(() => {
+    if (alias && initialFile) void openFile(initialFile);
+  }, [alias, initialFile, openFile]);
 
   const deletePath = async (name: string) => {
     const full = cwd ? `${cwd}/${name}` : name;
@@ -370,7 +380,7 @@ export default function AgentWorkspaceExplorer() {
                           if (entry.kind === 'dir') {
                             setCwd(full);
                           } else {
-                            void openFile(entry.name);
+                            void openFile(full);
                           }
                         }}
                         className="flex-1 flex items-center gap-2 px-3 py-2 text-sm text-left text-pc-text min-w-0"
@@ -424,9 +434,12 @@ export default function AgentWorkspaceExplorer() {
           </ul>
         </Card>
 
+        {/* Keep the same mobile layout while browsing from a file link. */}
         <Card
           padded={false}
-          className="overflow-hidden lg:col-span-2 flex flex-col"
+          className={`overflow-hidden lg:col-span-2 flex flex-col ${
+            initialFile && selected ? 'max-lg:order-first' : ''
+          }`}
           style={{ minHeight: '60vh' }}
         >
           {selected ? (
