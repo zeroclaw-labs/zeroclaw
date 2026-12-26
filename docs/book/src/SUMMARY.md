@@ -207,7 +207,7 @@
 - [Maintainers](./maintainers/index.md)
   - [Docs & Translations](./maintainers/docs-and-translations.md)
   - [CI & Actions](./maintainers/ci-and-actions.md)
-  - [Claude Code Skills](./maintainers/skills.md)
+  - [Coding Agent Skills](./maintainers/skills.md)
   - [PR workflow](./maintainers/pr-workflow.md)
   - [Reviewer playbook](./maintainers/reviewer-playbook.md)
   - [Labels](./maintainers/labels.md)

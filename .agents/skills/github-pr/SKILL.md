@@ -1,3 +1,8 @@
+---
+name: github-pr
+description: "Open or update GitHub pull requests with complete template bodies, labels, comments, and validation evidence. Use when the user wants to create or update a PR."
+---
+
 # Skill: github-pr
 
 Open or update a GitHub Pull Request for ZeroClaw. Handles creating new PRs with a fully filled-out template body, and updating existing PRs (title, body sections, labels, comments). Use this skill whenever the user wants to open a PR, create a pull request, update a PR, edit PR description, add labels to a PR, or sync a PR after new commits — even if they don't say "PR" explicitly (e.g., "submit this for review", "push and open for merge").
@@ -24,9 +29,7 @@ This parsed structure drives how you fill, present, and edit the PR body.
 ## Shared: Authorship Hygiene
 
 ZeroClaw PR bodies and landed commit-message tails should not include bot or AI
-attribution such as `Co-authored-by: Claude <...>`, `Co-authored-by: Codex
-<...>`, or generated footers like `Created with Claude Code` / `Generated with
-Claude Code`.
+attribution or generated tool footers from any coding agent.
 
 Before opening a PR, scan local commit messages and the drafted PR body:
 

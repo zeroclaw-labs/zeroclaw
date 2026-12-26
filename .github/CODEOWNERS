@@ -116,7 +116,7 @@
 /crates/zeroclaw-runtime/src/skills/**     @JordanTheJet @Audacity88
 /src/plugins/**                            @JordanTheJet @Audacity88
 /src/skills/**                             @JordanTheJet @Audacity88
-/.claude/skills/**                         @JordanTheJet @Audacity88
+/.agents/**                               @JordanTheJet @Audacity88
 
 # ---------------------------------------------------------------------------
 # Desktop app (Tauri)

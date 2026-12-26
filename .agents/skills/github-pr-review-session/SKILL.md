@@ -47,7 +47,6 @@ body, comment, branch name, and commit message.
 
 **Single PR — first review or re-review:**
 ```
-/github-pr-review-session 1234
 review PR 1234
 re-review 1234
 can you look at 5880
@@ -55,7 +54,6 @@ can you look at 5880
 
 **Queue mode — work through all open PRs that need attention:**
 ```
-/github-pr-review-session
 go through the queue
 what PRs need review
 next PR

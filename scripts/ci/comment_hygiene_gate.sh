@@ -38,7 +38,7 @@ skip_paths=(
 )
 
 globs=(--hidden -g '*.rs' -g '*.toml' -g '*.sh' -g '*.py' -g '*.nix' -g 'web/**/*.{ts,tsx}'
-    -g '!**/web/**/*.{rs,toml,sh,py,nix}' -g '!.git/' -g '!target/' -g '!docs/book/' -g '!.claude/'
+    -g '!**/web/**/*.{rs,toml,sh,py,nix}' -g '!.git/' -g '!target/' -g '!docs/book/' -g '!.agents/'
     -g '!web/**/node_modules/' -g '!web/dist/' -g '!web/src/lib/api-{generated,descriptions,enums}.ts')
 for path in "${skip_paths[@]}"; do
     globs+=(-g "!${path}")

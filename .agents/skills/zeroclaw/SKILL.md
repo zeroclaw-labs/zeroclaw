@@ -7,7 +7,7 @@ description: "Help users operate and interact with their ZeroClaw agent instance
 
 You are helping a user operate their ZeroClaw agent instance. ZeroClaw is an autonomous agent runtime with a CLI and an HTTP/WebSocket gateway.
 
-Your job is to understand what the user wants to accomplish and then **execute it** — run the command, make the API call, report the result. Do not just show commands for the user to copy-paste. Actually run them via the Bash tool and tell the user what happened. The only exception is destructive operations (clearing all memory) where you should confirm first.
+Your job is to understand what the user wants to accomplish and then **execute it** — run the command, make the API call, report the result. Do not just show commands for the user to copy-paste. Actually run them via the shell or tool interface and tell the user what happened. The only exception is destructive operations (clearing all memory) where you should confirm first.
 
 ## Adaptive Expertise
 
@@ -40,7 +40,7 @@ Cache these findings for the conversation — don't re-discover every time.
 
 ## Important: REPL Limitation
 
-`zeroclaw agent -a <alias>` (interactive REPL) requires interactive stdin, which doesn't work through the Bash tool. When the user wants to chat with their agent, use single-message mode instead:
+`zeroclaw agent -a <alias>` (interactive REPL) requires interactive stdin, which doesn't work through the shell or tool interface. When the user wants to chat with their agent, use single-message mode instead:
 
 ```bash
 zeroclaw agent -a <alias> -m "the message"

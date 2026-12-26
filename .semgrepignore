@@ -21,7 +21,7 @@ docs/book/theme/
 *.hbs
 
 # Selected skill docs contain illustrative protocol and token placeholders. Keep
-# executable tooling elsewhere under .claude/ in scan scope.
-.claude/skills/zeroclaw/SKILL.md
-.claude/skills/zeroclaw/references/cli-reference.md
-.claude/skills/zeroclaw/references/rest-api.md
+# executable tooling elsewhere under .agents/ in scan scope.
+.agents/skills/zeroclaw/SKILL.md
+.agents/skills/zeroclaw/references/cli-reference.md
+.agents/skills/zeroclaw/references/rest-api.md

@@ -22,17 +22,12 @@ The protocol encodes operational details rooted in RFC #5577 (governance), RFC #
 
 ## Invocation
 
-```
-/github-issue-triage              → accounting: show backlog state, prompt for mode
-/github-issue-triage 123          → triage a single issue by number
-/github-issue-triage <url>        → triage a single issue by URL
-/github-issue-triage triage       → process new/untriaged issues
-/github-issue-triage sweep        → full backlog sweep
-/github-issue-triage stale        → maintainer stale-policy enforcement pass
-/github-issue-triage wont-fix     → architectural won't-fix pass
-```
+Use plain-language requests such as `triage issue 123`, `triage <url>`,
+`triage new issues`, `sweep the issue backlog`, `run the stale-policy pass`,
+or `run the architectural won't-fix pass`. The exact command syntax depends on
+the coding agent.
 
-**No args:** Run the accounting pass from `references/triage-protocol.md` §1. Show current backlog state and prompt the user to choose a mode. Do not begin any triage action until the user selects one.
+**No specific mode:** Run the accounting pass from `references/triage-protocol.md` §1. Show current backlog state and prompt the user to choose a mode. Do not begin any triage action until the user selects one.
 
 ## Quick Reference: Modes
 

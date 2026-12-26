@@ -1,6 +1,11 @@
+---
+name: squash-merge
+description: "Squash-merge a PR through the merge queue after release-line, review, CI, and attribution checks. Use when the user explicitly asks to land a specific PR."
+---
+
 # Skill: squash-merge
 
-Squash-merge a PR into `zeroclaw-labs/zeroclaw` `master` through the merge queue, after release-line, review, CI, and attribution checks. Use this skill when the user explicitly mentions squash-merging, merging a specific PR number, landing a PR, or 合入 — e.g. "squash-merge #123", "merge PR 456", "land #789", "合入 #123", "/squash-merge 123". Do **not** trigger on vague phrases like "ship it" or "merge it" without a PR number or clear upstream-merge context.
+Squash-merge a PR into `zeroclaw-labs/zeroclaw` `master` through the merge queue, after release-line, review, CI, and attribution checks. Use this skill when the user explicitly mentions squash-merging, merging a specific PR number, landing a PR, or 合入 — e.g. "squash-merge #123", "merge PR 456", "land #789", "合入 #123", "squash-merge 123". Do **not** trigger on vague phrases like "ship it" or "merge it" without a PR number or clear upstream-merge context.
 
 ## Related Skills
 
