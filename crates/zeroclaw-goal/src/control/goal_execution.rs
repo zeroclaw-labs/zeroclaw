@@ -2887,9 +2887,24 @@ mod tests {
             .await;
     }
 
+    #[tokio::test]
+    async fn racing_handoff_keeps_rejection_when_audit_write_fails() {
+        exercise_control_registration(
+            ControlRegistration::RacingHandoffExhausted,
+            AuditWrite::Fails,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn closed_boundary_keeps_wait_error_when_audit_write_fails() {
+        exercise_control_registration(ControlRegistration::BoundaryClosed, AuditWrite::Fails).await;
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ControlRegistration {
         Ready,
+        BoundaryClosed,
         ActiveWorkerExhausted,
         HandoffExhausted,
         RacingHandoffExhausted,
@@ -3066,11 +3081,29 @@ mod tests {
             supervisor
                 .hand_off_pending_boundaries(&scope, &checkpoint)
                 .await;
+        } else if case == ControlRegistration::BoundaryClosed {
+            supervisor.close_pending_boundaries(Some(&session)).await;
         }
         drop(ordinary);
         let result = tokio::time::timeout(std::time::Duration::from_secs(1), deferred.wait())
             .await
             .unwrap();
+        if case == ControlRegistration::BoundaryClosed {
+            let closed = result.unwrap_err();
+            assert!(matches!(closed.response(), GoalResponse::Stale));
+            assert_eq!(closed.registration_error(), None);
+            let cause = std::error::Error::source(&closed).unwrap();
+            assert_eq!(cause.to_string(), GoalCheckpointClosed.to_string());
+            assert_eq!(
+                cause.source().unwrap().to_string(),
+                "fixture intent settlement unavailable"
+            );
+            assert!(driver.command.try_lock().is_ok());
+            assert!(driver.boundary.try_lock().is_ok());
+            assert!(supervisor.pending_boundaries.lock().await.is_empty());
+            assert_rejected_intent(&registry, audit);
+            return;
+        }
         if case != ControlRegistration::Ready {
             let rejected = result.unwrap_err();
             assert_eq!(

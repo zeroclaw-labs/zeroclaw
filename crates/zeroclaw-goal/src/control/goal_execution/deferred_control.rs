@@ -640,7 +640,7 @@ impl GoalDeferredControl {
                         response: GoalResponse::Stale,
                         cause: match rejection {
                             Some(rejection) => cause.context(rejection),
-                            None => cause,
+                            None => cause.context(error),
                         },
                     });
                 }
