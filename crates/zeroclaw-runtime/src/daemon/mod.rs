@@ -2617,6 +2617,26 @@ async fn wait_for_heartbeat_tick(
     }
 }
 
+/// Record how a tick ended and return the failure count and priority that set
+/// the next adaptive interval. Every exit that starts another wait goes through
+/// here, so that wait never reads an earlier tick's outcome.
+fn finish_heartbeat_tick(
+    metrics: &parking_lot::Mutex<crate::heartbeat::engine::HeartbeatMetrics>,
+    started: std::time::Instant,
+    failed: bool,
+    has_high_priority: bool,
+) -> Option<(u64, bool)> {
+    #[allow(clippy::cast_precision_loss)]
+    let elapsed = started.elapsed().as_millis() as f64;
+    let mut m = metrics.lock();
+    if failed {
+        m.record_failure(elapsed);
+    } else {
+        m.record_success(elapsed);
+    }
+    Some((m.consecutive_failures, has_high_priority))
+}
+
 async fn run_heartbeat_worker(
     config: Config,
     execution_capability: crate::live_config_authority::AgentExecutionCapability,
@@ -2760,9 +2780,8 @@ async fn run_heartbeat_worker(
                     status: TaskStatus::Active,
                 });
             } else {
-                #[allow(clippy::cast_precision_loss)]
-                let elapsed = tick_start.elapsed().as_millis() as f64;
-                metrics.lock().record_success(elapsed);
+                previous_tick =
+                    finish_heartbeat_tick(&metrics, tick_start, false, has_high_priority);
                 continue;
             }
         }
@@ -2816,9 +2835,8 @@ async fn run_heartbeat_worker(
                             "heartbeat phase 1: skip (nothing to do)"
                         );
                         crate::health::mark_component_ok("heartbeat");
-                        #[allow(clippy::cast_precision_loss)]
-                        let elapsed = tick_start.elapsed().as_millis() as f64;
-                        metrics.lock().record_success(elapsed);
+                        previous_tick =
+                            finish_heartbeat_tick(&metrics, tick_start, false, has_high_priority);
                         continue;
                     }
                     ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"selected": indices.len(), "total": tasks.len()})), "heartbeat phase 1: running task subset");
@@ -3067,19 +3085,8 @@ async fn run_heartbeat_worker(
             }
         }
 
-        // Update metrics
-        #[allow(clippy::cast_precision_loss)]
-        let tick_elapsed = tick_start.elapsed().as_millis() as f64;
-        {
-            let mut m = metrics.lock();
-            if tick_had_error {
-                m.record_failure(tick_elapsed);
-            } else {
-                m.record_success(tick_elapsed);
-            }
-        }
-
-        previous_tick = Some((metrics.lock().consecutive_failures, has_high_priority));
+        previous_tick =
+            finish_heartbeat_tick(&metrics, tick_start, tick_had_error, has_high_priority);
     }
 }
 
