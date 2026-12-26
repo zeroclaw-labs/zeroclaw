@@ -9228,6 +9228,7 @@ fn spawn_scoped_typing_task(
 
         loop {
             tokio::select! {
+                biased;
                 () = stop_signal.cancelled() => break,
                 _ = interval.tick() => {
                     if let Err(e) = channel.start_typing(&recipient).await {
@@ -9384,7 +9385,8 @@ async fn stop_matrix_single_message_typing_scope(mut scope: MatrixSingleMessageT
 }
 
 struct ScopedTypingTask {
-    cancellation_token: CancellationToken,
+    // Aborting a turn skips pause(). Let the worker run stop_typing() on its way out.
+    stop_on_drop: tokio_util::sync::DropGuard,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -9416,7 +9418,7 @@ impl ScopedTypingController {
             cancellation_token.clone(),
         );
         *task = Some(ScopedTypingTask {
-            cancellation_token,
+            stop_on_drop: cancellation_token.drop_guard(),
             handle,
         });
     }
@@ -9424,7 +9426,7 @@ impl ScopedTypingController {
     async fn pause(&self) {
         let task = self.task.lock().await.take();
         if let Some(task) = task {
-            task.cancellation_token.cancel();
+            drop(task.stop_on_drop);
             log_worker_join_result(task.handle.await);
         }
     }
@@ -47018,6 +47020,44 @@ api_key = "other-key"
         let stops = channel_impl.stop_typing_calls.load(Ordering::SeqCst);
         assert_eq!(starts, 1, "start_typing should be called once");
         assert_eq!(stops, 1, "stop_typing should be called once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aborting_a_channel_message_stops_typing_without_another_refresh() {
+        let channel = Arc::new(RecordingChannel::default());
+        let ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel.clone(),
+            Arc::new(SlowModelProvider {
+                delay: Duration::from_secs(60),
+            }),
+            Default::default(),
+            Default::default(),
+            "test-provider",
+            None,
+        );
+        let turn = ::zeroclaw_spawn::spawn!(process_channel_message(
+            ctx,
+            zeroclaw_api::channel::ChannelMessage {
+                explicitly_addressed: true,
+                ..message_sent_hook_test_message()
+            },
+            CancellationToken::new(),
+        ));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while channel.start_typing_calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the turn should start typing");
+
+        // A generation that fails to drain on reload has its message tasks aborted.
+        turn.abort();
+        assert!(turn.await.unwrap_err().is_cancelled());
+        let interval = Duration::from_secs(CHANNEL_TYPING_REFRESH_INTERVAL_SECS);
+        tokio::time::sleep(interval * 2).await;
+        assert_eq!(channel.stop_typing_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(channel.start_typing_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
