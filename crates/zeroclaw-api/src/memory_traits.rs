@@ -240,7 +240,7 @@ pub struct ProceduralMessage {
     pub name: Option<String>,
 }
 
-/// Search strategy for memory recall.
+/// Search strategy for memory recall. On shared SQLite memory, explicitly requesting `embedding` or `hybrid` may send the query text to the configured embedding provider even when `bm25` is the default.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
