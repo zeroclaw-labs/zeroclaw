@@ -164,35 +164,80 @@ publishes it at save time; when it does not, the CLI saves the file and
 reports the edit pending reload, or fails without saving. See
 [When authorization edits take effect](../security/authentication.md#when-authorization-edits-take-effect).
 
-On Unix, direct edits to `pacing.step_timeout_secs`, `scheduler.max_tasks` and
-`scheduler.max_concurrent` are another exception. The supervised daemon watches
-the file it loaded and publishes a new value for these settings without a
-reload. The setting has to be in the file already and not come from an
-environment variable, and the other settings in the file have to stay as they
-were when the daemon started watching it. The file and its directory must
-belong to the daemon's user and not be writable by anyone else. If the daemon
-can't use the file when it starts, it logs the reason and direct edits need a
-reload.
-
-If another writer has just changed one of the three and the file still holds
-the older value, the daemon refuses that whole save. Save the file again with
-the other writer's value, or with a new one, to publish it. The daemon reads
-another writer's save within a few seconds. From then on it can't tell an old
-editor buffer from a deliberate change back, so reopen the file before you edit
-it.
-
-A setting the file leaves out counts as the value the daemon started with. Once
-another writer changes it, direct edits need a reload, or that setting put back
-as it was.
-
-A refused edit stays on disk, the running values stay in place, and the daemon
-logs `Disk config change not applied` with the reason. Saving through the
-dashboard, the CLI or RPC can also change the rest of the file. Direct edits
-then need a reload, or the other settings put back as they were.
+On Unix, direct edits to a fixed set of limits and timings are another
+exception. The supervised daemon watches the file it loaded and publishes them
+without a reload. See
+[Direct edits to a supervised Unix installation](#direct-edits-to-a-supervised-unix-installation).
 
 Standalone `zeroclaw gateway start` has no daemon supervisor. Its reload
 endpoint returns a restart-required response because there is no outer daemon
 loop to signal.
+
+### Direct edits to a supervised Unix installation
+
+For a non-ephemeral Unix daemon using its original V4 file, the observer
+checks `config.toml` about once a second and waits another 250 ms for a
+stable edit. It accepts regular files up to 1 MiB owned by the daemon user
+in a directory owned by that user. Symlinks, hard-linked files and files or
+directories writable by a group or other users are ineligible. If the daemon
+can't use the file when it starts, it logs the reason and direct edits need a
+reload.
+
+You can set an omitted field to an eligible value, including a previously
+unset optional limit. You can edit several of these fields together in one
+revision. Removing the key to restore an inherited default requires an
+explicit reload.
+
+| Section | Eligible fields |
+| --- | --- |
+| `pacing` | `step_timeout_secs` |
+| `scheduler` | `max_tasks`, `max_concurrent`, `max_run_history` |
+| `reliability` | `scheduler_poll_secs`, `scheduler_retries` |
+| `heartbeat` | `interval_minutes`, `min_interval_minutes`, `max_interval_minutes`, `task_timeout_secs`, `max_run_history`, `adaptive` |
+| `knowledge` | `max_nodes` |
+| `observability` | `log_persistence_max_entries` |
+| Existing `runtime_profiles.<alias>` with ASCII letters, digits, underscores or hyphens | `max_history_messages`, `max_system_prompt_chars`, `max_tool_result_chars`, `keep_tool_context_turns`, `memory_recall_limit` |
+
+Use positive integers up to 4,294,967,295. Only `scheduler_retries` and
+`keep_tool_context_turns` also accept a change to or from zero. Use a TOML
+boolean for `adaptive`. A zero on any other field can disable a limit. Use
+the supervised writer to cross that boundary, then deliberately reload to
+resume direct file observation against the new baseline.
+
+For coordinated changes, replace the file atomically. A pause between
+in-place writes can look like a completed edit. Keep the minimum heartbeat
+interval positive and at or below the maximum. The two bounds may be equal.
+
+Removing a field, editing an environment-owned value, adding a profile or
+mixing in any other setting leaves the entire change pending operator
+review. The observer never rewrites the file or requests a daemon reload.
+Changing other TOML content suspends this path until you restore that
+content or deliberately reload. Saving through the dashboard, the CLI or RPC
+can change it too.
+
+An edit is published only when every eligible field in the file agrees with
+the running configuration. A field the file leaves out counts as the value
+the daemon started with. If another writer has just changed one of these
+fields and the file still holds the older value, the daemon refuses that whole
+save. RPC `config/get` shows the running values. Save the file again with the
+other writer's value, or with a new one, to publish the whole edit. Saving the
+refused value again does not publish it. Use the supervised writer to request
+that exact value.
+
+The daemon reads another writer's save within a few seconds. From then on it
+can't tell an old editor buffer from a deliberate change back, so reopen the
+file before you edit it.
+
+A refused edit stays on disk and the running values stay in place. The daemon
+logs `Disk config change not applied` with the reason, once, and leaves that
+file alone until it or the running configuration changes. A file that it could
+not open or read is the exception, and is tried again. Publication alone does
+not establish that an individual consumer has applied a change.
+
+To roll back an edit to a previously explicit eligible value, set that
+value again. For an added optional key, restore the earlier file and
+explicitly reload to resume inheritance. Increasing a retention limit
+cannot recover entries already trimmed.
 
 ## Published pair and writer serialization
 
