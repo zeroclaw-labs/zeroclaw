@@ -4221,18 +4221,20 @@ async fn run_tool_call_loop_scoped<'a>(
         }
 
         // ── Progress: LLM responded ─────────────────────────────
-        // Emitted AFTER the narration relay above: draft updaters flush on
-        // Status boundaries, and flushing before the turn's narration Text is
-        // queued would deliver the pre-tool message a boundary late for
-        // multi_message channels.
+        // Emitted AFTER the narration relay above. The narration boundary and
+        // optional status line are separate events: suppressing status text
+        // must not move the completed pre-tool narration to a later boundary
+        // on multi_message channels.
         if let Some(ref tx) = on_delta {
-            let llm_secs = llm_started_at.elapsed().as_secs();
-            let _ = tx
-                .send(StreamDelta::Status(format!(
-                    "\u{1f4ac} Got {} tool call(s) ({llm_secs}s)\n",
-                    tool_calls.len()
-                )))
-                .await;
+            let _ = tx.send(StreamDelta::NarrationBoundary).await;
+            if let Some(status) = progress::render_tool_round_status(
+                knobs.tool_status_mode,
+                iteration,
+                tool_calls.len(),
+                llm_started_at.elapsed().as_secs(),
+            ) {
+                let _ = tx.send(StreamDelta::Status(status)).await;
+            }
         }
 
         // A cancel that lands while a call waits for approval ends preparation

@@ -5298,11 +5298,12 @@ mod tests {
              temperature = 0.25\n",
         );
         let test_probe_gate::Gate { reached, release } = test_probe_gate::arm(&cfg_path);
-        let other_writer = async {
+        // Keep the config-loading writer out of join!'s inline future state.
+        let other_writer = Box::pin(async {
             reached.await.unwrap();
             set_prop_as_another_writer(&tmp, "providers.models.openai.trial.model", "other").await;
             let _ = release.send(test_probe_gate::Release::Reject);
-        };
+        });
         let (result, ()) = tokio::join!(
             tool.execute(json!({
                 "action": "set_default",

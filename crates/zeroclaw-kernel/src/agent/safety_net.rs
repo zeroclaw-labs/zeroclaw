@@ -665,6 +665,7 @@ async fn safety_net_thinking_never_leaks_into_draft_or_chunks() {
             crate::agent::loop_::StreamDelta::ToolStart { .. }
             | crate::agent::loop_::StreamDelta::ToolComplete { .. }
             | crate::agent::loop_::StreamDelta::Lifecycle(_)
+            | crate::agent::loop_::StreamDelta::NarrationBoundary
             | crate::agent::loop_::StreamDelta::FlushBarrier(_) => continue,
         };
         assert!(

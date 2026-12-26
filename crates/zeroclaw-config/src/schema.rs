@@ -6469,6 +6469,12 @@ impl Config {
                 .get(alias)
                 .map(ActiveStorage::Postgres)
                 .unwrap_or(ActiveStorage::None),
+            "mariadb" | "mysql" => self
+                .storage
+                .mariadb
+                .get(alias)
+                .map(ActiveStorage::Mariadb)
+                .unwrap_or(ActiveStorage::None),
             "qdrant" => self
                 .storage
                 .qdrant
@@ -6498,6 +6504,8 @@ pub enum ActiveStorage<'a> {
     Sqlite(&'a SqliteStorageConfig),
     /// PostgreSQL storage instance.
     Postgres(&'a PostgresStorageConfig),
+    /// MariaDB/MySQL storage instance.
+    Mariadb(&'a MariadbStorageConfig),
     /// Qdrant storage instance.
     Qdrant(&'a QdrantStorageConfig),
     /// Markdown directory storage instance.
@@ -6512,6 +6520,7 @@ impl ActiveStorage<'_> {
             ActiveStorage::None => "none",
             ActiveStorage::Sqlite(_) => "sqlite",
             ActiveStorage::Postgres(_) => "postgres",
+            ActiveStorage::Mariadb(_) => "mariadb",
             ActiveStorage::Qdrant(_) => "qdrant",
             ActiveStorage::Markdown(_) => "markdown",
         }
@@ -14544,7 +14553,8 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 /// parallel to `[providers.models.<type>.<alias>]`. Each backend has its own typed
 /// config struct. `MemoryConfig.backend` carries a dotted reference (`"sqlite.default"`,
 /// `"postgres.work"`) that resolves to one of these entries via
-/// [`Config::resolve_active_storage`].
+/// [`Config::resolve_active_storage`]. Supported kinds: SQLite (default),
+/// PostgreSQL, MariaDB/MySQL, Qdrant, and Markdown.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "storage"]
@@ -14557,6 +14567,11 @@ pub struct StorageConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub postgres: HashMap<String, PostgresStorageConfig>,
+    /// MariaDB/MySQL storage instances (`[storage.mariadb.<alias>]`).
+    /// Keyword recall only; embeddings/vector search are not stored.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub mariadb: HashMap<String, MariadbStorageConfig>,
     /// Qdrant storage instances (`[storage.qdrant.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -14617,6 +14632,50 @@ impl Default for PostgresStorageConfig {
             connect_timeout_secs: None,
             vector_enabled: false,
             vector_dimensions: default_pgvector_dimensions(),
+        }
+    }
+}
+
+/// MariaDB/MySQL storage backend (`[storage.mariadb.<alias>]`).
+///
+/// Mirrors the PostgreSQL connection fields. Persists memory rows without
+/// embeddings: CRUD plus case-insensitive substring recall. `[memory]
+/// embedding_*`, `search_mode`, and vector settings have no effect while this
+/// backend is active. Native MariaDB `VECTOR` support is not implemented.
+/// Requires MariaDB 11.4.5+ (CI tests 11.8) or MySQL 8.0.17+ for the NO PAD
+/// collation used by exact keys and scope identifiers; recall also uses
+/// `CAST(... AS DOUBLE)`.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "storage_mariadb"]
+#[serde(default)]
+pub struct MariadbStorageConfig {
+    /// Connection URL (e.g. `"mysql://user:pass@host:3306/zeroclaw"`).
+    /// Accepts legacy aliases: dbURL, database_url, databaseUrl.
+    #[serde(alias = "dbURL", alias = "database_url", alias = "databaseUrl")]
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub db_url: Option<String>,
+    /// Optional database name. Empty uses the database from `db_url`;
+    /// the PostgreSQL default `"public"` is treated as unset for
+    /// MariaDB/MySQL compatibility.
+    pub schema: String,
+    /// Table name for memory entries.
+    pub table: String,
+    /// Optional connection timeout in seconds.
+    pub connect_timeout_secs: Option<u64>,
+    /// Require TLS for the connection.
+    pub tls: bool,
+}
+
+impl Default for MariadbStorageConfig {
+    fn default() -> Self {
+        Self {
+            db_url: None,
+            schema: String::new(),
+            table: default_storage_table(),
+            connect_timeout_secs: None,
+            tls: false,
         }
     }
 }
@@ -18942,6 +19001,11 @@ pub struct ChannelsConfig {
     /// not forwarded as individual channel messages. Default: `false`.
     #[serde(default = "default_false")]
     pub show_tool_calls: bool,
+    /// Controls the tool-round progress status emitted into streaming channel
+    /// drafts. Applies globally to orchestrated channels and CLI streaming,
+    /// and is read from live config at turn start.
+    #[serde(default)]
+    pub tool_status_mode: ToolStatusMode,
     /// Periodic plain-text liveness notices during channel turns. Zero disables
     /// them (default). Nonzero values are clamped to 15..3600 seconds. Notices
     /// contain no tool arguments, model reasoning or completion claims.
@@ -19550,6 +19614,7 @@ impl Default for ChannelsConfig {
             ack_reaction_done: default_ack_reaction_done(),
             ack_reaction_error: default_ack_reaction_error(),
             show_tool_calls: false,
+            tool_status_mode: ToolStatusMode::default(),
             message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -19666,6 +19731,23 @@ pub enum StreamReasoningMode {
     Status,
     /// Emit raw provider reasoning text into the Matrix progress draft.
     Full,
+}
+
+/// What the runtime emits as the tool-round progress status on streaming
+/// channel drafts after the model requests tool calls.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ToolStatusMode {
+    /// Emit the legacy tool-round summary with tool-call count and duration.
+    Detailed,
+    /// Emit the liveness-only thinking status line (default).
+    #[default]
+    Thinking,
+    /// Emit nothing for the tool-round status.
+    Off,
 }
 
 /// Base policy for Matrix single-message tool argument progress.
@@ -40919,6 +41001,7 @@ auto_save = true
         let storage = StorageConfig::default();
         assert!(storage.sqlite.is_empty());
         assert!(storage.postgres.is_empty());
+        assert!(storage.mariadb.is_empty());
         assert!(storage.qdrant.is_empty());
         assert!(storage.markdown.is_empty());
     }
@@ -40949,6 +41032,59 @@ auto_save = true
         assert_eq!(pg.vector_dimensions, 1536);
         assert_eq!(pg.schema, "public");
         assert_eq!(pg.table, "memories");
+    }
+
+    #[test]
+    async fn storage_mariadb_defaults_and_roundtrip() {
+        let toml = r#"
+            [mariadb.default]
+            dbURL = "mysql://user:pw@host:3306/zeroclaw"
+        "#;
+        let parsed: StorageConfig = toml::from_str(toml).unwrap();
+        let db = parsed.mariadb.get("default").expect("alias present");
+        assert_eq!(
+            db.db_url.as_deref(),
+            Some("mysql://user:pw@host:3306/zeroclaw")
+        );
+        assert_eq!(db.schema, "");
+        assert_eq!(db.table, "memories");
+        assert!(!db.tls);
+
+        let toml = r#"
+            [mariadb.work]
+            db_url = "mysql://user:pw@host:3306/zeroclaw"
+            schema = "zeroclaw_mem"
+            table = "agent_memories"
+            connect_timeout_secs = 5
+            tls = true
+        "#;
+        let parsed: StorageConfig = toml::from_str(toml).unwrap();
+        let db = parsed.mariadb.get("work").expect("alias present");
+        assert_eq!(db.schema, "zeroclaw_mem");
+        assert_eq!(db.table, "agent_memories");
+        assert_eq!(db.connect_timeout_secs, Some(5));
+        assert!(db.tls);
+    }
+
+    #[test]
+    async fn resolve_active_storage_accepts_mariadb_and_mysql_names() {
+        let mut config = Config::default();
+        config
+            .storage
+            .mariadb
+            .insert("default".to_string(), MariadbStorageConfig::default());
+
+        config.memory.backend = "mariadb.default".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mariadb(_)
+        ));
+
+        config.memory.backend = "mysql.default".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mariadb(_)
+        ));
     }
 
     #[test]
@@ -41203,9 +41339,34 @@ auto_save = true
         assert!(c.discord.is_empty());
         assert!(c.wecom_ws.is_empty());
         assert!(!c.show_tool_calls);
+        assert_eq!(c.tool_status_mode, ToolStatusMode::Thinking);
         assert_eq!(
             c.max_concurrent_per_channel,
             default_channel_max_concurrent_per_channel()
+        );
+    }
+
+    #[test]
+    async fn channels_tool_status_mode_defaults_and_round_trips() {
+        let parsed: ChannelsConfig = toml::from_str("cli = true").unwrap();
+        assert_eq!(parsed.tool_status_mode, ToolStatusMode::Thinking);
+
+        for (raw, expected) in [
+            ("thinking", ToolStatusMode::Thinking),
+            ("detailed", ToolStatusMode::Detailed),
+            ("off", ToolStatusMode::Off),
+        ] {
+            let parsed: ChannelsConfig =
+                toml::from_str(&format!("cli = true\ntool_status_mode = \"{raw}\"")).unwrap();
+            assert_eq!(parsed.tool_status_mode, expected);
+            let reparsed: ChannelsConfig =
+                toml::from_str(&toml::to_string(&parsed).unwrap()).unwrap();
+            assert_eq!(reparsed.tool_status_mode, expected);
+        }
+
+        assert!(
+            toml::from_str::<ChannelsConfig>("cli = true\ntool_status_mode = \"internal\"")
+                .is_err()
         );
     }
 
@@ -41573,6 +41734,7 @@ auto_save = true
                 max_in_flight_messages: default_channel_max_in_flight_messages(),
                 ack_reactions: true,
                 show_tool_calls: true,
+                tool_status_mode: ToolStatusMode::default(),
                 message_progress_interval_secs: 0,
                 model_fallback_notice: ModelFallbackNotice::default(),
                 provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -44733,6 +44895,7 @@ access_token = "tok"
             max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: true,
+            tool_status_mode: ToolStatusMode::default(),
             message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -45424,6 +45587,7 @@ allowed_numbers = ["+1", "+2"]
             max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: true,
+            tool_status_mode: ToolStatusMode::default(),
             message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -55214,6 +55378,30 @@ channel = "notion"
             "{written}"
         );
 
+        // The same aliases for a MariaDB store's `db_url`, under a keyed alias.
+        for alias in ["dbURL", "database_url", "databaseUrl"] {
+            let (written, reloaded) = edit_incrementally(
+                &format!("{current}\n[storage.mariadb.main]\n{alias} = \"mysql://keep\"\n"),
+                |config| {
+                    config.storage.mariadb.get_mut("main").unwrap().db_url =
+                        Some("mysql://edited".to_string());
+                    vec!["storage.mariadb.main.db_url"]
+                },
+            )
+            .await;
+            assert_eq!(
+                reloaded.storage.mariadb["main"].db_url.as_deref(),
+                Some("mysql://edited"),
+                "alias `{alias}`:\n{written}"
+            );
+            let parsed: toml::Value = toml::from_str(&written).unwrap();
+            let main = parsed["storage"]["mariadb"]["main"].as_table().unwrap();
+            assert!(
+                main.contains_key("db_url") && !main.contains_key(alias),
+                "edit must replace alias `{alias}` with `db_url`:\n{written}"
+            );
+        }
+
         // `allowed_paths` for a risk profile's `allowed_roots`.
         let (written, reloaded) = edit_incrementally(
             &format!("{current}\n[risk_profiles.default]\nallowed_paths = [\"/srv/keep\"]\n"),
@@ -55794,21 +55982,26 @@ channel = "notion"
                 &format!("{section}.enabled"),
             ));
         }
-        for spellings in [
-            ["db_url", "dbURL"],
-            ["db_url", "database_url"],
-            ["db_url", "databaseUrl"],
-            ["dbURL", "database_url"],
-            ["dbURL", "databaseUrl"],
-            ["database_url", "databaseUrl"],
+        for (backend, values) in [
+            ("postgres", ["\"postgres://keep\"", "\"postgres://other\""]),
+            ("mariadb", ["\"mysql://keep\"", "\"mysql://other\""]),
         ] {
-            cases.push(spelling_case(
-                &["storage", "postgres", ANY_KEY],
-                "storage.postgres.work",
-                spellings,
-                ["\"postgres://keep\"", "\"postgres://other\""],
-                "storage.postgres.work.db_url",
-            ));
+            for spellings in [
+                ["db_url", "dbURL"],
+                ["db_url", "database_url"],
+                ["db_url", "databaseUrl"],
+                ["dbURL", "database_url"],
+                ["dbURL", "databaseUrl"],
+                ["database_url", "databaseUrl"],
+            ] {
+                cases.push(spelling_case(
+                    &["storage", backend, ANY_KEY],
+                    &format!("storage.{backend}.work"),
+                    spellings,
+                    values,
+                    &format!("storage.{backend}.work.db_url"),
+                ));
+            }
         }
         for (spellings, values) in [
             (
@@ -61565,6 +61758,10 @@ allowed_users = []
         assert!(
             direct_channel_paths.contains(&"channels.show_tool_calls"),
             "root [channels] settings should include show_tool_calls: {direct_channel_paths:?}"
+        );
+        assert!(
+            direct_channel_paths.contains(&"channels.tool_status_mode"),
+            "root [channels] settings should include tool_status_mode: {direct_channel_paths:?}"
         );
         assert!(
             direct_channel_paths.contains(&"channels.ack_reactions"),
