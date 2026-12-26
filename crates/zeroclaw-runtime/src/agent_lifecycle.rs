@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use zeroclaw_api::memory_traits::Memory;
+use zeroclaw_api::session_backend::SessionBackend;
 use zeroclaw_config::alias_refs::{self, AliasKind};
 use zeroclaw_config::schema::Config;
 use zeroclaw_infra::acp_session_store::AcpSessionStore;
-use zeroclaw_infra::session_backend::SessionBackend;
 
 #[derive(Debug, Clone)]
 pub struct AgentDeletePreflight {
