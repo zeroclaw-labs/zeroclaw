@@ -253,6 +253,24 @@ struct ResponseMessage {
     tool_calls: Option<Vec<NativeToolCall>>,
 }
 
+/// Copilot splits one assistant turn across several choices for some models
+/// (for example Claude): the text arrives in one choice and the tool calls in
+/// another. Keep the first non-empty text and the tool calls of every choice.
+fn merge_choices(choices: Vec<Choice>) -> Option<ResponseMessage> {
+    let mut choices = choices.into_iter();
+    let mut merged = choices.next()?.message;
+    for choice in choices {
+        let message = choice.message;
+        if merged.content.as_deref().is_none_or(str::is_empty) && message.content.is_some() {
+            merged.content = message.content;
+        }
+        if let Some(calls) = message.tool_calls {
+            merged.tool_calls.get_or_insert_with(Vec::new).extend(calls);
+        }
+    }
+    Some(merged)
+}
+
 // ── ModelProvider ─────────────────────────────────────────────────────
 
 pub struct CopilotModelProvider {
@@ -513,7 +531,7 @@ impl CopilotModelProvider {
             cache_creation_input_tokens: None,
             ..Default::default()
         });
-        let choice = api_response.choices.into_iter().next().ok_or_else(|| {
+        let message = merge_choices(api_response.choices).ok_or_else(|| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -523,8 +541,7 @@ impl CopilotModelProvider {
             anyhow::Error::msg("No response from GitHub Copilot")
         })?;
 
-        let tool_calls = choice
-            .message
+        let tool_calls = message
             .tool_calls
             .unwrap_or_default()
             .into_iter()
@@ -539,7 +556,7 @@ impl CopilotModelProvider {
             .collect();
 
         Ok(ProviderChatResponse {
-            text: choice.message.content,
+            text: message.content,
             tool_calls,
             usage,
             reasoning_content: None,
@@ -1242,6 +1259,64 @@ pub(super) mod tests {
         let json = r#"{"choices": [{"message": {"content": "Hello"}}]}"#;
         let resp: ApiChatResponse = serde_json::from_str(json).unwrap();
         assert!(resp.usage.is_none());
+    }
+
+    #[tokio::test]
+    async fn send_chat_request_reads_tool_calls_from_every_choice() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Copilot splits one turn across choices for some models: the text
+        // arrives in one choice and the tool call in another.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [
+                    {"message": {"content": "Let me check the weather."}},
+                    {"message": {"tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "weather", "arguments": "{\"city\":\"Paris\"}"}
+                    }]}}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cache_path = temp.path().join("copilot");
+        let cache = admit_cache_dir(&cache_path).unwrap();
+        let key = ApiKeyInfo {
+            token: "test-copilot-token".into(),
+            expires_at: i64::MAX,
+            endpoints: Some(ApiEndpoints {
+                api: Some(server.uri()),
+            }),
+        };
+        write_file_secure(
+            &cache,
+            "api-key.json",
+            &serde_json::to_string(&key).unwrap(),
+        )
+        .await
+        .unwrap();
+        let provider =
+            CACHE_DIR.sync_scope(cache_path, || CopilotModelProvider::builder("test").build());
+
+        let messages = CopilotModelProvider::convert_messages(&[ChatMessage::user("weather?")]);
+        let response = provider
+            .send_chat_request(messages, None, "test-model", None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(response.text.as_deref(), Some("Let me check the weather."));
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].id, "call_1");
+        assert_eq!(response.tool_calls[0].name, "weather");
+        assert_eq!(response.tool_calls[0].arguments, "{\"city\":\"Paris\"}");
     }
 
     #[test]
