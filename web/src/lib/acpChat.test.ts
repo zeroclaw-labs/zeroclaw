@@ -135,6 +135,16 @@ test('ACP terminal metadata maps to context and usage without losing null usage'
   });
 });
 
+test('ACP prompt results carry Codex usage availability only as a boolean', () => {
+  const done = (zeroclaw: Record<string, unknown>) => acpPromptResultToWsMessage({
+    content: 'done', stopReason: 'end_turn', _meta: { zeroclaw },
+  });
+  assert.equal(done({ codexUsageAvailable: true }).codex_usage_available, true);
+  assert.equal(done({ codexUsageAvailable: false }).codex_usage_available, false);
+  assert.equal('codex_usage_available' in done({}), false);
+  assert.equal('codex_usage_available' in done({ codexUsageAvailable: 'true' }), false);
+});
+
 test('permission requests count down to the server deadline across replay', () => {
   const issued = 1_800_000_000_000;
   const request = {
@@ -323,6 +333,98 @@ test('ACP reconnect requests the turn cursor and keeps a single tool card', asyn
     socket.reply('_zeroclaw/session/reattach', { inFlight: false, replayed: 0 });
     await Promise.resolve();
     assert.deepEqual(events, ['turn_reset', 'open', 'session_start']);
+  });
+
+  await t.test('Codex usage availability reaches session_start and replayed completion', async (t) => {
+    async function open(method: 'session/new' | 'session/resume', zeroclaw?: Record<string, unknown>) {
+      const usage = new AcpChatSocket({ agentAlias: 'test', sessionId: 'flagged', autoReconnect: false });
+      t.after(() => usage.disconnect());
+      const events: WsMessage[] = [];
+      usage.onMessage = (message) => events.push(message);
+      usage.connect();
+      const socket = sockets[sockets.length - 1]!;
+      socket.open();
+      socket.reply('initialize', { protocolVersion: 1 });
+      await Promise.resolve();
+      const meta = zeroclaw ? { _meta: { zeroclaw } } : {};
+      if (method === 'session/resume') {
+        socket.reply('session/resume', { messageCount: 1, ...meta });
+        await Promise.resolve();
+        socket.reply('_zeroclaw/session/reattach', { inFlight: false });
+      } else {
+        const resume = socket.sent.find((frame) => frame.method === 'session/resume')!;
+        socket.receive({ id: resume.id, error: { code: -32000, message: 'Session not found' } });
+        await Promise.resolve();
+        socket.reply('session/new', { sessionId: 'flagged', ...meta });
+      }
+      await Promise.resolve();
+      const start = events.find((message) => message.type === 'session_start');
+      assert.ok(start, method);
+      return { socket, events, start };
+    }
+
+    for (const method of ['session/new', 'session/resume'] as const) {
+      for (const flag of [true, false]) {
+        const { start } = await open(method, { codexUsageAvailable: flag });
+        assert.equal(start.codex_usage_available, flag, method);
+      }
+      assert.equal('codex_usage_available' in (await open(method)).start, false, method);
+    }
+
+    const { socket, events } = await open('session/resume');
+    socket.receive({
+      method: '_zeroclaw/turn_complete',
+      params: {
+        sessionId: 'flagged',
+        result: {
+          content: 'answer',
+          stopReason: 'end_turn',
+          _meta: { zeroclaw: { codexUsageAvailable: true } },
+        },
+      },
+    });
+    assert.equal(events[events.length - 1]?.type, 'done');
+    assert.equal(events[events.length - 1]?.codex_usage_available, true);
+  });
+
+  await t.test('failed turns carry only a boolean Codex usage availability', async (t) => {
+    const usage = new AcpChatSocket({ agentAlias: 'test', sessionId: 'failed', autoReconnect: false });
+    t.after(() => usage.disconnect());
+    const events: WsMessage[] = [];
+    usage.onMessage = (message) => events.push(message);
+    usage.connect();
+    const socket = sockets[sockets.length - 1]!;
+    socket.open();
+    socket.reply('initialize', { protocolVersion: 1 });
+    await Promise.resolve();
+    socket.reply('session/resume', { messageCount: 1 });
+    await Promise.resolve();
+    socket.reply('_zeroclaw/session/reattach', { inFlight: false });
+    await Promise.resolve();
+
+    for (const flag of [true, false, 'true', undefined]) {
+      const error = {
+        code: -32603,
+        message: 'turn failed',
+        ...(flag === undefined ? {} : { data: { _meta: { zeroclaw: { codexUsageAvailable: flag } } } }),
+      };
+      const expected = typeof flag === 'boolean' ? flag : undefined;
+
+      usage.sendMessage('fail');
+      const prompts = socket.sent.filter((frame) => frame.method === 'session/prompt');
+      socket.receive({ id: prompts[prompts.length - 1]!.id, error });
+      await new Promise((resolve) => setImmediate(resolve));
+      const live = events[events.length - 1]!;
+      assert.equal(live.type, 'error');
+      assert.equal(live.codex_usage_available, expected);
+      assert.equal('codex_usage_available' in live, expected !== undefined);
+
+      socket.receive({ method: '_zeroclaw/turn_complete', params: { sessionId: 'failed', error } });
+      const replayed = events[events.length - 1]!;
+      assert.equal(replayed.replayed_completion, true);
+      assert.equal(replayed.codex_usage_available, expected);
+      assert.equal('codex_usage_available' in replayed, expected !== undefined);
+    }
   });
 
   await t.test('a tombstoned session stops automatic reconnect without creating a replacement', async (t) => {

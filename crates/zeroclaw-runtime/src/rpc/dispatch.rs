@@ -4052,9 +4052,15 @@ impl RpcDispatcher {
 
             // Config
             Method::ConfigGet => self.handle_config_get(params),
+            // Heap-pinned like `SessionNew` below: this handler's future is
+            // one of the largest in this match (see the stack-regression
+            // test in `tests`), and an exhaustive `match` sizes its state
+            // machine to the largest inline branch regardless of which arm
+            // actually runs. Boxing keeps that branch off this function's
+            // own stack frame.
             Method::ConfigSet => Box::pin(self.handle_config_set(params)).await,
             Method::ConfigSetMany => Box::pin(self.handle_config_set_many(params)).await,
-            Method::ConfigValidate => self.handle_config_validate(),
+            Method::ConfigValidate => self.handle_config_validate(params),
             Method::ConfigReload => self.handle_config_reload(),
             Method::ConfigList => self.handle_config_list(params),
             Method::ConfigDelete => Box::pin(self.handle_config_delete(params)).await,
@@ -12509,7 +12515,8 @@ impl RpcDispatcher {
         // the heap rather than inflating this async fn's stack frame across the
         // awaits below.
         let mut config = Box::new(old_config.clone());
-        Self::stage_config_set(&mut config, &req.prop, &req.value)?;
+        let validation_warning =
+            Self::stage_config_set_validated(&mut config, &req.prop, &req.value, true)?;
         if let Some(LiveSessionRefreshScope::DirectAgent(alias)) = &refresh_scope {
             Self::validate_agent_provider(&config, alias)?;
         }
@@ -12543,10 +12550,13 @@ impl RpcDispatcher {
             self.save_and_publish_config(config_commit, *config, effects)
                 .await?
         };
-        to_result(ConfigSetResult {
-            prop: req.prop,
-            set: true,
-            revision: Some(revision.into()),
+        to_result(ConfigSetAdapterResult {
+            result: ConfigSetResult {
+                prop: req.prop,
+                set: true,
+                revision: Some(revision.into()),
+            },
+            pre_existing_validation_error: validation_warning,
         })
     }
 
@@ -12557,8 +12567,9 @@ impl RpcDispatcher {
     /// `config/set-many`: stage an ordered batch of `config/set` entries on
     /// one working copy and commit it with a single `save_and_publish_config`,
     /// so fields that are only valid together (a `[users.<name>]` entry's
-    /// `uid` and `permission_profiles`) can be authored without an invalid
-    /// intermediate state ever being checked, saved, or installed. Whatever
+    /// credential, `uid` or `password_hash`, and its `permission_profiles`)
+    /// can be authored without an invalid intermediate state ever being
+    /// checked, saved, or installed. Whatever
     /// commit-time checks `save_and_publish_config` performs run once, over the
     /// final state. An entry that fails to stage aborts the whole batch
     /// before anything is saved or swapped, and the error names its index.
@@ -12663,19 +12674,20 @@ impl RpcDispatcher {
         )?;
         let mut config = old_config.clone();
         for (index, entry) in req.sets.iter().enumerate() {
-            Self::stage_config_set(&mut config, &entry.prop, &entry.value).map_err(|e| {
-                rpc_err(
-                    e.code,
-                    crate::i18n::get_required_cli_string_with_args(
-                        "rpc-config-set-many-entry-rejected",
-                        &[
-                            ("index", &index.to_string()),
-                            ("prop", &entry.prop),
-                            ("reason", &e.message),
-                        ],
-                    ),
-                )
-            })?;
+            Self::stage_config_set_validated(&mut config, &entry.prop, &entry.value, false)
+                .map_err(|e| {
+                    rpc_err(
+                        e.code,
+                        crate::i18n::get_required_cli_string_with_args(
+                            "rpc-config-set-many-entry-rejected",
+                            &[
+                                ("index", &index.to_string()),
+                                ("prop", &entry.prop),
+                                ("reason", &e.message),
+                            ],
+                        ),
+                    )
+                })?;
         }
         // The request paths describe the affected live views; the candidate
         // config remains their canonical source. Prepare all affected sessions
@@ -12719,11 +12731,12 @@ impl RpcDispatcher {
     /// coerce the polymorphic value, refuse a masked or empty secret, and
     /// apply the persistent write. Never touches the live config or disk;
     /// the caller commits the working copy, or drops it on error.
-    fn stage_config_set(
+    fn stage_config_set_validated(
         config: &mut Config,
         prop: &str,
         value: &Value,
-    ) -> Result<(), JsonRpcError> {
+        validate: bool,
+    ) -> Result<Option<String>, JsonRpcError> {
         if config.ensure_map_key_for_path(prop) {
             // Refused to vivify the reserved `default` agent: return a
             // reserved error rather than a downstream "Unknown property".
@@ -12749,9 +12762,37 @@ impl RpcDispatcher {
         if let Some(refusal) = secret_write_refusal(info.as_ref(), prop, &value_str) {
             return Err(rpc_err(INVALID_PARAMS, refusal));
         }
-        config
-            .set_prop_persistent(prop, &value_str)
-            .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config set failed: {e}")))
+        if validate {
+            config
+                .set_prop_persistent_validated(prop, &value_str)
+                .map_err(|e| {
+                    use zeroclaw_config::api_error::{ConfigApiCode, ConfigApiError};
+
+                    // The single-write validator may reject a candidate before
+                    // save_and_publish_config reaches its INVALID_PARAMS check.
+                    // Preserve that contract for typed validation rejections;
+                    // unclassified setter and internal failures stay internal.
+                    let code = match e.downcast_ref::<ConfigApiError>().map(|err| err.code) {
+                        Some(
+                            ConfigApiCode::ValidationFailed
+                            | ConfigApiCode::ValueTypeMismatch
+                            | ConfigApiCode::RequiredFieldEmpty
+                            | ConfigApiCode::InvalidNumericRange
+                            | ConfigApiCode::InvalidFormat
+                            | ConfigApiCode::InvalidEnumVariant
+                            | ConfigApiCode::DanglingReference,
+                        ) => INVALID_PARAMS,
+                        _ => INTERNAL_ERROR,
+                    };
+                    rpc_err(code, format!("Config set failed: {e}"))
+                })
+                .map(|warning| warning.map(|w| format!("{w}")))
+        } else {
+            config
+                .set_prop_persistent(prop, &value_str)
+                .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config set failed: {e}")))
+                .map(|()| None)
+        }
     }
 
     /// Reject a dangling default even when the agent has no live, inheriting
@@ -13198,9 +13239,14 @@ impl RpcDispatcher {
         Ok(())
     }
 
-    fn handle_config_validate(&self) -> RpcResult {
+    fn handle_config_validate(&self, params: &Value) -> RpcResult {
         let config = self.ctx.config.read().clone();
-        match config.validate() {
+        let validation = match params.get("agent") {
+            None | Some(Value::Null) => config.validate(),
+            Some(Value::String(alias)) => config.validate_agent(alias),
+            Some(_) => return Err(rpc_err(INVALID_PARAMS, "agent must be a string")),
+        };
+        match validation {
             Ok(()) => to_result(ConfigValidateResult {
                 valid: true,
                 error: None,
@@ -19221,6 +19267,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(uid),
+                password_hash: None,
                 permission_profiles: vec!["reader".into()],
             },
         );
@@ -19554,6 +19601,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4343),
+                password_hash: None,
                 permission_profiles: vec!["operator".into()],
             },
         );
@@ -19688,6 +19736,7 @@ mod tests {
                 UserConfig {
                     principal_id: None,
                     uid: Some(4343),
+                    password_hash: None,
                     permission_profiles: vec!["operator".into()],
                 },
             );
@@ -20016,6 +20065,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(uid),
+                password_hash: None,
                 permission_profiles: vec!["cron-alpha".into()],
             },
         );
@@ -21191,6 +21241,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(uid),
+                password_hash: None,
                 permission_profiles: vec!["session-scoped".into()],
             },
         );
@@ -23360,6 +23411,7 @@ mod tests {
                     zeroclaw_config::schema::UserConfig {
                         principal_id: None,
                         uid: Some(4343),
+                        password_hash: None,
                         permission_profiles: vec!["session-scoped".into()],
                     },
                 );
@@ -26514,6 +26566,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4242),
+                password_hash: None,
                 permission_profiles: vec!["narrow".into()],
             },
         );
@@ -26577,6 +26630,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4242),
+                password_hash: None,
                 permission_profiles: vec!["selector-only".into()],
             },
         );
@@ -26689,6 +26743,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4242),
+                password_hash: None,
                 permission_profiles: vec!["principal-test".into()],
             },
         );
@@ -27719,6 +27774,7 @@ mod tests {
                 UserConfig {
                     principal_id: None,
                     uid: Some(uid),
+                    password_hash: None,
                     permission_profiles: vec!["member".into()],
                 },
             );
@@ -29927,6 +29983,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4444),
+                password_hash: None,
                 permission_profiles: vec!["admin".into()],
             },
         );
@@ -29995,6 +30052,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4444),
+                password_hash: None,
                 permission_profiles: vec!["admin".into()],
             },
         );
@@ -30139,6 +30197,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4444),
+                password_hash: None,
                 permission_profiles: vec!["admin".into()],
             },
         );
@@ -30675,6 +30734,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4444),
+                password_hash: None,
                 permission_profiles: vec!["admin".into()],
             },
         );
@@ -32706,6 +32766,7 @@ mod tests {
                 UserConfig {
                     principal_id: None,
                     uid: Some(uid),
+                    password_hash: None,
                     permission_profiles: vec![name.into()],
                 },
             );
@@ -47305,6 +47366,35 @@ mod tests {
     // retained commit's `save_dirty()`. Always hand it a TempDir-rooted config
     // (`make_secret_test_config`), never a bare `Config::default()`.
 
+    #[test]
+    fn config_validate_scopes_to_requested_agent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_secret_test_config(&tmp);
+        config.create_map_key("risk_profiles", "standard").unwrap();
+        config.agents.insert(
+            "alpha".to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+        );
+        config.agents.insert(
+            "worker".to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                model_provider: "anthropic.default".into(),
+                risk_profile: "standard".into(),
+                ..Default::default()
+            },
+        );
+        let dispatcher = make_config_set_test_dispatcher(config);
+
+        let scoped = dispatcher
+            .handle_config_validate(&json!({ "agent": "worker" }))
+            .unwrap();
+        assert_eq!(scoped["valid"], true);
+
+        let whole = dispatcher.handle_config_validate(&json!({})).unwrap();
+        assert_eq!(whole["valid"], false);
+        assert!(whole["error"].as_str().unwrap().contains("agents.alpha"));
+    }
+
     #[tokio::test]
     async fn config_delete_refuses_agent_alias_under_destructive_lease_without_live_or_disk_mutation()
      {
@@ -47671,11 +47761,17 @@ mod tests {
     async fn agent_routing_config_edits_retire_the_old_channel_generation() {
         for (prop, value) in [
             ("agents.route_owner.enabled", json!(false)),
-            ("agents.route_owner.channels", json!(["cli"])),
+            (
+                "agents.route_owner.channels",
+                json!(["telegram.route_test"]),
+            ),
         ] {
             let tmp = tempfile::TempDir::new().unwrap();
             let mut config = make_secret_test_config(&tmp);
             config.create_map_key("agents", "route_owner").unwrap();
+            config
+                .create_map_key("channels.telegram", "route_test")
+                .unwrap();
             config.save().await.unwrap();
             let (dispatcher, clears) = make_supervised_generation_dispatcher(config);
 
@@ -47690,6 +47786,36 @@ mod tests {
                 "{prop} must retire the fixed inbound AgentRouter generation"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_agent_routing_edit_does_not_retire_the_channel_generation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_secret_test_config(&tmp);
+        config.create_map_key("agents", "route_owner").unwrap();
+        config.save().await.unwrap();
+        let config_path = config.config_path.clone();
+        let before = std::fs::read(&config_path).unwrap();
+        let (dispatcher, clears) = make_supervised_generation_dispatcher(config);
+
+        let err = dispatcher
+            .handle_config_set(&json!({
+                "prop": "agents.route_owner.channels",
+                "value": ["cli"],
+            }))
+            .await
+            .expect_err("a bare CLI flag is not a configured channel alias");
+
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert!(err.message.contains("[invalid_format]"));
+        assert!(err.message.contains("agents.route_owner.channels[0]"));
+        assert!(
+            dispatcher.ctx.config.read().agents["route_owner"]
+                .channels
+                .is_empty()
+        );
+        assert_eq!(std::fs::read(&config_path).unwrap(), before);
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -48158,6 +48284,53 @@ mod tests {
                 .agents
                 .contains_key("referenced")
         );
+    }
+
+    #[tokio::test]
+    async fn config_set_allows_staged_agent_completion() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let mut cfg = make_secret_test_config(&tmp);
+        cfg.create_map_key("providers.models.openai", "primary")
+            .expect("create openai.primary");
+        cfg.create_map_key("risk_profiles", "standard")
+            .expect("create standard risk profile");
+        cfg.save().await.expect("seed config");
+        let dispatcher = make_config_set_test_dispatcher(cfg);
+
+        dispatcher
+            .handle_config_map_key_create(&json!({
+                "path": "agents",
+                "key": "worker"
+            }))
+            .await
+            .unwrap();
+
+        dispatcher
+            .handle_config_set(&json!({
+                "prop": "agents.worker.model_provider",
+                "value": "openai.primary"
+            }))
+            .await
+            .unwrap();
+
+        let staged = dispatcher.ctx.config.read().clone();
+        assert_eq!(staged.agents["worker"].model_provider, "openai.primary");
+        assert!(staged.validate().is_err());
+
+        dispatcher
+            .handle_config_set(&json!({
+                "prop": "agents.worker.risk_profile",
+                "value": "standard"
+            }))
+            .await
+            .unwrap();
+        dispatcher.ctx.config.read().validate().unwrap();
+
+        let disk = std::fs::read_to_string(config_path).unwrap();
+        let reloaded: zeroclaw_config::schema::Config = toml::from_str(&disk).unwrap();
+        assert_eq!(reloaded.agents["worker"].model_provider, "openai.primary");
+        assert_eq!(reloaded.agents["worker"].risk_profile, "standard");
     }
 
     #[tokio::test]
@@ -51923,6 +52096,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4242),
+                password_hash: None,
                 permission_profiles: vec!["admin".into()],
             },
         );
@@ -52389,6 +52563,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4242),
+                password_hash: None,
                 permission_profiles: vec!["admin".into()],
             },
         );
@@ -52402,10 +52577,15 @@ mod tests {
             ),
             (
                 json!({"prop": "users.bob.permission_profiles", "value": ["operator"]}),
-                "users.bob.uid is required",
+                "users.bob has no credential",
             ),
         ] {
             let response = rpc_roundtrip(&mut dispatcher, &mut rx, "config/set", entry).await;
+            assert_eq!(
+                response["error"]["code"],
+                json!(INVALID_PARAMS),
+                "{response}"
+            );
             let message = response["error"]["message"]
                 .as_str()
                 .unwrap_or_else(|| panic!("a lone write must be refused: {response}"));
@@ -54151,6 +54331,11 @@ mod tests {
             response.get("error").is_some(),
             "config/set must fail on the blocked path"
         );
+        assert_eq!(
+            response["error"]["code"],
+            json!(INTERNAL_ERROR),
+            "{response}"
+        );
         assert!(
             response["error"]["message"]
                 .as_str()
@@ -54307,6 +54492,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(uid),
+                password_hash: None,
                 permission_profiles: vec!["config-writer".into()],
             },
         );
@@ -54607,6 +54793,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(uid),
+                password_hash: None,
                 permission_profiles: vec!["session-alpha".into()],
             },
         );
@@ -64684,7 +64871,18 @@ mod tests {
         }
 
         impl RefreshHarness {
+            /// Boxed: a harness and the future that builds it each hold a
+            /// whole `Config`, which an unoptimized build would otherwise
+            /// carry in the frame of every test that makes one.
             async fn new(
+                issuer: &str,
+                client_auth: ClientAuthentication,
+                initial_rt: &str,
+            ) -> Box<Self> {
+                Box::new(Box::pin(Self::build(issuer, client_auth, initial_rt)).await)
+            }
+
+            async fn build(
                 issuer: &str,
                 client_auth: ClientAuthentication,
                 initial_rt: &str,

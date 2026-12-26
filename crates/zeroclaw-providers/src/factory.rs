@@ -630,11 +630,11 @@ use zeroclaw_config::schema::{
     OpperModelProviderConfig, OsaurusModelProviderConfig, OvhModelProviderConfig,
     PerplexityModelProviderConfig, QianfanModelProviderConfig, QwenModelProviderConfig,
     RekaModelProviderConfig, SambanovaModelProviderConfig, SglangModelProviderConfig,
-    SiliconflowModelProviderConfig, StandardComputeModelProviderConfig, StepfunModelProviderConfig,
-    Synap402ModelProviderConfig, SyntheticModelProviderConfig, TelnyxModelProviderConfig,
-    TogetherModelProviderConfig, TrustedRouterModelProviderConfig, UpstageModelProviderConfig,
-    VeniceModelProviderConfig, VercelModelProviderConfig, VllmModelProviderConfig,
-    XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
+    SidehopModelProviderConfig, SiliconflowModelProviderConfig, StandardComputeModelProviderConfig,
+    StepfunModelProviderConfig, Synap402ModelProviderConfig, SyntheticModelProviderConfig,
+    TelnyxModelProviderConfig, TogetherModelProviderConfig, TrustedRouterModelProviderConfig,
+    UpstageModelProviderConfig, VeniceModelProviderConfig, VercelModelProviderConfig,
+    VllmModelProviderConfig, XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
     ZerorouterModelProviderConfig,
 };
 
@@ -764,6 +764,13 @@ impl CompatFamilySpec for ObscurifyModelProviderConfig {
 impl CompatFamilySpec for InferenceNetModelProviderConfig {
     const DISPLAY: &'static str = "Inference.net";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::InferenceNetEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for SidehopModelProviderConfig {
+    const DISPLAY: &'static str = "Sidehop";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::SidehopEndpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
     // `GET /v1/models` is served without a key.
     const PUBLIC_MODEL_LISTING: bool = true;
@@ -3298,6 +3305,20 @@ mod tests {
             "schema AigrowEndpoint and factory DEFAULT_URL disagree"
         );
         assert_eq!(AigrowEndpoint::default().uri(), "https://aigrow.gg/v1");
+    }
+
+    #[test]
+    fn sidehop_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{ModelEndpoint, SidehopEndpoint};
+        assert_eq!(
+            <SidehopModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            SidehopEndpoint::default().uri(),
+            "schema SidehopEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            SidehopEndpoint::default().uri(),
+            "https://api.sidehop.com/v1"
+        );
     }
 
     #[test]

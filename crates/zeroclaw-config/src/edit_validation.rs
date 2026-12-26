@@ -1099,6 +1099,166 @@ mod tests {
         assert_eq!(warnings[0].path, "agents.a.memory.backend");
     }
 
+    fn config_with_valid_editable_agent() -> Config {
+        let mut config = config_with_valid_goal_verifier();
+        config
+            .risk_profiles
+            .insert("default".into(), RiskProfileConfig::default());
+        config.agents.insert(
+            "a".into(),
+            AliasedAgentConfig {
+                model_provider: ModelProviderRef::from("openai.default"),
+                risk_profile: "default".into(),
+                ..AliasedAgentConfig::default()
+            },
+        );
+        config
+    }
+
+    fn scheduler_edit(baseline: &Config) -> Config {
+        let mut candidate = baseline.clone();
+        candidate.scheduler.max_tasks += 1;
+        candidate.mark_dirty("scheduler.max_tasks");
+        candidate
+    }
+
+    #[test]
+    fn editor_retains_precheck_timeout_once_without_retaining_a_related_edit() {
+        let path = "agents.a.precheck.timeout_secs";
+        let mut baseline = config_with_valid_editable_agent();
+        baseline.agents.get_mut("a").unwrap().precheck.timeout_secs = 0;
+
+        let warnings = validate_without_mutation(&scheduler_edit(&baseline), &baseline)
+            .expect("unrelated edit retains the precheck diagnostic once");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, PRE_EXISTING_VALIDATION_ERROR);
+        assert_eq!(warnings[0].path, path);
+
+        let mut related = baseline.clone();
+        related.mark_dirty(path);
+        assert_error(
+            validate_without_mutation(&related, &baseline),
+            ConfigApiCode::InvalidNumericRange,
+            Some(path),
+        );
+    }
+
+    #[test]
+    fn editor_retains_unrelated_channel_error_while_scoped_validator_stays_strict() {
+        let path = "agents.a.channels[0]";
+        let mut baseline = config_with_valid_editable_agent();
+        let valid = baseline.agents["a"].clone();
+        baseline.agents.insert("b".into(), valid);
+        baseline.agents.get_mut("a").unwrap().channels = vec![ChannelRef::from("telegram.missing")];
+
+        let warnings = validate_without_mutation(&scheduler_edit(&baseline), &baseline)
+            .expect("unrelated edit retains the missing channel diagnostic");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, PRE_EXISTING_VALIDATION_ERROR);
+        assert_eq!(warnings[0].path, path);
+
+        let mut related = baseline.clone();
+        related.mark_dirty("channels.telegram.missing");
+        assert_error(
+            validate_without_mutation(&related, &baseline),
+            ConfigApiCode::DanglingReference,
+            Some(path),
+        );
+        let strict = ConfigApiError::from_validation(baseline.validate_agent("a").unwrap_err());
+        assert_eq!(strict.code, ConfigApiCode::DanglingReference);
+        assert_eq!(strict.path.as_deref(), Some(path));
+        baseline
+            .validate_agent("b")
+            .expect("valid sibling remains valid");
+    }
+
+    #[test]
+    fn editor_never_retains_a_grant_to_a_missing_agent() {
+        let mut baseline = config_with_valid_editable_agent();
+        baseline
+            .agents
+            .get_mut("a")
+            .unwrap()
+            .workspace
+            .read_memory_from = vec![crate::multi_agent::MemoryGrant::Agent("missing".into())];
+
+        assert_error(
+            validate_without_mutation(&scheduler_edit(&baseline), &baseline),
+            ConfigApiCode::DanglingReference,
+            Some("agents.a.workspace.read_memory_from[0]"),
+        );
+    }
+
+    #[test]
+    fn editor_rejects_password_auth_without_pairing_and_allows_either_repair() {
+        let path = "security.password_auth.enabled";
+        let mut baseline = Config::default();
+        baseline.security.password_auth.enabled = true;
+        baseline.gateway.require_pairing = false;
+        assert_error(
+            validate_without_mutation(&scheduler_edit(&baseline), &baseline),
+            ConfigApiCode::ValidationFailed,
+            Some(path),
+        );
+
+        let mut pairing_repair = baseline.clone();
+        pairing_repair.gateway.require_pairing = true;
+        pairing_repair.mark_dirty("gateway.require_pairing");
+        assert!(
+            validate_without_mutation(&pairing_repair, &baseline)
+                .expect("enabling pairing repairs the config")
+                .is_empty()
+        );
+
+        let mut password_repair = baseline.clone();
+        password_repair.security.password_auth.enabled = false;
+        password_repair.mark_dirty(path);
+        assert!(
+            validate_without_mutation(&password_repair, &baseline)
+                .expect("disabling password authentication repairs the config")
+                .is_empty()
+        );
+
+        baseline.gateway.dashboard_sign_in.session_lifetime_secs = 0;
+        let strict = ConfigApiError::from_validation(baseline.validate().unwrap_err());
+        assert_eq!(strict.path.as_deref(), Some(path));
+    }
+
+    #[test]
+    fn editor_retained_memory_error_does_not_mask_new_password_auth_failure() {
+        let mut baseline = Config::default();
+        baseline.memory.types.enabled = true;
+        baseline.memory.backend = "none".into();
+        baseline.security.password_auth.enabled = true;
+        baseline.gateway.require_pairing = true;
+
+        let mut candidate = baseline.clone();
+        candidate.gateway.require_pairing = false;
+        candidate.mark_dirty("gateway.require_pairing");
+        assert_error(
+            validate_without_mutation(&candidate, &baseline),
+            ConfigApiCode::ValidationFailed,
+            Some("security.password_auth.enabled"),
+        );
+
+        let warnings = validate_without_mutation(&scheduler_edit(&baseline), &baseline)
+            .expect("the unrelated memory error is still retainable");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, PRE_EXISTING_VALIDATION_ERROR);
+        assert_eq!(warnings[0].path, "memory.types.enabled");
+    }
+
+    #[test]
+    fn editor_never_retains_memory_rerank_validation_failure() {
+        let mut baseline = Config::default();
+        baseline.memory.candidate_multiplier = 0;
+        assert_error(
+            validate_without_mutation(&scheduler_edit(&baseline), &baseline),
+            ConfigApiCode::InvalidNumericRange,
+            Some("memory.candidate_multiplier"),
+        );
+    }
+
     #[test]
     fn strict_validation_keeps_mdns_ttl_diagnostic_identity() {
         // Adding related metadata must not alter strict validation's original diagnostic.

@@ -220,7 +220,13 @@ enum ConfigSource {
     Live(zeroclaw_config::live::LiveConfigHandle),
 }
 
+/// Whether a live session's installed route supports Codex usage checks.
+/// `None` keeps the field off the result, for callers who may not check usage.
+pub type CodexUsageProbe = Arc<dyn Fn(&Agent) -> Option<bool> + Send + Sync>;
+
 pub struct AcpServer {
+    /// Set by a transport whose client shows a Codex usage control.
+    codex_usage_probe: Option<CodexUsageProbe>,
     /// The sole authority for `Config`-backed settings. Managed stdio and
     /// gateway ACP resolve their shared authority's config.
     config_source: ConfigSource,
@@ -433,6 +439,7 @@ impl AcpServer {
             principal_id: None,
             scoped_grants: None,
             connection_default_agent: None,
+            codex_usage_probe: None,
             client_elicitation_caps: std::sync::RwLock::new(ElicitationCapabilities::default()),
         }
     }
@@ -695,6 +702,13 @@ impl AcpServer {
         self
     }
 
+    /// Report `_meta.zeroclaw.codexUsageAvailable` on session creation,
+    /// resume and prompt results, and in the `data` of prompt errors.
+    pub fn with_codex_usage_probe(mut self, probe: Option<CodexUsageProbe>) -> Self {
+        self.codex_usage_probe = probe;
+        self
+    }
+
     /// Resolve the authenticated dashboard caller's current grants at agent admission.
     pub fn with_scoped_grants(
         mut self,
@@ -946,6 +960,20 @@ impl AcpServer {
                 })
             }
         };
+
+        let mut result = result;
+        if matches!(request.method.as_str(), "session/new" | "session/resume")
+            && let Ok(value) = &mut result
+            // `session/new` names the session in its result, resume in its params.
+            && let Some(session_id) = value
+                .get("sessionId")
+                .or_else(|| request.params.get("sessionId"))
+                .or_else(|| request.params.get("session_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        {
+            self.stamp_codex_usage(&session_id, value).await;
+        }
 
         // Only send response for requests (with id), not notifications
         if !is_notification {
@@ -2419,6 +2447,21 @@ impl AcpServer {
         ))
     }
 
+    /// Stamp `_meta.zeroclaw.codexUsageAvailable` from this server's installed
+    /// route for `session_id` when the configured probe returns `Some`.
+    pub async fn stamp_codex_usage(&self, session_id: &str, result: &mut Value) {
+        let Some(probe) = &self.codex_usage_probe else {
+            return;
+        };
+        if let Some(available) = self
+            .inspect_idle_gateway_session(session_id, |agent, _, _, _| probe(agent))
+            .await
+            .flatten()
+        {
+            result["_meta"]["zeroclaw"]["codexUsageAvailable"] = available.into();
+        }
+    }
+
     /// Dispatch an admitted gateway turn with the same cancellation token that reconnect uses.
     pub async fn gateway_prompt(
         &self,
@@ -2434,18 +2477,41 @@ impl AcpServer {
             }
             .await;
             if let Err(e) = refreshed {
-                self.write_error_with_data(id, e.code, &e.message, e.wire_data())
-                    .await;
+                self.write_prompt_error(id, params, e).await;
                 return;
             }
         }
         match self.run_prompt(params, cancel).await {
-            Ok(value) => self.write_result(id, value).await,
-            Err(e) => {
-                self.write_error_with_data(id, e.code, &e.message, e.wire_data())
-                    .await
+            Ok(mut value) => {
+                if let Some(session_id) = value
+                    .get("sessionId")
+                    .or_else(|| params.get("sessionId"))
+                    .or_else(|| params.get("session_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                {
+                    self.stamp_codex_usage(&session_id, &mut value).await;
+                }
+                self.write_result(id, value).await;
             }
+            Err(e) => self.write_prompt_error(id, params, e).await,
         }
+    }
+
+    /// A failed turn can leave a switched provider installed, so its error
+    /// carries the availability too, in `error.data._meta.zeroclaw`.
+    async fn write_prompt_error(&self, id: Value, params: &Value, error: RpcError) {
+        let mut data = error.wire_data().unwrap_or_else(|| serde_json::json!({}));
+        if let Some(session_id) = params
+            .get("sessionId")
+            .or_else(|| params.get("session_id"))
+            .and_then(Value::as_str)
+        {
+            self.stamp_codex_usage(session_id, &mut data).await;
+        }
+        let data = Some(data).filter(|data| data.as_object().is_none_or(|d| !d.is_empty()));
+        self.write_error_with_data(id, error.code, &error.message, data)
+            .await;
     }
 
     /// Route a reattached client's answer back to the original pending ACP request.

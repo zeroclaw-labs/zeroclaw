@@ -1571,6 +1571,7 @@ mod tests {
             zeroclaw_config::schema::UserConfig {
                 principal_id: None,
                 uid: Some(4242),
+                password_hash: None,
                 permission_profiles: vec!["config-reader".into()],
             },
         );
