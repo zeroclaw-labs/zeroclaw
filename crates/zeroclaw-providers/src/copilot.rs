@@ -1268,7 +1268,7 @@ pub(super) mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         // Copilot splits one turn across choices for some models: the text
-        // arrives in one choice and the tool call in another.
+        // arrives in one choice and the tool calls in others.
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
@@ -1279,6 +1279,11 @@ pub(super) mod tests {
                         "id": "call_1",
                         "type": "function",
                         "function": {"name": "weather", "arguments": "{\"city\":\"Paris\"}"}
+                    }]}},
+                    {"message": {"tool_calls": [{
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "time", "arguments": "{\"zone\":\"CET\"}"}
                     }]}}
                 ]
             })))
@@ -1313,10 +1318,12 @@ pub(super) mod tests {
             .unwrap();
 
         assert_eq!(response.text.as_deref(), Some("Let me check the weather."));
-        assert_eq!(response.tool_calls.len(), 1);
-        assert_eq!(response.tool_calls[0].id, "call_1");
+        let ids: Vec<&str> = response.tool_calls.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["call_1", "call_2"]);
         assert_eq!(response.tool_calls[0].name, "weather");
         assert_eq!(response.tool_calls[0].arguments, "{\"city\":\"Paris\"}");
+        assert_eq!(response.tool_calls[1].name, "time");
+        assert_eq!(response.tool_calls[1].arguments, "{\"zone\":\"CET\"}");
     }
 
     #[test]
