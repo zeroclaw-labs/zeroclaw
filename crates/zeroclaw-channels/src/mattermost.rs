@@ -1,3 +1,5 @@
+mod attachments;
+
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt, stream::SplitSink, stream::SplitStream};
@@ -341,6 +343,7 @@ pub struct MattermostChannel {
     typing_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Per-channel proxy URL override.
     proxy_url: Option<String>,
+    attachment_config: Option<attachments::AttachmentSource>,
     transcription: Option<zeroclaw_config::schema::TranscriptionConfig>,
     transcription_manager: Option<Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     /// How this channel receives inbound messages. Defaults to `Polling`.
@@ -400,6 +403,7 @@ impl MattermostChannel {
             mention_only,
             typing_handle: Mutex::new(None),
             proxy_url: None,
+            attachment_config: None,
             transcription: None,
             transcription_manager: None,
             listen_mode: MattermostListenMode::default(),
@@ -930,53 +934,19 @@ impl MattermostChannel {
             .and_then(|n| n.as_str())
             .unwrap_or("audio");
 
-        let token = match self.token().await {
-            Ok(t) => t.to_string(),
-            Err(e) => {
+        let response = match self.file_response(file_id).await {
+            Ok(response) => response,
+            Err(error) => {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(
-                            ::serde_json::json!({"error": format!("{}", e), "file_id": file_id})
-                        ),
-                    "audio download auth failed for"
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                    "Mattermost audio download failed"
                 );
                 return None;
             }
         };
-        let response = match self
-            .http_client()
-            .get(format!("{}/api/v4/files/{}", self.base_url, file_id))
-            .bearer_auth(&token)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(
-                            ::serde_json::json!({"error": format!("{}", e), "file_id": file_id})
-                        ),
-                    "audio download failed for"
-                );
-                return None;
-            }
-        };
-
-        if !response.status().is_success() {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                &format!("audio download returned {}: {file_id}", response.status())
-            );
-            return None;
-        }
-
         let bytes =
             match crate::util::read_response_body_limited(response, MAX_MATTERMOST_AUDIO_BYTES)
                 .await
@@ -1155,9 +1125,15 @@ impl Channel for MattermostChannel {
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
-        match self.listen_mode {
-            MattermostListenMode::Polling => self.listen_polling(tx).await,
-            MattermostListenMode::Websocket => self.listen_websocket(tx).await,
+        let listener = async {
+            match self.listen_mode {
+                MattermostListenMode::Polling => self.listen_polling(tx).await,
+                MattermostListenMode::Websocket => self.listen_websocket(tx).await,
+            }
+        };
+        tokio::select! {
+            result = listener => result,
+            never = self.maintain_attachment_cache() => never,
         }
     }
 
@@ -1276,6 +1252,10 @@ impl Channel for MattermostChannel {
         recipient: &str,
         request: &zeroclaw_api::channel::ChannelApprovalRequest,
     ) -> Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
+        // Post rendering does not guarantee an inert exact-content preview.
+        if zeroclaw_api::is_strict_session_prompt_approval(request) {
+            return Ok(None);
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         // Allocation and registration are one critical section, and the token is
         // drawn so it collides with neither a live prompt nor one still inside
@@ -1367,7 +1347,6 @@ impl Channel for MattermostChannel {
 }
 
 /// Wall-clock milliseconds since the Unix epoch, the unit of Mattermost's `since`.
-#[allow(clippy::cast_possible_truncation)]
 fn unix_now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1761,7 +1740,6 @@ impl MattermostChannel {
 }
 
 impl MattermostChannel {
-    #[allow(clippy::too_many_arguments)]
     async fn process_inbound_post(
         &self,
         post: &serde_json::Value,
@@ -1772,19 +1750,6 @@ impl MattermostChannel {
         is_direct: bool,
         tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
     ) -> bool {
-        let effective_text = if post
-            .get("message")
-            .and_then(|message| message.as_str())
-            .unwrap_or("")
-            .trim()
-            .is_empty()
-            && post_has_audio_attachment(post)
-        {
-            self.try_transcribe_audio_attachment(post).await
-        } else {
-            None
-        };
-
         // Approval replies are consumed here, before the normal message path.
         //
         // They must be intercepted ahead of `parse_mattermost_post` because
@@ -1803,18 +1768,36 @@ impl MattermostChannel {
             return false;
         }
 
-        let Some(message) = self.parse_mattermost_post(
+        let file_ids = post["file_ids"].as_array().filter(|ids| !ids.is_empty());
+        let captionless = post["message"].as_str().unwrap_or("").trim().is_empty();
+        // A voice transcript can itself contain the required mention. Check
+        // the sender before fetching it, then apply the normal text filter.
+        let transcript = if captionless && post_has_audio_attachment(post) {
+            if !self.admit_sender(post, bot_user_id, last_create_at) {
+                return false;
+            }
+            self.try_transcribe_audio_attachment(post).await
+        } else {
+            None
+        };
+        let Some(mut message) = self.parse_mattermost_post(
             post,
             bot_user_id,
             bot_username,
             last_create_at,
             channel_id,
-            effective_text.as_deref(),
+            transcript.as_deref().or(file_ids.map(|_| "")),
             is_direct,
         ) else {
             return false;
         };
 
+        if let Some(ids) = file_ids {
+            self.append_attachments(post, ids, &mut message).await;
+        }
+        if message.content.is_empty() {
+            return false;
+        }
         tx.send(message).await.is_err()
     }
 
@@ -2186,7 +2169,6 @@ impl MattermostChannel {
         outcome
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn poll_channel(
         &self,
         target: &TargetChannel,
@@ -2280,21 +2262,15 @@ impl MattermostChannel {
         false
     }
 
-    fn parse_mattermost_post(
+    fn admit_sender(
         &self,
         post: &serde_json::Value,
         bot_user_id: &str,
-        bot_username: &str,
         last_create_at: i64,
-        channel_id: &str,
-        injected_text: Option<&str>,
-        is_direct: bool,
-    ) -> Option<ChannelMessage> {
+    ) -> bool {
         let id = post.get("id").and_then(|i| i.as_str()).unwrap_or("");
         let user_id = post.get("user_id").and_then(|u| u.as_str()).unwrap_or("");
-        let text = post.get("message").and_then(|m| m.as_str()).unwrap_or("");
         let create_at = post.get("create_at").and_then(|c| c.as_i64()).unwrap_or(0);
-        let root_id = post.get("root_id").and_then(|r| r.as_str()).unwrap_or("");
 
         // Without a bot identity the self-loop check below cannot be enforced:
         // an empty `bot_user_id` equals no real author, so every post the bot
@@ -2314,18 +2290,12 @@ impl MattermostChannel {
                     .with_attrs(::serde_json::json!({"alias": self.alias, "post_id": id})),
                 "refusing to admit a Mattermost post without a known bot identity"
             );
-            return None;
+            return false;
         }
 
-        if user_id == bot_user_id || create_at <= last_create_at {
-            return None;
+        if user_id.is_empty() || user_id == bot_user_id || create_at <= last_create_at {
+            return false;
         }
-
-        let effective_text = if text.is_empty() {
-            injected_text?
-        } else {
-            text
-        };
 
         if !self.is_user_allowed(user_id) {
             ::zeroclaw_log::record!(
@@ -2335,8 +2305,35 @@ impl MattermostChannel {
                     .with_attrs(::serde_json::json!({"user_id": user_id})),
                 "ignoring message from unauthorized user"
             );
+            return false;
+        }
+        true
+    }
+
+    fn parse_mattermost_post(
+        &self,
+        post: &serde_json::Value,
+        bot_user_id: &str,
+        bot_username: &str,
+        last_create_at: i64,
+        channel_id: &str,
+        injected_text: Option<&str>,
+        is_direct: bool,
+    ) -> Option<ChannelMessage> {
+        if !self.admit_sender(post, bot_user_id, last_create_at) {
             return None;
         }
+        let id = post["id"].as_str().unwrap_or("");
+        let user_id = post["user_id"].as_str()?;
+        let text = post["message"].as_str().unwrap_or("");
+        let create_at = post["create_at"].as_i64()?;
+        let root_id = post["root_id"].as_str().unwrap_or("");
+        let effective_text =
+            if text.is_empty() || (injected_text.is_some() && text.trim().is_empty()) {
+                injected_text?
+            } else {
+                text
+            };
 
         // DM and group-DM channels have no ambient noise to filter against, so
         // mention_only is bypassed for them. The flag still applies on public
@@ -2368,7 +2365,6 @@ impl MattermostChannel {
             content,
             channel: "mattermost".to_string(),
             channel_alias: Some(self.alias.clone()),
-            #[allow(clippy::cast_sign_loss)]
             timestamp: (create_at / 1000) as u64,
             thread_ts: None,
             interruption_scope_id: None,
@@ -2456,10 +2452,14 @@ fn find_bot_mention_spans(text: &str, bot_username: &str) -> Vec<(usize, usize)>
 
         if is_match {
             let end = index + mention_len;
-            let at_boundary = text[end..]
-                .chars()
-                .next()
-                .is_none_or(|next| !is_mattermost_username_char(next));
+            // The matched bytes equal the mention's up to ASCII case, so `end`
+            // is a character boundary; a miss counts as no boundary.
+            let at_boundary = text.get(end..).is_some_and(|after| {
+                after
+                    .chars()
+                    .next()
+                    .is_none_or(|next| !is_mattermost_username_char(next))
+            });
             if at_boundary {
                 spans.push((index, end));
                 index = end;
@@ -2467,7 +2467,10 @@ fn find_bot_mention_spans(text: &str, bot_username: &str) -> Vec<(usize, usize)>
             }
         }
 
-        let step = text[index..].chars().next().map_or(1, char::len_utf8);
+        let step = text
+            .get(index..)
+            .and_then(|rest| rest.chars().next())
+            .map_or(1, char::len_utf8);
         index += step;
     }
 
@@ -2492,17 +2495,58 @@ fn normalize_mattermost_content(
         return None;
     }
 
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(trimmed.to_string())
+    Some(text.trim().to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn strict_approval_is_denied_before_registration() {
+        let server = wiremock::MockServer::start().await;
+        let channel = MattermostChannel::new(
+            server.uri(),
+            Some("test-token".into()),
+            None,
+            None,
+            vec![],
+            "strict-test",
+            Arc::new(Vec::new),
+            false,
+            false,
+        );
+        let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "[FILE:report.txt]".into(),
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: true,
+        };
+        assert!(
+            channel
+                .request_approval_attributed("chat", &request)
+                .await
+                .expect("strict denial")
+                .is_none()
+        );
+        {
+            let state = channel.approvals.lock();
+            assert!(state.pending.is_empty());
+            assert!(state.posts.is_empty());
+            assert!(state.retired.is_empty());
+            assert_eq!(state.next_generation, 0);
+        }
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("HTTP requests")
+                .is_empty()
+        );
+    }
 
     #[test]
     fn mattermost_url_trimming() {
@@ -4942,10 +4986,12 @@ mod approval_tests {
 
     fn approval_request() -> zeroclaw_api::channel::ChannelApprovalRequest {
         zeroclaw_api::channel::ChannelApprovalRequest {
+            strict_session_prompt_approval: false,
             tool_name: "shell".into(),
             arguments_summary: "rm -rf /".into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
         }
     }
 
@@ -5146,10 +5192,12 @@ mod approval_tests {
     async fn failed_prompt_post_is_an_error_not_an_operator_decision() {
         let ch = channel_with_peers(vec![ALLOWED_USER.to_string()]).with_approval_timeout_secs(0);
         let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            strict_session_prompt_approval: false,
             tool_name: "shell".into(),
             arguments_summary: "rm -rf /".into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
         };
 
         // `send` fails against the unreachable test host, which surfaces as an

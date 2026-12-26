@@ -873,6 +873,17 @@ impl WhatsAppChannel {
 /// The marker kinds the Cloud API backend extracts from outgoing text.
 const LOCATION_MARKER_KIND: &[&str] = &["LOCATION"];
 
+/// The text left after taking `[LOCATION:...]` markers out of `message`, and
+/// those markers. With inline attachments off, no marker is taken and the
+/// content is sent as written.
+fn location_markers_for(message: &SendMessage) -> (String, Vec<(String, String)>) {
+    if message.inline_attachments {
+        crate::util::parse_attachment_markers_of_kinds(&message.content, LOCATION_MARKER_KIND)
+    } else {
+        (message.content.clone(), Vec::new())
+    }
+}
+
 fn text_message_body(to: &str, content: &str) -> serde_json::Value {
     serde_json::json!({
         "messaging_product": "whatsapp",
@@ -935,8 +946,7 @@ impl Channel for WhatsAppChannel {
 
         // Native location pins ([LOCATION:...]) are the only marker kind this
         // backend can deliver; markers of any other kind stay in the text.
-        let (text, location_markers) =
-            crate::util::parse_attachment_markers_of_kinds(&message.content, LOCATION_MARKER_KIND);
+        let (text, location_markers) = location_markers_for(message);
 
         if location_markers.is_empty() {
             // No pins: send the content untouched (extraction trims the text).
@@ -1079,6 +1089,10 @@ impl Channel for WhatsAppChannel {
         recipient: &str,
         request: &ChannelApprovalRequest,
     ) -> anyhow::Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
+        // The text transport has no verified literal confirmation renderer.
+        if zeroclaw_api::is_strict_session_prompt_approval(request) {
+            return Ok(None);
+        }
         let token = crate::util::new_approval_token();
         let text = crate::util::build_yesno_approval_prompt(
             &token,
@@ -1091,7 +1105,10 @@ impl Channel for WhatsAppChannel {
             &self.alias,
             recipient,
             self.approval_timeout_secs,
-            || async { self.send(&SendMessage::new(text, recipient)).await },
+            || async {
+                self.send(&crate::util::approval_prompt_message(text, recipient))
+                    .await
+            },
         )
         .await?;
         Ok(Some(attributed))
@@ -1145,6 +1162,68 @@ impl Channel for WhatsAppChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn strict_approval_is_denied_before_registration() {
+        let channel = WhatsAppChannel::new(
+            "test-token".into(),
+            "123".into(),
+            "verify".into(),
+            "strict-denial-test",
+            Arc::new(Vec::new),
+        );
+        let request = ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "[FILE:report.txt]".into(),
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: true,
+        };
+        assert!(
+            channel
+                .request_approval_attributed("123", &request)
+                .await
+                .expect("strict denial")
+                .is_none()
+        );
+        assert!(
+            !PENDING_APPROVALS
+                .lock()
+                .await
+                .values()
+                .any(|pending| pending.alias == "strict-denial-test")
+        );
+    }
+
+    #[tokio::test]
+    async fn consumed_webhook_reply_with_dead_receiver_is_not_unknown_chat() {
+        let token = "receiver-gone";
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        PENDING_APPROVALS.lock().await.insert(
+            token.to_string(),
+            PendingApproval {
+                sender: tx,
+                alias: "test".to_string(),
+                destination: "+123".to_string(),
+            },
+        );
+        let channel = WhatsAppChannel::new(
+            "access-token".to_string(),
+            "endpoint".to_string(),
+            "verify-token".to_string(),
+            "test",
+            Arc::new(|| vec!["+123".to_string()]),
+        );
+
+        assert!(
+            channel
+                .resolve_pending_approval(token, ChannelApprovalResponse::Approve, "+123", "+123",)
+                .await
+        );
+        assert!(!PENDING_APPROVALS.lock().await.contains_key(token));
+    }
 
     fn make_channel() -> WhatsAppChannel {
         WhatsAppChannel::new(
@@ -1457,6 +1536,33 @@ mod tests {
         });
 
         assert!(ch.parse_webhook_payload(&payload).is_empty());
+    }
+
+    #[test]
+    fn location_markers_for_respects_inline_attachments() {
+        let content = "Meet [LOCATION:40.7128,-74.0060,Liberty Island] here";
+        let message = SendMessage::new(content, "+1555");
+
+        let (text, markers) = location_markers_for(&message);
+        assert_eq!(text, "Meet  here");
+        assert_eq!(
+            markers,
+            vec![(
+                "LOCATION".to_string(),
+                "40.7128,-74.0060,Liberty Island".to_string()
+            )]
+        );
+
+        for content in [content, "[LOCATION:999,999]"] {
+            let message = SendMessage::new(content, "+1555").with_inline_attachments(false);
+            let (text, markers) = location_markers_for(&message);
+            assert_eq!(text, content);
+            assert!(markers.is_empty(), "{content}");
+            assert_eq!(
+                text_message_body("1555", &message.content)["text"]["body"],
+                content
+            );
+        }
     }
 
     #[test]

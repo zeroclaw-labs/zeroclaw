@@ -57,20 +57,21 @@ impl LinkedInClient {
     fn parse_env_value(raw: &str) -> String {
         let raw = raw.trim();
 
-        let unquoted = if raw.len() >= 2
-            && ((raw.starts_with('"') && raw.ends_with('"'))
-                || (raw.starts_with('\'') && raw.ends_with('\'')))
-        {
-            &raw[1..raw.len() - 1]
-        } else {
-            raw
-        };
+        // Quoted value: keep what sits between the quotes and drop anything
+        // after the closing quote, such as KEY="value" # comment
+        for quote in ['"', '\''] {
+            if let Some(rest) = raw.strip_prefix(quote)
+                && let Some((inner, _)) = rest.split_once(quote)
+            {
+                return inner.trim().to_string();
+            }
+        }
 
         // Strip inline comments in unquoted values: KEY=value # comment
-        unquoted.split_once(" #").map_or_else(
-            || unquoted.trim().to_string(),
-            |(value, _)| value.trim().to_string(),
-        )
+        raw.split_once(" #")
+            .map_or(raw, |(value, _)| value)
+            .trim()
+            .to_string()
     }
 
     pub async fn get_credentials(&self) -> anyhow::Result<LinkedInCredentials> {
@@ -1284,7 +1285,8 @@ impl ImageGenerator {
         // Truncate title to ~80 bytes for clean display without splitting UTF-8.
         let display_title = if title.len() > 80 {
             let end = title.floor_char_boundary(77);
-            format!("{}...", &title[..end])
+            let head = title.split_at_checked(end).map_or("", |(head, _)| head);
+            format!("{head}...")
         } else {
             title.to_string()
         };
@@ -1293,7 +1295,6 @@ impl ImageGenerator {
         let lines = word_wrap(&display_title, 35, 3);
         let line_height: i32 = 48;
         // lines.len() is capped at max_lines=3, so this cast is safe
-        #[allow(clippy::cast_possible_truncation)]
         let line_count: i32 = lines.len() as i32;
         let total_text_height = line_count * line_height;
         let start_y = (1024 - total_text_height) / 2 + 24;
@@ -1303,7 +1304,6 @@ impl ImageGenerator {
             .iter()
             .enumerate()
             .map(|(i, line)| {
-                #[allow(clippy::cast_possible_truncation)]
                 let y = start_y + (i as i32 * line_height); // i is max 2, safe
                 format!(
                     "    <text x=\"512\" y=\"{y}\" text-anchor=\"middle\" fill=\"white\" \
@@ -1712,6 +1712,23 @@ mod tests {
     #[test]
     fn parse_env_value_plain() {
         assert_eq!(LinkedInClient::parse_env_value("plain"), "plain");
+    }
+
+    #[test]
+    fn parse_env_value_strips_quotes_before_inline_comment() {
+        assert_eq!(
+            LinkedInClient::parse_env_value("\"hello\" # comment"),
+            "hello"
+        );
+        assert_eq!(
+            LinkedInClient::parse_env_value("'hello' # comment"),
+            "hello"
+        );
+    }
+
+    #[test]
+    fn parse_env_value_keeps_a_hash_inside_quotes() {
+        assert_eq!(LinkedInClient::parse_env_value("\"abc #1\""), "abc #1");
     }
 
     #[test]

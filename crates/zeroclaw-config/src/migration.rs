@@ -33,6 +33,14 @@ pub enum MigrationNotice {
     /// A key held more than the schema honours, so it was lowered to its
     /// maximum (see [`CAPPED_KEYS`]). The reason names the maximum.
     Lowered { path: String, reason: &'static str },
+    /// A key held a value that selects something retired, so the value was
+    /// replaced with its successor (see [`RETIRED_VALUES`]). `replacement` is
+    /// that successor, a constant of the table, never the operator's value.
+    Replaced {
+        path: String,
+        replacement: &'static str,
+        reason: &'static str,
+    },
     /// A `ZEROCLAW_*` environment variable names a retired key, so it was
     /// ignored instead of failing startup.
     IgnoredEnvOverride {
@@ -71,6 +79,15 @@ impl MigrationNotice {
             }
             Self::Lowered { path, reason } => {
                 format!("lowered config key `{path}` to its maximum: {reason}")
+            }
+            Self::Replaced {
+                path,
+                replacement,
+                reason,
+            } => {
+                format!(
+                    "replaced retired value of config key `{path}` with `{replacement}`: {reason}"
+                )
             }
             Self::IgnoredEnvOverride { variable, reason } => {
                 format!("ignored `{variable}`, which sets a retired config key: {reason}")
@@ -320,6 +337,17 @@ pub const RETIRED_KEYS: &[RetiredKey] = &[
                  code cancels the previous one",
         reason_id: "cli-config-retired-reason-pairing-max-pending",
     },
+    // The Lucid memory backend wrapped the SQLite store and also called an
+    // external `lucid` CLI. Every memory it stored went to that SQLite store
+    // first, so its CLI settings have nothing left to configure. The values
+    // that selected it are replaced through `RETIRED_VALUES`.
+    RetiredKey {
+        retired_in: 4,
+        path: &["storage", "lucid"],
+        reason: "the Lucid memory backend was removed; its memories are already in the SQLite \
+                 store that `memory.backend = \"sqlite\"` reads",
+        reason_id: "cli-config-retired-reason-lucid",
+    },
 ];
 
 /// One key whose stored value the schema honours only up to a maximum.
@@ -358,6 +386,87 @@ pub const CAPPED_KEYS: &[CappedKey] = &[
     },
 ];
 
+/// One key whose stored value may select something that was retired.
+#[derive(Debug, Clone, Copy)]
+pub struct RetiredValue {
+    /// Path from the config root, one segment per table key, as in
+    /// [`RetiredKey::path`] (every accepted spelling is covered).
+    pub path: &'static [&'static str],
+    /// The retired selections. A string value matches one when its kind, the
+    /// part before the first `.`, trimmed, equals it in any ASCII case:
+    /// `lucid`, ` Lucid ` and `lucid.work` all select `lucid`.
+    pub retired: &'static [&'static str],
+    /// The value a retired selection is replaced with.
+    pub replacement: &'static str,
+    /// Why, and what the replacement keeps, in English: logs and `--json`
+    /// output carry it as is.
+    pub reason: &'static str,
+    /// The Fluent id of [`Self::reason`] in the CLI catalogue
+    /// (`cli-config-retired-reason-*`). Entries that share a reason share its
+    /// id.
+    pub reason_id: &'static str,
+}
+
+/// Every value replaced on load because it selects something retired. A
+/// stored string that selects one of `retired` becomes `replacement` with a
+/// [`MigrationNotice::Replaced`], by the migration chain and again on every
+/// load of a current config, the way [`CAPPED_KEYS`] lowers a value: a file
+/// written before the retirement keeps loading, and its value changes in the
+/// open instead of failing to deserialize or falling back to something else
+/// with only a log line. Other values, and values that are not strings, are
+/// left for deserialization and validation to judge.
+pub const RETIRED_VALUES: &[RetiredValue] = &[
+    // `memory.backend` is a string the memory factory classifies, and it
+    // falls back to Markdown for a kind it does not know, so a `lucid` left
+    // there would hide every memory behind an empty store.
+    RetiredValue {
+        path: &["memory", "backend"],
+        retired: RETIRED_MEMORY_BACKENDS,
+        replacement: "sqlite",
+        reason: RETIRED_LUCID_BACKEND,
+        reason_id: "cli-config-retired-reason-lucid-backend",
+    },
+    // An agent's backend is an enum without the retired kind, so a `lucid`
+    // left there would fail to deserialize and the resilient load would drop
+    // the whole `[agents]` section.
+    RetiredValue {
+        path: &["agents", ANY_KEY, "memory", "backend"],
+        retired: RETIRED_MEMORY_BACKENDS,
+        replacement: "sqlite",
+        reason: RETIRED_LUCID_BACKEND,
+        reason_id: "cli-config-retired-reason-lucid-backend",
+    },
+];
+
+/// Memory backend kinds that were removed. Load replaces a `memory.backend`
+/// value that selects one (see [`RETIRED_VALUES`]); one that arrives after
+/// load is refused (see [`is_retired_memory_backend`]).
+pub const RETIRED_MEMORY_BACKENDS: &[&str] = &["lucid"];
+
+const RETIRED_LUCID_BACKEND: &str = "the Lucid memory backend was removed; it stored every \
+     memory in the SQLite store that `sqlite` reads, so they are all kept, and only recall \
+     results that came from the external Lucid index stop appearing";
+
+/// Whether `value` selects one of `kinds`: its kind, the part before the
+/// first `.`, trimmed, equals one of them in any ASCII case.
+fn selects_one_of(value: &str, kinds: &[&str]) -> bool {
+    let kind = value.split('.').next().unwrap_or_default().trim();
+    kinds
+        .iter()
+        .any(|retired| kind.eq_ignore_ascii_case(retired))
+}
+
+/// Whether a memory backend reference (`memory.backend`, `<kind>` or
+/// `<kind>.<alias>`) selects a removed backend kind
+/// ([`RETIRED_MEMORY_BACKENDS`]), matched as [`RetiredValue::retired`] is.
+/// Load replaces such a value; this recognizes one that arrives after load,
+/// from an environment override or a config edit, so `Config::validate` and
+/// the memory factory refuse it instead of reading it as an unknown backend.
+#[must_use]
+pub fn is_retired_memory_backend(value: &str) -> bool {
+    selects_one_of(value, RETIRED_MEMORY_BACKENDS)
+}
+
 /// The retired key a config path lies at or under, matching [`ANY_KEY`]
 /// segments against any key. Used where a path arrives from outside the
 /// file, such as an environment override, to recognize a retired key rather
@@ -394,6 +503,16 @@ pub fn capped_reason_id(reason: &str) -> Option<&'static str> {
         .iter()
         .find(|key| key.reason == reason)
         .map(|key| key.reason_id)
+}
+
+/// The Fluent id of a [`RETIRED_VALUES`] reason, as [`retirement_reason_id`]
+/// is for retirements; `None` for any other text.
+#[must_use]
+pub fn retired_value_reason_id(reason: &str) -> Option<&'static str> {
+    RETIRED_VALUES
+        .iter()
+        .find(|value| value.reason == reason)
+        .map(|value| value.reason_id)
 }
 
 const RETIRED_GLOBAL_FALLBACK: &str = "the global fallback lists were removed in V3; set \
@@ -841,6 +960,9 @@ pub(crate) const ALIASED_KEYS: &[(&[&str], &str, &str)] = &[
     (&["storage", "postgres", ANY_KEY], "dbURL", "db_url"),
     (&["storage", "postgres", ANY_KEY], "database_url", "db_url"),
     (&["storage", "postgres", ANY_KEY], "databaseUrl", "db_url"),
+    (&["storage", "mariadb", ANY_KEY], "dbURL", "db_url"),
+    (&["storage", "mariadb", ANY_KEY], "database_url", "db_url"),
+    (&["storage", "mariadb", ANY_KEY], "databaseUrl", "db_url"),
     (&["observability"], "runtime_trace_mode", "log_persistence"),
     (
         &["observability"],
@@ -1083,6 +1205,7 @@ const V3_ONLY_DESTINATIONS: &[&[&str]] = &[
 const V3_AGENT_FIELDS: &[&str] = &[
     "a2a",
     "acp_enable_mcp",
+    "avatar",
     "channels",
     "classifier_provider",
     "cron_jobs",
@@ -1446,6 +1569,7 @@ fn migrate_toml(value: toml::Value) -> Result<Option<Migrated>> {
             apply_retired_keys(&mut value, version, RETIRED_KEYS, &mut notices);
         }
         lower_capped_keys(&mut value, &mut notices);
+        replace_retired_values(&mut value, &mut notices);
         if notices.is_empty() && !selector_omitted {
             return Ok(None);
         }
@@ -1516,6 +1640,7 @@ pub fn migrate_file_with_notices(input: &str) -> Result<Option<(String, Vec<Migr
             unversioned_notice(&value, from).into_iter().collect();
         notices.extend(apply_retired_keys_to_doc(doc.as_table_mut()));
         notices.extend(lower_capped_keys_in_doc(doc.as_table_mut()));
+        notices.extend(replace_retired_values_in_doc(doc.as_table_mut()));
         if from == CURRENT_SCHEMA_VERSION
             && !selector_omitted
             && !notices.iter().any(MigrationNotice::changes_file)
@@ -1738,10 +1863,13 @@ pub fn migrate_to_current_resilient(input: &str) -> Config {
     migrate_to_current_salvaged(input).config
 }
 
-/// Top-level keys whose silent loss could *weaken* security posture: dropping
+/// Section paths whose silent loss could *weaken* security posture: dropping
 /// a malformed one to its `Default` may grant a broader posture than intended.
 /// Salvage still drops them (so the daemon boots) but logs ERROR and reports
 /// them in [`ResilientLoad::dropped_security`] for exposure gating.
+/// `tools.send_via` is here because its defaults are looser than a tightened
+/// limit, such as `max_attachments = 0`. Dropping a parent, such as the whole
+/// `[tools]` table, counts as dropping a nested path the document had set.
 pub const SECURITY_CRITICAL_KEYS: &[&str] = &[
     "security",
     "risk_profiles",
@@ -1749,6 +1877,7 @@ pub const SECURITY_CRITICAL_KEYS: &[&str] = &[
     "users",
     "oidc",
     "permission_profiles",
+    "tools.send_via",
 ];
 
 pub const WHOLE_CONFIG_SENTINEL: &str = "<entire-config>";
@@ -1763,6 +1892,12 @@ pub struct ResilientLoad {
     /// [`SECURITY_CRITICAL_KEYS`] sections dropped to `Default` (logged ERROR).
     /// Non-empty means the running posture may be weaker than intended.
     pub dropped_security: Vec<String>,
+    /// The key segments of each section in `dropped_security` and `dropped`,
+    /// as the document spells them; each path there is these joined with
+    /// `.`. The dotted path alone cannot tell an alias named `work.team` from
+    /// a `team` table under an alias `work`, so a full save finds the file's
+    /// copy of a dropped section by these.
+    pub dropped_keys: Vec<Vec<String>>,
     /// What migrating to the current schema changed or assumed.
     pub notices: Vec<MigrationNotice>,
 }
@@ -1786,6 +1921,8 @@ pub fn migrate_to_current_salvaged(input: &str) -> ResilientLoad {
                 // security-critical section is gone, so mark it so the serving
                 // gate refuses to start without an explicit override.
                 dropped_security: vec![WHOLE_CONFIG_SENTINEL.to_string()],
+                // The sentinel names no section of the file.
+                dropped_keys: Vec::new(),
                 notices: Vec::new(),
             };
         }
@@ -1815,15 +1952,18 @@ fn deserialize_resilient(value: toml::Value) -> ResilientLoad {
             config,
             dropped: Vec::new(),
             dropped_security: Vec::new(),
+            dropped_keys: Vec::new(),
             notices: Vec::new(),
         };
     }
 
+    let nested_security = present_nested_security_paths(&value);
     let mut salvaged = value;
-    let mut dropped: Vec<String> = Vec::new();
+    let mut dropped: Vec<Vec<String>> = Vec::new();
     prune_bad_channel_aliases(&mut salvaged, &mut dropped);
     prune_bad_channel_types(&mut salvaged, &mut dropped);
     prune_bad_provider_aliases(&mut salvaged, &mut dropped);
+    prune_bad_tools_subsections(&mut salvaged, &mut dropped);
     prune_bad_top_level_sections(&mut salvaged, &mut dropped);
 
     let mut whole_config_lost = false;
@@ -1849,8 +1989,15 @@ fn deserialize_resilient(value: toml::Value) -> ResilientLoad {
     if whole_config_lost {
         dropped_security.push(WHOLE_CONFIG_SENTINEL.to_string());
     }
-    for path in dropped {
-        if SECURITY_CRITICAL_KEYS.contains(&path.as_str()) {
+    for key in &dropped {
+        let path = key.join(".");
+        let loses_nested = nested_security.iter().any(|nested| {
+            let mut parts = nested.split('.');
+            key.iter()
+                .all(|segment| parts.next() == Some(segment.as_str()))
+                && parts.next().is_some()
+        });
+        if SECURITY_CRITICAL_KEYS.contains(&path.as_str()) || loses_nested {
             dropped_security.push(path);
         } else {
             dropped_plain.push(path);
@@ -1890,15 +2037,32 @@ fn deserialize_resilient(value: toml::Value) -> ResilientLoad {
         config,
         dropped: dropped_plain,
         dropped_security,
+        dropped_keys: dropped,
         notices: Vec::new(),
     }
+}
+
+/// Nested [`SECURITY_CRITICAL_KEYS`] paths, such as `tools.send_via`, that the
+/// document sets before salvage. Dropping their parent section loses them too.
+fn present_nested_security_paths(value: &toml::Value) -> Vec<&'static str> {
+    SECURITY_CRITICAL_KEYS
+        .iter()
+        .copied()
+        .filter(|key| key.contains('.'))
+        .filter(|key| {
+            key.split('.')
+                .try_fold(value, |node, part| node.get(part))
+                .is_some()
+        })
+        .collect()
 }
 
 /// Drop top-level `[section]`s that block deserialization (each → `Default`).
 /// Two probes: drop a single key if its removal validates the whole config;
 /// else drop every key that fails to deserialize in isolation (catches
-/// multiple independent offenders the joint probe can't). Appends to `dropped`.
-fn prune_bad_top_level_sections(value: &mut toml::Value, dropped: &mut Vec<String>) {
+/// multiple independent offenders the joint probe can't). Appends the key of
+/// each to `dropped`.
+fn prune_bad_top_level_sections(value: &mut toml::Value, dropped: &mut Vec<Vec<String>>) {
     if value.as_table().is_none() {
         return;
     }
@@ -1920,7 +2084,7 @@ fn prune_bad_top_level_sections(value: &mut toml::Value, dropped: &mut Vec<Strin
             continue;
         };
         if value.clone().try_into::<Config>().is_ok() {
-            dropped.push(key.clone());
+            dropped.push(vec![key.clone()]);
             return;
         }
         value
@@ -1936,9 +2100,41 @@ fn prune_bad_top_level_sections(value: &mut toml::Value, dropped: &mut Vec<Strin
         };
         if top_level_section_is_invalid(&key, &section) {
             value.as_table_mut().expect("root is a table").remove(&key);
-            dropped.push(key);
+            dropped.push(vec![key]);
         }
     }
+}
+
+/// Drop per-tool `[tools.<name>]` tables that fail to deserialize (each →
+/// `Default`), so one malformed tool limit does not take the whole `[tools]`
+/// table, and with it the `optional` selection, down to its default.
+fn prune_bad_tools_subsections(value: &mut toml::Value, dropped: &mut Vec<Vec<String>>) {
+    let Some(tools) = value
+        .as_table_mut()
+        .and_then(|root| root.get_mut("tools"))
+        .and_then(toml::Value::as_table_mut)
+    else {
+        return;
+    };
+
+    let invalid: Vec<String> = tools
+        .iter()
+        .filter(|(name, section)| section.is_table() && tools_subsection_is_invalid(name, section))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in invalid {
+        tools.remove(&name);
+        dropped.push(vec!["tools".to_string(), name]);
+    }
+}
+
+/// True when `[tools.<name>]`, wrapped alone, fails to deserialize.
+fn tools_subsection_is_invalid(name: &str, section: &toml::Value) -> bool {
+    let mut tools = toml::value::Table::new();
+    tools.insert(name.to_string(), section.clone());
+    let mut root = toml::value::Table::new();
+    root.insert("tools".to_string(), toml::Value::Table(tools));
+    toml::Value::Table(root).try_into::<Config>().is_err()
 }
 
 /// True when top-level `[<key>]`, wrapped alone, fails to deserialize.
@@ -1948,7 +2144,7 @@ fn top_level_section_is_invalid(key: &str, section: &toml::Value) -> bool {
     toml::Value::Table(root).try_into::<Config>().is_err()
 }
 
-fn prune_bad_channel_aliases(value: &mut toml::Value, dropped: &mut Vec<String>) {
+fn prune_bad_channel_aliases(value: &mut toml::Value, dropped: &mut Vec<Vec<String>>) {
     let Some(channels) = value
         .as_table_mut()
         .and_then(|root| root.get_mut("channels"))
@@ -1968,12 +2164,12 @@ fn prune_bad_channel_aliases(value: &mut toml::Value, dropped: &mut Vec<String>)
             .collect();
         for alias in invalid {
             alias_table.remove(&alias);
-            dropped.push(format!("channels.{chan_type}.{alias}"));
+            dropped.push(vec!["channels".to_string(), chan_type.clone(), alias]);
         }
     }
 }
 
-fn prune_bad_provider_aliases(value: &mut toml::Value, dropped: &mut Vec<String>) {
+fn prune_bad_provider_aliases(value: &mut toml::Value, dropped: &mut Vec<Vec<String>>) {
     let Some(provider_kinds) = value
         .as_table_mut()
         .and_then(|root| root.get_mut("providers"))
@@ -1992,7 +2188,7 @@ fn prune_bad_provider_aliases(value: &mut toml::Value, dropped: &mut Vec<String>
         .collect();
     for kind in scalar_kinds {
         provider_kinds.remove(&kind);
-        dropped.push(format!("providers.{kind}"));
+        dropped.push(vec!["providers".to_string(), kind]);
     }
 
     for (kind, families) in provider_kinds.iter_mut() {
@@ -2004,7 +2200,7 @@ fn prune_bad_provider_aliases(value: &mut toml::Value, dropped: &mut Vec<String>
             .collect();
         for family in scalar_families {
             family_table.remove(&family);
-            dropped.push(format!("providers.{kind}.{family}"));
+            dropped.push(vec!["providers".to_string(), kind.clone(), family]);
         }
         for (family, aliases) in family_table.iter_mut() {
             let alias_table = aliases
@@ -2017,7 +2213,12 @@ fn prune_bad_provider_aliases(value: &mut toml::Value, dropped: &mut Vec<String>
                 .collect();
             for alias in invalid {
                 alias_table.remove(&alias);
-                dropped.push(format!("providers.{kind}.{family}.{alias}"));
+                dropped.push(vec![
+                    "providers".to_string(),
+                    kind.clone(),
+                    family.clone(),
+                    alias,
+                ]);
             }
         }
     }
@@ -2041,7 +2242,7 @@ fn provider_alias_is_invalid(kind: &str, family: &str, alias_value: &toml::Value
 /// Drop each `[channels.<type>]` block still blocking the load after alias
 /// pruning (e.g. a scalar where a table is required). Drops only the offending
 /// type, never the whole `[channels]` section. Appends `channels.<type>`.
-fn prune_bad_channel_types(value: &mut toml::Value, dropped: &mut Vec<String>) {
+fn prune_bad_channel_types(value: &mut toml::Value, dropped: &mut Vec<Vec<String>>) {
     let Some(channel_types) = value
         .as_table()
         .and_then(|root| root.get("channels"))
@@ -2064,7 +2265,7 @@ fn prune_bad_channel_types(value: &mut toml::Value, dropped: &mut Vec<String>) {
             continue;
         };
         if channels_section_is_valid(value) {
-            dropped.push(format!("channels.{chan_type}"));
+            dropped.push(vec!["channels".to_string(), chan_type]);
         } else {
             value
                 .as_table_mut()
@@ -2104,7 +2305,7 @@ fn channel_alias_is_invalid(chan_type: &str, alias_value: &toml::Value) -> bool 
 pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
     let _attribution = ::zeroclaw_log::attribution_span!(&ConfigLoadAttribution).entered();
     let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read config at {}", path.display().to_string()))?;
+        .with_context(|| format!("failed to read config at {}", path.display()))?;
     let (migrated, notices) = match migrate_file_with_notices(&raw)? {
         Some(migrated) => migrated,
         None => return Ok(None),
@@ -2118,18 +2319,13 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
     } else {
         None
     };
-    let parent = path.parent().with_context(|| {
-        format!(
-            "config path {} has no parent directory",
-            path.display().to_string()
-        )
-    })?;
-    let file_name = path.file_name().and_then(|s| s.to_str()).with_context(|| {
-        format!(
-            "config path {} has no file name",
-            path.display().to_string()
-        )
-    })?;
+    let parent = path
+        .parent()
+        .with_context(|| format!("config path {} has no parent directory", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .with_context(|| format!("config path {} has no file name", path.display()))?;
     let backup_path = parent.join(format!("{file_name}.backup"));
     let temp_path = parent.join(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
 
@@ -2149,10 +2345,7 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
             )
         })?;
         std::io::Write::write_all(&mut temp, migrated.as_bytes()).with_context(|| {
-            format!(
-                "failed to write migrated config to {}",
-                temp_path.display().to_string()
-            )
+            format!("failed to write migrated config to {}", temp_path.display())
         })?;
         temp.sync_all().with_context(|| {
             format!(
@@ -2166,8 +2359,8 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
     replace_private_backup(path, &backup_path).with_context(|| {
         format!(
             "failed to write backup {} before migration (temp file intact at {})",
-            backup_path.display().to_string(),
-            temp_path.display().to_string(),
+            backup_path.display(),
+            temp_path.display(),
         )
     })?;
     // 3. Atomic rename. On failure, restore from backup so the operator
@@ -2191,8 +2384,8 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
         anyhow::bail!(
             "failed to atomically replace {} with migrated config: {rename_err} \
              (backup retained at {})",
-            path.display().to_string(),
-            backup_path.display().to_string(),
+            path.display(),
+            backup_path.display(),
         );
     }
 
@@ -2516,19 +2709,13 @@ fn hard_link_for_backup(original: &Path, link: &Path) -> std::io::Result<()> {
 /// Uses `FILE_FLAG_BACKUP_SEMANTICS` on Windows, tolerating the expected
 /// `ERROR_ACCESS_DENIED` (5) from `FlushFileBuffers` on directory handles while
 /// propagating directory-open and all other flush errors.
-#[allow(clippy::unused_async)] // kept sync to mirror Config::save()'s helper
 fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        let dir = std::fs::File::open(path).with_context(|| {
-            format!(
-                "failed to open directory for fsync: {}",
-                path.display().to_string()
-            )
-        })?;
-        dir.sync_all().with_context(|| {
-            format!("failed to fsync directory: {}", path.display().to_string())
-        })?;
+        let dir = std::fs::File::open(path)
+            .with_context(|| format!("failed to open directory for fsync: {}", path.display()))?;
+        dir.sync_all()
+            .with_context(|| format!("failed to fsync directory: {}", path.display()))?;
     }
     #[cfg(windows)]
     {
@@ -2538,28 +2725,18 @@ fn sync_directory(path: &Path) -> Result<()> {
             .read(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
-            .with_context(|| {
-                format!(
-                    "failed to open directory for fsync: {}",
-                    path.display().to_string()
-                )
-            })?;
+            .with_context(|| format!("failed to open directory for fsync: {}", path.display()))?;
         if let Err(e) = dir.sync_all() {
             if e.raw_os_error() != Some(5) {
-                return Err(e).with_context(|| {
-                    format!("failed to fsync directory: {}", path.display().to_string())
-                });
+                return Err(e)
+                    .with_context(|| format!("failed to fsync directory: {}", path.display()));
             }
         }
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = std::fs::File::open(path).with_context(|| {
-            format!(
-                "failed to open directory for fsync: {}",
-                path.display().to_string()
-            )
-        })?;
+        let _ = std::fs::File::open(path)
+            .with_context(|| format!("failed to open directory for fsync: {}", path.display()))?;
     }
     Ok(())
 }
@@ -2585,9 +2762,8 @@ pub fn ensure_disk_at_current_version(path: &Path) -> Result<()> {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
-            return Err(anyhow::Error::from(e)).with_context(|| {
-                format!("failed to read config at {}", path.display().to_string())
-            });
+            return Err(anyhow::Error::from(e))
+                .with_context(|| format!("failed to read config at {}", path.display()));
         }
     };
     let value: toml::Value =
@@ -2599,13 +2775,13 @@ pub fn ensure_disk_at_current_version(path: &Path) -> Result<()> {
     if from > CURRENT_SCHEMA_VERSION {
         anyhow::bail!(
             "config at {} is schema_version {from}, newer than this binary supports ({})",
-            path.display().to_string(),
+            path.display(),
             CURRENT_SCHEMA_VERSION,
         );
     }
     anyhow::bail!(
         "config at {} is schema_version {from}; run `zeroclaw config migrate` to update before modifying",
-        path.display().to_string(),
+        path.display(),
     );
 }
 
@@ -2713,11 +2889,13 @@ fn run_chain_until(
             apply_retired_keys(&mut cur, version, RETIRED_KEYS, notices);
         }
     }
-    // Caps belong to the current schema: a chain that stops at a historical
-    // version produces what that version wrote, while every route to the
-    // current one (load, migrate, `config generate`) gets the caps applied.
+    // Caps and retired values belong to the current schema: a chain that
+    // stops at a historical version produces what that version wrote, while
+    // every route to the current one (load, migrate, `config generate`) gets
+    // them applied.
     if target == CURRENT_SCHEMA_VERSION {
         lower_capped_keys(&mut cur, notices);
+        replace_retired_values(&mut cur, notices);
     }
     Ok(cur)
 }
@@ -2898,6 +3076,76 @@ pub fn lower_capped_keys_in_doc(root: &mut toml_edit::Table) -> Vec<MigrationNot
                     notices.push(MigrationNotice::Lowered {
                         path: concrete.join("."),
                         reason: key.reason,
+                    });
+                }
+            }
+        }
+    }
+    notices
+}
+
+/// Replace every [`RETIRED_VALUES`] selection in a parsed config with its
+/// successor, recording a [`MigrationNotice::Replaced`] for each.
+fn replace_retired_values(value: &mut toml::Value, notices: &mut Vec<MigrationNotice>) {
+    let Some(root) = value.as_table_mut() else {
+        return;
+    };
+    for entry in RETIRED_VALUES {
+        for pattern in spellings_of(entry.path) {
+            for concrete in expand_path(root, &pattern) {
+                let Some((last, parents)) = concrete.split_last() else {
+                    continue;
+                };
+                let Some(table) = parents.iter().try_fold(&mut *root, |table, segment| {
+                    table.get_mut(segment.as_str())?.as_table_mut()
+                }) else {
+                    continue;
+                };
+                let Some(stored) = table.get_mut(last.as_str()) else {
+                    continue;
+                };
+                if stored
+                    .as_str()
+                    .is_some_and(|stored| selects_one_of(stored, entry.retired))
+                {
+                    *stored = toml::Value::String(entry.replacement.to_string());
+                    notices.push(MigrationNotice::Replaced {
+                        path: concrete.join("."),
+                        replacement: entry.replacement,
+                        reason: entry.reason,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// `replace_retired_values` over an on-disk document, for the paths that
+/// edit a file in place, the way [`lower_capped_keys_in_doc`] lowers values
+/// there. Only the replaced value changes; its comments and every other byte
+/// stay. Returns what changed, for the caller to report once the file is
+/// written.
+pub fn replace_retired_values_in_doc(root: &mut toml_edit::Table) -> Vec<MigrationNotice> {
+    let mut notices = Vec::new();
+    for entry in RETIRED_VALUES {
+        for pattern in spellings_of(entry.path) {
+            for concrete in expand_doc_path(root, &pattern) {
+                let Some(stored) = item_at(root, &concrete).and_then(toml_edit::Item::as_value_mut)
+                else {
+                    continue;
+                };
+                if stored
+                    .as_str()
+                    .is_some_and(|stored| selects_one_of(stored, entry.retired))
+                {
+                    let decor = stored.decor().clone();
+                    let mut replaced = toml_edit::Value::from(entry.replacement);
+                    *replaced.decor_mut() = decor;
+                    *stored = replaced;
+                    notices.push(MigrationNotice::Replaced {
+                        path: concrete.join("."),
+                        replacement: entry.replacement,
+                        reason: entry.reason,
                     });
                 }
             }
@@ -3574,6 +3822,49 @@ mod tests {
                 assert!(salvaged.dropped.iter().any(|path| path == "tools"));
             }
         }
+    }
+
+    #[test]
+    fn malformed_tool_limits_are_salvaged_without_losing_the_selection() {
+        for limits in [
+            "max_attachments = \"x\"\n",
+            "max_attachment_bytes = \"10MiB\"\n",
+            "max_total_attachment_bytes = -1\n",
+            "max_attachment_byte = 1048576\n",
+            "max_attachments = 0\nmax_attachment_byte = 1048576\n",
+        ] {
+            let raw =
+                format!("schema_version = 3\n[tools]\noptional = []\n[tools.send_via]\n{limits}");
+            assert!(migrate_to_current(&raw).is_err(), "{raw}");
+            let salvaged = migrate_to_current_salvaged(&raw);
+            assert!(salvaged.config.tools.optional.is_empty(), "{raw}");
+            assert!(salvaged.dropped.is_empty(), "{raw}");
+            assert_eq!(salvaged.dropped_security, ["tools.send_via"], "{raw}");
+            assert_eq!(
+                salvaged.config.tools.send_via.max_attachments,
+                crate::schema::SendViaToolConfig::default().max_attachments
+            );
+        }
+    }
+
+    #[test]
+    fn dropping_the_tools_table_with_send_via_set_is_degraded_security() {
+        for tools in [
+            "[tools]\noptional = \"bad\"\n[tools.send_via]\nmax_attachments = 0\n",
+            "[tools]\noptional = []\nsend_via = 5\n",
+            "[tools]\nsend_via = \"off\"\n",
+        ] {
+            let raw = format!("schema_version = 3\n{tools}");
+            assert!(migrate_to_current(&raw).is_err(), "{raw}");
+            let salvaged = migrate_to_current_salvaged(&raw);
+            assert!(salvaged.dropped.is_empty(), "{raw}");
+            assert_eq!(salvaged.dropped_security, ["tools"], "{raw}");
+        }
+
+        let raw = "schema_version = 3\n[tools]\noptional = \"bad\"\n";
+        let salvaged = migrate_to_current_salvaged(raw);
+        assert_eq!(salvaged.dropped, ["tools"]);
+        assert!(salvaged.dropped_security.is_empty());
     }
 
     #[test]
@@ -7731,7 +8022,9 @@ mention_only = false
         assert_eq!(accepted, V3_AGENT_FIELDS);
     }
 
-    /// Each V3-only destination is a spelling the current schema reads there.
+    /// Each V3-only destination is a spelling the current schema reads there,
+    /// or a V3 section a later version retired: an unversioned file holding
+    /// one still has the V3 shape, and the retirement then drops it.
     #[test]
     fn v3_only_destinations_are_current_spellings() {
         for pattern in V3_ONLY_DESTINATIONS {
@@ -7741,8 +8034,14 @@ mention_only = false
                 .filter(|key| *key != ANY_KEY)
                 .collect();
             let (key, parent) = named.split_last().unwrap();
+            let concrete: Vec<&str> = pattern
+                .iter()
+                .map(|key| if *key == ANY_KEY { "x" } else { *key })
+                .collect();
             assert!(
-                accepted_at(&parent.join(".")).contains(key),
+                accepted_at(&parent.join(".")).contains(key)
+                    || retired_key_covering(&concrete)
+                        .is_some_and(|retired| retired.retired_in > 3),
                 "`{}` is not a current spelling",
                 pattern.join(".")
             );
@@ -7855,6 +8154,10 @@ mention_only = false
         (
             "security.nevis",
             "[security.nevis]\nclient_secret = \"x\"\n",
+        ),
+        (
+            "storage.lucid",
+            "[storage.lucid.default]\nbinary_path = \"x\"\n",
         ),
         (
             "agents.x.compact_context",
@@ -8080,6 +8383,10 @@ mention_only = false
     /// Serde aliases in this crate that are not keys of the file, with why.
     const ALIASES_THAT_ARE_NOT_FILE_KEYS: &[(&str, &str)] = &[
         (
+            "http_allowed",
+            "a legacy field inside encrypted ScopedHttpCredential JSON, not a TOML file key",
+        ),
+        (
             "model_provider",
             "`V1Config`'s spelling, in the legacy catalog",
         ),
@@ -8087,6 +8394,7 @@ mention_only = false
         ("noop", "a value of `ObservabilityBackend`"),
         ("opentelemetry", "a value of `ObservabilityBackend`"),
         ("otlp", "a value of `ObservabilityBackend`"),
+        ("mysql", "a value of `MemoryBackendKind`"),
         ("sandbox-exec", "a value of `SandboxBackend`"),
         ("task_id", "a field of `CostRecord`, which is not config"),
     ];
@@ -9487,5 +9795,288 @@ summary_model = "opus"
                 .any(|n| matches!(n, MigrationNotice::Removed { path, .. } if path == "identity")),
             "a moved identity is not reported as removed: {notices:?}"
         );
+    }
+
+    // ── The retired Lucid memory backend ──
+
+    /// A config written for the Lucid backend, the way quickstart wrote it:
+    /// the install-wide backend, a `[storage.lucid.<alias>]` table and an
+    /// agent on Lucid, with operator comments beside them.
+    const LUCID_BODY: &str = "locale = \"en\" # operator locale\n\n\
+         [memory]\n\
+         backend = \"lucid\" # chosen at quickstart\n\n\
+         [storage.lucid.default]\n\
+         binary_path = \"/opt/lucid/bin/lucid\"\n\n\
+         [agents.alpha.memory]\n\
+         backend = \"lucid\" # alpha's store\n\n\
+         [tools]\n\
+         optional = [\"*\"]\n";
+
+    /// The paths of the `Replaced` notices, sorted.
+    fn replaced_paths(notices: &[MigrationNotice]) -> Vec<&str> {
+        let mut paths: Vec<&str> = notices
+            .iter()
+            .filter_map(|notice| match notice {
+                MigrationNotice::Replaced { path, .. } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
+        paths.sort_unstable();
+        paths
+    }
+
+    /// The paths of the `Removed` notices, sorted, ignoring the others.
+    fn only_removed_paths(notices: &[MigrationNotice]) -> Vec<&str> {
+        let mut paths: Vec<&str> = notices
+            .iter()
+            .filter_map(|notice| match notice {
+                MigrationNotice::Removed { path, .. } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
+        paths.sort_unstable();
+        paths
+    }
+
+    const LUCID_REPLACED: [&str; 2] = ["agents.alpha.memory.backend", "memory.backend"];
+
+    /// A Lucid config keeps loading, on SQLite, through the strict load and
+    /// the daemon's resilient load, at V3 and V4: the values that selected
+    /// Lucid say `sqlite`, the CLI table is gone, every change is reported,
+    /// and nothing is dropped, so the agent keeps its settings.
+    #[test]
+    fn a_lucid_config_loads_on_sqlite_through_the_strict_and_resilient_paths() {
+        for version in [3, CURRENT_SCHEMA_VERSION] {
+            let raw = format!("schema_version = {version}\n{LUCID_BODY}");
+
+            let strict = migrate_to_current(&raw)
+                .unwrap_or_else(|err| panic!("V{version}: the strict load failed: {err:#}"));
+            assert_eq!(strict.memory.backend, "sqlite", "V{version}");
+            assert_eq!(
+                strict.agents.get("alpha").map(|agent| agent.memory.backend),
+                Some(crate::multi_agent::MemoryBackendKind::Sqlite),
+                "V{version}: the agent must load on SQLite"
+            );
+
+            let load = migrate_to_current_salvaged(&raw);
+            assert!(load.dropped.is_empty(), "V{version}: {:?}", load.dropped);
+            assert!(
+                load.dropped_security.is_empty(),
+                "V{version}: {:?}",
+                load.dropped_security
+            );
+            assert_eq!(load.config.memory.backend, "sqlite", "V{version}");
+            assert_eq!(
+                load.config
+                    .agents
+                    .get("alpha")
+                    .map(|agent| agent.memory.backend),
+                Some(crate::multi_agent::MemoryBackendKind::Sqlite),
+                "V{version}: the agent must survive the load on SQLite"
+            );
+            assert_eq!(load.notices.len(), 3, "V{version}: {:?}", load.notices);
+            assert_eq!(
+                only_removed_paths(&load.notices),
+                ["storage.lucid"],
+                "V{version}"
+            );
+            assert_eq!(replaced_paths(&load.notices), LUCID_REPLACED, "V{version}");
+            assert!(
+                load.notices.iter().all(MigrationNotice::changes_file),
+                "V{version}: every change is one `config migrate` writes"
+            );
+
+            let (value, _) = migrate_value(&raw).unwrap();
+            assert!(
+                value
+                    .get("storage")
+                    .and_then(|storage| storage.get("lucid"))
+                    .is_none(),
+                "V{version}: the Lucid table must be gone: {value:?}"
+            );
+        }
+    }
+
+    /// The value is matched by its kind, trimmed, in any case, with or
+    /// without an alias. Every other backend, and a kind that only starts
+    /// with `lucid`, is left alone with no notice.
+    #[test]
+    fn every_spelling_of_a_lucid_backend_is_replaced_and_no_other_value_is() {
+        for stored in ["lucid", "lucid.selected", " Lucid ", "LUCID", "Lucid.x"] {
+            let raw = format!(
+                "schema_version = {CURRENT_SCHEMA_VERSION}\n\n[memory]\nbackend = {stored:?}\n\n\
+                 [tools]\noptional = [\"*\"]\n"
+            );
+            let load = migrate_to_current_salvaged(&raw);
+            assert_eq!(load.config.memory.backend, "sqlite", "{stored:?}");
+            assert_eq!(
+                replaced_paths(&load.notices),
+                ["memory.backend"],
+                "{stored:?}"
+            );
+            let (migrated, notices) = migrate_file_with_notices(&raw)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{stored:?}: the file must be rewritten"));
+            assert_eq!(replaced_paths(&notices), ["memory.backend"], "{stored:?}");
+            assert_eq!(
+                migrated,
+                raw.replace(&format!("{stored:?}"), "\"sqlite\""),
+                "{stored:?}: only the value changes"
+            );
+        }
+        for stored in [
+            "sqlite",
+            "sqlite.default",
+            "markdown",
+            "postgres.work",
+            "none",
+            "lucidity",
+        ] {
+            let raw = format!(
+                "schema_version = {CURRENT_SCHEMA_VERSION}\n\n[memory]\nbackend = {stored:?}\n\n\
+                 [agents.alpha.memory]\nbackend = \"markdown\"\n\n[tools]\noptional = [\"*\"]\n"
+            );
+            let load = migrate_to_current_salvaged(&raw);
+            assert!(load.notices.is_empty(), "{stored:?}: {:?}", load.notices);
+            assert_eq!(load.config.memory.backend, stored, "{stored:?}");
+            assert_eq!(
+                migrate_file_with_notices(&raw).unwrap(),
+                None,
+                "{stored:?}: nothing to rewrite"
+            );
+        }
+    }
+
+    /// `config migrate` rewrites a Lucid file in place, at V3 and V4: the
+    /// values change where they stand, their comments and every unrelated
+    /// byte stay, and the CLI table is removed.
+    #[test]
+    fn config_migrate_rewrites_a_lucid_file_in_place() {
+        for version in [3, CURRENT_SCHEMA_VERSION] {
+            let raw = format!("schema_version = {version}\n{LUCID_BODY}");
+            let (migrated, notices) = migrate_file_with_notices(&raw)
+                .unwrap()
+                .unwrap_or_else(|| panic!("V{version}: the file must be rewritten"));
+            assert_eq!(notices.len(), 3, "V{version}: {notices:?}");
+            assert_eq!(
+                only_removed_paths(&notices),
+                ["storage.lucid"],
+                "V{version}"
+            );
+            assert_eq!(replaced_paths(&notices), LUCID_REPLACED, "V{version}");
+            for kept in [
+                "locale = \"en\" # operator locale\n",
+                "[memory]\nbackend = \"sqlite\" # chosen at quickstart\n",
+                "[agents.alpha.memory]\nbackend = \"sqlite\" # alpha's store\n",
+            ] {
+                assert!(
+                    migrated.contains(kept),
+                    "V{version}: `{kept}` must survive:\n{migrated}"
+                );
+            }
+            assert!(
+                !migrated.contains("lucid") && !migrated.contains("storage"),
+                "V{version}:\n{migrated}"
+            );
+            assert!(
+                migrated.starts_with(&format!("schema_version = {CURRENT_SCHEMA_VERSION}\n")),
+                "V{version}:\n{migrated}"
+            );
+        }
+
+        // Without the CLI table only the two values change, byte for byte.
+        let raw = format!(
+            "schema_version = {CURRENT_SCHEMA_VERSION}\n{}",
+            LUCID_BODY.replace(
+                "[storage.lucid.default]\nbinary_path = \"/opt/lucid/bin/lucid\"\n\n",
+                ""
+            )
+        );
+        let (migrated, notices) = migrate_file_with_notices(&raw).unwrap().unwrap();
+        assert_eq!(replaced_paths(&notices), LUCID_REPLACED);
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert_eq!(migrated, raw.replace("\"lucid\"", "\"sqlite\""));
+
+        let mut doc: toml_edit::DocumentMut = raw.parse().unwrap();
+        let notices = replace_retired_values_in_doc(doc.as_table_mut());
+        assert_eq!(replaced_paths(&notices), LUCID_REPLACED);
+        assert_eq!(doc.to_string(), raw.replace("\"lucid\"", "\"sqlite\""));
+    }
+
+    /// An inline-table spelling is rewritten too, and the notice never
+    /// carries the operator's original value, only the path, the constant
+    /// replacement and the reason.
+    #[test]
+    fn a_lucid_value_is_replaced_in_every_spelling_and_never_echoed() {
+        for body in [
+            "memory.backend = \"Lucid.private-alias\"\n",
+            "memory = { backend = \"Lucid.private-alias\" }\n",
+            "[memory]\nbackend = \"Lucid.private-alias\"\n",
+        ] {
+            let raw = format!(
+                "schema_version = {CURRENT_SCHEMA_VERSION}\n{body}[tools]\noptional = [\"*\"]\n"
+            );
+            let (migrated, notices) = migrate_file_with_notices(&raw)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{body}: the file must be rewritten"));
+            assert_eq!(
+                migrated,
+                raw.replace("\"Lucid.private-alias\"", "\"sqlite\""),
+                "{body}"
+            );
+            assert_eq!(replaced_paths(&notices), ["memory.backend"], "{body}");
+            for notice in &notices {
+                let rendered = format!(
+                    "{} {}",
+                    notice.message(),
+                    serde_json::to_string(notice).unwrap()
+                );
+                assert!(!rendered.contains("private-alias"), "{rendered}");
+                assert!(rendered.contains("memory.backend"), "{rendered}");
+                assert!(rendered.contains("sqlite"), "{rendered}");
+                assert!(rendered.contains("\"kind\":\"replaced\""), "{rendered}");
+            }
+        }
+    }
+
+    /// Each retired value's reason has its own Fluent id, entries that share
+    /// a reason share it, and the shared matcher recognizes exactly the
+    /// retired kind.
+    #[test]
+    fn retired_values_have_reason_ids_and_match_only_the_retired_kind() {
+        for value in RETIRED_VALUES {
+            assert!(
+                value.reason_id.starts_with("cli-config-retired-reason-"),
+                "{value:?}"
+            );
+            assert_eq!(retired_value_reason_id(value.reason), Some(value.reason_id));
+            for other in RETIRED_VALUES {
+                assert_eq!(
+                    value.reason == other.reason,
+                    value.reason_id == other.reason_id,
+                    "{:?} and {:?}",
+                    value.path,
+                    other.path
+                );
+            }
+            assert!(
+                !selects_one_of(value.replacement, value.retired),
+                "{value:?}: the replacement must not select a retired kind"
+            );
+        }
+        assert_eq!(retired_value_reason_id("not a retired value reason"), None);
+        for retired in [
+            "lucid",
+            " Lucid ",
+            "LUCID",
+            "lucid.selected",
+            "Lucid.x",
+            "lucid .",
+        ] {
+            assert!(is_retired_memory_backend(retired), "{retired:?}");
+        }
+        for live in ["sqlite", "sqlite.lucid", "lucidity", "markdown", "", "none"] {
+            assert!(!is_retired_memory_backend(live), "{live:?}");
+        }
     }
 }

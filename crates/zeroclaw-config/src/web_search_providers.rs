@@ -19,11 +19,20 @@ pub enum WebSearchProvider {
     Keenable,
     Parallel,
     Firecrawl,
+    SpecStream,
+    Autom,
+    Sofya,
+    SearchApi,
+    Perplexity,
+    DeepSeek,
+    ContextDev,
+    Codex,
+    Exa,
 }
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 20] = [
         Self::DuckDuckGo,
         Self::Brave,
         Self::Tavily,
@@ -35,6 +44,15 @@ impl WebSearchProvider {
         Self::Parallel,
         Self::Keenable,
         Self::Firecrawl,
+        Self::SpecStream,
+        Self::Autom,
+        Self::Sofya,
+        Self::SearchApi,
+        Self::Perplexity,
+        Self::DeepSeek,
+        Self::ContextDev,
+        Self::Codex,
+        Self::Exa,
     ];
 
     /// The provider an empty or `default` setting selects.
@@ -54,6 +72,15 @@ impl WebSearchProvider {
             Self::Keenable => "keenable",
             Self::Parallel => "parallel",
             Self::Firecrawl => "firecrawl",
+            Self::SpecStream => "specstream",
+            Self::Autom => "autom",
+            Self::Sofya => "sofya",
+            Self::SearchApi => "searchapi",
+            Self::Perplexity => "perplexity",
+            Self::DeepSeek => "deepseek",
+            Self::ContextDev => "contextdev",
+            Self::Codex => "codex",
+            Self::Exa => "exa",
         }
     }
 
@@ -80,6 +107,15 @@ impl WebSearchProvider {
             "keenable" | "keenable-search" | "keenable_search" => Self::Keenable,
             "parallel" => Self::Parallel,
             "firecrawl" | "firecrawl-search" | "firecrawl_search" => Self::Firecrawl,
+            "specstream" | "specstream-search" | "specstream_search" => Self::SpecStream,
+            "autom" | "autom-dev" | "autom_dev" => Self::Autom,
+            "sofya" | "sofya-search" | "sofya_search" => Self::Sofya,
+            "searchapi" | "searchapi-io" | "searchapi_io" => Self::SearchApi,
+            "perplexity" | "perplexity-search" | "perplexity_search" => Self::Perplexity,
+            "deepseek" => Self::DeepSeek,
+            "contextdev" | "context.dev" | "context-dev" | "context_dev" => Self::ContextDev,
+            "codex" => Self::Codex,
+            "exa" | "exa-search" | "exa_search" => Self::Exa,
             _ => return None,
         };
         Some(provider)
@@ -96,6 +132,17 @@ mod tests {
             assert_eq!(
                 WebSearchProvider::from_config_name(provider.canonical_name()),
                 Some(provider)
+            );
+        }
+    }
+
+    #[test]
+    fn autom_aliases_resolve_to_autom() {
+        for name in ["autom", "autom-dev", "autom_dev", " Autom "] {
+            assert_eq!(
+                WebSearchProvider::from_config_name(name),
+                Some(WebSearchProvider::Autom),
+                "{name}"
             );
         }
     }

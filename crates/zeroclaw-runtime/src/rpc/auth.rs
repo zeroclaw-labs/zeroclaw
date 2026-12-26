@@ -26,17 +26,18 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use zeroclaw_api::grants::ResolvedGrants;
 use zeroclaw_api::jsonrpc::error_codes::{AUTH_REQUIRED, FORBIDDEN};
 use zeroclaw_api::principal::{
     AuthMethod, AuthOutcome, AuthenticatedIdentity, DenyReason, Principal,
 };
-use zeroclaw_config::pairing::PairingGuard;
+use zeroclaw_config::pairing::{PairedTokenSubject, PairingGuard};
 use zeroclaw_config::schema::Config;
 
 use super::transport::TransportKind;
+use crate::security::auth_provider::native::identity_for_subject;
 use crate::security::auth_provider::{
     Credential, NativeAuthProvider, OidcAuthProvider, PasswordAuthProvider, PeercredAuthProvider,
     ProviderRegistry, UidRoster,
@@ -185,7 +186,11 @@ impl OidcBinding {
 /// from: the OIDC, roster, and permission-profile sections, the daemon-uid
 /// trust posture, and the password provider's settings. The pairing
 /// authority is shared live state, not config.
-fn auth_inputs(config: &Config) -> anyhow::Result<serde_json::Value> {
+///
+/// Public so a surface that edits configuration outside the daemon can tell
+/// whether its edit changes the policy a running daemon enforces, by the same
+/// comparison [`RpcInboundAuth::publish_accepted`] makes.
+pub fn auth_inputs(config: &Config) -> anyhow::Result<serde_json::Value> {
     Ok(serde_json::Value::Array(vec![
         serde_json::to_value(&config.oidc)?,
         serde_json::to_value(&config.users)?,
@@ -290,12 +295,15 @@ impl AcceptedAuthState {
         identity: &AuthenticatedIdentity,
         evidence: &LocalCredentialEvidence,
         native_token_hash: Option<&str>,
-        is_paired: &dyn Fn(&str) -> bool,
+        subject_of: &dyn Fn(&str) -> Option<PairedTokenSubject>,
     ) -> Result<(), DenyReason> {
         let reverified = match evidence {
+            // Rebuilt from the token's live subject exactly as the native
+            // provider builds it, so a roster-bound connection revalidates
+            // as its roster principal and an unbound one as the operator.
             LocalCredentialEvidence::NativeTokenHash => native_token_hash
-                .is_some_and(is_paired)
-                .then(|| AuthenticatedIdentity::shared_operator(AuthMethod::Native)),
+                .and_then(subject_of)
+                .map(identity_for_subject),
             LocalCredentialEvidence::Peercred { uid }
                 if *uid == self.daemon_uid && self.trust_daemon_uid.load(Ordering::Relaxed) =>
             {
@@ -336,13 +344,11 @@ impl AcceptedAuthState {
 /// caller that owns the live layer. Surfaces that stage a configuration
 /// without one (the gateway's Quickstart) use this so they can refuse an
 /// invalid policy before their first persistent write rather than after it.
-/// Pairing state does not affect whether the policy compiles.
+/// Pairing state does not affect whether the policy compiles, so the guard
+/// here holds no tokens: loading the real ones would repeat the load-time
+/// warning about damaged bindings on every staged configuration.
 pub fn validate_accepted_auth_config(config: &Config) -> anyhow::Result<()> {
-    let pairing = Arc::new(PairingGuard::new(
-        config.gateway.require_pairing,
-        &config.gateway.paired_tokens,
-        config.gateway.pairing_code,
-    ));
+    let pairing = Arc::new(PairingGuard::new(false, &[], config.gateway.pairing_code));
     let _ = AcceptedAuthState::from_config(config, pairing, 1)?;
     Ok(())
 }
@@ -368,6 +374,31 @@ pub struct RpcInboundAuth {
     #[cfg(test)]
     authenticate_pause:
         std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    /// Test-only pause right before the final response-enqueue check in
+    /// device refresh. Taken by the first refresh that reaches it.
+    #[cfg(test)]
+    refresh_release_pause:
+        std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    /// Device-refresh owner for this daemon generation. Absent until
+    /// [`Self::attach_device_refresh`]; standalone gateways never attach one.
+    device_refresh: Mutex<Option<DeviceRefreshOwner>>,
+}
+
+/// Compare-and-set capability for one managed provider-binding edit.
+///
+/// The ticket stays private. Callers carry this value from preparation,
+/// before the config file is replaced, to finalization or abort.
+pub struct DeviceRefreshFence {
+    inner: crate::security::cert_ledger::RefreshProviderFence,
+}
+
+struct DeviceRefreshOwner {
+    data_dir: std::path::PathBuf,
+    ledger: Option<Arc<crate::security::cert_ledger::CertLedger>>,
+    secrets: Arc<zeroclaw_config::secrets::SecretStore>,
+    /// True only when this daemon will serve the audited WSS device plane.
+    serve_device_rpc: bool,
+    refresher: Option<Arc<crate::security::auth_provider::GrantRefresher>>,
 }
 
 impl RpcInboundAuth {
@@ -391,7 +422,354 @@ impl RpcInboundAuth {
             accepted_revision: AtomicU64::new(0),
             #[cfg(test)]
             authenticate_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            refresh_release_pause: std::sync::Mutex::new(None),
+            device_refresh: Mutex::new(None),
         })
+    }
+
+    /// Reconcile an existing certificate ledger with the accepted provider
+    /// bindings and, when this daemon serves audited device RPC, claim the
+    /// single refresher for that ledger.
+    ///
+    /// Does not create a ledger. A missing ledger means there is no grant to
+    /// retire. Reconciliation failure stops startup: accepting an unrecorded
+    /// binding transition could resurrect a retired grant on a later start.
+    /// Cleanup failure after a successful reconciliation is logged and does
+    /// not stop startup.
+    pub fn attach_device_refresh(
+        &self,
+        config: &Config,
+        serve_device_rpc: bool,
+    ) -> anyhow::Result<()> {
+        let data_dir = config.data_dir.clone();
+        let bindings = refresh_provider_bindings(config);
+        // When device RPC is served and at least one provider opts in to
+        // `device_refresh`, bootstrap the ledger schema so the very first
+        // device enrollment finds a current provider incarnation instead of
+        // silently dropping its refresh token until a later restart.
+        let ledger = if serve_device_rpc && !bindings.is_empty() {
+            Some(Arc::new(
+                crate::security::cert_ledger::CertLedger::open_or_create_for_refresh(&data_dir)
+                    .map_err(|error| {
+                        anyhow::Error::msg(format!(
+                            "certificate ledger at {} could not be opened for device-refresh reconciliation: {error:#}. Repair that ledger and restart; do not delete it to skip reconciliation",
+                            data_dir.display()
+                        ))
+                    })?,
+            ))
+        } else {
+            crate::security::cert_ledger::CertLedger::open_existing_for_refresh_reconciliation(
+                &data_dir,
+            )
+            .map_err(|error| {
+                anyhow::Error::msg(format!(
+                    "certificate ledger at {} could not be opened for device-refresh reconciliation: {error:#}. Repair that ledger and restart; do not delete it to skip reconciliation",
+                    data_dir.display()
+                ))
+            })?
+            .map(Arc::new)
+        };
+        if let Some(ledger) = ledger.as_ref() {
+            ledger
+                .reconcile_refresh_provider_bindings(&bindings)
+                .map_err(|error| {
+                    anyhow::Error::msg(format!(
+                        "device refresh grants could not be reconciled with the accepted provider policy: {error:#}. Startup stops so a changed binding cannot become redeemable. Repair the certificate ledger and restart"
+                    ))
+                })?;
+            if let Err(error) = ledger.sweep_retired_refresh_grants() {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({ "error": format!("{error:#}") })),
+                    "retired device refresh grants could not be deleted; they remain unredeemable"
+                );
+            }
+        }
+        // Always seal rotated grants with encryption enabled; whether refresh
+        // is allowed at all is checked live against `config.secrets.encrypt`.
+        let secrets = Arc::new(zeroclaw_config::secrets::SecretStore::new(
+            &config.install_root_dir(),
+            true,
+        ));
+        let refresher = if serve_device_rpc {
+            match ledger.as_ref() {
+                Some(ledger) => Some(Arc::new(
+                    crate::security::auth_provider::GrantRefresher::new(
+                        Arc::clone(ledger),
+                        Arc::clone(&secrets),
+                    )
+                    .map_err(|error| {
+                        anyhow::Error::msg(format!(
+                            "device refresh owner could not be claimed for the certificate ledger: {error}. Another process may already own refresh for this ledger"
+                        ))
+                    })?,
+                )),
+                None => None,
+            }
+        } else {
+            None
+        };
+        *self.device_refresh.lock() = Some(DeviceRefreshOwner {
+            data_dir,
+            ledger,
+            secrets,
+            serve_device_rpc,
+            refresher,
+        });
+        Ok(())
+    }
+
+    /// Fence provider bindings that the candidate would change, before the
+    /// config file is replaced. No attached owner, or no existing ledger,
+    /// means there is no grant to retire and the save may proceed.
+    ///
+    /// A fence-write failure refuses the edit. The caller must not save.
+    pub fn prepare_device_refresh_fence(
+        &self,
+        candidate: &Config,
+    ) -> anyhow::Result<Option<DeviceRefreshFence>> {
+        let mut slot = self.device_refresh.lock();
+        let Some(owner) = slot.as_mut() else {
+            return Ok(None);
+        };
+        let candidate_bindings = refresh_provider_bindings(candidate);
+        let ledger = if owner.serve_device_rpc && !candidate_bindings.is_empty() {
+            owner.ensure_or_create_ledger()?
+        } else {
+            let Some(ledger) = owner.ensure_ledger()? else {
+                return Ok(None);
+            };
+            ledger
+        };
+        let fence = ledger.prepare_refresh_provider_bindings(&candidate_bindings)?;
+        if !fence.affects_bindings() {
+            return Ok(None);
+        }
+        Ok(Some(DeviceRefreshFence { inner: fence }))
+    }
+
+    /// Rotate or remove the fenced bindings after the candidate became the
+    /// accepted policy. Failure leaves those bindings fenced, so refresh stays
+    /// unavailable rather than restoring the outgoing incarnation.
+    pub fn finalize_device_refresh_fence(
+        &self,
+        fence: DeviceRefreshFence,
+        accepted: &Config,
+    ) -> anyhow::Result<()> {
+        let mut slot = self.device_refresh.lock();
+        let Some(owner) = slot.as_mut() else {
+            anyhow::bail!("device refresh fence cannot be finalized without an owner");
+        };
+        let Some(ledger) = owner.ledger.as_ref() else {
+            anyhow::bail!("device refresh fence cannot be finalized without its ledger");
+        };
+        ledger.finalize_refresh_provider_bindings(
+            &fence.inner,
+            &refresh_provider_bindings(accepted),
+        )?;
+        if let Err(error) = ledger.sweep_retired_refresh_grants() {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({ "error": format!("{error:#}") })),
+                "retired device refresh grants could not be deleted after the provider fence was finalized"
+            );
+        }
+        Ok(())
+    }
+
+    /// Clear a fence after a save that provably did not replace the config.
+    /// A row that has since received a newer ticket is left fenced.
+    pub fn abort_device_refresh_fence(&self, fence: DeviceRefreshFence) -> anyhow::Result<()> {
+        let slot = self.device_refresh.lock();
+        let Some(owner) = slot.as_ref() else {
+            anyhow::bail!("device refresh fence cannot be aborted without an owner");
+        };
+        let Some(ledger) = owner.ledger.as_ref() else {
+            anyhow::bail!("device refresh fence cannot be aborted without its ledger");
+        };
+        ledger.abort_refresh_provider_fence(&fence.inner)?;
+        Ok(())
+    }
+
+    /// The shared refresher, if this authority serves device RPC and a ledger
+    /// exists. Claims it once when the ledger appeared after startup.
+    pub fn device_refresher(
+        &self,
+    ) -> anyhow::Result<Option<Arc<crate::security::auth_provider::GrantRefresher>>> {
+        let mut slot = self.device_refresh.lock();
+        let Some(owner) = slot.as_mut() else {
+            return Ok(None);
+        };
+        if !owner.serve_device_rpc {
+            return Ok(None);
+        }
+        if let Some(refresher) = owner.refresher.as_ref() {
+            return Ok(Some(Arc::clone(refresher)));
+        }
+        let Some(ledger) = owner.ensure_ledger()? else {
+            return Ok(None);
+        };
+        let refresher = Arc::new(
+            crate::security::auth_provider::GrantRefresher::new(
+                Arc::clone(&ledger),
+                Arc::clone(&owner.secrets),
+            )
+            .map_err(|error| {
+                anyhow::Error::msg(format!(
+                    "device refresh owner could not be claimed: {error}"
+                ))
+            })?,
+        );
+        owner.refresher = Some(Arc::clone(&refresher));
+        Ok(Some(refresher))
+    }
+
+    /// Ledger and secret store for a device-authenticated RPC call.
+    /// `None` when this authority does not serve device refresh.
+    pub fn device_refresh_ledger(
+        &self,
+    ) -> anyhow::Result<
+        Option<(
+            Arc<crate::security::cert_ledger::CertLedger>,
+            Arc<zeroclaw_config::secrets::SecretStore>,
+        )>,
+    > {
+        let mut slot = self.device_refresh.lock();
+        let Some(owner) = slot.as_mut() else {
+            return Ok(None);
+        };
+        if !owner.serve_device_rpc {
+            return Ok(None);
+        }
+        let Some(ledger) = owner.ensure_ledger()? else {
+            return Ok(None);
+        };
+        Ok(Some((ledger, Arc::clone(&owner.secrets))))
+    }
+
+    /// The accepted issuer and client binding for `provider` (for example
+    /// `oidc.corp`), read from the current accepted authorization snapshot.
+    pub fn accepted_oidc_binding(&self, provider: &str) -> Option<OidcBinding> {
+        let state = self.state();
+        if state.deny_all {
+            return None;
+        }
+        state.oidc_bindings.get(provider).cloned()
+    }
+
+    /// Verify a refreshed access token against the accepted `oidc.<alias>`
+    /// provider and the grant's issuer and subject.
+    ///
+    /// `Ok(None)` is a definitive refusal. `Err` means verification did not
+    /// finish, including a provider transport failure reported as
+    /// misconfiguration, and must not delete the grant by itself.
+    pub async fn verify_refreshed_device_access(
+        &self,
+        provider: &str,
+        access_token: &str,
+        expected: &crate::security::auth_provider::GrantBinding,
+    ) -> anyhow::Result<Option<crate::security::auth_provider::RefreshVerification>> {
+        use zeroclaw_api::principal::{
+            ActorKind, AuthMethod, AuthOutcome, DenyReason, IdentitySubject,
+        };
+
+        let state = self.state();
+        if state.deny_all {
+            return Ok(None);
+        }
+        let Some(accepted) = state.oidc_bindings.get(provider) else {
+            return Ok(None);
+        };
+        if accepted.issuer != expected.issuer || accepted.client_id != expected.client_id {
+            return Ok(None);
+        }
+        let generation = state.resolver.generation();
+        let outcome = state
+            .registry
+            .resolve_named(
+                provider,
+                &crate::security::auth_provider::Credential::Bearer(access_token.to_owned()),
+            )
+            .await;
+        let identity = match outcome {
+            AuthOutcome::Verified(identity) => identity,
+            AuthOutcome::Denied {
+                reason: DenyReason::Misconfigured,
+            } => {
+                anyhow::bail!("refreshed access token could not be verified");
+            }
+            AuthOutcome::Denied { .. } => return Ok(None),
+        };
+        if identity.method != AuthMethod::Oidc || identity.subject.actor_kind() != ActorKind::Human
+        {
+            return Ok(None);
+        }
+        let IdentitySubject::Oidc { issuer, .. } = &identity.subject else {
+            return Ok(None);
+        };
+        if issuer != &expected.issuer
+            || identity.subject.principal_id().as_str() != expected.principal.as_str()
+        {
+            return Ok(None);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        if identity
+            .expires_at
+            .is_some_and(|expires_at| expires_at <= now)
+            || identity
+                .revalidate_by
+                .is_some_and(|deadline| deadline <= now)
+        {
+            return Ok(None);
+        }
+        if state.resolve(&identity).is_err() {
+            return Ok(None);
+        }
+        let current = self.state();
+        if current.resolver.generation() != generation {
+            let binding_still_matches = !current.deny_all
+                && current.oidc_bindings.get(provider).is_some_and(|binding| {
+                    binding.issuer == expected.issuer && binding.client_id == expected.client_id
+                });
+            if !binding_still_matches || current.resolve(&identity).is_err() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(crate::security::auth_provider::RefreshVerification {
+            authority_generation: Some(generation),
+            expires_at: identity.expires_at,
+            revalidate_by: identity.revalidate_by,
+        }))
+    }
+
+    /// Test-only: park the next device refresh right before its final
+    /// response-enqueue check (after the outbound frame permit is reserved).
+    #[cfg(test)]
+    pub(crate) fn pause_next_refresh_release(
+        &self,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *self.refresh_release_pause.lock().unwrap() =
+            Some((Arc::clone(&arrived), Arc::clone(&release)));
+        (arrived, release)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_refresh_release_pause(&self) {
+        let pause = self.refresh_release_pause.lock().unwrap().take();
+        if let Some((arrived, release)) = pause {
+            arrived.notify_one();
+            release.notified().await;
+        }
     }
 
     /// Test-only: park the next authentication where provider verification
@@ -419,11 +797,7 @@ impl RpcInboundAuth {
     /// Test-only permissive layer: empty auth config, fresh pairing guard.
     /// Local connections resolve through the legacy shared-operator path.
     pub fn for_tests(config: &Config) -> Arc<Self> {
-        let pairing = Arc::new(PairingGuard::new(
-            config.gateway.require_pairing,
-            &config.gateway.paired_tokens,
-            config.gateway.pairing_code,
-        ));
+        let pairing = Arc::new(PairingGuard::from_gateway_config(&config.gateway));
         Arc::new(Self::from_config(config, pairing).expect("test auth config is valid"))
     }
 
@@ -434,6 +808,13 @@ impl RpcInboundAuth {
     /// Current authorization generation from the accepted snapshot.
     pub fn generation(&self) -> u64 {
         self.state().resolver.generation()
+    }
+
+    /// Run `body` while the accepted-policy read lock is held, so a
+    /// publication cannot move the generation until `body` returns.
+    pub fn with_accepted_generation<T>(&self, body: impl FnOnce(u64) -> T) -> T {
+        let state = self.state.read();
+        body(state.resolver.generation())
     }
 
     /// Resolve against one coherent accepted snapshot.
@@ -549,7 +930,7 @@ impl RpcInboundAuth {
             &auth.identity,
             &auth.local_evidence,
             auth.native_token_hash.as_deref(),
-            &|hash| self.pairing.token_hash_is_paired(hash),
+            &|hash| self.pairing.subject_for_hash(hash),
         )?;
         state.resolve(&auth.identity)
     }
@@ -575,7 +956,7 @@ impl RpcInboundAuth {
                 &auth.identity,
                 &auth.local_evidence,
                 auth.native_token_hash.as_deref(),
-                &|hash| self.pairing.token_hash_is_paired(hash),
+                &|hash| self.pairing.subject_for_hash(hash),
             )?;
         }
         state.resolve(&auth.identity)
@@ -619,6 +1000,59 @@ impl RpcInboundAuth {
     }
 }
 
+impl DeviceRefreshOwner {
+    fn ensure_ledger(
+        &mut self,
+    ) -> anyhow::Result<Option<Arc<crate::security::cert_ledger::CertLedger>>> {
+        if self.ledger.is_none() {
+            self.ledger = crate::security::cert_ledger::CertLedger::open_existing_for_refresh(
+                &self.data_dir,
+            )?
+            .map(Arc::new);
+        }
+        Ok(self.ledger.as_ref().map(Arc::clone))
+    }
+
+    fn ensure_or_create_ledger(
+        &mut self,
+    ) -> anyhow::Result<Arc<crate::security::cert_ledger::CertLedger>> {
+        if let Some(ledger) = self.ledger.as_ref() {
+            return Ok(Arc::clone(ledger));
+        }
+        let ledger = Arc::new(
+            crate::security::cert_ledger::CertLedger::open_or_create_for_refresh(&self.data_dir)?,
+        );
+        self.ledger = Some(Arc::clone(&ledger));
+        Ok(ledger)
+    }
+}
+
+fn refresh_provider_bindings(
+    config: &Config,
+) -> Vec<crate::security::cert_ledger::RefreshProviderBinding> {
+    let mut aliases: Vec<&String> = config.oidc.keys().collect();
+    aliases.sort();
+    aliases
+        .into_iter()
+        .filter_map(|alias| {
+            let entry = &config.oidc[alias];
+            if !entry.device_refresh {
+                return None;
+            }
+            let issuer = entry.issuer.trim();
+            let client_id = entry.effective_client_id().trim();
+            if issuer.is_empty() || client_id.is_empty() {
+                return None;
+            }
+            Some(crate::security::cert_ledger::RefreshProviderBinding {
+                alias: alias.clone(),
+                issuer: issuer.to_string(),
+                client_id: client_id.to_string(),
+            })
+        })
+        .collect()
+}
+
 /// The accepted authorization state and the paired-token set, held still by
 /// [`RpcInboundAuth::hold_authority`].
 pub struct AuthorityLease<'a> {
@@ -632,9 +1066,8 @@ impl AuthorityLease<'_> {
     /// the policy that stays in force until the lease is dropped.
     pub fn current_grants(&self, auth: &ConnectionAuth) -> Result<ResolvedGrants, AuthDenied> {
         credential_unexpired(auth)?;
-        let is_paired = |hash: &str| self.pairings.contains_hash(hash);
         if let Some(hash) = auth.native_token_hash.as_deref()
-            && !is_paired(hash)
+            && !self.pairings.contains_hash(hash)
         {
             return Err(AuthDenied::auth_required(
                 crate::i18n::get_required_cli_string("rpc-auth-pairing-revoked"),
@@ -646,7 +1079,7 @@ impl AuthorityLease<'_> {
                     &auth.identity,
                     &auth.local_evidence,
                     auth.native_token_hash.as_deref(),
-                    &is_paired,
+                    &|hash| self.pairings.subject_of_hash(hash),
                 )
                 .map_err(AuthDenied::from_deny_reason)?;
         }
@@ -864,7 +1297,7 @@ impl RpcInboundAuth {
                     &identity,
                     &local_evidence,
                     native_token_hash.as_deref(),
-                    &|hash| self.pairing.token_hash_is_paired(hash),
+                    &|hash| self.pairing.subject_for_hash(hash),
                 )
                 .map_err(AuthDenied::from_deny_reason)?;
         }
@@ -1005,6 +1438,39 @@ mod tests {
         assert_eq!(lease.state.resolver.generation(), generation);
     }
 
+    /// Under a lease, a roster-bound connection at a moved generation
+    /// revalidates from the held token set as its roster principal: it keeps
+    /// only that user's grants, never the operator's, and loses them once its
+    /// token is revoked.
+    #[tokio::test]
+    async fn a_lease_revalidates_a_bound_connection_as_its_roster_principal() {
+        let config = config_with_bound_token();
+        let auth = auth_from_gateway(&config);
+        let conn = bound_connection(&auth).await;
+        let mut next = config.clone();
+        next.permission_profiles
+            .insert("extra".into(), PermissionProfileConfig::default());
+        auth.refresh_from_config(&next).expect("valid refresh");
+
+        {
+            let lease = auth.hold_authority();
+            assert_ne!(lease.state.resolver.generation(), conn.generation);
+            let grants = lease
+                .current_grants(&conn)
+                .expect("the bound identity revalidates under the lease");
+            assert!(grants.permits(Resource::Sessions, Verb::Read));
+            assert!(!grants.admin, "never the operator's full access");
+        }
+
+        assert!(auth.pairing().revoke_token("zc_bound"));
+        let lease = auth.hold_authority();
+        assert_eq!(
+            lease.current_grants(&conn).unwrap_err().code,
+            AUTH_REQUIRED,
+            "a revoked bound token loses its grants under a lease too"
+        );
+    }
+
     #[tokio::test]
     async fn local_with_no_roster_keeps_the_legacy_trusted_path() {
         let auth = auth_for(&base_config(), &[]);
@@ -1088,6 +1554,156 @@ mod tests {
             auth.pairing()
                 .token_hash_is_paired(conn.native_token_hash.as_deref().unwrap())
         );
+    }
+
+    /// `alice` (Sessions:Read only) with one pairing token bound to her and
+    /// one unbound token, loaded the way the daemon loads them.
+    fn config_with_bound_token() -> Config {
+        let mut config = config_with_roster(4242);
+        config.gateway.paired_tokens = vec!["zc_shared".into()];
+        config
+            .gateway
+            .paired_token_users
+            .insert(PairingGuard::token_hash("zc_bound"), "alice".into());
+        config
+    }
+
+    fn auth_from_gateway(config: &Config) -> RpcInboundAuth {
+        RpcInboundAuth::from_config(
+            config,
+            Arc::new(PairingGuard::from_gateway_config(&config.gateway)),
+        )
+        .expect("valid")
+    }
+
+    async fn bound_connection(auth: &RpcInboundAuth) -> ConnectionAuth {
+        auth.authenticate(TransportKind::Wss, Credential::None, Some("zc_bound"), None)
+            .await
+            .expect("a bound pairing token authenticates")
+    }
+
+    #[tokio::test]
+    async fn bound_pairing_token_resolves_to_its_roster_grants() {
+        let auth = auth_from_gateway(&config_with_bound_token());
+        let conn = bound_connection(&auth).await;
+        assert_eq!(conn.principal.id.as_str(), "user:alice");
+        assert_eq!(conn.principal.auth_method, AuthMethod::Native);
+        assert!(
+            conn.principal.is_authenticated(),
+            "a bound token is a distinct, scoped principal"
+        );
+        assert!(conn.grants.permits(Resource::Sessions, Verb::Read));
+        assert!(!conn.grants.admin, "never the operator's full access");
+        assert!(!conn.grants.permits(Resource::Config, Verb::Update));
+        assert_eq!(
+            conn.native_token_hash.as_deref(),
+            Some(PairingGuard::token_hash("zc_bound").as_str()),
+            "liveness is still checked by the token's hash"
+        );
+    }
+
+    #[tokio::test]
+    async fn unbound_pairing_token_beside_a_roster_stays_the_shared_operator() {
+        let auth = auth_from_gateway(&config_with_bound_token());
+        let conn = auth
+            .authenticate(
+                TransportKind::Wss,
+                Credential::None,
+                Some("zc_shared"),
+                None,
+            )
+            .await
+            .expect("an unbound pairing token authenticates");
+        assert_eq!(conn.principal.id.as_str(), PrincipalId::SHARED_OPERATOR);
+        assert!(conn.grants.admin);
+    }
+
+    /// An unbound token beside a roster revalidates at a moved generation,
+    /// directly and under a lease, as the shared operator it was admitted as.
+    #[tokio::test]
+    async fn unbound_connection_revalidates_as_the_shared_operator() {
+        let config = config_with_bound_token();
+        let auth = auth_from_gateway(&config);
+        let conn = auth
+            .authenticate(
+                TransportKind::Wss,
+                Credential::None,
+                Some("zc_shared"),
+                None,
+            )
+            .await
+            .expect("an unbound pairing token authenticates");
+        let mut next = config.clone();
+        next.permission_profiles
+            .insert("extra".into(), PermissionProfileConfig::default());
+        auth.refresh_from_config(&next).expect("valid refresh");
+        assert_ne!(auth.generation(), conn.generation);
+
+        let resolved = auth
+            .resolve_current(&conn)
+            .expect("the connection revalidates as the shared operator");
+        assert_eq!(resolved.principal.id.as_str(), PrincipalId::SHARED_OPERATOR);
+        let lease = auth.hold_authority();
+        assert!(
+            lease
+                .current_grants(&conn)
+                .expect("the connection revalidates under the lease")
+                .admin
+        );
+    }
+
+    #[tokio::test]
+    async fn bound_connection_survives_a_policy_generation_change() {
+        let config = config_with_bound_token();
+        let auth = auth_from_gateway(&config);
+        let conn = bound_connection(&auth).await;
+
+        let mut next = config.clone();
+        next.permission_profiles
+            .insert("extra".into(), PermissionProfileConfig::default());
+        auth.refresh_from_config(&next).expect("valid refresh");
+        assert_ne!(auth.generation(), conn.generation);
+
+        let resolved = auth
+            .resolve_current(&conn)
+            .expect("the connection revalidates as its roster principal");
+        assert_eq!(resolved.principal.id.as_str(), "user:alice");
+        assert!(
+            auth.current_grants(&conn)
+                .expect("still live")
+                .permits(Resource::Sessions, Verb::Read)
+        );
+    }
+
+    #[tokio::test]
+    async fn bound_token_of_a_removed_user_is_not_entitled() {
+        let config = config_with_bound_token();
+        let auth = auth_from_gateway(&config);
+        let conn = bound_connection(&auth).await;
+
+        let mut next = config.clone();
+        next.users.clear();
+        auth.refresh_from_config(&next).expect("valid refresh");
+
+        assert_eq!(
+            auth.resolve_current(&conn).unwrap_err(),
+            DenyReason::NotEntitled,
+            "an established connection loses its grants, it never widens"
+        );
+        let denied = auth
+            .authenticate(TransportKind::Wss, Credential::None, Some("zc_bound"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, FORBIDDEN, "a fresh handshake is refused too");
+    }
+
+    #[tokio::test]
+    async fn revoking_a_bound_token_ends_its_connection() {
+        let auth = auth_from_gateway(&config_with_bound_token());
+        let conn = bound_connection(&auth).await;
+        assert!(auth.pairing().revoke_token("zc_bound"));
+        let denied = auth.credential_is_live(&conn).unwrap_err();
+        assert_eq!(denied.code, AUTH_REQUIRED);
     }
 
     #[tokio::test]
@@ -2320,6 +2936,217 @@ mod tests {
         assert_eq!(
             denied.code, AUTH_REQUIRED,
             "a moved generation forces OIDC reinitialize even when the claim still maps"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_refreshed_device_access_enforces_binding_subject_entitlement_and_errors() {
+        use crate::security::auth_provider::GrantBinding;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_api::principal::PrincipalId;
+
+        let ok_idp = introspection_idp("alice", &["ops"]).await;
+        let mut config = base_config();
+        config.permission_profiles.insert(
+            "operator".into(),
+            PermissionProfileConfig {
+                grants: std::collections::HashMap::from([(Resource::Sessions, vec![Verb::Read])]),
+                ..PermissionProfileConfig::default()
+            },
+        );
+        config
+            .oidc
+            .insert("corp".into(), oidc_entry(&ok_idp.uri(), "ops", "operator"));
+        let auth = auth_for(&config, &[]);
+
+        let expected = GrantBinding {
+            alias: "corp".into(),
+            issuer: ok_idp.uri(),
+            client_id: "daemon".into(),
+            principal: PrincipalId::for_oidc(&ok_idp.uri(), "alice"),
+        };
+        let verified = auth
+            .verify_refreshed_device_access("oidc.corp", "fresh-at", &expected)
+            .await
+            .expect("valid verification succeeds")
+            .expect("entitled matching human is accepted");
+        assert_eq!(verified.authority_generation, Some(auth.generation()));
+        assert!(verified.expires_at.is_some());
+
+        // Wrong subject is a definitive refusal (`Ok(None)`).
+        let wrong_sub = GrantBinding {
+            principal: PrincipalId::for_oidc(&ok_idp.uri(), "bob"),
+            ..expected.clone()
+        };
+        assert!(
+            auth.verify_refreshed_device_access("oidc.corp", "fresh-at", &wrong_sub)
+                .await
+                .unwrap()
+                .is_none(),
+            "subject mismatch must return definitive refusal"
+        );
+
+        // Repointed / mismatched provider binding is refused without sending the token.
+        let wrong_client = GrantBinding {
+            client_id: "other-client".into(),
+            ..expected.clone()
+        };
+        assert!(
+            auth.verify_refreshed_device_access("oidc.corp", "fresh-at", &wrong_client)
+                .await
+                .unwrap()
+                .is_none(),
+            "provider binding mismatch must fail closed"
+        );
+
+        // Lost entitlement (no mapped group) is a definitive refusal (`Ok(None)`).
+        let unentitled_idp = introspection_idp("alice", &["guests"]).await;
+        let mut unentitled_cfg = config.clone();
+        unentitled_cfg.oidc.insert(
+            "corp".into(),
+            oidc_entry(&unentitled_idp.uri(), "ops", "operator"),
+        );
+        let unentitled_auth = auth_for(&unentitled_cfg, &[]);
+        let unentitled_expected = GrantBinding {
+            issuer: unentitled_idp.uri(),
+            principal: PrincipalId::for_oidc(&unentitled_idp.uri(), "alice"),
+            ..expected.clone()
+        };
+        assert!(
+            unentitled_auth
+                .verify_refreshed_device_access("oidc.corp", "fresh-at", &unentitled_expected)
+                .await
+                .unwrap()
+                .is_none(),
+            "lost entitlement must be a definitive refusal"
+        );
+
+        // IdP HTTP 500 during verification is retryable (`Err`), never a definitive refusal.
+        let broken_idp = MockServer::start().await;
+        let broken_issuer = broken_idp.uri();
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer": broken_issuer,
+                "introspection_endpoint": format!("{broken_issuer}/introspect"),
+            })))
+            .mount(&broken_idp)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/introspect"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&broken_idp)
+            .await;
+        let mut broken_cfg = config.clone();
+        broken_cfg
+            .oidc
+            .insert("corp".into(), oidc_entry(&broken_issuer, "ops", "operator"));
+        let broken_auth = auth_for(&broken_cfg, &[]);
+        let broken_expected = GrantBinding {
+            issuer: broken_issuer.clone(),
+            principal: PrincipalId::for_oidc(&broken_issuer, "alice"),
+            ..expected
+        };
+        assert!(
+            broken_auth
+                .verify_refreshed_device_access("oidc.corp", "fresh-at", &broken_expected)
+                .await
+                .is_err(),
+            "verification transport failure must return Err so the grant is not deleted"
+        );
+    }
+
+    #[test]
+    fn device_refresh_bootstraps_fresh_ledger_on_startup_and_runtime_opt_in() {
+        use crate::security::cert_ledger::{CertLedger, RefreshProviderBinding};
+
+        let binding = RefreshProviderBinding {
+            alias: "corp".into(),
+            issuer: "https://idp.example".into(),
+            client_id: "daemon".into(),
+        };
+
+        // Case 1: Opt-in off at startup does NOT create tls/ledger.db.
+        let off_dir = tempfile::tempdir().unwrap();
+        let mut off_cfg = Config {
+            data_dir: off_dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        off_cfg
+            .permission_profiles
+            .insert("operator".into(), PermissionProfileConfig::default());
+        off_cfg.oidc.insert(
+            "corp".into(),
+            oidc_entry("https://idp.example", "ops", "operator"),
+        );
+        let off_auth = auth_for(&off_cfg, &[]);
+        off_auth.attach_device_refresh(&off_cfg, true).unwrap();
+        assert!(
+            !off_dir.path().join("tls").join("ledger.db").exists(),
+            "disabled device_refresh must not create a fresh ledger"
+        );
+
+        // Case 2: Runtime opt-in (`device_refresh: false -> true`) on that same
+        // fresh daemon bootstraps the ledger and publishes an unfenced
+        // incarnation after finalize, while abort clears the uncommitted row.
+        let mut opted_in_cfg = off_cfg.clone();
+        opted_in_cfg.oidc.get_mut("corp").unwrap().device_refresh = true;
+        let aborted_fence = off_auth
+            .prepare_device_refresh_fence(&opted_in_cfg)
+            .unwrap()
+            .expect("enabling device_refresh fences the new binding");
+        let probe = CertLedger::open_existing_for_refresh(&off_cfg.data_dir)
+            .unwrap()
+            .expect("runtime opt-in creates the ledger before save");
+        assert!(
+            probe
+                .lookup_refresh_provider_binding(&binding)
+                .unwrap()
+                .is_none(),
+            "fenced runtime opt-in must not be active before save finalizes"
+        );
+        off_auth.abort_device_refresh_fence(aborted_fence).unwrap();
+        assert!(
+            probe
+                .lookup_refresh_provider_binding(&binding)
+                .unwrap()
+                .is_none(),
+            "aborted runtime opt-in must not leave an active binding"
+        );
+
+        let committed_fence = off_auth
+            .prepare_device_refresh_fence(&opted_in_cfg)
+            .unwrap()
+            .expect("second opt-in fences the new binding");
+        off_auth
+            .finalize_device_refresh_fence(committed_fence, &opted_in_cfg)
+            .unwrap();
+        assert!(
+            probe
+                .lookup_refresh_provider_binding(&binding)
+                .unwrap()
+                .is_some(),
+            "finalized runtime opt-in must publish a current provider incarnation"
+        );
+
+        // Case 3: Fresh daemon starting with `device_refresh = true` and
+        // `serve_device_rpc = true` bootstraps the ledger and incarnation
+        // before transports start.
+        let on_dir = tempfile::tempdir().unwrap();
+        let mut on_cfg = opted_in_cfg;
+        on_cfg.data_dir = on_dir.path().to_path_buf();
+        let on_auth = auth_for(&on_cfg, &[]);
+        on_auth.attach_device_refresh(&on_cfg, true).unwrap();
+        let on_probe = CertLedger::open_existing_for_refresh(&on_cfg.data_dir)
+            .unwrap()
+            .expect("startup opt-in must bootstrap the ledger");
+        assert!(
+            on_probe
+                .lookup_refresh_provider_binding(&binding)
+                .unwrap()
+                .is_some(),
+            "startup opt-in must publish a current provider incarnation"
         );
     }
 }

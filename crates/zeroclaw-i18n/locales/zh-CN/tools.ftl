@@ -2,6 +2,13 @@ tool-backup = 创建、列出、验证和恢复共享数据目录备份
 tool-browser = 使用可插拔后端（agent-browser、rust-native、computer_use）进行网页/浏览器自动化。支持 DOM 操作以及通过 computer-use 边车进行的可选系统级操作（mouse_move、mouse_click、mouse_drag、key_type、key_press、screen_capture）。使用 'snapshot' 将交互元素映射到引用（@e1、@e2）。对 open 操作强制执行 browser.allowed_domains。
 tool-browser-delegate = 将基于浏览器的任务委托给具备浏览器能力的 CLI，用于与 Teams、Outlook、Jira、Confluence 等 Web 应用进行交互
 tool-browser-open = 在系统浏览器中打开经批准的 HTTPS URL。安全约束：仅限允许列表中的域名，不允许本地/私有主机，不允许抓取。
+tool-canvas-rendered = 已将 { $content_type } 内容渲染到画布“{ $canvas_id }”（帧：{ $frame_id }）
+tool-canvas-cleared = 已清空画布“{ $canvas_id }”
+tool-canvas-already-empty = 画布“{ $canvas_id }”原本就是空的
+tool-canvas-eval-sent = 已向画布“{ $canvas_id }”发送求值请求（帧：{ $frame_id }）。已连接的查看者将能看到结果。
+tool-canvas-snapshot-empty = 画布“{ $canvas_id }”尚未渲染过或已被清空，因此没有显示任何内容。请重新渲染以显示内容。
+tool-canvas-render-not-saved = 无法保存画布“{ $canvas_id }”当前显示的内容。重启后，画布可能为空或显示旧内容。
+tool-canvas-clear-not-saved = 画布“{ $canvas_id }”现已清空，但无法删除已保存的副本。重启后可能会再次显示旧内容。
 tool-channel-room = 通过活动频道创建房间并邀请用户。提供频道键（如 'matrix.default'）、操作 'create_room' 或 'invite_user'，以及特定操作的房间字段。
 tool-channel-room-param-action = 要执行的房间管理操作。
 tool-channel-room-param-channel = 活动频道键，如 'matrix.default'。
@@ -28,14 +35,16 @@ tool-cloud-ops = 云转型咨询工具。分析 IaC 计划、评估迁移路径�
 tool-cloud-patterns = 云模式库。根据工作负载描述，建议适用的云原生架构模式（容器化、无服务器、数据库现代化等）。
 tool-composio = 通过 Composio 在 1000 多个应用上执行操作（Gmail、Notion、GitHub、Slack 等）。使用 action='list' 查看可用操作（包含参数名称）。使用 action='execute' 并提供 action_name/tool_slug 和 params 来运行操作。如果不确定确切的参数，请改为传入 'text' 并附上你想要执行内容的自然语言描述（Composio 将通过 NLP 解析出正确的参数）。使用 action='list_accounts' 或 action='connected_accounts' 列出 OAuth 已连接的账户。使用 action='connect' 并提供 app/auth_config_id 获取 OAuth URL。省略时会自动解析 connected_account_id。
 tool-content-search = 在工作区内按正则表达式模式搜索文件内容。支持 ripgrep (rg)，并以 grep 或内部搜索作为后备。输出模式：'content'（带上下文的匹配行）、'files_with_matches'（仅文件路径）、'count'（每个文件的匹配数量）。示例：pattern='fn main'，include='*.rs'，output_mode='content'。
-tool-cron-add = 创建一个定时 cron 任务（shell 或 agent），支持 cron/at/every 调度。使用 job_type='agent' 并提供提示词以按计划运行 AI agent。要将输出投递到频道（Discord、Telegram、Slack、Mattermost、Matrix），请设置 delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}。这是通过频道向用户发送定时/延迟消息的首选工具。
-tool-cron-list = 列出所有定时 cron 任务
+tool-cron-add = 创建一个定时 cron 任务（shell 或 agent），支持 cron/at/after/every 调度。使用 job_type='agent' 并提供提示词以按计划运行 AI agent。对于“10 分钟后”或“2 小时后”这类相对一次性提醒，请使用 schedule={"{"}"kind":"after","after_seconds":...{"}"}；运行时会在工具执行时根据实时时钟解析。要将输出投递到已配置的频道，请设置 delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}。对于必须通过原始会话进行线程关联的 webhook 投递，还请设置 delivery.thread_id="<reply_target>"。如果省略 delivery，只有在具有回复目标的受支持频道轮次中，当前对话才会成为默认投递目标；否则保持 mode 'none'。delivery.mode 为 'none' 时，输出会记录到运行历史，并且不会尝试任何频道投递。除非创建任务的输出包含 delivery_configured=true，否则不要说提醒具有投递目标。这是通过频道向用户发送定时/延迟消息的首选工具。
+tool-cron-add-param-delivery = 可选投递配置，用于在每次运行后将任务输出发送到频道。从具有回复目标的受支持频道轮次创建时，省略的字段默认以 announce 投递回该对话。否则，省略 delivery 会保持 mode 'none'：输出会记录到运行历史，但不会尝试任何频道投递。
+tool-cron-list = 列出此 agent 拥有的定时 cron 任务，包括投递配置。delivery_configured=false 表示任务输出只会被记录，但没有配置投递频道目标。
 tool-cron-remove = 按 id 移除一个 cron 任务
-tool-cron-run = 立即强制运行一个 cron 任务并记录运行历史
+tool-cron-run = 立即强制运行一个 cron 任务并记录运行历史。output 字段是执行输出，不是投递证明；不要把其中的提醒文本当作用户已经收到或将收到消息的证据。使用 delivery、output_delivered 和 delivery_configured 准确描述投递情况。
 tool-cron-runs = 列出某个 cron 任务的近期运行历史
 tool-cron-update = 修补现有的 cron 任务（schedule、command、prompt、enabled、delivery、model 等）
 tool-data-management = 共享数据目录保留预览和存储统计
 tool-delegate = 将子任务委托给专门的 agent。适用场景：某项任务受益于不同的模型（例如快速摘要、深度推理、代码生成）。默认情况下子 agent 运行单个提示词；当目标的运行时配置文件为 agentic 时，它可以通过经过筛选的工具调用循环进行迭代。
+tool-escalate-to-human = 向当前频道发送结构化消息，请求人工处理。紧急程度为高或严重时，还会通知 `[escalation] alert_channels` 中的频道。当前频道无法投递时，这些频道可作为备用渠道。当前频道不会重复收到同一警报。请求发送警报且不等待回复时，`alerted_to` 会列出接受警报的频道。列表为空表示只有当前频道收到了消息。启用 `wait_for_response` 可等待人工回复，成功时只返回回复内容。如果只有备用频道接受了消息，结果将列出这些频道，本轮无法收到回复。在这种情况下，请勿重复发送。
 tool-file-edit = 通过将精确匹配的字符串替换为新内容来编辑文件
 tool-file-download = 从配置的远程端点下载文件并将其写入代理的工作区。提供要获取的文档标识符和工作区相对目标路径；端点 URL 由主机配置固定，永远不受模型控制。字节直接流式写入磁盘，不会加载到模型上下文中。返回 HTTP 状态、写入的字节数和目标路径。
 tool-file-download-param-document-id = 要从配置的端点获取的文档标识符。
@@ -99,6 +108,22 @@ tool-project-intel = 项目交付智能：生成状态报告、检测风险、�
 tool-proxy-config = 管理 ZeroClaw 代理设置（范围：environment | zeroclaw | services），包括运行时和进程环境变量应用
 tool-pushover = 向你的设备发送 Pushover 通知。需要 .env 文件中的 PUSHOVER_TOKEN 和 PUSHOVER_USER_KEY。
 tool-schedule = 管理仅限 shell 的定时任务。操作：create/add/once/list/get/cancel/remove/pause/resume。警告：此工具创建的 shell 任务输出仅被记录，不会投递到任何频道。要向 Discord/Telegram/Slack/Matrix 发送定时消息，请使用 cron_add 工具，并设置 job_type='agent' 和如 {"{"}"mode":"announce","channel":"discord","to":"<channel_id>"{"}"} 的 delivery 配置。
+tool-session-prompt-list = 列出当前运行此 agent 的聊天会话的持久提示附件。
+tool-session-prompt-set = 为当前聊天会话创建或替换一个持久提示附件。
+tool-session-prompt-delete = 从当前聊天会话删除一个持久提示附件。
+tool-session-prompt-param-id = 小写符号 ID：[a-z][a-z0-9_.-]{"{"}0,63{"}"}。
+tool-session-prompt-param-content = 提示文本，最多 2048 个 UTF-8 字节。
+tool-session-prompt-error-no-context = 没有活动的聊天会话上下文。此工具不适用于辅助调用。
+tool-session-prompt-error-no-backend = 没有活动的聊天会话后端。此工具不适用于辅助调用。
+tool-session-prompt-error-missing-id = 缺少“id”参数。
+tool-session-prompt-error-missing-content = 缺少“content”参数。
+tool-session-prompt-error-list = 列出会话提示失败：{ $err }
+tool-session-prompt-error-set = 设置会话提示失败：{ $err }
+tool-session-prompt-error-delete = 删除会话提示失败：{ $err }
+tool-session-prompt-set-created = 已创建会话提示“{ $id }”；它将在下一个顶级轮次生效。
+tool-session-prompt-set-updated = 已更新会话提示“{ $id }”；它将在下一个顶级轮次生效。
+tool-session-prompt-delete-success = 已删除会话提示“{ $id }”；更改将在下一个顶级轮次生效。
+tool-session-prompt-error-missing = 会话提示“{ $id }”不存在。
 tool-screenshot = 捕获当前屏幕的截图。返回已保存文件的路径。
 tool-browser-screenshot-error-path-not-allowed = 截图路径 '{ $path }' 不在工作区允许列表中
 tool-browser-screenshot-error-parent-not-exist = 截图路径 '{ $path }' 的父目录 '{ $parent }' 不存在

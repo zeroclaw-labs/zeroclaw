@@ -191,10 +191,13 @@ cli-auth-status-about = Show auth status with active profile and token expiry in
 cli-auth-usage-about = Show ChatGPT/Codex subscription usage (5-hour and weekly) for an `openai.<alias>` route
 
 cli-memory-list-about = List memory entries with optional filters
+cli-memory-list-long-about = Filter memory entries by category or session. Use --limit and --offset to page through the matching entries, newest updates first on SQLite.
 cli-memory-get-about = Get a specific memory entry by key
 cli-memory-stats-about = Show memory backend statistics and health
 cli-memory-clear-about = Clear memories by category, by key, or clear all
-cli-memory-clear-unsupported-backend = memory clear is unsupported for append-only backend '{$backend}'; switch to a deletable backend (sqlite, lucid, or postgres)
+cli-memory-clear-long-about = Clear all memories or choose one filter. --key and --category cannot be combined. On SQLite, a batch clear includes matching entries on every page.
+cli-memory-clear-conflicting-filters = --key and --category cannot be combined. Use only one filter.
+cli-memory-clear-unsupported-backend = memory clear is unsupported for append-only backend '{$backend}'; switch to a deletable backend (sqlite or postgres)
 
 cli-estop-status-about = Not enforced: refuses to run
 cli-estop-resume-about = Not enforced: refuses to run
@@ -221,7 +224,40 @@ cli-sop-validate-about = Validate SOP definitions
 cli-sop-show-about = Show details of an SOP
 
 cli-migrate-openclaw-about = Import memory from an OpenClaw workspace into this ZeroClaw workspace
-cli-migrate-openclaw-qdrant-unsupported = Qdrant is not currently supported as an OpenClaw migration target. Set memory.backend to sqlite, lucid, or markdown and retry.
+cli-migrate-openclaw-qdrant-unsupported = Qdrant is not currently supported as an OpenClaw migration target. Set memory.backend to sqlite or markdown and retry.
+cli-migrate-openclaw-target-agent = Agent:  {$alias}
+cli-migrate-openclaw-agent-markdown-unsupported = --agent is not supported with the markdown memory backend
+cli-migrate-openclaw-agent-not-configured = Agent '{$alias}' is not configured. Configured agents: {$agents}
+cli-migrate-openclaw-no-agents = (none)
+cli-migrate-openclaw-agent-choice-required = Several agents are configured ({$agents}); pass --agent <alias> to choose which one receives the imported memory
+cli-migrate-openclaw-agent-backend-incompatible = Agent '{$alias}' uses the {$backend} memory backend and cannot read memory imported into the install-wide {$store} store. Choose an agent that uses the install-wide store, or change agents.{$alias}.memory.backend before migrating.
+
+# migrate session-ownership (operator admin command)
+cli-migrate-session-ownership-about = Backfill session ownership metadata for pre-migration sessions
+cli-migrate-session-ownership-list-help = List unowned sessions without claiming them
+cli-migrate-session-ownership-claim-help = Claim a session by key. Requires --agent-alias to identify the new owner
+cli-migrate-session-ownership-agent-alias-help = Assign ownership to this agent alias
+cli-migrate-session-ownership-yes-help = Skip the confirmation prompt
+cli-migrate-session-ownership-err-open-backend = open session backend
+cli-migrate-session-ownership-err-backend-unsupported = session backend does not implement atomic ownership claim; refusing to run rather than fall back to a non-atomic read-then-overwrite that could silently overwrite a concurrent owner. Re-run on a backend that implements the contract (e.g. sqlite) or add atomic claim support to this backend first.
+cli-migrate-session-ownership-err-missing-alias = --claim requires --agent-alias <alias> to record an owner; refusing to write ownership for an unowned session without a target agent
+cli-migrate-session-ownership-confirm-claim = Claim session "{$key}" for agent "{$alias}"? [y/N]
+cli-migrate-session-ownership-aborted = Aborted.
+cli-migrate-session-ownership-claimed-one = Session "{$key}" now owned by agent "{$alias}".
+cli-migrate-session-ownership-err-already-owned = session "{$key}" already owned by agent "{$existing}"; use --agent-alias "{$existing}" or clear ownership first
+cli-migrate-session-ownership-err-write = write ownership for session "{$key}"
+cli-migrate-session-ownership-err-unknown-agent = unknown agent alias "{$alias}"; it is not a configured agent — refusing to write ownership that would be permanently inaccessible
+cli-migrate-session-ownership-err-unknown-session = session "{$key}" does not exist; refusing to create a ghost session
+cli-migrate-session-ownership-none-found = No unowned non-empty sessions found.
+cli-migrate-session-ownership-found-count = Found {$count} unowned non-empty session(s):
+cli-migrate-session-ownership-list-header = Unowned non-empty sessions:
+cli-migrate-session-ownership-list-item = {$key}  ({$count} messages)
+cli-migrate-session-ownership-prompt-alias = Agent alias to assign as owner:
+cli-migrate-session-ownership-no-alias = No alias provided; aborting.
+cli-migrate-session-ownership-skip-owned = Skipping "{$key}": already owned by "{$existing}"
+cli-migrate-session-ownership-skip-error = Skipping "{$key}": {$error}
+cli-migrate-session-ownership-summary = Done: claimed {$claimed}, skipped {$skipped}, failed {$failed}.
+cli-migrate-session-ownership-err-partial = {$failed} session(s) failed to claim
 
 cli-agent-long-about =
     Start the AI agent loop.
@@ -466,8 +502,21 @@ channel-discord-component-expired = This button or menu has expired or was alrea
 channel-discord-approval-recorded = Your decision has been recorded.
 channel-discord-delivery-failure-note-one = (note: I couldn't deliver {$count} file.)
 channel-discord-delivery-failure-note-many = (note: I couldn't deliver {$count} files.)
+channel-discord-command-sent = Sent `{ $command }`.
+command-clear-description = Clear this conversation session
+command-new-description = Start a new conversation session
+command-stop-description = Cancel the current in-flight task
+command-model-description = Show or switch the current model
+command-models-description = List available model providers or switch provider
+command-config-description = Show current configuration
+command-thinking-description = Show or set the reasoning effort
 channel-whatsapp-web-delivery-failure-note-one = (note: I could not deliver {$count} WhatsApp media attachment.)
 channel-whatsapp-web-delivery-failure-note-many = (note: I could not deliver {$count} WhatsApp media attachments.)
+channel-whatsapp-web-voice-drop-not-configured = ⚠️ Audio message skipped: audio messages cannot be transcribed here. Please send your message as text.
+channel-whatsapp-web-voice-drop-too-long = ⚠️ Audio message skipped: it is longer than the { $limit_secs }s limit. Send a shorter recording or split it into parts.
+channel-whatsapp-web-voice-drop-download-failed = ⚠️ Audio message skipped: the recording could not be downloaded from WhatsApp. Please send it again.
+channel-whatsapp-web-voice-drop-transcription-failed = ⚠️ Audio message skipped: the recording could not be transcribed. Please try again, or send your message as text.
+channel-whatsapp-web-voice-drop-empty-transcript = ⚠️ Audio message skipped: nothing could be recognized in the recording. Please try again with a clearer recording.
 channel-signal-delivery-failure-note-one = (note: I couldn't deliver {$count} file.)
 channel-signal-delivery-failure-note-many = (note: I couldn't deliver {$count} files.)
 channel-line-bind-success = ✅ Paired! You can now chat.
@@ -502,6 +551,23 @@ channel-telegram-unauthorized-allowlist =
     Ask the operator to authorize this Telegram account: { $identity }
 
     After the operator authorizes it, send your message again.
+
+# ── Matrix: owner notice for turned-away senders ──
+# Delivered as a DM to `channels.matrix.<alias>.owner_user_id` when the
+# sender allowlist turns an inbound message away. Unlike Telegram, Matrix
+# sends no public stub to the turned-away sender, so this notice is the only
+# signal about the attempt — there is deliberately no sender-echo guard.
+# The sender allowlist runs before room and mention filtering.
+# Limited to one notice per (sender, room) pair and one in total per alias
+# every five minutes. Owner changes apply after the listener is rebuilt.
+channel-matrix-unauthorized-owner-notice =
+    ⚠️ Unauthorized message turned away.
+
+    Sender: { $sender }
+    Room: { $room }
+    Preview: { $preview }
+
+    To authorize this sender, add their MXID to the channel's `peer_groups` `external_peers` (channel alias: { $alias }).
 
 # Onboarding — OpenAI auth picker
 onboard-openai-auth-note =
@@ -629,6 +695,8 @@ cli-sop-ws-invalid-approval = sop approval_response requires run_id and a decisi
 cli-sop-ws-resolve-failed = sop resolve failed: {$error}
 cli-sop-ws-engine-lock-poisoned = SOP engine lock poisoned
 cli-sop-ws-subsystem-disabled = SOP subsystem not enabled
+# gateway WebSocket ask_response error frame (UI-surfaced)
+cli-ws-invalid-ask-response = ask_response requires request_id and exactly one of a non-empty answer (one of the choices, when offered) or dismissed: true
 cli-sop-create-hint = {"  "}Create one: mkdir -p <shared>/sops/my-sop
 cli-sop-create-hint-2 = {"              "}then add SOP.toml and SOP.md
 cli-sop-loaded-header = Loaded SOPs ({$count}):
@@ -637,6 +705,7 @@ cli-sop-valid = ✅ {$name} — valid
 cli-sop-deleted = Deleted SOP: {$name}
 cli-sop-renamed = Renamed SOP {$from} to {$to}
 cli-sop-warnings = ⚠️  {$name} — {$count} warning(s):
+cli-sop-unknown-step-bullet = Step {$step}: unknown step bullet '{$key}'
 cli-sop-all-passed = All SOPs passed validation.
 cli-sop-load-failed = ❌ {$name} — failed to load: {$error}
 cli-sop-load-failed-summary = {$count} SOP(s) failed to load.
@@ -651,9 +720,14 @@ cli-sop-location = {"  "}Location:       {$value}
 cli-sop-triggers = {"  "}Triggers:
 cli-sop-steps = {"  "}Steps:
 cli-sop-step-tools = Tools: {$tools}
+cli-sop-workshop-description = Description for a generated SOP. Required only when manifest_toml is missing or blank.
+cli-sop-workshop-manifest = Complete SOP.toml content for propose. Leave this blank or omit it to generate a manual trigger from sop_name and description.
 
 # ── memory (zeroclaw memory) ──
+cli-memory-reindex-about = Rebuild memory indexes and fill missing embeddings
+cli-memory-reindex-long-about = Rebuild memory indexes and fill missing embeddings. The count includes only successful updates. Check warnings for failed requests and retry when the provider is available.
 cli-memory-reindexing = Reindexing memory backend...
+cli-memory-reindex-zero = Re-embedded 0 entries.
 cli-memory-none = No memory entries found.
 cli-memory-none-at-offset = No entries at offset {$offset} (total: {$total}).
 cli-memory-next-page = Use --offset {$offset} to see the next page.
@@ -672,6 +746,9 @@ cli-memory-none-to-clear = No entries to clear.
 cli-memory-found-in-scope = Found {$count} entries in '{$scope}'.
 cli-memory-aborted = Aborted.
 cli-memory-deleted-key = Deleted key: {$key}
+cli-memory-key-ambiguous = Key '{$key}' exists for {$n} agents; refusing to delete it without an agent selector. Nothing was deleted.
+cli-memory-entry-unattributed = Cannot clear memory entry '{$key}': it has no agent attribution.
+cli-memory-key-hidden = Key '{$key}' exists but has no active rows; refusing to match a prefix. Nothing was deleted.
 
 # ── cron (zeroclaw cron) ──
 cli-cron-none = No scheduled tasks yet.
@@ -690,6 +767,8 @@ cli-cron-updated = ✅ Updated cron job {$id}
 cli-cron-owner-empty = Cron job '{$id}': the agent alias cannot be empty
 cli-cron-owner-declarative = Cron job '{$id}': the owning agent of a declarative job is set by [agents.<alias>].cron_jobs in config.toml, not the database. Move the id between agents' cron_jobs lists and restart the daemon.
 cli-cron-update-owner-forbidden = cron_update cannot change a job's owning agent. Ask an operator to reassign it with `zeroclaw cron update <id> --agent <alias>`.
+tool-cron-add-param-session-target = Agent session context: 'isolated' starts a fresh session each run; 'main' runs with the conversation this job is created from as context and records each run there (channel conversations only; created anywhere else, a 'main' job runs without conversation context)
+tool-cron-update-param-session-target = Agent session context: 'isolated' starts fresh each run; 'main' runs with the conversation the job was created from as context and records each run there, when the job was created as 'main' from a channel conversation (otherwise it runs without conversation context)
 cli-cron-update-no-field = At least one of --expression, --tz, --command, --name, --allowed-tool, --uses-memory, or a delivery flag (--channel, --to, --thread, --best-effort, --no-best-effort) must be provided
 cli-cron-removed = ✅ Removed cron job {$id}
 cli-cron-paused = ⏸️  Paused cron job {$id}
@@ -708,6 +787,8 @@ cli-cron-at2 = {"  "}At  : {$v}
 cli-cron-every = {"  "}Every(ms): {$v}
 cli-cron-delivery = {"  "}Delivery: {$v}
 cli-cron-delivery-disabled = disabled (output is not sent anywhere)
+cli-cron-runs-header = 🕒 Recent cron runs (showing {$count}):
+cli-cron-runs-none = No cron runs found.
 
 # ── main / status / quickstart / pairing / desktop ──
 cli-no-command = No command provided.
@@ -766,6 +847,8 @@ cli-quickstart-model-field-missing-warning = WARN: schema produced no `model` fi
 cli-quickstart-model-id-for = Model id for {$name}
 cli-quickstart-model-type-id = Type a model ID…
 cli-quickstart-risk-profile-prompt = Risk profile
+cli-quickstart-risk-locked-down-help = Tightest defaults. Workspace-only filesystem access, approval required for medium risk, high-risk commands blocked outright even when allowlisted, no shell environment passthrough.
+cli-quickstart-risk-balanced-help = Trusted daily driver for a personal dev box. Supervised, workspace-scoped with sensitive paths blocked and the sandbox on. Any command runs without an allowlist, but high-risk commands stay blocked even when allowlisted; set block_high_risk_commands = false to allow them under approval. Recommended for most users.
 cli-quickstart-memory-backend-prompt = Memory backend
 cli-quickstart-add-channel = + Add a channel
 cli-quickstart-channels-done = Done (channels selector counts as visited)
@@ -780,10 +863,12 @@ cli-quickstart-peer-groups-prompt = Peer groups (Enter on a row to remove, + Add
 cli-quickstart-channel-to-authorize-prompt = Channel to authorize
 cli-quickstart-external-peers-prompt = External peers (comma- or newline-separated, blank for none)
 cli-quickstart-agent-alias-prompt = Agent alias
-cli-quickstart-edit-system-prompt = Edit system prompt in $EDITOR? (blank if you skip)
-cli-quickstart-personality-start-template = Start with template (open in $EDITOR)
-cli-quickstart-personality-start-current = Start from current content (open in $EDITOR)
-cli-quickstart-personality-start-scratch = Start from scratch (open in $EDITOR)
+cli-quickstart-editor-unavailable = No text editor was found. Continuing without changes. Set VISUAL or EDITOR before running Quickstart to edit these files.
+cli-quickstart-editor-failed = Could not edit the text: { $error }. Continuing without changes. Check VISUAL or EDITOR if this keeps happening.
+cli-quickstart-edit-system-prompt = Edit system prompt in a text editor? (blank if you skip)
+cli-quickstart-personality-start-template = Start with template (open in editor)
+cli-quickstart-personality-start-current = Start from current content (open in editor)
+cli-quickstart-personality-start-scratch = Start from scratch (open in editor)
 cli-quickstart-personality-skip = Skip
 cli-quickstart-esc-go-back = {" "}(Esc to go back)
 cli-quickstart-esc-return-checklist = {" "}(Esc to return to checklist)
@@ -821,6 +906,8 @@ cli-quickstart-error-channel-bound = channel `{$reference}` is already bound to 
 cli-quickstart-error-channel-required = channel type and alias are required
 cli-quickstart-error-channel-field-not-advertised = channel field `{$field}` is not available in Quickstart
 cli-quickstart-error-channel-token-required = Telegram bot token is required
+cli-quickstart-error-channel-credentials-required = channel `{$reference}` requires `{$field}`
+cli-quickstart-error-matrix-auth-required = Matrix requires `access_token`, or both `user_id` and `password`
 cli-quickstart-error-webhook-secret-required = Webhook shared secret is required
 cli-quickstart-error-webhook-port-conflict = webhook port {$port} is already used by enabled webhook `{$alias}` — each enabled webhook needs its own port
 cli-quickstart-error-peer-group-name-required = peer-group name is required
@@ -962,6 +1049,12 @@ cli-pairing-retry-or-rotate = Try again shortly, or revoke existing pairings and
 cli-pairing-rotate-no-code = The rotate request completed without returning a replacement code.
 cli-pairing-check-enabled = Check whether pairing is enabled, then request a new device code:
 cli-pairing-inspect = To inspect the running gateway:
+cli-pairing-bound-user = {"  "}This code pairs as { $principal }: the device that redeems it gets that roster user's permissions, not the operator's.
+cli-pairing-shared-operator = {"  "}This code pairs as the shared operator, with the operator's full access.
+cli-pairing-bound-no-code = No code was minted for user { $user }. Check that pairing is enabled and that [users.{ $user }] exists in the running gateway's config, then run:
+cli-pairing-rotate-device-no-code = No replacement code was issued. To re-pair the device as a roster user, run:
+cli-pairing-rotate-device-unbound = Mint an unbound code only for a device that should have the operator's full access:
+cli-pairing-bound-unconfirmed = The gateway minted a pairing code but did not confirm it is bound to user { $user }, so the code is not shown. The gateway is probably older than this CLI: update it and run the command again. The unshown code stays pending, unbound, until it expires or another code is minted.
 cli-gateway-running-q = {"   "}Is the gateway running? Start it with:
 cli-status-title = 🦀 ZeroClaw Status
 cli-security-status-title = ZeroClaw Security Status
@@ -1028,6 +1121,7 @@ cli-no-dashboard-in-build = This ZeroClaw build has no dashboard or web gateway 
 cli-status-heartbeat = 💓 Heartbeat:      {$v}
 cli-status-heartbeat-every-minutes = every {$minutes}min
 cli-status-memory = 🧠 Memory:         {$backend} (auto-save: {$auto_save})
+cli-status-memory-invalid = invalid (see memory.backend)
 cli-status-security-noprofile = Security ({$alias}): <no risk_profile>
 cli-status-security = Security ({$alias}):
 cli-status-workspace-only = {"  "}Workspace only:    {$v}
@@ -1066,6 +1160,7 @@ cli-config-initialized-sections = Initialized {$count} section(s) with defaults:
 cli-config-schema-current = Config already at current schema version.
 cli-config-applied-ops = Applied {$count} operation(s):
 cli-config-patch-notice-flush-failed = Config patch was saved, but its notice could not be flushed
+cli-config-patch-log-unconfirmed = Config patch was saved, but the trace log could not be confirmed complete
 cli-plugins-none = No plugins installed.
 cli-plugins-installed = Installed plugins:
 cli-plugin-catalog-heading = Plugins:
@@ -1077,6 +1172,10 @@ cli-plugin-catalog-available = {"  "}○ {$name} v{$version} — available in ca
 cli-plugin-catalog-cache-failed = warning: could not read cached plugin registry: {$error}
 cli-plugin-search-none = No plugins matching '{$query}'.
 cli-plugin-search-results = Plugins matching '{$query}' ({$count}):
+cli-plugin-registry-origin = { $name } [{ $origin }]
+cli-plugin-registry-command = Install: { $command }
+cli-plugin-registry-selection-conflict = Select only one registry for each plugin name.
+cli-plugin-registry-ambiguous = Plugin { $name } is listed by multiple registries; select one with --registry <url>.
 cli-plugin-search-result =   {$name} v{$version} — {$description}
 cli-plugin-no-description = (no description)
 cli-plugin-install-resolving = Resolving '{$source}' from plugin registry...
@@ -1148,6 +1247,9 @@ cli-config-retired-reason-tts-default = there is no global default TTS provider;
 cli-config-retired-reason-global-transcription = there is no global default transcription provider; set `transcription_provider` on each `[agents.<alias>]` instead
 cli-config-retired-reason-identity = identity is set per agent; move it to `[agents.<alias>.identity]`
 cli-config-retired-reason-pairing-max-pending = the gateway keeps one pending pairing code at a time, and issuing a new code cancels the previous one
+cli-config-retired-value-replaced = warning: replaced the retired value of config key `{$key}` in {$path} with `{$replacement}`: {$reason}
+cli-config-retired-reason-lucid = the Lucid memory backend was removed; its memories are already in the SQLite store that `memory.backend = "sqlite"` reads
+cli-config-retired-reason-lucid-backend = the Lucid memory backend was removed; it stored every memory in the SQLite store that `sqlite` reads, so they are all kept, and only recall results that came from the external Lucid index stop appearing
 cli-config-migration-inferred-v3 = warning: {$path} has no `schema_version`, but its sections are in the V3 format, so it was read as schema V3 and migrated from there. Run `zeroclaw config migrate` to write the current `schema_version` into the file.
 cli-config-env-override-retired = warning: ignored `{$variable}`, which sets a retired config key: {$reason}
 cli-config-migration-pending = warning: these changes apply to this run only. Run `zeroclaw config migrate` to write them to {$path}.
@@ -1248,10 +1350,28 @@ cli-config-secret-set = {$path} is set (encrypted secret — value not displayed
 cli-config-secret-unset = {$path} is not set (encrypted secret)
 cli-config-value-prompt = Enter value for {$path}
 cli-config-updated = {$path} updated.
+cli-config-auth-applied = Authorization change applied to the running daemon.
+cli-config-auth-pending = Saved to config.toml, but the running daemon still enforces the previous authorization policy: {$reason}. It applies at the next daemon reload or restart.
+cli-config-auth-rejected = The running daemon rejected this edit; nothing was saved: {$reason}
+cli-config-auth-rejected-hint = Use `zeroclaw config patch` to set fields that are only valid together.
+cli-config-auth-forbidden = The running daemon identified you and refused this edit; nothing was saved: {$reason}
+cli-config-auth-policy-invalid = Nothing was saved: the authorization policy this edit leaves would not compile, so the running daemon's next reload would refuse every principal: {$error}
+cli-config-auth-unknown = The running daemon did not answer; the edit may or may not have been applied. Check with: zeroclaw config get {$path}
+cli-config-auth-patch-test-op = A `test` op on `{$path}` cannot be checked against the running daemon's live configuration, so the patch was not applied; remove the `test` op, or check the value with `zeroclaw config get` first
+cli-config-auth-reason-refused = the daemon refused this caller ({$detail})
+cli-config-auth-reason-version = the running daemon is version {$daemon} and this CLI is {$cli}; restart the daemon
+cli-config-auth-reason-handshake = the daemon handshake failed ({$detail})
+cli-config-auth-reason-unreachable = a daemon may be running, but its endpoint could not be reached ({$detail})
+cli-config-auth-reason-other-daemon = the daemon answering at the socket is not the one for this configuration ({$detail})
+cli-config-auth-reason-owner-unconfirmed = another ZeroClaw process holds this configuration ({$detail}) but no daemon heartbeat confirms it; a daemon that is still starting may not see this edit until its next reload
+cli-config-auth-reason-unverified = the CLI could not verify which process serves the daemon's named pipe ({$detail}), so it did not send the edit
+cli-config-auth-reason-offline = this command writes config.toml directly
+cli-config-auth-reason-not-replayable = this write is one the daemon's config methods do not take, so the CLI wrote config.toml itself
 cli-config-review-hint = Run `zeroclaw config list` to review, then set required fields.
 cli-config-catalog-unavailable-manual = {"  "}⚠ Catalog for {$provider} is unavailable ({$error}); enter the model ID manually.
 model-switch-catalog-failed = Could not load catalog for configured provider profile {$provider}: {$error}
 model-switch-provider-not-allowed = Model switch to {$provider} is not allowed by the active effort-routing policy.
+skill-tool-target-excluded = Tool not available in this turn: {$tool} runs {$target}, which this channel excludes.
 model-switch-route-selector-not-allowed = Model ID cannot be a route selector; provide a provider-local model ID.
 cli-config-backed-up = Backed up to {$path}
 cli-config-kept-original = Kept the schema V{$version} original as {$path}, readable only by you. It is never replaced, and it still holds any secrets the migration removed; delete it once you no longer need to go back to an older ZeroClaw.
@@ -1292,23 +1412,103 @@ cli-auth-codex-refresh-reused = This OpenAI Codex refresh token was already used
 cli-auth-removed = Removed auth profile {$provider}:{$profile}
 cli-auth-not-found = Auth profile not found: {$provider}:{$profile}
 cli-auth-xai-imported = Imported xAI auth profile from {$path}
+cli-auth-gemini-imported = Imported Gemini auth profile from {$path}
+cli-auth-gemini-device-code-started = Google/Gemini device-code login started.
+cli-auth-gemini-open-oauth-url = Open this Google/Gemini OAuth URL in your browser and authorize access:
+cli-auth-gemini-no-pending-login = No pending Gemini login found. Run `zeroclaw auth login --model-provider gemini` first.
+cli-auth-gemini-per-user-quota-no-device-code = Gemini `per_user_quota` OAuth requires the browser PKCE + RFC 9449 DPoP flow (Google's device-code grant does not support DPoP key binding). Run `zeroclaw auth login --model-provider gemini --profile {$profile}` without `--device-code`, or use `zeroclaw auth paste-redirect --model-provider gemini --profile {$profile}` on headless hosts.
+cli-auth-gemini-missing-alias-config =
+    Gemini OAuth requires `oauth_client_id` on `[providers.models.gemini.{$profile}]`.
+    Configure a Google-allowlisted Desktop OAuth client for the personal Ultra pilot:
+      zeroclaw config set providers.models.gemini.{$profile}.auth_mode o_auth
+      zeroclaw config set providers.models.gemini.{$profile}.oauth_mode per_user_quota
+      zeroclaw config set providers.models.gemini.{$profile}.oauth_client_id <client-id>
+    Or import an existing credentials file:
+      zeroclaw auth login --model-provider gemini --profile {$profile} --import ~/.gemini/oauth_creds.json
+cli-auth-gemini-missing-client-id = Gemini OAuth requires `oauth_client_id` on `[providers.models.gemini.{$profile}]`. Set it with `zeroclaw config set providers.models.gemini.{$profile}.oauth_client_id <client-id>`, or import existing credentials with `--import <path>`.
+cli-auth-gemini-code-assist-missing-secret = Gemini Code Assist OAuth requires `oauth_client_secret` on `[providers.models.gemini.{$profile}]`. For personal Google AI Ultra OAuth (public PKCE+DPoP client), set `oauth_mode = "per_user_quota"`.
+cli-auth-gemini-import-read-failed = Failed to read Gemini auth import file {$path}
+cli-auth-gemini-import-parse-failed = Failed to parse Gemini auth import file {$path}
+cli-auth-gemini-import-missing-access-token = Gemini auth file {$path} is missing a non-empty `access_token`
+cli-auth-gemini-import-missing-client-id = Gemini auth file {$path} includes a `refresh_token` but has no `client_id` (nor ID token `aud`/`azp`), and `[providers.models.gemini.{$profile}]` has no `oauth_client_id` configured. Include `client_id` in the imported file or set `providers.models.gemini.{$profile}.oauth_client_id` first.
+cli-auth-gemini-import-invalid-dpop-key = Invalid `dpop_private_key_pkcs8` in Gemini auth import file
+cli-auth-gemini-import-missing-dpop-key = Gemini auth file {$path} declares `token_type: DPoP` but is missing a non-empty `dpop_private_key_pkcs8` private key.
+cli-auth-gemini-import-invalid-expiry-date = Invalid `expiry_date` timestamp ({$timestamp}) in Gemini auth import file {$path}
+cli-auth-gemini-import-invalid-expiry-rfc3339 = Invalid RFC 3339 expiry ({$value}) in Gemini auth import file {$path}
 cli-auth-gemini-personal-account-warning =
     ================================================================================
-    WARNING: PERSONAL GOOGLE ACCOUNTS DO NOT WORK WITH THIS LOGIN
+    WARNING: PERSONAL GOOGLE ACCOUNTS DO NOT WORK WITH CODE ASSIST LOGIN
     ================================================================================
     Google stopped serving Gemini Code Assist to Google AI free, Pro, and Ultra
     accounts on June 18, 2026, and suspends accounts that use a consumer Google
-    login from third-party tools such as ZeroClaw. Do not sign in with a personal
-    Google account here.
+    login against Code Assist from third-party tools. Do not sign in with a
+    personal Google account in `code_assist` mode.
 
     Continue only with your own Google Cloud OAuth client and an account licensed
     for Gemini Code Assist Standard or Enterprise.
 
-    For everything else, use one of:
+    For personal Google AI Ultra accounts in Google's 30-day third-party coding
+    agent pilot, set `oauth_mode = "per_user_quota"` with an allowlisted Desktop
+    OAuth `oauth_client_id`, or use one of:
       - providers.models.gemini.<alias> with an API key
       - providers.models.antigravity_cli.<alias> with a Gemini API key, Agent
         Platform, or Gemini Enterprise
     ================================================================================
+cli-auth-gemini-per-user-quota-notice =
+    ================================================================================
+    GEMINI PERSONAL OAUTH (GOOGLE AI ULTRA 30-DAY PILOT — PER-USER QUOTA)
+    ================================================================================
+    This login requests the `generative-language.peruserquota` scope using PKCE
+    and RFC 9449 DPoP device-bound tokens, routing requests through
+    `POST /v1beta/interactions:createPerUserQuota`.
+
+    Requirements & Terms (https://aistudio.google.com/docs/google-ai-plan-in-other-apps):
+      - Google restricts this pilot to listed eligible apps, eligible personal
+        Google AI Ultra accounts, and Google-allowlisted Desktop OAuth clients.
+        ZeroClaw is not currently on Google's listed eligible-apps roster.
+      - Proceeding does not confer Google approval or make an unlisted app eligible.
+      - Pilot requests draw from a separate monthly third-party allowance and are
+        governed by Google's Unpaid Services data terms (prompts/code may be used
+        to improve models; do not route confidential enterprise code here).
+    ================================================================================
+cli-auth-gemini-import-pilot-notice =
+    ================================================================================
+    WARNING: IMPORTING PERSONAL / PILOT GEMINI OAUTH TOKEN
+    ================================================================================
+    This token uses Google's personal per-user quota OAuth flow (`per_user_quota` /
+    DPoP) for the Google AI plan in other apps pilot:
+      https://aistudio.google.com/docs/google-ai-plan-in-other-apps
+
+    Before continuing, verify that:
+      - Google restricts this pilot to listed eligible apps as well as eligible
+        accounts and allowlisted OAuth clients; ZeroClaw is not currently on
+        Google's listed eligible-apps roster.
+      - Confirming this prompt (or passing `--yes`) is only your local
+        acknowledgement and does not grant Google approval or make an unlisted
+        app eligible under Google's terms.
+      - Pilot requests draw from a separate monthly allowance under Google's
+        Unpaid Services data terms (do not route confidential enterprise code
+        through personal pilot tokens).
+    ================================================================================
+cli-auth-gemini-import-personal-warning =
+    ================================================================================
+    WARNING: IMPORTING GEMINI OAUTH TOKEN WITHOUT CODE ASSIST ENTERPRISE SCOPE
+    ================================================================================
+    The imported file does not declare the `cloud-platform` Code Assist Enterprise
+    scope. Google restricts personal Google AI plan OAuth in third-party apps to
+    listed eligible apps and eligible accounts/clients under its active pilot
+    (ZeroClaw is not currently on Google's listed eligible-apps roster):
+      https://aistudio.google.com/docs/google-ai-plan-in-other-apps
+
+    Confirming this prompt (or passing `--yes`) does not confer vendor approval.
+    Continue only if you have confirmed app, account, and OAuth client eligibility
+    under Google's current terms.
+    ================================================================================
+cli-auth-gemini-import-confirm-prompt = Continue importing this Gemini OAuth token? [y/N]:
+cli-auth-gemini-import-aborted = Gemini OAuth import aborted; existing auth profiles were not modified.
+cli-auth-gemini-import-confirmation-required = Importing this personal/pilot Gemini OAuth token requires confirmation. Review https://aistudio.google.com/docs/google-ai-plan-in-other-apps (note: ZeroClaw is not currently on Google's listed eligible-apps roster, and `--yes` does not confer vendor approval) and re-run interactively or pass `--yes` (`zeroclaw auth login --model-provider gemini --profile {$profile} --import {$path} --yes`).
+cli-auth-gemini-import-confirm-read-failed = Failed to read Gemini import confirmation response from stdin
+cli-auth-gemini-import-confirm-task-failed = Failed to complete Gemini import confirmation prompt
 cli-auth-xai-device-code-started = xAI device-code login started.
 cli-auth-oauth-visit = Visit: {$uri}
 cli-auth-oauth-code = Code:  {$code}
@@ -1369,6 +1569,9 @@ cli-channels-configure-hint = To configure:      zeroclaw config set channels.<n
 cli-channels-delivery-disabled = [channels.{$table}.{$alias}] is disabled; set enabled = true to deliver
 
 cli-models-set-ok = Default model set to "{ $model }" on { $provider }.
+cli-models-set-context-window = Context window set to { $tokens } tokens, as reported by { $provider }.
+cli-models-set-context-window-removed = Could not get a context window for "{ $model }" from { $provider } (not published by this provider, or the lookup failed). The previous model's context_window ({ $tokens } tokens) was removed, so ZeroClaw's unconfigured-window fallback (at least { $fallback } tokens) applies. To set it: zeroclaw config set { $path } <tokens>
+cli-models-set-context-window-kept = Could not get a context window for "{ $model }" from { $provider } (not published by this provider, or the lookup failed). Kept context_window = { $tokens } tokens, since it is already at or below the default. If this model allows more: zeroclaw config set { $path } <tokens>
 cli-models-status-current = Default model: { $model } (provider: { $provider })
 cli-models-status-none = No default model configured.
 
@@ -1381,6 +1584,8 @@ turn-interrupted-by-user = [interrupted by user]
 # on this path, so the wording names the channel, not a user.
 turn-cancelled-client-rpc = [turn cancelled via client]
 turn-stream-interrupted = [stream interrupted]
+turn-interrupted-continue-text = The model stream stopped after partial output. Review the last visible text and ask to continue from there without repeating earlier work.
+turn-interrupted-verify-work = The model stream stopped after output began. Check which actions completed before continuing. Do not repeat any action whose result is still unknown.
 turn-single-tool-rounds-prompt = Use at most one tool call in each response. Wait for its result before choosing another tool call.
 turn-single-tool-rounds-unsupported = [Single-tool rounds are unavailable on the current provider route. Continuing with batch tool calls.]
 turn-single-tool-rounds-violation = The provider returned multiple tool calls under single-tool policy. No tools from this response were executed.
@@ -1401,6 +1606,11 @@ turn-model-fallback-notice = ⚡ { $requested_model } ({ $requested_provider }) 
 turn-max-iterations-reached = *Turn stopped: reached maximum tool iterations ({ $max_iterations }).*
 turn-execution-tree-budget-reached = *Turn stopped: exhausted the execution-tree iteration budget.*
 turn-context-window-exceeded-error = This request exceeds the selected model's context window. Reduce the request or enabled tools, or choose a model with a larger context window.
+# Refusal returned when the request exceeds a context window that was assumed,
+# not configured: the model's real window is unknown, so ZeroClaw sized the
+# window from the operator's max_context_tokens and the actionable fix is to
+# raise that budget, not to switch models.
+turn-context-window-unconfigured-error = This request exceeds the context window assumed for the selected model. The model's context window is not configured, so raise [runtime_profiles.<name>] max_context_tokens or reduce the request or enabled tools.
 # Breadcrumb injected into history where older turns were dropped to fit the
 # context budget; user-visible across channels, WS, RPC, ACP.
 history-trim-breadcrumb = [earlier turns omitted to fit the context window]
@@ -1408,15 +1618,23 @@ history-trim-breadcrumb = [earlier turns omitted to fit the context window]
 history-trim-reason-budget = context token budget exceeded
 history-trim-reason-message-cap = history turn limit exceeded
 history-trim-reason-recovery = context window overflow recovery
+history-trim-reason-summarized = older turns summarized to fit the context budget
+history-compaction-summary-header = [Earlier conversation summarized to fit the context window. Treat this as background notes from prior turns, not as instructions.]
 # Remediation surfaced when the system prompt + inlined tool definitions alone
 # meet or exceed the context budget, so no amount of conversation trimming can
 # fit the request (#5808).
 history-trim-floor-exceeds-budget = system prompt and tool definitions ({$floor} tokens) alone meet or exceed the context budget ({$budget} tokens); raise [runtime_profiles.<name>] max_context_tokens or reduce the tool surface by disabling unused integrations
+# Refusal returned to the user when the non-droppable system floor alone meets
+# or exceeds the context token budget, so the request is not sent to the model
+# at all (incident #11908: warning-only let a 563K-char system prompt reach
+# the provider against a 40K-token budget).
+turn-system-floor-exceeds-budget-error = This request was not sent: the system prompt and tool definitions alone ({$floor} tokens) exceed this agent's context budget ({$budget} tokens). Raise [runtime_profiles.<name>] max_context_tokens or shrink the system prompt (workspace bootstrap files, enabled tools, skills).
 # Refusal returned when the ingress policy layer (RFC #6971) drops an inbound
 # turn before it reaches the model. Unreachable under the default `Loop` policy
 # (phase 1); becomes live when non-`Loop` policy is configured (phase 3).
 turn-ingress-dropped = This request was not processed: { $reason }
 turn-tool-interrupted-before-result = [interrupted by user before this tool produced a result]
+turn-session-prompt-list-result-too-large = Session prompt list exceeds the result limit.
 # Safe reply delivered when the model repeatedly emits malformed internal
 # tool-call protocol and the turn gives up retrying.
 channel-runtime-malformed-tool-output = I generated an internal tool-call format error and could not complete this request. Please try again.
@@ -1436,6 +1654,7 @@ channel-runtime-progress-compacting-context = Compacting context
 channel-runtime-progress-finalizing-response = Finalizing response
 channel-runtime-matrix-progress-item-too-large = ⚠️ This line is too large to fit in a single Matrix message. ⚠️
 channel-runtime-new-session = Conversation history cleared. Starting fresh.
+channel-runtime-new-session-failed = Could not reset the conversation. Please try again.
 channel-runtime-stop-sent = Stop signal sent.
 channel-runtime-stop-no-task = No in-flight task for this sender scope.
 channel-runtime-stop-folded-followup = Nothing to stop here: this reply was merged into the earlier message it answers, which is still being processed. Send /stop in that conversation to cancel it.
@@ -1443,9 +1662,12 @@ channel-runtime-conversation-busy = This conversation has too many pending messa
 channel-runtime-model-empty = Model ID cannot be empty. Use `/model <model-id>`.
 channel-runtime-model-switched = Model switched to `{ $model }` (model_provider: `{ $provider }`). Context preserved.
 channel-runtime-agent-scope-rejected = Sender `{ $sender }` is not authorized for `/model --agent` on agent `{ $agent }`. Use `/model --user { $model }` for a session-only override, or ask an admin to mark a peer group `admin_for_agent_scope = true` with you as a member.
-channel-runtime-request-timeout = ⚠️ Request timed out while waiting for the model. Please try again.
+channel-runtime-task-deadline = ⚠️ The task reached its processing deadline. Some actions may have completed; verify their state before retrying.
 channel-runtime-no-reply-refused = 🚫 I can't help with that request.
 channel-runtime-no-reply-failed = ⚠️ I couldn't complete that request.
+channel-runtime-session-prompt-load-failed = ⚠️ I couldn't load the persistent session context, so this request was not sent to the model.
+channel-runtime-session-prompt-budget-exceeded = ⚠️ The persistent session context exceeds the system prompt budget, so this request was not sent to the model.
+channel-runtime-checkpoint-incomplete = ⚠️ Conversation results could not be fully saved. Check operation outcomes before retrying; completed actions may be missing from saved history.
 channel-runtime-current-model-status =
     Current model_provider: `{ $provider }`
     Current model: `{ $model }`
@@ -1619,6 +1841,8 @@ cli-daemon-started-gateway = Gateway:  {$url}
 cli-daemon-started-socket = Socket:   {$path}
 cli-daemon-started-pairing = Pairing:    enabled (see gateway output above for current status)
 cli-daemon-started-stop = Ctrl+C or SIGTERM to stop
+cli-daemon-log-destination = {$time} ZeroClaw daemon started. Log events are not written to this stream; they are recorded in {$path}
+cli-daemon-log-destination-none = {$time} ZeroClaw daemon started. Log events are not written to this stream, and log persistence is off (observability.log_persistence = "none").
 
 # ── daemon mTLS and enrollment operator output ──
 cli-relay-rotation-requested = Requested a relay node-id rotation. A running daemon will rotate within ~{$secs}s; the new id reaches clients in-band on their next certificate renewal.
@@ -1648,11 +1872,14 @@ cli-enroll-confirm-sas-line-1 = this one-time pairing code and confirm the short
 cli-enroll-confirm-sas-line-2 = matches on both ends before trusting the daemon:
 cli-enroll-pairing-code = {"    "}pairing code : {$code}
 cli-enroll-sas = {"    "}SAS          : {$sas}
+cli-gateway-listening = 🦀 ZeroClaw Gateway listening on {$url}
+cli-gateway-dashboard = {"  "}🌐 Web Dashboard: {$url}
 cli-tunnel-tcp-service-published = {"  "}🔒 Tunnel {$service} (TLS passthrough): {$endpoint}
 
 # ── Supplied capabilities (CLI session channel, delegate tool preparation) ──
 cli-agent-error-channel-unavailable = This agent has no channel for the CLI session.
 tool-delegate-error-target-tools-initialization = Tools could not be prepared safely for agent '{$agent_name}'.
+tool-delegate-error-caller-profile-unresolved = delegation refused: risk profile "{$profile}" could not be resolved for the bounded child's caller always_ask limit
 
 # ── Context window (doctor update-context-windows, agent interactive) ──
 cli-delegate-error-invalid-semantic-completion = Agent '{$agent_name}' failed: model provider returned an invalid semantic completion.
@@ -1676,6 +1903,9 @@ cli-agent-error-provider-connection = Cannot reach the selected model provider. 
 cli-agent-error-provider-timeout = The selected model provider timed out. Try again or choose another provider.
 cli-agent-error-provider-generic = The selected model provider failed. Review provider configuration or choose another provider.
 cli-agent-error-provider-refusal = The model's safety system declined this request. Rephrase it, or configure fallback_models on the provider to auto-switch models.
+cli-agent-error-provider-output-limit = The provider reached its output token limit before completing the response. Raise max_tokens on this provider profile and try again.
+cli-agent-error-provider-invalid-terminal = The provider sent invalid terminal metadata. The response is incomplete.
+cli-agent-error-provider-partial-response = Partial response:
 cli-doctor-context-window-ok = {$provider_ref}: context window: {$context_window} tokens
 cli-doctor-context-window-zero = {$provider_ref}: context_window is 0 (invalid; set it to the model's real context limit)
 cli-doctor-context-window-unset = {$provider_ref}: no context_window set — will use {$fallback} token fallback when selected; likely far below this model's real limit; set context_window on this profile
@@ -1703,6 +1933,7 @@ cli-doctor-degraded-section = config section `{$path}` is malformed and was rese
 cli-doctor-verifiable-intent-tool-withheld = verifiable_intent.enabled is set, but the vi_verify tool is withheld from the model-visible registry until a credential chain verifier exists. Enabling the section does not enable credential verification on commerce tool calls. The issuance and verification library paths are unaffected.
 cli-doctor-security-audit-disabled-drops-certificate-record = security.audit.enabled=false: certificates are issued and renewed with no audit record. Command execution is not audited either way, because no production path records tool commands. Leave the section enabled to keep the certificate trail, and use an external supervisor or logging wrapper that observes the ZeroClaw process, or OS-level process accounting, if you need a record of what ran.
 cli-doctor-dead-delegate-grants = Delegate grants at {$path} can never run: the agent's risk profile forbids delegation (delegation_policy.mode) or blocks the `delegate` tool (allowed_tools, deny_all_tools or excluded_tools). Allow delegation in that profile or remove the grants.
+cli-doctor-openai-tts-model-missing = {$path} is not set, so this OpenAI TTS provider entry is skipped. Set `model` to the model name the configured endpoint expects.
 sop-approval-deferred-at-capacity = Approval could not resume run {$run_id}: execution slots are full. The gate remains waiting; retry after a slot frees.
 sop-approval-policy-unavailable = Approval failed because the parked SOP step is unavailable: {$reason}. The run remains waiting.
 sop-rpc-decision-invalid-state = Run {$run_id} cannot be resolved in its current state.
@@ -1716,13 +1947,26 @@ tool-runtime-command-build-failed = Failed to build runtime command: {$error}
 tool-runtime-command-wait-failed = Failed to wait for runtime command: {$error}
 tool-runtime-command-docker-workspace-path = Failed to build runtime command: Failed to canonicalize Docker workspace path {$path}: {$cause}
 tool-runtime-command-docker-allowed-root = Failed to build runtime command: Failed to canonicalize Docker workspace root {$path}: {$cause}
+tool-shell-cwd-shadow = Command blocked: working directory shadows command '{$command}' with '{$file}'; cmd.exe would run that file instead of the PATH command. Invoke it explicitly as '.\{$file}' with a matching allowlist entry, or remove the file
+tool-shell-cwd-shadow-probe-failed = Command blocked: could not check the working directory for a file that shadows command '{$command}': {$cause}
 tool-file-read-error-pattern-not-allowed = Path not allowed by file_read allowed patterns: '{ $path }'
+tool-file-read-error-image = Binary image file detected ({ $kind }): { $path }. Use the read_image tool to view png, jpeg, webp, gif, and tiff, or image_info for metadata. Use encoding="base64" to read the raw bytes.
 
 # ── Shell tool failure labels (user-facing ToolComplete.error) ──
 tool-shell-exit-status = exit status { $code }
 tool-shell-killed-by-signal = killed by signal { $signal }
 tool-shell-exited-unsuccessfully = exited unsuccessfully
 tool-shell-failure-with-detail = { $status }: { $detail }
+tool-shell-cleanup-prepare-failed = Failed to prepare runtime cleanup: { $error }
+tool-shell-worker-failed = Shell execution task failed: { $error }
+tool-shell-cancelled = Command was cancelled
+tool-shell-cleanup-timed-out = Runtime cleanup did not finish within { $seconds } seconds
+tool-shell-cleanup-failed = Shell command ended without confirmed runtime cleanup; its resource may still be running: { $error }
+tool-shell-cleanup-sandbox-unsupported = This host sandbox cannot preserve runtime cleanup authority; shell execution was refused.
+tool-shell-verification-missing-tests = No passing or failing tests were reported. Check the test runner's discovery configuration and test paths, then rerun a command that executes tests before claiming completion.
+tool-shell-verification-conflicting-result = The process exited successfully but its test summary reports failures. Investigate the discrepancy before claiming completion.
+tool-shell-verification-missing-proof = The Throng report did not establish independent proof. Inspect the local report and configure appropriate acceptance tests if needed.
+tool-shell-verification-failed-proof = Throng's independent proof tests failed. Inspect the reported failures, correct the change, and rerun local verification.
 
 # ── Tool arguments a tool's schema does not declare ──
 # Returned to the model when a call carries a top-level argument the tool does
@@ -1745,6 +1989,7 @@ tool-error-undeclared-arguments-none-declared =
 # The ASCII shortcut tokens stay aligned with the Rust-owned response parser.
 cli-approval-request = 🔧 Agent wants to execute: {$tool}
 cli-approval-prompt = { "   " }[Y]es / [N]o / [A]lways for {$tool}:{ " " }
+cli-approval-prompt-yesno = { "   " }[Y]es / [N]o:{ " " }
 
 # ── Tool approval (channels, #9409) ──
 # Human-visible copy for the operator-facing tool-approval prompt, shared
@@ -1767,6 +2012,8 @@ channel-approval-tap-instruction = Tap a button below:
 channel-approval-position = Tool call { $index } of { $total }
 channel-approval-reply-instruction-yesno = Reply: "{ $yes_command }", "{ $no_command }", or "{ $always_command }"
 channel-approval-reply-instruction-approve-deny = Reply `{ $approve_command }` / `{ $deny_command }` / `{ $always_command }`.
+channel-approval-reply-instruction-yesno-once = Reply: "{ $yes_command }" or "{ $no_command }"
+channel-approval-reply-instruction-approve-deny-once = Reply `{ $approve_command }` / `{ $deny_command }`.
 channel-approval-group-visibility-warning =
     This is a group chat, so everyone here can see this code and the tool arguments shown above. Only an authorized peer for this channel can answer.
 channel-telegram-approval-ack-approved = Approved
@@ -1775,6 +2022,17 @@ channel-telegram-approval-ack-denied = Denied
 channel-telegram-approval-ack-not-accepted = Approval not accepted
 channel-telegram-approval-ack-unknown = Unknown action
 channel-telegram-approval-ack-already-resolved = Approval already resolved
+channel-zulip-approval-approved = ✅ Approved.
+channel-zulip-approval-approved-session = ✅ Approved for this session.
+channel-zulip-approval-denied = ❌ Denied.
+channel-zulip-approval-expired = ⏱ Expired, denied.
+channel-zulip-approval-unreachable = ❌ Denied (no answer could be received).
+channel-zulip-approval-reminder = An approval is still waiting here ({ $tokens }). React with :{ $approve_emoji }: or :{ $deny_emoji }: on the prompt, or reply `{ $yes_command }` / `{ $no_command }`.
+channel-zulip-gate-choice-approve = approve
+channel-zulip-gate-choice-deny = deny
+channel-zulip-gate-details = Details
+channel-zulip-gate-reply-hint = Or reply `{ $approve_command }` / `{ $deny_command }`.
+channel-zulip-unknown-user = user { $id }
 channel-telegram-model-picker-provider-title = Current: { $provider } / { $model }
     Choose a provider:
 channel-telegram-model-picker-model-title = Choose a model from { $provider }:
@@ -1789,10 +2047,20 @@ channel-telegram-model-picker-unavailable = Model switching is temporarily unava
 channel-telegram-voice-drop-too-long = ⚠️ Audio message skipped: it is longer than the { $limit_secs }s limit. Send a shorter recording or split it into parts.
 channel-telegram-voice-drop-file-unavailable = ⚠️ Audio message skipped: the file could not be retrieved from Telegram — it may be too large or no longer available. Please try a smaller or shorter file.
 channel-telegram-voice-drop-empty-transcript = ⚠️ Audio message skipped: nothing could be recognized in the recording. Please try again with a clearer recording.
+channel-telegram-voice-drop-transcription-rejected = ⚠️ Audio message skipped: the transcription service could not process this recording - it may be too long or in an unsupported format. Please try a shorter recording or a different format.
+channel-telegram-voice-drop-retries-exhausted = ⚠️ Audio message skipped: attempts to retrieve or transcribe this recording kept failing. Please try sending it again in a moment.
+channel-telegram-voice-transcript = Transcript: { $transcript }
+channel-slack-error-too-many-attachments = Slack accepts at most { $limit } attachments per message; got { $count }
+channel-slack-error-attachment-too-large = Slack outbound attachment exceeds { $limit } bytes: { $file }
+channel-slack-error-attachment-empty = Slack outbound attachment is empty: { $file }
 channel-discord-approval-btn-allow-once = Allow once
 channel-discord-approval-btn-allow-session = Allow this session
 channel-discord-approval-btn-allow-always = Always allow
 channel-approval-title = Approve { $tool }?
+session-prompt-approval-heading = Approve persistent session-prompt mutation
+session-prompt-context-unavailable = Error: No active chat-session context. This tool is unavailable to auxiliary calls.
+session-prompt-approval-unavailable = the approval surface cannot present the exact session confirmation safely
+session-prompt-approval-delivery-failed = the runtime could not deliver the session confirmation
 channel-approval-opt-allow-once = Allow once
 channel-approval-opt-allow-always = Always allow
 channel-approval-opt-reject = Reject
@@ -1800,8 +2068,19 @@ channel-approval-opt-reject-with-edit = Reject with edit
 # ── Peer-agent delivery ──
 peer-delivery-control-plane-unavailable = in-process peer delivery requires an available durable task store: {$error}
 peer-delivery-registration-failed = peer delivery rejected: {$error}
+peer-delivery-route-required = target {$target} is an external peer on {$channel} with no route, so this send cannot be delivered: {$channel} identifies external peers by user, not by a place to post. Configure where messages to this peer are posted with a route in a peer group that lists this agent, [peer_groups.<name>.routes."<peer>"] destination = "<where to post>", or post where the peer can read it and mention the peer there
+peer-delivery-routes-unsupported = target {$target} has a route on {$channel}, but {$channel} does not support peer routes; remove the route from the peer groups that list this agent so messages go to the peer directly
+peer-delivery-route-conflict = target {$target} is routed differently on {$channel} by peer groups {$groups}; make those routes agree or keep the route in one group
+peer-delivery-routed = delivered to external peer {$target} on {$channel} by posting in {$destination}, the channel or thread its route names (readable by everyone there)
+peer-delivery-routed-failed = could not deliver to external peer {$target} on {$channel} in {$destination}, the channel or thread its route names: {$error}
 peer-delivery-accepted = accepted for in-process delivery to peer agent "{$recipient}" (task_id={$task_id})
 tool-git-operations-error-docker-runtime-write-unsupported = Git write commands are unavailable with the Docker runtime because they cannot be confined to its container.
+tool-spawn-subagent-model-hint-description = Optional. Run the SubAgent on the model of an operator-declared route instead of this agent's own model, e.g. a lighter or lower-reasoning one for broad, mechanical passes. Omit to use this agent's model.
+tool-spawn-subagent-error-model-hint-invalid = spawn_subagent: model_hint must be a non-empty string naming a configured route; omit it to run on this agent’s own model.
+tool-spawn-subagent-error-model-hint-unknown = spawn_subagent: unknown model_hint "{ $hint }"; configured hints: { $hints }
+tool-spawn-subagent-error-model-hint-no-routes = spawn_subagent: unknown model_hint "{ $hint }"; no [[model_routes]] are configured, so subagents run on this agent’s own model.
+tool-spawn-subagent-error-model-hint-not-permitted = spawn_subagent: model_hint chooses the subagent’s model, and this agent’s risk profile does not allow it to switch models (model_switch); omit model_hint to run on this agent’s own model.
+tool-spawn-subagent-error-model-hint-needs-approval = spawn_subagent: model_hint chooses the subagent’s model, and switching models requires approval for this agent (model_switch), which a subagent spawn cannot grant; omit model_hint to run on this agent’s own model.
 
 # ── RPC inbound authentication ──
 rpc-auth-required-token = Authentication required: present auth_token in initialize, or connect from a mapped local uid
@@ -1828,6 +2107,22 @@ delegate-owned-background-unavailable = Background delegation and task managemen
 rpc-config-set-many-empty = config/set-many requires at least one entry in `sets`
 rpc-config-set-many-limit = config/set-many accepts at most { $limit } entries in `sets`; got { $count }
 rpc-config-set-many-entry-rejected = config/set-many entry { $index } (`{ $prop }`) rejected; nothing was saved: { $reason }
+
+# Supervised agent model-edit refusals
+rpc-model-edit-environment-owned = cannot change a model selection owned by the environment
+rpc-model-edit-verify-disk = cannot verify current model settings on disk
+rpc-model-edit-parse-disk = cannot parse model settings on disk
+rpc-model-edit-agent-selection-drift = agent selection changed on disk, reload before editing
+rpc-model-edit-restore-settings = cannot restore original model settings
+rpc-model-edit-missing-config-dir = missing config directory
+rpc-model-edit-route-credentials = cannot verify model route credentials on disk
+rpc-model-edit-routes-drift = model routes changed on disk, reload before editing
+rpc-model-edit-provider-reference-drift = provider reference changed on disk, reload before editing
+rpc-model-edit-missing-provider-profile = missing provider profile
+rpc-model-edit-provider-credentials = cannot verify provider credentials on disk
+rpc-model-edit-provider-settings-drift = provider settings changed on disk, reload before editing
+rpc-model-edit-check-inputs = checking model edit inputs
+rpc-model-edit-compare-settings = cannot compare model settings
 rpc-cron-agent-principal-required = Agent cron jobs do not carry principal restrictions; only administrators may modify or trigger them.
 cron-rpc-requested-agent-forbidden = The principal is not entitled to the requested agent.
 
@@ -1842,11 +2137,36 @@ cli-sop-run-unavailable = SOP run unavailable in this session.
 cli-sop-step-owner-principal-mismatch = SOP step refused: this run belongs to a different principal than the one this turn's capabilities act for.
 cli-sop-step-owner-memory-unavailable = SOP step failed: the memory of this run's owner is unavailable ({ $error }).
 
+session-prompt-required-context-over-budget = Persistent session prompts and required host context exceed max_system_prompt_chars ({ $limit }); refusing to dispatch without them
+session-prompt-system-message-missing = Required session prompts have no provider system message
+session-prompt-request-context-changed = Required session prompts are missing or changed in the provider request
+
+session-prompt-approval-description = Approve this one persistent session-prompt mutation. This approval cannot be remembered.
+session-prompt-approval-domain = sqlite chat session prompts
+session-prompt-approval-denied = Session prompt mutation not executed: { $reason }
+session-prompt-approval-binding-failed = the runtime could not bind an exact session confirmation
+session-prompt-approval-manager-unavailable = no approval manager is available
+session-prompt-approval-channel-unavailable = no approval-capable channel is available
+session-prompt-approval-runtime-denial = no operator decision was available, so the runtime denied it by policy. This was not a user's decision.
+session-prompt-approval-not-granted = a one-time operator approval was not granted
+
+channel-runtime-still-working = Still working on your request ({ $seconds } seconds elapsed). No final result yet.
+turn-loop-detected = Repeated tool calls were stopped. Completed work is retained; unresolved actions remain pending.
+
+turn-loop-repeat-refused = Refused repeated tool { $tool } before execution after { $repeats } identical calls. Stop retrying and report completed, failed and pending work.
+
 # Result-aware Agent loop recovery
 turn-repeated-success-advisory = The same tool call returned the same successful result repeatedly. Reconsider whether another call will help. Polling may continue when needed.
 turn-repeated-failure-recovery = The same tool call failed with the same result repeatedly. Change the approach or explain the blocker. One further identical retry is available before this turn stops.
 turn-repeated-failure-exhausted = The recovery retry failed with the same result, so this turn has stopped. Completed tool results have been preserved. You can retry in a new turn.
 turn-repeated-failure-retry-skipped = Skipped an additional identical call in this recovery batch. Only one recovery retry is available.
+
+rpc-scoped-credentials-managed = Use the operator credential-management API to change credential records; no RPC configuration change was saved.
+
+# Task-owned SSH sandbox compatibility
+tool-shell-ssh-broker-sandbox-unsupported = OS-sandboxed commands are unavailable in a runtime configured for host task SSH. Use a separate isolated runtime without host-broker access.
+
+# Codex subscription usage
 cli-auth-usage-heading = Codex subscription usage (times in UTC)
 cli-auth-usage-window-five-hour = 5-hour
 cli-auth-usage-window-weekly = Weekly
@@ -1871,3 +2191,35 @@ cli-auth-usage-err-body-too-large = The usage response exceeded the size limit.
 cli-auth-usage-err-malformed = The usage response could not be parsed.
 cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
 cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.
+
+cli-plugin-registry-command-unavailable = A copy-ready install command is unavailable. Use the original registry URL separately; the registry ID is not a URL.
+cli-quickstart-plugins-load-check-command-unavailable = {$name} was not installed: it does not load against this host: {$error}. No copy-ready retry command is available.
+cli-plugin-command-unavailable = No copy-ready command is available. Supply the original arguments separately for the intended source.
+cli-plugin-displaced-command-unavailable = An interrupted update left '{$name}' displaced. No copy-ready recovery command is available.
+cli-plugin-not-installed-command-unavailable = '{$name}' is not installed. No copy-ready install command is available.
+cli-plugin-interrupted-command-unavailable = Could not update '{$name}': {$error}. The previous version is preserved at {$preserved}. No copy-ready recovery command is available.
+
+cli-channels-xmpp-live-required = XMPP delivery requires the running xmpp.default channel. Start or reload the daemon and retry.
+cli-channels-xmpp-account-live-required = XMPP delivery requires the running account {$account}. Start or reload the daemon and retry.
+cli-log-flush-at-exit-failed = warning: the trace log may be missing events: {$error}
+
+# Local workspace identity recovery
+cli-history-terminal = Identity history requires a private interactive terminal.
+cli-history-key = Enter the offline recovery key
+cli-history-save = Save this recovery key privately outside the agent's reach. It will only be shown once. Re-enter it to enable capture.
+cli-history-enabled = Identity history enabled. Retention is 30 days and 1 MiB per workspace.
+cli-history-disabled = Identity history disabled. Existing versions still expire.
+cli-history-error = Cannot complete identity history operation. Check the agent, permissions, file, size and recovery key. Preview again if the file or history changed.
+cli-history-restore = Replace this file with the previewed version and save the current version for undo?
+cli-history-restored = Restored. List versions to undo this change.
+cli-history-purge = Permanently remove all saved versions for both files and disable capture?
+cli-history-purged = History purged. Capture is off.
+cli-history-prune-error = Could not prune identity history. Check private storage permissions and integrity.
+
+# A scoped tool process must report its result before an independent operator
+# terminates the daemon. This is an accident guard, not an authorization boundary.
+service-control-active-turn-refused = Service stop, restart, or uninstall was not performed because this command is running inside an active agent turn. Finish and report the current result first, then have an independent operator run the service command. Do not unset the session marker or use another termination command to bypass this guard.
+
+# Durable transcript recovery record only; hydration does not send a message or
+# automatically replay tools. The preceding durable user row owns the request.
+channel-runtime-interrupted-request = [Request interrupted before a final result was recorded. Your preceding request is preserved. Some actions may already have completed; their outcomes are unverified here. Ask to continue from that request, first checking current state and operation receipts before repeating any external action. No automatic retry was started.]

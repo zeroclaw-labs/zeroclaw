@@ -17,6 +17,7 @@ zeroclaw-macros.workspace = true
 # give a security-relevant rule two definitions that can drift apart.
 zeroclaw-infra.workspace = true
 anyhow = "1.0"
+cap-std = "4"
 clap = { version = "4.5", optional = true, default-features = false, features = ["std", "derive"] }
 # OnboardUi needs dyn-compat; native AFIT isn't dyn-safe. Already built for api/channels/runtime.
 async-trait = "0.1"
@@ -32,7 +33,7 @@ postgres = { version = "0.19", default-features = false, features = ["with-chron
 rand = "0.10"
 regex = "1.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider", "__rustls-ring"] }
-rusqlite = { version = "0.40", default-features = false, features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.41", default-features = false, features = ["bundled", "fallible_uint"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"], optional = true }
 schemars = { version = "1.2", optional = true }
 # Roster password hashes (`password_hash`). Same crate and major version the
@@ -61,11 +62,12 @@ webpki-roots = { version = "1.0.6", optional = true }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 tempfile = "3.26"
-tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "net"] }
 zeroclaw-spawn.workspace = true
 
 [features]
@@ -103,3 +105,7 @@ tool-opencode-cli = []
 # Test-only fault-injection hooks (post-replace sync failure). Enabled by
 # downstream dev-dependencies only; never by a production dependency.
 test-helpers = []
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

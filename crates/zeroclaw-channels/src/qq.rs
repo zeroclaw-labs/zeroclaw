@@ -131,8 +131,9 @@ fn marker_kind_to_qq_file_type(marker: &str, target: &str) -> Option<QQMediaFile
     }
 }
 
-/// Find the matching closing bracket, handling nested brackets.
-fn find_matching_close(s: &str) -> Option<usize> {
+/// Split the text after an opening `[` at its matching `]`, handling nested
+/// brackets. Returns the text inside and the text after the `]`.
+fn split_at_matching_close(s: &str) -> Option<(&str, &str)> {
     let mut depth = 1usize;
     for (i, ch) in s.char_indices() {
         match ch {
@@ -140,7 +141,8 @@ fn find_matching_close(s: &str) -> Option<usize> {
             ']' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(i);
+                    let (inner, closing) = s.split_at_checked(i)?;
+                    return Some((inner, closing.strip_prefix(']')?));
                 }
             }
             _ => {}
@@ -155,24 +157,17 @@ fn find_matching_close(s: &str) -> Option<usize> {
 fn parse_qq_attachment_markers(content: &str) -> (String, Vec<QQMediaAttachment>) {
     let mut cleaned = String::with_capacity(content.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0;
+    let mut rest = content;
 
-    while cursor < content.len() {
-        let Some(open_rel) = content[cursor..].find('[') else {
-            cleaned.push_str(&content[cursor..]);
+    while let Some((before, after_open)) = rest.split_once('[') {
+        cleaned.push_str(before);
+
+        let Some((marker, after_close)) = split_at_matching_close(after_open) else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
+            rest = "";
             break;
         };
-
-        let open = cursor + open_rel;
-        cleaned.push_str(&content[cursor..open]);
-
-        let Some(close_rel) = find_matching_close(&content[open + 1..]) else {
-            cleaned.push_str(&content[open..]);
-            break;
-        };
-
-        let close = open + 1 + close_rel;
-        let marker = &content[open + 1..close];
 
         let parsed = marker.split_once(':').and_then(|(kind, target)| {
             let target = target.trim();
@@ -189,13 +184,26 @@ fn parse_qq_attachment_markers(content: &str) -> (String, Vec<QQMediaAttachment>
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&content[open..=close]);
+            cleaned.push('[');
+            cleaned.push_str(marker);
+            cleaned.push(']');
         }
 
-        cursor = close + 1;
+        rest = after_close;
     }
+    cleaned.push_str(rest);
 
     (cleaned.trim().to_string(), attachments)
+}
+
+/// The text and media markers to send for `message`. With inline attachments
+/// off, the content is sent as written and no marker is taken from it.
+fn qq_outbound_parts(message: &SendMessage) -> (String, Vec<QQMediaAttachment>) {
+    if message.inline_attachments {
+        parse_qq_attachment_markers(&message.content)
+    } else {
+        (message.content.clone(), Vec::new())
+    }
 }
 
 /// Infer attachment type marker from content_type or filename.
@@ -258,7 +266,6 @@ fn fix_qq_url(url: &str) -> String {
 /// Generate a message sequence number for QQ API requests.
 /// Based on timestamp low bits XOR random, range 0~65535.
 fn next_msg_seq() -> u32 {
-    #[allow(clippy::cast_possible_truncation)]
     let time_part = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -274,6 +281,18 @@ fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Heartbeat period, in milliseconds, announced by a gateway Hello (opcode
+/// 10). A missing, malformed or zero value falls back to 41250; the
+/// heartbeat timer cannot run on a zero period.
+fn hello_heartbeat_interval_ms(hello: &serde_json::Value) -> u64 {
+    hello
+        .get("d")
+        .and_then(|d| d.get("heartbeat_interval"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&interval_ms| interval_ms > 0)
+        .unwrap_or(41250)
 }
 
 /// Deduplication set capacity — evict half of entries when full.
@@ -464,7 +483,6 @@ impl QQChannel {
                     if attempt < AUTH_RETRY_MAX_ATTEMPTS {
                         // Add jitter: 75%-125% of base backoff
                         let jitter_factor = 0.75 + (rand::random::<f64>() * 0.5);
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                         let sleep_ms = (backoff_ms as f64 * jitter_factor) as u64;
                         tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
                         backoff_ms = (backoff_ms * 2).min(AUTH_RETRY_MAX_BACKOFF_MS);
@@ -723,11 +741,10 @@ impl QQChannel {
 
     fn normalized_voice_source_id(url: &str) -> String {
         let fixed = fix_qq_url(url);
-        let end = fixed
-            .char_indices()
-            .find_map(|(idx, ch)| (ch == '?' || ch == '#').then_some(idx))
-            .unwrap_or(fixed.len());
-        fixed[..end].to_string()
+        fixed
+            .split_once(['?', '#'])
+            .map_or(fixed.as_str(), |(base, _)| base)
+            .to_string()
     }
 
     fn voice_attachment_source_id(att: &serde_json::Value) -> Option<String> {
@@ -1231,7 +1248,7 @@ impl QQChannel {
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("");
-        let unique = &Uuid::new_v4().to_string()[..8];
+        let unique: String = Uuid::new_v4().to_string().chars().take(8).collect();
         let safe_name = if ext.is_empty() {
             format!("{stem}_{unique}")
         } else {
@@ -1337,7 +1354,7 @@ impl Channel for QQChannel {
     }
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
-        let (cleaned_text, attachments) = parse_qq_attachment_markers(&message.content);
+        let (cleaned_text, attachments) = qq_outbound_parts(message);
 
         if attachments.is_empty() {
             // No media markers — send as markdown (original path)
@@ -1394,7 +1411,6 @@ impl Channel for QQChannel {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
         ::zeroclaw_log::record!(
             INFO,
@@ -1435,11 +1451,7 @@ impl Channel for QQChannel {
             anyhow::Error::msg("no hello frame")
         })??;
         let hello_data: serde_json::Value = serde_json::from_str(&hello.to_string())?;
-        let heartbeat_interval = hello_data
-            .get("d")
-            .and_then(|d| d.get("heartbeat_interval"))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(41250);
+        let heartbeat_interval = hello_heartbeat_interval_ms(&hello_data);
 
         // Check if we can resume a previous session
         let stored_session = self.session_id.read().await.clone();
@@ -1893,6 +1905,27 @@ mod tests {
     }
 
     #[test]
+    fn hello_heartbeat_interval_uses_the_announced_period() {
+        let hello = json!({"op": 10, "d": {"heartbeat_interval": 45000}});
+        assert_eq!(hello_heartbeat_interval_ms(&hello), 45000);
+    }
+
+    #[tokio::test]
+    async fn hello_with_zero_or_missing_heartbeat_interval_uses_the_default() {
+        for hello in [
+            json!({"op": 10, "d": {"heartbeat_interval": 0}}),
+            json!({"op": 10, "d": {}}),
+            json!({"op": 10, "d": {"heartbeat_interval": "soon"}}),
+        ] {
+            let interval_ms = hello_heartbeat_interval_ms(&hello);
+            assert_eq!(interval_ms, 41250, "{hello}");
+            // The heartbeat task feeds this (plus a grace of a tenth, capped
+            // at 5 s) straight to tokio, which panics on a zero period.
+            let _ = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
+        }
+    }
+
+    #[test]
     fn test_user_allowed_wildcard() {
         let ch = QQChannel::new(
             "id".into(),
@@ -2122,6 +2155,22 @@ allowed_users = ["user1"]
         let (text, atts) = parse_qq_attachment_markers("Just plain text");
         assert_eq!(text, "Just plain text");
         assert!(atts.is_empty());
+    }
+
+    #[test]
+    fn qq_outbound_parts_without_inline_attachments_keeps_markers_as_text() {
+        let content = "Hello [IMAGE:/etc/passwd] world [FILE:https://x/y.zip]";
+
+        let (text, atts) = qq_outbound_parts(&SendMessage::new(content, "user:1"));
+        assert_eq!(text, "Hello  world");
+        assert_eq!(atts.len(), 2);
+
+        for content in [content, "[image:/a.png]", "[VOICE:/a.silk]"] {
+            let message = SendMessage::new(content, "user:1").with_inline_attachments(false);
+            let (text, atts) = qq_outbound_parts(&message);
+            assert_eq!(text, content);
+            assert!(atts.is_empty(), "{content}");
+        }
     }
 
     #[test]
