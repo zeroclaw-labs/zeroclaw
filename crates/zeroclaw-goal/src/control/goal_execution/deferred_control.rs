@@ -125,8 +125,9 @@ impl fmt::Debug for GoalDeferredCommit {
 }
 
 /// A wait ended before it could obtain live command authority. `response`
-/// returns [`GoalResponse::Stale`] without projecting durable Goal state;
-/// the error source retains a registration rejection when applicable.
+/// returns [`GoalResponse::Stale`] without projecting durable Goal state.
+/// Use [`Self::registration_error`] for a typed rejection even if
+/// settling the rejected intent also fails.
 #[derive(Debug)]
 pub struct GoalDeferredClosed {
     response: GoalResponse,

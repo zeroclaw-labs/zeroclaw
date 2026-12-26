@@ -2845,22 +2845,46 @@ mod tests {
 
     #[tokio::test]
     async fn ready_control_removes_pending_registration_before_commit() {
-        exercise_control_registration(ControlRegistration::Ready).await;
+        exercise_control_registration(ControlRegistration::Ready, AuditWrite::Succeeds).await;
     }
 
     #[tokio::test]
     async fn exhausted_active_worker_rejects_control_without_fencing() {
-        exercise_control_registration(ControlRegistration::ActiveWorkerExhausted).await;
+        exercise_control_registration(
+            ControlRegistration::ActiveWorkerExhausted,
+            AuditWrite::Succeeds,
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn exhausted_handoff_rejects_control_without_fencing() {
-        exercise_control_registration(ControlRegistration::HandoffExhausted).await;
+        exercise_control_registration(ControlRegistration::HandoffExhausted, AuditWrite::Succeeds)
+            .await;
     }
 
     #[tokio::test]
     async fn exhausted_handoff_cannot_apply_at_a_concurrently_ready_ordinary_boundary() {
-        exercise_control_registration(ControlRegistration::RacingHandoffExhausted).await;
+        exercise_control_registration(
+            ControlRegistration::RacingHandoffExhausted,
+            AuditWrite::Succeeds,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn exhausted_active_worker_keeps_rejection_when_audit_write_fails() {
+        exercise_control_registration(
+            ControlRegistration::ActiveWorkerExhausted,
+            AuditWrite::Fails,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn exhausted_handoff_keeps_rejection_when_audit_write_fails() {
+        exercise_control_registration(ControlRegistration::HandoffExhausted, AuditWrite::Fails)
+            .await;
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2871,7 +2895,13 @@ mod tests {
         RacingHandoffExhausted,
     }
 
-    async fn exercise_control_registration(case: ControlRegistration) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AuditWrite {
+        Succeeds,
+        Fails,
+    }
+
+    async fn exercise_control_registration(case: ControlRegistration, audit: AuditWrite) {
         use crate::task::GoalControlIntentSettlement;
         use crate::test_support::{IntentState, NoModelAccounting, Registry};
         use crate::{GoalIngressPrincipal, GoalSessionBinding, GoalSessionKey};
@@ -2943,6 +2973,7 @@ mod tests {
         .unwrap();
         let registry = Arc::new(Registry::default());
         registry.seed(&session, TaskStatus::Running);
+        registry.0.lock().unwrap().fail_settlement = audit == AuditWrite::Fails;
         let runtime = GoalRuntime::new(registry.clone());
         let supervisor = Arc::new(GoalExecutionSupervisor::new(Arc::new(
             runtime.execution_engine(Arc::new(NoModelAccounting)),
@@ -3012,7 +3043,16 @@ mod tests {
             );
             assert!(supervisor.owns_scope(&scope).await);
             assert!(!checkpoint.is_closed());
-            assert_rejected_intent(&registry);
+            if audit == AuditWrite::Fails {
+                assert_eq!(
+                    rejected.root_cause().to_string(),
+                    "fixture intent settlement unavailable"
+                );
+                assert!(driver.command.try_lock().is_ok());
+            }
+            assert_rejected_intent(&registry, audit);
+            drop(active);
+            assert!(checkpoint.admit_operation().await.is_ok());
             return;
         }
         let GoalControlAdmission::Queued { deferred, .. } = admission.unwrap() else {
@@ -3037,14 +3077,24 @@ mod tests {
                 rejected.registration_error(),
                 Some(GoalCheckpointRegistrationError::SequenceExhausted)
             );
-            assert_eq!(
-                std::error::Error::source(&rejected)
-                    .and_then(|cause| cause.downcast_ref::<GoalCheckpointRegistrationError>()),
-                Some(&GoalCheckpointRegistrationError::SequenceExhausted)
-            );
+            let cause = std::error::Error::source(&rejected).unwrap();
+            match audit {
+                AuditWrite::Succeeds => assert_eq!(
+                    cause.downcast_ref::<GoalCheckpointRegistrationError>(),
+                    Some(&GoalCheckpointRegistrationError::SequenceExhausted)
+                ),
+                AuditWrite::Fails => {
+                    assert_eq!(
+                        cause.source().unwrap().to_string(),
+                        "fixture intent settlement unavailable"
+                    );
+                    assert!(driver.command.try_lock().is_ok());
+                    assert!(driver.boundary.try_lock().is_ok());
+                }
+            }
             assert!(supervisor.pending_boundaries.lock().await.is_empty());
             assert!(!checkpoint.is_closed());
-            assert_rejected_intent(&registry);
+            assert_rejected_intent(&registry, audit);
             drop(active);
             assert!(checkpoint.admit_operation().await.is_ok());
             return;
@@ -3061,16 +3111,20 @@ mod tests {
         drop(committed.release());
         assert!(supervisor.try_retire().await);
 
-        fn assert_rejected_intent(registry: &Registry) {
+        fn assert_rejected_intent(registry: &Registry, audit: AuditWrite) {
             let state = registry.0.lock().unwrap();
             assert!(state.transitions.is_empty());
             assert_eq!(state.task.as_ref().unwrap().status, TaskStatus::Running);
             assert_eq!(state.intents.len(), 1);
             assert_eq!(
                 state.intents[0].1,
-                IntentState::Settled(GoalControlIntentSettlement::Abandoned {
-                    reason: "checkpoint_ticket_sequence_exhausted".into(),
-                })
+                match audit {
+                    AuditWrite::Succeeds =>
+                        IntentState::Settled(GoalControlIntentSettlement::Abandoned {
+                            reason: "checkpoint_ticket_sequence_exhausted".into(),
+                        }),
+                    AuditWrite::Fails => IntentState::Pending,
+                }
             );
         }
     }
