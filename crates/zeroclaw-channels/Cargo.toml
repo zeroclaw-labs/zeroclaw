@@ -207,6 +207,7 @@ channels-full = [
   "channel-lark",
   "channel-line",
   "channel-linq",
+  "channel-sendblue",
   "channel-mattermost",
   "channel-zulip",
   "channel-mochat",
@@ -302,6 +303,7 @@ channel-mqtt = ["dep:rumqttc"]
 channel-filesystem = ["dep:notify", "dep:glob"]
 channel-amqp = ["dep:lapin", "dep:tokio-executor-trait", "dep:tokio-reactor-trait", "dep:async-reactor-trait", "dep:p12-keystore", "dep:rustls-pemfile"]
 channel-linq = []
+channel-sendblue = []
 channel-nextcloud = []
 channel-mochat = []
 channel-wechat = [
