@@ -182,6 +182,32 @@ publishes it at save time; when it does not, the CLI saves the file and
 reports the edit pending reload, or fails without saving. See
 [When authorization edits take effect](../security/authentication.md#when-authorization-edits-take-effect).
 
+On Unix, direct edits to `pacing.step_timeout_secs`, `scheduler.max_tasks` and
+`scheduler.max_concurrent` are another exception. The supervised daemon watches
+the file it loaded and publishes a new value for these settings without a
+reload. The setting has to be in the file already and not come from an
+environment variable, and the other settings in the file have to stay as they
+were when the daemon started watching it. The file and its directory must
+belong to the daemon's user and not be writable by anyone else. If the daemon
+can't use the file when it starts, it logs the reason and direct edits need a
+reload.
+
+If another writer has just changed one of the three and the file still holds
+the older value, the daemon refuses that whole save. Save the file again with
+the other writer's value, or with a new one, to publish it. The daemon reads
+another writer's save within a few seconds. From then on it can't tell an old
+editor buffer from a deliberate change back, so reopen the file before you edit
+it.
+
+A setting the file leaves out counts as the value the daemon started with. Once
+another writer changes it, direct edits need a reload, or that setting put back
+as it was.
+
+A refused edit stays on disk, the running values stay in place, and the daemon
+logs `Disk config change not applied` with the reason. Saving through the
+dashboard, the CLI or RPC can also change the rest of the file. Direct edits
+then need a reload, or the other settings put back as they were.
+
 Standalone `zeroclaw gateway start` has no daemon supervisor. Its reload
 endpoint returns a restart-required response because there is no outer daemon
 loop to signal.

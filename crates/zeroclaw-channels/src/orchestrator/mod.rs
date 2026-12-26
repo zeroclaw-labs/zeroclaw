@@ -5,6 +5,7 @@ pub mod acp_embedded;
 #[cfg(feature = "channel-acp-server")]
 pub mod acp_server;
 pub mod consolidation;
+mod conversation_prompts;
 pub mod media_pipeline;
 #[cfg(feature = "channel-mqtt")]
 pub mod mqtt;
@@ -103,6 +104,7 @@ pub use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
 pub use zeroclaw_infra::stall_watchdog::StallWatchdog;
 
 use anyhow::{Context, Result};
+use conversation_prompts::ConversationPrompts;
 use futures_util::FutureExt;
 use parking_lot::RwLock;
 use portable_atomic::{AtomicU64, Ordering};
@@ -760,6 +762,7 @@ struct ChannelRuntimeContext {
     tools_registry: Arc<zeroclaw_runtime::tools::scoped::ScopedToolRegistry>,
     observer: Arc<dyn Observer>,
     system_prompt: Arc<String>,
+    conversation_prompts: ConversationPrompts,
     model: Arc<String>,
     temperature: Option<f64>,
     auto_save_memory: bool,
@@ -11254,6 +11257,10 @@ async fn process_channel_message_body(
         return;
     };
     let known_prefix = admitted_turn.history;
+    // A cold cache is not a new conversation: admission restores a persisted
+    // transcript, which then holds more than this turn.
+    let starts_conversation =
+        force_fresh_session || (!had_prior_history && known_prefix.len() <= 1);
     let session_prompt_owner = admitted_turn.prompt_owner;
 
     // Build history from per-sender conversation cache.
@@ -11290,12 +11297,22 @@ async fn process_channel_message_body(
             ctx.activated_tools.as_ref(),
         )
         .unwrap_or(false);
+    // A new conversation, or one whose kept prompt is gone, renders the
+    // workspace files and skills again; later turns reuse that text so the
+    // provider's prompt cache stays valid.
+    let conversation_prompt = if starts_conversation {
+        ctx.conversation_prompts
+            .begin(&history_key, &ctx.system_prompt)
+    } else {
+        ctx.conversation_prompts
+            .current(&history_key, &ctx.system_prompt)
+    };
     let callable_protocol_exposed = callable_protocol_exposed_for_channel_turn(
         per_turn_native_tool_specs_present,
         !ctx.prompt_config
             .model_text_extraction(route.model_provider.as_str())
             .tool_calls,
-        ctx.system_prompt.as_str(),
+        conversation_prompt.as_str(),
     );
     let route_differs_from_startup = route.model_provider.as_str()
         != ctx.model_provider_ref.as_str()
@@ -11315,8 +11332,8 @@ async fn process_channel_message_body(
         .and_then(|context| context.purpose);
     let base_system_prompt = system_prompt_for_channel_turn(
         ctx.as_ref(),
-        ctx.system_prompt.as_str(),
-        !had_prior_history || route_differs_from_startup,
+        conversation_prompt.as_str(),
+        starts_conversation || route_differs_from_startup,
         callable_protocol_exposed,
         per_turn_excluded_tools,
         room_purpose.as_deref(),
@@ -19996,37 +20013,73 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             &pinned_section,
         );
         let callable_protocol_exposed = native_tools || expose_text_tool_protocol;
-        let mut system_prompt = build_system_prompt_with_mode_and_effective_tools(
-            &workspace,
-            &model,
-            &tool_descs,
-            |name| callable_protocol_exposed && effective_tool_names.contains(name),
-            &skills,
-            Some(&agent.identity),
-            bootstrap_max_chars,
-            Some(&risk_profile),
-            native_tools,
-            config.effective_skills_prompt_mode(agent_alias),
-            agent.resolved.compact_context,
-            agent.resolved.max_system_prompt_chars,
-            true,
-            config.channels.show_tool_calls,
-            runtime.shell_profile().as_ref(),
-        );
+        // Sections that follow the rendered prompt and do not depend on
+        // workspace files.
+        let mut prompt_tail = String::new();
         if expose_text_tool_protocol {
-            system_prompt.push_str(&build_channel_text_tool_instructions(
+            prompt_tail.push_str(&build_channel_text_tool_instructions(
                 tools_registry.as_ref(),
                 &effective_tool_names,
             ));
         }
         if !deferred_section.is_empty() {
-            system_prompt.push('\n');
-            system_prompt.push_str(&deferred_section);
+            prompt_tail.push('\n');
+            prompt_tail.push_str(&deferred_section);
         }
         if agent.resolved.tool_receipts.enabled && agent.resolved.tool_receipts.inject_system_prompt
         {
-            system_prompt.push_str(zeroclaw_runtime::agent::tool_receipts::SYSTEM_PROMPT_ADDENDUM);
+            prompt_tail.push_str(zeroclaw_runtime::agent::tool_receipts::SYSTEM_PROMPT_ADDENDUM);
         }
+        let prompt_config = Arc::new(config.clone());
+        let render_system_prompt = {
+            let workspace = workspace.clone();
+            let model = model.clone();
+            let effective_tool_names: HashSet<String> = effective_tool_names
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect();
+            let identity = agent.identity.clone();
+            let risk_profile = risk_profile.clone();
+            let prompt_config = Arc::clone(&prompt_config);
+            let agent_alias = agent_alias.clone();
+            let compact_context = agent.resolved.compact_context;
+            let max_system_prompt_chars = agent.resolved.max_system_prompt_chars;
+            let shell_profile = runtime.shell_profile();
+            move |skills: &[zeroclaw_runtime::skills::Skill]| {
+                let mut prompt = build_system_prompt_with_mode_and_effective_tools(
+                    &workspace,
+                    &model,
+                    &tool_descs,
+                    |name| callable_protocol_exposed && effective_tool_names.contains(name),
+                    skills,
+                    Some(&identity),
+                    bootstrap_max_chars,
+                    Some(&risk_profile),
+                    native_tools,
+                    prompt_config.effective_skills_prompt_mode(&agent_alias),
+                    compact_context,
+                    max_system_prompt_chars,
+                    true,
+                    prompt_config.channels.show_tool_calls,
+                    shell_profile.as_ref(),
+                );
+                prompt.push_str(&prompt_tail);
+                prompt
+            }
+        };
+        let system_prompt = render_system_prompt(&skills);
+        let conversation_prompts = {
+            let workspace = workspace.clone();
+            let prompt_config = Arc::clone(&prompt_config);
+            let agent_alias = agent_alias.clone();
+            ConversationPrompts::new(move || {
+                render_system_prompt(&zeroclaw_runtime::skills::load_skills_for_agent(
+                    &workspace,
+                    &prompt_config,
+                    &agent_alias,
+                ))
+            })
+        };
 
         if channels_by_name_shared.is_none() {
             if !skills.is_empty() {
@@ -20272,13 +20325,14 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             model_provider_ref: Arc::new(provider_name.clone()),
             agent_alias: Arc::new(agent_alias.clone()),
             agent_cfg: Arc::new(agent.clone()),
-            prompt_config: Arc::new(config.clone()),
+            prompt_config,
             live_config: config_arc.clone(),
             memory: Arc::clone(&mem),
             memory_strategy,
             tools_registry: Arc::clone(&tools_registry),
             observer: Arc::clone(&observer),
             system_prompt: Arc::new(system_prompt),
+            conversation_prompts,
             model: Arc::new(model.clone()),
             temperature,
             auto_save_memory: config.memory.auto_save,
@@ -21110,6 +21164,7 @@ fn concurrent_persist_lock_serialization() {
         ),
         observer: Arc::new(NoopObserver),
         system_prompt: Arc::new(String::new()),
+        conversation_prompts: ConversationPrompts::default(),
         model: Arc::new("test".into()),
         temperature: Some(0.0),
         auto_save_memory: false,
@@ -21291,6 +21346,7 @@ fn test_channel_ctx_with_backend(
         ),
         observer: Arc::new(zeroclaw_runtime::observability::NoopObserver),
         system_prompt: Arc::new(String::new()),
+        conversation_prompts: ConversationPrompts::default(),
         model: Arc::new("test".into()),
         temperature: Some(0.0),
         auto_save_memory: false,
@@ -21413,6 +21469,7 @@ fn test_channel_ctx_with_backend_channel_and_provider(
         ),
         observer: Arc::new(zeroclaw_runtime::observability::NoopObserver),
         system_prompt: Arc::new(String::new()),
+        conversation_prompts: ConversationPrompts::default(),
         model: Arc::new("test".into()),
         temperature: Some(0.0),
         auto_save_memory: false,
@@ -27002,6 +27059,7 @@ temperature = 0.3
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new(String::new()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -28095,6 +28153,7 @@ model = "classifier-id"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("system".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new(model.to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -28847,6 +28906,7 @@ api_key = "second-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("system".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -28952,6 +29012,7 @@ api_key = "second-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("system".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -29485,6 +29546,7 @@ api_key = "second-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("system".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -29614,6 +29676,7 @@ api_key = "second-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("system".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -32122,6 +32185,7 @@ options = { extract_text_tool_calls = true }
             ),
             observer,
             system_prompt: Arc::new("You are a helpful assistant.".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -32785,6 +32849,7 @@ options = { extract_text_tool_calls = true }
             ),
             observer,
             system_prompt: Arc::new("You are a helpful assistant.".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -37220,6 +37285,7 @@ BTC is currently around $65,000 based on latest tool output."#
             tools_registry,
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -38077,6 +38143,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -38802,6 +38869,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -39009,6 +39077,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -39196,6 +39265,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -39395,6 +39465,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -39976,6 +40047,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -40126,6 +40198,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -40518,6 +40591,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -40674,6 +40748,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -40988,6 +41063,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -41123,6 +41199,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -41280,6 +41357,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -41433,6 +41511,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -41558,6 +41637,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -41702,6 +41782,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -42263,6 +42344,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -42473,6 +42555,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
             ),
             observer: observer.clone(),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -43576,6 +43659,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -43696,6 +43780,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -43823,6 +43908,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -45316,6 +45402,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -45525,6 +45612,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -45702,6 +45790,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -45942,6 +46031,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -46105,6 +46195,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -46275,6 +46366,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -46493,6 +46585,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -46722,6 +46815,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -46866,6 +46960,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -47563,6 +47658,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -48125,6 +48221,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -48266,6 +48363,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -48399,6 +48497,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -48532,6 +48631,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -48952,6 +49052,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -50991,6 +51092,7 @@ options = { temperature = 0.0 }
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -58497,6 +58599,7 @@ model = "secondary-model"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -58702,6 +58805,7 @@ model = "secondary-model"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new(initial_system_prompt),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -59046,6 +59150,120 @@ model = "secondary-model"
         );
     }
 
+    async fn assert_new_session_reloads_workspace_files_and_keeps_them() {
+        let workspace = make_workspace();
+        let memory_file = workspace.path().join("MEMORY.md");
+        std::fs::write(&memory_file, "memory-at-startup").unwrap();
+        let sessions = TempDir::new().unwrap();
+
+        let render = {
+            let root = workspace.path().to_path_buf();
+            move || {
+                let skills =
+                    zeroclaw_runtime::skills::load_skills_with_config(&root, &Config::default());
+                build_system_prompt(&root, "test-model", &[], &skills, None, None)
+            }
+        };
+        let provider = Arc::new(HistoryCaptureModelProvider::default());
+        let base = test_runtime_ctx_with_config_agent_and_provider_ref(
+            Arc::new(TelegramRecordingChannel::default()),
+            provider.clone(),
+            Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        let ctx = Arc::new(ChannelRuntimeContext {
+            system_prompt: Arc::new(render()),
+            conversation_prompts: ConversationPrompts::new(render),
+            workspace_dir: Arc::new(workspace.path().to_path_buf()),
+            session_store: Some(Arc::new(
+                zeroclaw_infra::session_store::SessionStore::new(sessions.path()).unwrap(),
+            )),
+            ..base.as_ref().clone()
+        });
+
+        let send = |id: &str, content: &str| {
+            Box::pin(process_channel_message(
+                Arc::clone(&ctx),
+                zeroclaw_api::channel::ChannelMessage {
+                    id: id.to_string(),
+                    sender: "alice".to_string(),
+                    reply_target: "chat-reload".to_string(),
+                    content: content.to_string(),
+                    channel: "telegram".into(),
+                    timestamp: 1,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            ))
+        };
+
+        send("1", "hello").await;
+        std::fs::write(&memory_file, "memory-after-edit").unwrap();
+        let skill_dir = workspace.path().join("skills").join("added-later");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: added-later\ndescription: Added after startup\n---\nDo it.\n",
+        )
+        .unwrap();
+        send("2", "same conversation").await;
+        send("3", "/new").await;
+        send("4", "fresh conversation").await;
+        send("5", "second turn").await;
+        std::fs::write(&memory_file, "memory-second-edit").unwrap();
+        ctx.conversation_histories.lock().unwrap().clear();
+        send("6", "restored from the session store").await;
+        for other in 0..MAX_CONVERSATION_SENDERS {
+            ctx.conversation_prompts
+                .begin(&format!("other-{other}"), &ctx.system_prompt);
+        }
+        ctx.conversation_histories.lock().unwrap().clear();
+        send("7", "restored after its prompt was evicted").await;
+        std::fs::write(&memory_file, "memory-third-edit").unwrap();
+        send("8", "next turn").await;
+
+        let calls = provider.calls.lock().unwrap_or_else(|e| e.into_inner());
+        let prompts: Vec<&str> = calls.iter().map(|call| call[0].1.as_str()).collect();
+        assert_eq!(prompts.len(), 7);
+        assert!(prompts[0].contains("memory-at-startup"));
+        assert_eq!(
+            prompts[1], prompts[0],
+            "an edit must not change the prompt of a running conversation"
+        );
+        assert!(prompts[2].contains("memory-after-edit"));
+        assert!(!prompts[2].contains("memory-at-startup"));
+        assert!(prompts[2].contains("added-later"));
+        assert_eq!(
+            prompts[3], prompts[2],
+            "the reloaded prompt must last for the whole conversation"
+        );
+        assert!(calls[4].len() > 2, "the transcript must be restored");
+        assert_eq!(
+            prompts[4], prompts[2],
+            "a restored conversation must keep the prompt it started with"
+        );
+        assert!(calls[5].len() > 2, "the transcript must be restored");
+        assert!(
+            prompts[5].contains("memory-second-edit"),
+            "an evicted prompt must be rendered from the current files"
+        );
+        assert!(!prompts[5].contains("memory-at-startup"));
+        assert!(prompts[5].contains("added-later"));
+        assert_eq!(
+            prompts[6], prompts[5],
+            "the prompt rendered after an eviction must be kept"
+        );
+    }
+
+    #[test]
+    fn new_session_reloads_workspace_files_and_keeps_them() {
+        run_channel_dispatch_test(|| {
+            Box::pin(assert_new_session_reloads_workspace_files_and_keeps_them())
+        });
+    }
+
     #[test]
     fn process_channel_message_refreshes_available_skills_after_new_session() {
         run_channel_dispatch_test(|| {
@@ -59287,6 +59505,7 @@ model = "secondary-model"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new(system_prompt),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -59783,6 +60002,7 @@ model = "secondary-model"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -59962,6 +60182,7 @@ model = "secondary-model"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -64191,6 +64412,7 @@ model = "decoy"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("You are a helpful assistant.".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -64326,6 +64548,7 @@ model = "decoy"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("You are a helpful assistant.".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -64501,6 +64724,7 @@ model = "decoy"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("You are a helpful assistant.".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -64848,6 +65072,7 @@ model = "decoy"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -65012,6 +65237,7 @@ model = "decoy"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -65168,6 +65394,7 @@ model = "decoy"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -65345,6 +65572,7 @@ model = "decoy"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -66790,6 +67018,7 @@ model = "decoy"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
