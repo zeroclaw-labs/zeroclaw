@@ -356,19 +356,19 @@ async fn save(config: &mut Config) -> Result<()> {
 }
 
 #[cfg(feature = "agent-runtime")]
-pub(crate) enum AgentMutationRoute {
+pub(crate) enum ConfigMutationRoute {
     Daemon(serde_json::Value),
     Offline(zeroclaw_runtime::live_config_authority::ConfigOwnershipGuard),
 }
 
 #[cfg(feature = "agent-runtime")]
-pub(crate) async fn route_agent_mutation(
+pub(crate) async fn route_config_mutation(
     config: &mut Config,
     method: &str,
     params: serde_json::Value,
-) -> Result<AgentMutationRoute> {
+) -> Result<ConfigMutationRoute> {
     match zeroclaw_runtime::rpc::local::call_local(config, method, params).await {
-        Ok(result) => Ok(AgentMutationRoute::Daemon(result)),
+        Ok(result) => Ok(ConfigMutationRoute::Daemon(result)),
         Err(zeroclaw_runtime::rpc::local::LocalRpcCallError::Unavailable { path, source })
             if matches!(
                 source.kind(),
@@ -396,10 +396,10 @@ pub(crate) async fn route_agent_mutation(
                 fresh.config_path.display()
             );
             *config = fresh;
-            Ok(AgentMutationRoute::Offline(ownership))
+            Ok(ConfigMutationRoute::Offline(ownership))
         }
         Err(error) => Err(anyhow::Error::msg(format!(
-            "refusing offline agent mutation because daemon coordination failed: {error}"
+            "refusing offline config mutation because daemon coordination failed: {error}"
         ))),
     }
 }
@@ -568,15 +568,15 @@ pub async fn handle_agents(cmd: AgentsCommands, config: &mut Config) -> Result<(
         AgentsCommands::List => list_section(config, "agents"),
         AgentsCommands::Create { alias } => {
             #[cfg(feature = "agent-runtime")]
-            let _offline_ownership = match route_agent_mutation(
+            let _offline_ownership = match route_config_mutation(
                 config,
                 "config/map-key-create",
                 serde_json::json!({ "path": "agents", "key": alias }),
             )
             .await?
             {
-                AgentMutationRoute::Daemon(value) => return print_daemon_create(value),
-                AgentMutationRoute::Offline(ownership) => ownership,
+                ConfigMutationRoute::Daemon(value) => return print_daemon_create(value),
+                ConfigMutationRoute::Offline(ownership) => ownership,
             };
             create_entry(config, "agents", &alias)?;
             save(config).await
@@ -586,15 +586,15 @@ pub async fn handle_agents(cmd: AgentsCommands, config: &mut Config) -> Result<(
         }
         AgentsCommands::Rename { from, to } => {
             #[cfg(feature = "agent-runtime")]
-            let _offline_ownership = match route_agent_mutation(
+            let _offline_ownership = match route_config_mutation(
                 config,
                 "config/map-key-rename",
                 serde_json::json!({ "path": "agents", "from": from, "to": to }),
             )
             .await?
             {
-                AgentMutationRoute::Daemon(value) => return print_daemon_rename(value),
-                AgentMutationRoute::Offline(ownership) => ownership,
+                ConfigMutationRoute::Daemon(value) => return print_daemon_rename(value),
+                ConfigMutationRoute::Offline(ownership) => ownership,
             };
             // Capture the workspace path while the `from` entry still exists
             // (custom paths are read off the entry, which the rename moves).
@@ -627,10 +627,10 @@ pub async fn handle_agents(cmd: AgentsCommands, config: &mut Config) -> Result<(
                 } else {
                     "agents/delete"
                 };
-                match route_agent_mutation(config, method, serde_json::json!({ "alias": alias }))
+                match route_config_mutation(config, method, serde_json::json!({ "alias": alias }))
                     .await?
                 {
-                    AgentMutationRoute::Daemon(value) => {
+                    ConfigMutationRoute::Daemon(value) => {
                         if dry_run {
                             return print_daemon_delete_preview(value);
                         }
@@ -647,7 +647,7 @@ pub async fn handle_agents(cmd: AgentsCommands, config: &mut Config) -> Result<(
                         }
                         return print_daemon_delete(value);
                     }
-                    AgentMutationRoute::Offline(ownership) => ownership,
+                    ConfigMutationRoute::Offline(ownership) => ownership,
                 }
             };
             if dry_run {
@@ -1104,7 +1104,7 @@ mod tests {
         };
         let _owner = zeroclaw_runtime::LiveConfigAuthority::new_owned(config.clone()).unwrap();
 
-        let error = route_agent_mutation(
+        let error = route_config_mutation(
             &mut config,
             "config/map-key-create",
             serde_json::json!({ "path": "agents", "key": "blocked" }),

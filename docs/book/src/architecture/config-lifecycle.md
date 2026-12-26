@@ -20,7 +20,8 @@ For the build order, tracked-output rules, and drift checks that turn the typed 
 | Generated reference | `cargo mdbook refs` / `markdown-schema` | `docs/book/src/reference/config.md` at build time | Documentation only |
 | Bootstrap location | `ZEROCLAW_CONFIG_DIR`, `ZEROCLAW_DATA_DIR`, deprecated `ZEROCLAW_WORKSPACE` | Environment only | Before `Config` exists |
 | Schema-mirror overrides | `ZEROCLAW_<lowercase_path>` with `__` for dots | In-memory only | Each `Config::load_or_init()` |
-| Disk-only CLI config writes | Config and alias writes outside daemon-routed agent-alias paths | `save_dirty()` to `config.toml` | Next load/reload unless the current command uses the new in-memory value. A running daemon may commit authorization edits at save time; see [Saved vs applied](#saved-vs-applied) |
+| Disk-only CLI config writes | Config and alias writes outside the daemon-routed paths below | `save_dirty()` to `config.toml` | Next load/reload unless the current command uses the new in-memory value. A running daemon may commit authorization edits at save time; see [Saved vs applied](#saved-vs-applied) |
+| Single CLI edits to [running settings](#changing-running-settings-from-the-cli) | With `agent-runtime`, `config set` for step timeout, history retention and daily or monthly cost limits | Daemon RPC while running, guarded disk writes when offline | Each consumer uses the published value at its next applicable boundary |
 | Daemon-routed CLI agent mutations | With `agent-runtime`, agent-targeting `config set` / `config init` and agent-alias create, rename, and delete | Daemon RPC (`config/*` and `agents/delete*`) while running; guarded disk writes when offline | The daemon coordinates the mutation; agent-targeting `config patch` refuses while the daemon owns config |
 | RPC and TUI config writes | `config/*` RPC methods used by zerocode | Admitted config commit: `save_dirty()` then publish | Published config pair and accepted authorization policy update before success; daemon-owned subsystems that need rebuilding still need reload |
 | Quickstart apply | Shared web, CLI, and zerocode apply path | Staged apply completed as a config commit (supervised surfaces) | Web and RPC can signal daemon reload; standalone CLI applies on next load/reload |
@@ -30,6 +31,30 @@ For the build order, tracked-output rules, and drift checks that turn the typed 
 Do not hand-edit the generated config reference. If a field, enum, alias
 section, secret marker, or description is wrong there, fix the schema or the
 generator and regenerate the reference.
+
+## Changing running settings from the CLI
+
+With the supervised daemon running, use one `zeroclaw config set` command
+per setting. For example, `zeroclaw config set pacing.step_timeout_secs 90`
+sets a 90-second limit for non-streaming inference steps starting with
+the next structured agent turn. An active turn keeps its original pacing.
+Provider streams use their own timeout policy.
+
+| Setting | When it takes effect |
+| --- | --- |
+| `pacing.step_timeout_secs` | The next structured turn reads this limit for non-streaming inference. It does not set a deadline for streams. |
+| `runtime_profiles.<alias>.max_history_messages` | When a structured agent using that profile next trims its history, including at turn completion. Lowering the limit can discard earlier turns. |
+| `cost.daily_limit_usd` and `cost.monthly_limit_usd` | At the next budget check by an existing cost tracker. The edit preserves recorded usage and does not enable tracking. |
+
+For supervised `config set` commands, including agent edits, the CLI checks
+the daemon's config path on the same connection before writing. If the
+daemon cannot identify the file, reports a different file or rejects the
+request, the CLI reports an error without retrying on disk. When the daemon
+is absent, the CLI acquires config ownership before writing to disk.
+
+These commands publish a revision. Other consumers may still report a
+queued reload. Batch edits and direct file changes keep their existing
+reload behavior.
 
 ## Setup guidance
 
