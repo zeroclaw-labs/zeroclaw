@@ -1735,6 +1735,7 @@ channel-runtime-safeguard-footer-client-server =
     🛡️ Safety safeguards flagged this request — switched through a fallback chain to **{ $served }** (requested `{ $requested }`).
 
 delegate-provider-fallback-warning = Warning: The delegated agent recovered through a provider fallback. Provider failure details were logged and omitted from this result.
+delegate-knowledge-init-failed = Failed to initialize knowledge for delegate target '{ $agent }': { $error }
 turn-tool-protocol-strict-mixed-error = Strict tool parsing cannot run a fallback chain that mixes native-tool and text-only candidates. Configure every reachable candidate to use the same tool protocol, or set strict_tool_parsing to false.
 turn-context-hook-mutation-unsafe-error = A before-LLM-call hook changed existing messages in a way that cannot be safely reconciled with a required context-budget trim. Configure the hook to only append messages, or shorten the current turn.
 delegate-provider-fallback-header = [Agent '{ $agent }' (requested: { $requested_provider }/{ $requested_model }; served: { $actual_provider }/{ $actual_model })]
@@ -1750,9 +1751,11 @@ cli-alias-impact-blocker = ✗ {$path} (hard reference)
 cli-alias-impact-scrub = • {$path} (would be scrubbed)
 cli-alias-no-changes = No changes made. Re-run with --yes to apply (or --dry-run to preview).
 cli-alias-warn-workspace-archive = warning: workspace archive failed: {$error}
+cli-alias-knowledge-purge-skipped = knowledge purge skipped; owned rows remain because the recovery export/archive failed: {$error}
 cli-alias-owned-cascaded = owned-state cascaded: memory {$memory} · cron {$cron} · acp {$acp} · sessions {$sessions} → {$archive}
 cli-alias-owned-repointed = owned-state re-pointed: memory {$memory} · cron {$cron} · acp {$acp} · sessions {$sessions}
 cli-alias-warn-workspace-move = warning: workspace move failed: {$error}
+cli-alias-rename-recovery-unsupported = The config rename has committed. Automatic recovery of an incomplete committed rename is unsupported. Preserve the old state.
 cli-alias-warn = warning: {$warning}
 cli-alias-deleted = deleted {$section}.{$alias} (scrubbed {$count} reference(s))
 cli-alias-delete-refused-header = refused: {$count} hard reference(s) block the delete:
@@ -1761,10 +1764,13 @@ cli-alias-not-configured = {$path} is not configured
 cli-alias-delete-failed = delete failed: {$error}
 cli-alias-delete-reserved-default = the `default` agent is reserved and cannot be deleted
 cli-alias-create-reserved-default = the `default` agent is reserved and cannot be created
+cli-alias-create-knowledge-retained = agent `{$alias}` still owns knowledge; finish its retirement before reusing the alias
+cli-alias-create-knowledge-uninspectable = cannot inspect retired knowledge for agent `{$alias}`: {$reason}
 cli-alias-renamed = renamed {$section}.{$from} → {$section}.{$to} (rewrote {$count} reference path(s))
 cli-alias-rename-invalid = invalid new alias: {$message}
 cli-alias-rename-reserved = alias `{$alias}` is reserved and cannot be renamed
 cli-alias-rename-postcondition = rename cascade post-condition failed: {$message}
+cli-alias-agent-invalid = invalid agent alias: {$message}
 cli-alias-unknown-provider-category = unknown provider category `{$category}` (expected models | tts | transcription)
 cli-alias-no-such-section = no such config section: {$section}
 cli-alias-live-acp-sessions = {$count} live ACP session(s) for `{$alias}` — end them first
@@ -2106,7 +2112,8 @@ cron-agent-job-failed = The scheduled task could not be completed. Please try ag
 # Principal-owned delegation
 delegate-owned-background-unavailable = Background delegation and task management are unavailable in principal-owned sessions until task results enforce principal ownership. Use synchronous delegation instead.
 
-# Atomic RPC configuration batches
+# RPC configuration changes
+rpc-config-agent-delete-active-sessions = agents.{ $alias }: cannot delete agent with { $count } active RPC session(s); close those sessions first
 rpc-config-set-many-empty = config/set-many requires at least one entry in `sets`
 rpc-config-set-many-limit = config/set-many accepts at most { $limit } entries in `sets`; got { $count }
 rpc-config-set-many-entry-rejected = config/set-many entry { $index } (`{ $prop }`) rejected; nothing was saved: { $reason }

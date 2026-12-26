@@ -4414,8 +4414,32 @@ pub struct ConfigMapKeyDeleteResult {
     pub deleted: bool,
     #[serde(default)]
     pub warnings: Option<Vec<String>>,
+    /// What an agent delete's owned-state cascade did. The daemon reports
+    /// cleanup it could not finish here, not in `warnings`.
+    #[serde(default)]
+    pub owned_state: Option<OwnedStateWarnings>,
     #[serde(default)]
     pub revision: Option<crate::wire::PublishedConfigRevision>,
+}
+
+impl ConfigMapKeyDeleteResult {
+    /// Every cleanup warning the delete reported, wherever the daemon put it.
+    pub fn cleanup_warnings(&self) -> Vec<String> {
+        self.warnings
+            .iter()
+            .flatten()
+            .chain(self.owned_state.iter().flat_map(|state| &state.warnings))
+            .cloned()
+            .collect()
+    }
+}
+
+/// The part of the daemon's owned-state report the Config result panel shows.
+/// Non-empty warnings mean owned rows were kept for a retried delete.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct OwnedStateWarnings {
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -6769,6 +6793,43 @@ mod session_method_tests {
             .unwrap();
         assert!(result.renamed);
         assert_eq!(result.warnings, vec!["workspace move skipped"]);
+    }
+
+    #[test]
+    fn config_map_key_delete_collects_owned_state_cleanup_warnings() {
+        let result: ConfigMapKeyDeleteResult = serde_json::from_value(json!({
+            "path": "agents",
+            "key": "researcher",
+            "deleted": true,
+            "owned_state": {
+                "memory_purged": 0,
+                "knowledge_purged": 0,
+                "cron_removed": 0,
+                "acp_removed": 0,
+                "sessions_cleared": 0,
+                "control_plane_tasks_removed": 0,
+                "archived_to": "/data/agents/_deleted/researcher",
+                "warnings": ["memory backend unavailable: locked"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            result.cleanup_warnings(),
+            vec!["memory backend unavailable: locked"]
+        );
+
+        let both: ConfigMapKeyDeleteResult = serde_json::from_value(json!({
+            "path": "agents",
+            "key": "researcher",
+            "deleted": true,
+            "warnings": ["workspace cleanup incomplete"],
+            "owned_state": {"warnings": ["cron remove: busy"]}
+        }))
+        .unwrap();
+        assert_eq!(
+            both.cleanup_warnings(),
+            vec!["workspace cleanup incomplete", "cron remove: busy"]
+        );
     }
 }
 

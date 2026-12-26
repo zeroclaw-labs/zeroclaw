@@ -3382,7 +3382,28 @@ fn init_map_alias(config: &mut Config, section_arg: &str) -> Result<Option<Strin
     match zeroclaw_config::alias_refs::create_map_key_checked(config, section_path, alias) {
         Ok(true) => Ok(Some(format!("{section_path}.{alias}"))),
         Ok(false) => Ok(None),
-        Err(e) => Err(anyhow::Error::msg(e.to_string())),
+        Err(e) => Err(anyhow::Error::msg(alias_create_refusal_text(&e))),
+    }
+}
+
+/// Operator text for a refused alias creation on the CLI. Retired-knowledge
+/// refusals are localized; the reserved and invalid cases keep their existing
+/// wording. Gated like its callers, which all need the agent runtime.
+#[cfg(any(feature = "agent-runtime", test))]
+fn alias_create_refusal_text(error: &zeroclaw_config::alias_refs::CreateError) -> String {
+    use zeroclaw_config::alias_refs::{CreateError, RetiredKnowledgeError};
+    match error {
+        CreateError::Retirement(RetiredKnowledgeError::Retained { alias }) => ta(
+            "cli-alias-create-knowledge-retained",
+            &[("alias", alias)],
+            error.to_string(),
+        ),
+        CreateError::Retirement(RetiredKnowledgeError::Uninspectable { alias, reason }) => ta(
+            "cli-alias-create-knowledge-uninspectable",
+            &[("alias", alias), ("reason", reason)],
+            error.to_string(),
+        ),
+        CreateError::Reserved(_) | CreateError::Invalid(_) => error.to_string(),
     }
 }
 
@@ -3437,7 +3458,7 @@ fn ensure_map_key_for_prop_path(config: &mut Config, prop_path: &str) -> Result<
         match zeroclaw_config::alias_refs::create_map_key_checked(config, section_path, key) {
             Ok(created) => created,
             Err(zeroclaw_config::alias_refs::CreateError::Reserved(_)) => return Ok(false),
-            Err(e) => return Err(anyhow::Error::msg(e.to_string())),
+            Err(e) => return Err(anyhow::Error::msg(alias_create_refusal_text(&e))),
         };
     if created {
         // The section matched and the alias was newly materialized, but the
@@ -14410,6 +14431,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 // profile or OIDC entry counts as an authorization edit.
                 let before = config_publication::AuthSnapshot::capture(&config)?;
 
+                let patch_base = config.clone();
                 let mut results: Vec<serde_json::Value> = Vec::with_capacity(ops.len());
                 // The staged writes in order, which the daemon replays as one
                 // `config/set-many` batch when the patch writes or changes the
@@ -14469,17 +14491,18 @@ Add pricing to the active provider profile or supply a catalog entry."
                     };
                     let list_rows = keyed_list_rows(&config);
                     if matches!(op_name, "add" | "replace")
-                        && config.ensure_map_or_list_key_for_path(&path)
+                        && let Err(error) = config.ensure_map_or_list_key_for_path(&path)
                     {
-                        let err = ConfigApiError::new(
-                            ConfigApiCode::ValidationFailed,
-                            "alias `default` is reserved and cannot be created",
-                        )
-                        .with_path(&path)
-                        .with_op_index(idx);
+                        // The JSON envelope keeps the gateway's English message;
+                        // the human line uses the localized refusal.
                         let human = format!(
-                            "op[{idx}] `{op_name}` on `{path}`: alias `default` is reserved and cannot be created"
+                            "op[{idx}] `{op_name}` on `{path}`: {}",
+                            alias_create_refusal_text(&error)
                         );
+                        let err =
+                            ConfigApiError::new(ConfigApiCode::ValidationFailed, error.to_string())
+                                .with_path(&path)
+                                .with_op_index(idx);
                         config_patch_fail_json_or_human(json, err, human)?;
                     }
                     replayable &= keyed_list_rows(&config) == list_rows;
@@ -14685,6 +14708,43 @@ Add pricing to the active provider profile or supply a catalog entry."
                         }
                     };
                     results.push(result_entry);
+                }
+
+                // Each create above was admitted against the patch as it stood
+                // at that op. A later op can move the knowledge store, so admit
+                // the completed patch's new aliases again against the store it
+                // will save, reported on the op that created the alias.
+                if let Err(retirement) =
+                    zeroclaw_config::alias_refs::ensure_created_agents_retired(&patch_base, &config)
+                {
+                    // `results` holds one entry per op, so its index is the op
+                    // index; report in the per-op refusal's shape.
+                    let creating_op = results.iter().enumerate().find_map(|(idx, entry)| {
+                        let op_name = entry.get("op").and_then(|op| op.as_str())?;
+                        let path = entry.get("path").and_then(|path| path.as_str())?;
+                        (matches!(op_name, "add" | "replace")
+                            && zeroclaw_config::alias_refs::agent_alias_for_prop_path(path)
+                                == Some(retirement.alias()))
+                        .then(|| (idx, op_name.to_owned(), path.to_owned()))
+                    });
+                    let fallback_path = format!("agents.{}", retirement.alias());
+                    let error = zeroclaw_config::alias_refs::CreateError::Retirement(retirement);
+                    let refusal =
+                        ConfigApiError::new(ConfigApiCode::ValidationFailed, error.to_string());
+                    let (err, human) = match creating_op {
+                        Some((idx, op_name, path)) => (
+                            refusal.with_path(&path).with_op_index(idx),
+                            format!(
+                                "op[{idx}] `{op_name}` on `{path}`: {}",
+                                alias_create_refusal_text(&error)
+                            ),
+                        ),
+                        None => (
+                            refusal.with_path(&fallback_path),
+                            format!("`{fallback_path}`: {}", alias_create_refusal_text(&error)),
+                        ),
+                    };
+                    config_patch_fail_json_or_human(json, err, human)?;
                 }
 
                 if let Err(err) = config.validate() {
@@ -20629,7 +20689,7 @@ mod tests {
                 config.set_prop(path, value).is_err(),
                 "precondition: {path} should be unknown on a fresh config"
             );
-            config.ensure_map_key_for_path(path);
+            config.ensure_map_key_for_path(path).unwrap();
             assert!(
                 config.set_prop(path, value).is_ok(),
                 "{path} must be settable after map-key materialization"
@@ -20642,8 +20702,8 @@ mod tests {
     fn ensure_map_key_ignores_non_map_paths() {
         use crate::config::schema::Config;
         let mut config = Config::default();
-        config.ensure_map_key_for_path("gateway.port");
-        config.ensure_map_key_for_path("locale");
+        config.ensure_map_key_for_path("gateway.port").unwrap();
+        config.ensure_map_key_for_path("locale").unwrap();
     }
 
     #[test]
@@ -22522,7 +22582,9 @@ mod tests {
     fn config_set_keeps_clearing_a_secret_off_the_daemon() {
         let mut config = Config::default();
         assert!(
-            !config.ensure_map_key_for_path("oidc.corp.client_secret"),
+            config
+                .ensure_map_key_for_path("oidc.corp.client_secret")
+                .is_ok(),
             "an OIDC entry is not a reserved alias"
         );
         for masked in ["", zeroclaw_config::traits::MASKED_SECRET, "****"] {
@@ -22659,7 +22721,11 @@ mod tests {
         let mut config = Config::default();
         let rows = keyed_list_rows(&config);
 
-        assert!(!config.ensure_map_or_list_key_for_path("users.alice.uid"));
+        assert!(
+            config
+                .ensure_map_or_list_key_for_path("users.alice.uid")
+                .is_ok()
+        );
         assert_eq!(
             keyed_list_rows(&config),
             rows,
@@ -22668,7 +22734,9 @@ mod tests {
 
         let key = "zpi1_WyJ3ZWF0aGVyLXRvb2wiLCJ0b29sIiwid2VhdGhlci10b29sIl0";
         assert!(
-            !config.ensure_map_or_list_key_for_path(&format!("plugins.entries.{key}.egress_hosts"))
+            config
+                .ensure_map_or_list_key_for_path(&format!("plugins.entries.{key}.egress_hosts"))
+                .is_ok()
         );
         assert_eq!(
             keyed_list_rows(&config),
@@ -26140,7 +26208,7 @@ type = "string"
             .expect("a JSON Pointer path")
             .replace('/', ".");
         assert!(
-            !config.ensure_map_or_list_key_for_path(&path),
+            config.ensure_map_or_list_key_for_path(&path).is_ok(),
             "the row key must be creatable: {path}"
         );
         let value = json_value_to_setprop_string(&ops[0]["value"], &config, &path, 0, false)
