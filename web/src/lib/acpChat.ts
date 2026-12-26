@@ -1,4 +1,9 @@
-import type { ApprovalDecision, WsMessage } from '@/types/api';
+import type {
+  ActiveRouteMeta,
+  ApprovalDecision,
+  ProviderUsageEntry,
+  WsMessage,
+} from '@/types/api';
 import {
   AcpError,
   AcpWebSocketClient,
@@ -130,12 +135,62 @@ export function acpNotificationToWsMessage(notification: AcpNotification): WsMes
   return null;
 }
 
-/** Operator-only: the server omits it for everyone else, so leave it unset. */
-function codexUsageField(
-  meta: unknown,
-): Pick<WsMessage, 'codex_usage_available'> {
-  const available = record(record(meta)?.zeroclaw)?.codexUsageAvailable;
-  return typeof available === 'boolean' ? { codex_usage_available: available } : {};
+type OperatorRouteFields = Pick<WsMessage, 'codex_usage_available' | 'active_route'>;
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === 'string';
+}
+
+/** A route with any missing or mistyped field is dropped whole. */
+function activeRouteMeta(value: unknown): ActiveRouteMeta | null {
+  const route = record(value);
+  if (!route) return null;
+  const { primaryProviderRef, primaryModel, promptRouted } = route;
+  if (!isNullableString(primaryProviderRef) || !isNullableString(primaryModel)
+    || typeof promptRouted !== 'boolean') return null;
+  return {
+    primary_provider_ref: primaryProviderRef,
+    primary_model: primaryModel,
+    prompt_routed: promptRouted,
+  };
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/** One malformed entry drops the whole list, so totals are never partial. */
+function usageByProviderMeta(value: unknown): ProviderUsageEntry[] | null {
+  if (!Array.isArray(value)) return null;
+  const entries: ProviderUsageEntry[] = [];
+  for (const item of value) {
+    const entry = record(item);
+    if (!entry) return null;
+    const { providerRef, model, inputTokens, outputTokens, cachedInputTokens, costUsd } = entry;
+    if (typeof providerRef !== 'string' || typeof model !== 'string'
+      || !isFiniteNumber(inputTokens) || !isFiniteNumber(outputTokens)
+      || !isFiniteNumber(cachedInputTokens) || !isFiniteNumber(costUsd)) return null;
+    entries.push({
+      provider_ref: providerRef,
+      model,
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      cached_input_tokens: cachedInputTokens,
+      cost_usd: costUsd,
+    });
+  }
+  return entries;
+}
+
+/** Operator-only: the server omits these for everyone else, so leave them unset. */
+function operatorRouteFields(meta: unknown): OperatorRouteFields {
+  const zeroclaw = record(record(meta)?.zeroclaw);
+  const fields: OperatorRouteFields = {};
+  const available = zeroclaw?.codexUsageAvailable;
+  if (typeof available === 'boolean') fields.codex_usage_available = available;
+  const route = activeRouteMeta(zeroclaw?.activeRoute);
+  if (route) fields.active_route = route;
+  return fields;
 }
 
 export function acpPromptResultToWsMessage(result: AcpSessionPromptResult): WsMessage {
@@ -152,13 +207,24 @@ export function acpPromptResultToWsMessage(result: AcpSessionPromptResult): WsMe
       : null,
     context_input_tokens: numberValue(meta.contextInputTokens),
     context_input_tokens_source: stringValue(meta.contextInputTokensSource),
-    ...codexUsageField(result._meta),
+    ...operatorRouteFields(result._meta),
   };
+  if (typeof meta.provider === 'string') message.provider = meta.provider;
+  if (typeof meta.providerRef === 'string') message.provider_ref = meta.providerRef;
+  if (typeof meta.model === 'string') message.model = meta.model;
   if (Object.prototype.hasOwnProperty.call(meta, 'lastInputTokens')) {
     message.last_input_tokens = typeof meta.lastInputTokens === 'number'
       ? meta.lastInputTokens
       : null;
   }
+  if (Object.prototype.hasOwnProperty.call(meta, 'lastServingProviderRef')) {
+    message.last_serving_provider_ref = stringValue(meta.lastServingProviderRef) ?? null;
+  }
+  if (Object.prototype.hasOwnProperty.call(meta, 'lastServingModel')) {
+    message.last_serving_model = stringValue(meta.lastServingModel) ?? null;
+  }
+  const usage = usageByProviderMeta(meta.usageByProvider);
+  if (usage) message.usage_by_provider = usage;
   return message;
 }
 
@@ -284,7 +350,7 @@ export class AcpChatSocket {
               code: 'PROVIDER_ERROR',
               message: stringValue(record(params.error)?.message),
               replayed_completion: true,
-              ...codexUsageField(record(record(params.error)?.data)?._meta),
+              ...operatorRouteFields(record(record(params.error)?.data)?._meta),
             });
           } else if (params?.result) {
             const result = params.result as AcpSessionPromptResult;
@@ -379,7 +445,7 @@ export class AcpChatSocket {
         type: 'error',
         code,
         message: error instanceof Error ? error.message : String(error),
-        ...codexUsageField(error instanceof AcpError ? record(error.data)?._meta : undefined),
+        ...operatorRouteFields(error instanceof AcpError ? record(error.data)?._meta : undefined),
       });
     });
   }
@@ -467,14 +533,14 @@ export class AcpChatSocket {
       }
       let messageCount = 0;
       let resumedExisting = false;
-      let codexUsage: Pick<WsMessage, 'codex_usage_available'>;
+      let operatorRoute: OperatorRouteFields;
       try {
         const resumed = await client.request<AcpSessionResumeResult>(
           'session/resume',
           { sessionId: this.sessionId },
         );
         messageCount = resumed.messageCount ?? 0;
-        codexUsage = codexUsageField(resumed._meta);
+        operatorRoute = operatorRouteFields(resumed._meta);
         resumedExisting = true;
       } catch (error) {
         if (!(error instanceof AcpError) || error.code !== ACP_SESSION_NOT_FOUND) throw error;
@@ -486,7 +552,7 @@ export class AcpChatSocket {
         if (created.sessionId !== this.sessionId) {
           throw new Error('ACP server did not preserve the requested WebChat session id');
         }
-        codexUsage = codexUsageField(created._meta);
+        operatorRoute = operatorRouteFields(created._meta);
       }
       if (this.generation !== generation) return;
       if (resumedExisting) {
@@ -517,7 +583,7 @@ export class AcpChatSocket {
         session_id: this.sessionId,
         resumed: messageCount > 0,
         message_count: messageCount,
-        ...codexUsage,
+        ...operatorRoute,
       });
     } catch (error) {
       if (this.generation !== generation) return;
