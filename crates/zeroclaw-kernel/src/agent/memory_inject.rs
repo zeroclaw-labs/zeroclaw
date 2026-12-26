@@ -420,6 +420,11 @@ fn strip_document_markers(raw: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Maximum bytes scanned past a `[Document: name]` marker when looking for a
+/// same-line saved path (including filenames with spaces). Keeps per-marker
+/// work strictly O(1) on long single-line inputs.
+const MAX_DOCUMENT_PATH_SCAN_BYTES: usize = 1024;
+
 /// Return the byte length of an optional same-line saved path immediately
 /// following a `[Document: name]` marker (including leading horizontal spaces).
 fn document_path_tail_len(rest: &str, doc_name: &str) -> usize {
@@ -431,14 +436,19 @@ fn document_path_tail_len(rest: &str, doc_name: &str) -> usize {
         return 0;
     }
     let after_ws = rest.get(ws_len..).unwrap_or_default();
-    let line_len = after_ws.find('\n').unwrap_or(after_ws.len());
-    let line = after_ws
+    let mut scan_limit = after_ws.len().min(MAX_DOCUMENT_PATH_SCAN_BYTES);
+    while scan_limit > 0 && !after_ws.is_char_boundary(scan_limit) {
+        scan_limit -= 1;
+    }
+    let window = after_ws.get(..scan_limit).unwrap_or_default();
+    if !DOCUMENT_PATH_PREFIX_RE.is_match(window) {
+        return 0;
+    }
+    let line_len = window.find('\n').unwrap_or(window.len());
+    let line = window
         .get(..line_len)
         .unwrap_or_default()
         .trim_end_matches('\r');
-    if !DOCUMENT_PATH_PREFIX_RE.is_match(line) {
-        return 0;
-    }
 
     // Prefer matching up to the declared filename so paths containing spaces
     // (e.g. `/tmp/telegram_files/annual report.pdf`) are stripped completely
@@ -468,8 +478,9 @@ fn document_path_tail_len(rest: &str, doc_name: &str) -> usize {
     }
 
     // Fallback for content-addressed or renamed paths (e.g. sha256 hashes):
-    // strip the single whitespace-delimited path token.
-    let token_len = line
+    // strip the single whitespace-delimited path token (advancing the outer
+    // cursor past the entire token keeps total work linear).
+    let token_len = after_ws
         .bytes()
         .take_while(|b| !b.is_ascii_whitespace())
         .count();
@@ -1479,6 +1490,17 @@ mod tests {
             ),
             "what changed?"
         );
+    }
+
+    #[test]
+    fn memory_recall_query_bounds_repeated_single_line_document_markers() {
+        let prose_repeated = "[Document:x] prose ".repeat(20_000);
+        let query = memory_recall_query(&prose_repeated);
+        assert!(query.starts_with("prose prose"));
+        assert!(query.chars().count() <= MAX_MEMORY_RECALL_QUERY_CHARS);
+
+        let path_repeated = "[Document:x] /tmp/other ".repeat(20_000);
+        assert!(memory_recall_query(&path_repeated).is_empty());
     }
 
     #[test]
