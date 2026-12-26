@@ -33,7 +33,10 @@ impl SkillImprover {
                 return false;
             }
         }
-        !self.is_on_disk_cooldown(slug)
+        if self.is_on_disk_cooldown(slug) {
+            return false;
+        }
+        true
     }
 
     // SKILL.md front-matter's `updated_at:` is bumped on every successful
@@ -151,8 +154,8 @@ pub fn validate_skill_content(content: &str) -> Result<()> {
 fn split_front_matter(content: &str) -> Option<(String, String)> {
     let normalized = content.replace("\r\n", "\n");
     let rest = normalized.strip_prefix("---\n")?;
-    if let Some((front, body)) = rest.split_once("\n---\n") {
-        Some((front.to_string(), body.to_string()))
+    if let Some(idx) = rest.find("\n---\n") {
+        Some((rest[..idx].to_string(), rest[idx + 5..].to_string()))
     } else {
         rest.strip_suffix("\n---")
             .map(|front| (front.to_string(), String::new()))
@@ -261,83 +264,30 @@ fn looks_like_failure(content: &str) -> bool {
 }
 
 pub fn extract_skill_executions_from_history(history: &[ChatMessage]) -> Vec<(String, bool)> {
-    let mut results: Vec<(String, bool)> = Vec::new();
+    let mut results = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    for (i, msg) in history.iter().enumerate() {
-        let content = &msg.content;
-
-        // Format 1: XML <tool_result name="slug.tool">…</tool_result>.
-        let open_marker = "<tool_result name=\"";
-        let close_marker = "</tool_result>";
-        let mut rest = content.as_str();
-        while let Some((_, after_open)) = rest.split_once(open_marker) {
-            let Some((name, after_tag)) = after_open.split_once('"') else {
-                break;
-            };
-            if let Some((slug, _)) = name.split_once('.') {
-                let slug = slug.to_string();
-                let body = match (after_tag.find('>'), after_tag.find(close_marker)) {
-                    (Some(gt), Some(close)) if gt < close => {
-                        after_tag.get(gt + 1..close).unwrap_or("")
-                    }
-                    _ => "",
-                };
-                let succeeded = !looks_like_failure(body);
-                let key = (slug.clone(), succeeded);
-                if seen.insert(key) {
-                    results.push((slug, succeeded));
-                }
-            }
-            rest = after_tag;
+    for message in history {
+        let Some(result) = message.tool_result.as_ref() else {
+            continue;
+        };
+        let Some(dot_pos) = result.tool_name.find('.') else {
+            continue;
+        };
+        let slug = result.tool_name[..dot_pos].to_string();
+        if slug.is_empty() {
+            continue;
         }
-
-        // Format 2: native tool-role message preceded by an assistant message
-        // whose JSON tool-call carries a dotted `"name": "slug.tool"`.
-        if msg.role == "tool" && i > 0 {
-            let prev = &history[i - 1];
-            if prev.role == "assistant" {
-                let name_marker = "\"name\"";
-                let mut scan = prev.content.as_str();
-                while let Some((_, after_marker)) = scan.split_once(name_marker) {
-                    let rest = after_marker.trim_start();
-                    let Some(rest) = rest.strip_prefix(':') else {
-                        scan = skip_first_char(after_marker);
-                        continue;
-                    };
-                    let rest = rest.trim_start();
-                    let Some(rest) = rest.strip_prefix('"') else {
-                        scan = skip_first_char(after_marker);
-                        continue;
-                    };
-                    let Some((name, after_name)) = rest.split_once('"') else {
-                        break;
-                    };
-                    if let Some((slug, _)) = name.split_once('.') {
-                        let slug = slug.to_string();
-                        let succeeded = !looks_like_failure(content);
-                        let key = (slug.clone(), succeeded);
-                        if seen.insert(key) {
-                            results.push((slug, succeeded));
-                        }
-                    }
-                    scan = after_name;
-                }
-            }
+        let succeeded = result
+            .success
+            .unwrap_or_else(|| !looks_like_failure(&message.content));
+        let key = (slug.clone(), succeeded);
+        if seen.insert(key) {
+            results.push((slug, succeeded));
         }
     }
 
     results
-}
-
-/// `s` without its first character. A rejected `"name"` match resumes the
-/// scan one whole character later: model text may put a multi-byte character
-/// (a fullwidth colon, an ideographic space) right after the key, and resuming
-/// one byte later would land inside it.
-fn skip_first_char(s: &str) -> &str {
-    let mut chars = s.chars();
-    chars.next();
-    chars.as_str()
 }
 
 /// Unique skill slugs seen in `history`, regardless of success/failure.
@@ -634,24 +584,32 @@ mod tests {
     // ── History extraction ──────────────────────────────────
 
     #[test]
-    fn extract_executions_xml_marks_failure() {
+    fn extract_executions_typed_result_marks_failure() {
         let history = vec![
             ChatMessage::user("run my-skill"),
-            ChatMessage::assistant(
-                "<tool_result name=\"my-skill.run\">Error: command not found</tool_result>",
-            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call-1".into(),
+                tool_name: "my-skill.run".into(),
+                success: Some(false),
+                content: "Error: command not found".into(),
+                attachments: Vec::new(),
+            }),
         ];
         let executions = extract_skill_executions_from_history(&history);
         assert_eq!(executions, vec![("my-skill".to_string(), false)]);
     }
 
     #[test]
-    fn extract_executions_xml_marks_success() {
+    fn extract_executions_typed_result_marks_success() {
         let history = vec![
             ChatMessage::user("run my-skill"),
-            ChatMessage::assistant(
-                "<tool_result name=\"my-skill.run\">Done. Wrote 3 files.</tool_result>",
-            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call-1".into(),
+                tool_name: "my-skill.run".into(),
+                success: Some(true),
+                content: "Done. Wrote 3 files.".into(),
+                attachments: Vec::new(),
+            }),
         ];
         let executions = extract_skill_executions_from_history(&history);
         assert_eq!(executions, vec![("my-skill".to_string(), true)]);
@@ -662,49 +620,20 @@ mod tests {
         let history = vec![
             ChatMessage::user("run it"),
             ChatMessage::assistant("{\"tool_calls\": [{\"name\": \"deploy.run\", \"args\": {}}]}"),
-            ChatMessage {
-                role: "tool".into(),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "deploy-call".into(),
+                tool_name: "deploy.run".into(),
+                success: Some(false),
                 content: "Error: connection refused".into(),
-            },
+                attachments: Vec::new(),
+            }),
         ];
         let executions = extract_skill_executions_from_history(&history);
         assert_eq!(executions, vec![("deploy".to_string(), false)]);
     }
 
-    /// History in which `assistant` is answered by a failed tool-role result.
-    fn native_history_after(assistant: &str) -> Vec<ChatMessage> {
-        vec![
-            ChatMessage::user("run it"),
-            ChatMessage::assistant(assistant),
-            ChatMessage {
-                role: "tool".into(),
-                content: "Error: connection refused".into(),
-            },
-        ]
-    }
-
     #[test]
-    fn extract_executions_native_format_skips_multibyte_char_after_name_key() {
-        // U+FF1A FULLWIDTH COLON, as CJK model output writes it. The rejected
-        // match used to resume one byte into it and panic on the next slice.
-        let history = native_history_after(
-            "{\"name\"\u{ff1a}\"deploy.run\"} retry: {\"name\": \"deploy.run\"}",
-        );
-        let executions = extract_skill_executions_from_history(&history);
-        assert_eq!(executions, vec![("deploy".to_string(), false)]);
-    }
-
-    #[test]
-    fn extract_executions_native_format_skips_multibyte_space_before_unquoted_value() {
-        // U+3000 IDEOGRAPHIC SPACE before the colon, then an unquoted value:
-        // the second rejection branch resumed one byte into the space.
-        let history = native_history_after("{\"name\"\u{3000}:1, \"name\": \"deploy.run\"}");
-        let executions = extract_skill_executions_from_history(&history);
-        assert_eq!(executions, vec![("deploy".to_string(), false)]);
-    }
-
-    #[test]
-    fn extract_slugs_dedupes() {
+    fn literal_protocol_text_is_not_reclassified() {
         let history = vec![
             ChatMessage::user("run my-skill"),
             ChatMessage::assistant(
@@ -712,7 +641,6 @@ mod tests {
                  <tool_result name=\"my-skill.run\">Error</tool_result>",
             ),
         ];
-        let slugs = extract_skill_slugs_from_history(&history);
-        assert_eq!(slugs, vec!["my-skill".to_string()]);
+        assert!(extract_skill_slugs_from_history(&history).is_empty());
     }
 }

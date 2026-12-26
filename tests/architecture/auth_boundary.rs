@@ -107,13 +107,12 @@ fn session_targeting_rpc_methods_authorize_ownership() {
 
     let src = repo_file("crates/zeroclaw-runtime/src/rpc/dispatch.rs");
 
-    // Deletion uses an owned task so a committed removal can finish after a
-    // transport disconnect. Check the delegated handler explicitly: the
-    // wrapper itself only forwards opaque parameters.
-    let (wrapper_start, wrapper_end) = fn_body_span_from(&src, "fn handle_session_delete", 0);
-    assert!(src[wrapper_start..wrapper_end].contains("run_session_delete"));
-    let (delete_start, delete_end) = fn_body_span_from(&src, "fn run_session_delete", 0);
-    assert!(src[delete_start..delete_end].contains("authorize_session_owner"));
+    // Native page/payload handlers share one ownership-and-live-policy reader.
+    // Validate its gate rather than requiring duplicate checks in callers.
+    let (reader_start, reader_end) = fn_body_span_from(&src, "fn session_event_reader", 0);
+    let reader = &src[reader_start..reader_end];
+    assert!(reader.contains("authorize_session_owner(sid, method).await?"));
+    assert!(reader.contains("native_history_query(sid, record.as_ref(), method)"));
 
     let mut ungated = Vec::new();
     let mut checked = 0usize;
@@ -137,7 +136,7 @@ fn session_targeting_rpc_methods_authorize_ownership() {
             continue;
         }
         checked += 1;
-        if !body.contains("authorize_session_owner") {
+        if !body.contains("authorize_session_owner") && !body.contains(".session_event_reader(") {
             let line_no = src[..at].bytes().filter(|b| *b == b'\n').count() + 1;
             ungated.push(format!("  dispatch.rs:{line_no}: {name}"));
         }

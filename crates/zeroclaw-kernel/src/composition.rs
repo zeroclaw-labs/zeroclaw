@@ -30,161 +30,16 @@ use zeroclaw_config::schema::Config;
 
 use crate::tools::AllToolsResult;
 
-#[cfg(any(test, feature = "test-util"))]
-mod config_backed_test;
-mod native_recipe;
+mod config_backed;
+#[cfg(all(test, unix))]
+mod supplied_only_traps;
 
-/// How an application builds the config-backed capability set.
-///
-/// Compatibility adapters call the registered factory instead of constructing
-/// providers or memory themselves. The `zeroclaw` binary registers its recipe
-/// at startup. The first registration wins.
-pub struct ConfigBackedFactory {
-    from_config: fn(&Config) -> RuntimeCapabilities,
-    with_observer: fn(Arc<dyn Observer>) -> RuntimeCapabilities,
-    unobserved: fn() -> RuntimeCapabilities,
-}
-
-impl ConfigBackedFactory {
-    /// A factory whose three builders are the application's recipe.
-    pub fn new(
-        from_config: fn(&Config) -> RuntimeCapabilities,
-        with_observer: fn(Arc<dyn Observer>) -> RuntimeCapabilities,
-        unobserved: fn() -> RuntimeCapabilities,
-    ) -> Self {
-        Self {
-            from_config,
-            with_observer,
-            unobserved,
-        }
-    }
-}
-
-static CONFIG_BACKED_FACTORY: std::sync::OnceLock<ConfigBackedFactory> = std::sync::OnceLock::new();
-
-/// Register the application recipe compatibility adapters build through.
-///
-/// Returns `false` when a factory is already registered. Registration is
-/// process-wide and not cleared.
-pub fn register_config_backed_factory(factory: ConfigBackedFactory) -> bool {
-    CONFIG_BACKED_FACTORY.set(factory).is_ok()
-}
-
-fn config_backed_factory() -> &'static ConfigBackedFactory {
-    if let Some(factory) = CONFIG_BACKED_FACTORY.get() {
-        factory
-    } else {
-        install_config_backed_fallback()
-    }
-}
-
-#[cfg(any(test, feature = "test-util"))]
-fn install_config_backed_fallback() -> &'static ConfigBackedFactory {
-    let _ = register_config_backed_factory(ConfigBackedFactory::new(
-        config_backed_test::capabilities,
-        config_backed_test::capabilities_with_observer,
-        config_backed_test::unobserved_capabilities,
-    ));
-    CONFIG_BACKED_FACTORY
-        .get()
-        .expect("test config-backed factory installs")
-}
-
-#[cfg(not(any(test, feature = "test-util")))]
-fn install_config_backed_fallback() -> &'static ConfigBackedFactory {
-    missing_config_backed_factory()
-}
-
-#[cfg(not(any(test, feature = "test-util")))]
-fn missing_config_backed_factory() -> ! {
-    panic!(
-        "config-backed capabilities are owned by the application layer; call \
-         zeroclaw_runtime::composition::register_config_backed_factory before a \
-         compatibility adapter"
-    );
-}
-
-/// Names kept for callers that have not moved onto the application module.
-///
-/// Provider and memory shells delegate to the registered application recipe.
-/// The native tool recipe stays here: tier-1 and tier-2 tools are still
-/// runtime-constructed, and the application selects it rather than copying it.
+/// The config-backed sources the compatibility adapters use, for an
+/// application layer that composes the same recipe.
 pub mod defaults {
-    pub use super::native_recipe::{NoSuppliedTools, native_compat_registry};
-
-    use std::sync::Arc;
-
-    use async_trait::async_trait;
-    use zeroclaw_api::channel::Channel;
-    use zeroclaw_api::memory_traits::Memory;
-    use zeroclaw_api::model_provider::ModelProvider;
-
-    use super::{
-        ChannelSource, MemoryRequest, MemorySource, ProviderRequest, ProviderSource,
-        config_backed_factory,
+    pub use super::config_backed::{
+        ConfigMemory, ConfigProviders, NoOutboundChannels, NoSuppliedTools, native_compat_registry,
     };
-
-    /// Forwards provider construction to the registered application recipe.
-    pub struct ConfigProviders;
-
-    impl ProviderSource for ConfigProviders {
-        fn model_provider(
-            &self,
-            request: &ProviderRequest<'_>,
-        ) -> anyhow::Result<Arc<dyn ModelProvider>> {
-            (config_backed_factory().from_config)(request.config)
-                .providers
-                .model_provider(request)
-        }
-
-        fn switched_model_provider(
-            &self,
-            request: &ProviderRequest<'_>,
-        ) -> anyhow::Result<Arc<dyn ModelProvider>> {
-            (config_backed_factory().from_config)(request.config)
-                .providers
-                .switched_model_provider(request)
-        }
-
-        fn vision_model_provider(
-            &self,
-            request: &ProviderRequest<'_>,
-        ) -> anyhow::Result<Arc<dyn ModelProvider>> {
-            (config_backed_factory().from_config)(request.config)
-                .providers
-                .vision_model_provider(request)
-        }
-    }
-
-    /// Forwards memory construction to the registered application recipe.
-    pub struct ConfigMemory;
-
-    #[async_trait]
-    impl MemorySource for ConfigMemory {
-        async fn memory(&self, request: &MemoryRequest<'_>) -> anyhow::Result<Arc<dyn Memory>> {
-            (config_backed_factory().from_config)(request.config)
-                .memory
-                .memory(request)
-                .await
-        }
-    }
-
-    /// The config-backed channel source: the `cli` alias from the factory the
-    /// application registered, and `None` for every other alias.
-    ///
-    /// This does not construct providers or memory, and it does not consult the
-    /// capability factory, so an adapter-built interactive session can still
-    /// read the CLI channel the binary registered.
-    pub struct NoOutboundChannels;
-
-    impl ChannelSource for NoOutboundChannels {
-        fn channel(&self, alias: &str) -> Option<Arc<dyn Channel>> {
-            (alias == "cli")
-                .then(|| crate::agent::loop_::CLI_CHANNEL_FN.get())
-                .flatten()
-                .map(|factory| Arc::from(factory()))
-        }
-    }
 }
 
 /// Every capability the runtime obtains from outside itself, for one config
@@ -229,46 +84,42 @@ pub struct BoundCapabilities {
 pub type CapabilitySlot = Arc<std::sync::OnceLock<BoundCapabilities>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum RegistryConstruction {
+pub(crate) enum RegistryConstruction {
     SuppliedOnly,
     NativeCompat,
 }
 
-#[doc(hidden)]
-pub struct PreparedRegistry {
-    pub built: crate::tools::AllToolsResult,
-    pub construction: RegistryConstruction,
-    pub supplied_tail: std::ops::Range<usize>,
+pub(crate) struct PreparedRegistry {
+    pub(crate) built: crate::tools::AllToolsResult,
+    pub(crate) construction: RegistryConstruction,
+    pub(crate) supplied_tail: std::ops::Range<usize>,
 }
 
 impl RuntimeCapabilities {
-    /// The capabilities the registered application recipe produces for `config`.
+    /// The capabilities today's `create_*` factories produce for `config`.
     ///
     /// Backs the compatibility adapters: an old entry point builds this and
-    /// calls its `*_with_capabilities` form. The application registers the
-    /// recipe at startup; construction of providers and memory is not in this
-    /// crate. Built per call, as the adapters' callers built their capabilities
-    /// before.
+    /// calls its `*_with_capabilities` form, so its construction is unchanged.
+    /// Built per call, as the adapters' callers built their capabilities
+    /// before; the application layer's own set replaces it as callers move.
     pub fn config_backed(config: &Config) -> Self {
-        (config_backed_factory().from_config)(config)
+        config_backed::capabilities(config)
     }
 
-    /// The registered recipe with `observer`: the set the compatibility
-    /// adapters build, for an application layer that owns the observer's
-    /// lifetime. Every provider, memory and tool request resolves exactly as
-    /// it does through an adapter.
+    /// The config-backed sources ([`defaults`]) with `observer`: the set the
+    /// compatibility adapters build, for an application layer that owns the
+    /// observer's lifetime. Every provider, memory and tool request resolves
+    /// exactly as it does through an adapter.
     pub fn config_backed_with_observer(observer: Arc<dyn Observer>) -> Self {
-        (config_backed_factory().with_observer)(observer)
+        config_backed::capabilities_with_observer(observer)
     }
 
-    /// The registered recipe with a no-op observer, for an adapter whose
+    /// The config-backed set with a no-op observer, for an adapter whose
     /// path builds providers, memory or tools but never created an observer.
     /// Building the configured observer there would add exporter setup that
     /// path never performed.
-    #[doc(hidden)]
-    pub fn config_backed_unobserved() -> Self {
-        (config_backed_factory().unobserved)()
+    pub(crate) fn config_backed_unobserved() -> Self {
+        config_backed::unobserved_capabilities()
     }
 
     /// Ask the provider source for `request` and hand back the owned handle
@@ -282,8 +133,7 @@ impl RuntimeCapabilities {
     }
 
     /// Ask the memory source for `agent_alias`'s store in `config`.
-    #[doc(hidden)]
-    pub async fn agent_memory(
+    pub(crate) async fn agent_memory(
         &self,
         config: &Config,
         agent_alias: &str,
@@ -314,8 +164,7 @@ impl RuntimeCapabilities {
     /// and in both modes an earlier source tool wins over a later one. The
     /// surviving source vector, including an empty one, goes through the
     /// ordinary narrowing gates.
-    #[doc(hidden)]
-    pub fn prepare_registry(
+    pub(crate) fn prepare_registry(
         &self,
         mut built: crate::tools::AllToolsResult,
         construction: RegistryConstruction,
@@ -492,15 +341,13 @@ pub struct NativeRecipeInputs<'a> {
     /// Environment the caller forwards to native shell tools.
     pub forwarded_environment: Option<crate::tools::ForwardedEnvironment>,
     /// The SOP engine the entry point built or was given, if SOPs are on.
-    pub sop_engine: Option<crate::ports::sop::SopEngineHandle>,
+    pub sop_engine: Option<Arc<std::sync::Mutex<crate::sop::SopEngine>>>,
     /// The SOP audit log that goes with `sop_engine`.
-    pub sop_audit: Option<crate::ports::sop::SopAuditHandle>,
+    pub sop_audit: Option<Arc<crate::sop::SopAuditLogger>>,
     /// The live config handle, for tools that read the current generation.
     pub live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     /// The caller's execution capability, for tools that start nested work.
     pub execution_capability: Option<crate::live_config_authority::AgentExecutionCapability>,
-    /// A read view of ACP sessions, for entry points that serve ACP.
-    pub acp_sessions: Option<crate::tools::AcpSessionReadView>,
 }
 
 /// A native compatibility recipe: builds the native registry for one eager
@@ -557,30 +404,29 @@ pub trait ChannelSource: Send + Sync {
 
 /// Recording sources for tests that construct entry points from supplied
 /// capabilities.
-#[cfg(any(test, feature = "test-util"))]
-#[doc(hidden)]
-pub mod test_support {
+#[cfg(test)]
+pub(crate) mod test_support {
     use super::*;
     use parking_lot::Mutex;
 
     /// What one provider request carried, owned so a test can inspect it.
     #[derive(Clone, Debug, PartialEq)]
-    pub struct SeenProviderRequest {
-        pub agent_alias: String,
-        pub provider_ref: Option<String>,
-        pub model: Option<String>,
-        pub principal: Option<PrincipalId>,
+    pub(crate) struct SeenProviderRequest {
+        pub(crate) agent_alias: String,
+        pub(crate) provider_ref: Option<String>,
+        pub(crate) model: Option<String>,
+        pub(crate) principal: Option<PrincipalId>,
     }
 
     /// Records every request and serves [`StubProvider`]. Session requests
     /// land in `seen`, model-switch requests in `switches`.
     #[derive(Default)]
-    pub struct RecordingProviders {
-        pub seen: Mutex<Vec<SeenProviderRequest>>,
-        pub switches: Mutex<Vec<SeenProviderRequest>>,
+    pub(crate) struct RecordingProviders {
+        pub(crate) seen: Mutex<Vec<SeenProviderRequest>>,
+        pub(crate) switches: Mutex<Vec<SeenProviderRequest>>,
         /// For each switch, the model the request's config configures on the
         /// switch target, which shows which config generation the switch saw.
-        pub switch_target_models: Mutex<Vec<Option<String>>>,
+        pub(crate) switch_target_models: Mutex<Vec<Option<String>>>,
     }
 
     impl SeenProviderRequest {
@@ -622,10 +468,10 @@ pub mod test_support {
         }
     }
 
-    pub const STUB_REPLY: &str = "stub provider reply";
+    pub(crate) const STUB_REPLY: &str = "stub provider reply";
 
     /// Answers every chat with [`STUB_REPLY`] and no tool calls.
-    pub struct StubProvider;
+    pub(crate) struct StubProvider;
 
     #[async_trait]
     impl ModelProvider for StubProvider {
@@ -646,6 +492,7 @@ pub mod test_support {
             _temperature: Option<f64>,
         ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
             Ok(zeroclaw_api::model_provider::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(STUB_REPLY.into()),
                 tool_calls: vec![],
                 usage: None,
@@ -669,8 +516,8 @@ pub mod test_support {
 
     /// Records which agents asked and serves a no-op store.
     #[derive(Default)]
-    pub struct RecordingMemory {
-        pub agents: Mutex<Vec<String>>,
+    pub(crate) struct RecordingMemory {
+        pub(crate) agents: Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -685,8 +532,8 @@ pub mod test_support {
     /// a source that scopes credentials by principal would; an anonymous
     /// request is refused. Records every principal it served.
     #[derive(Default)]
-    pub struct PrincipalRequiredProviders {
-        pub served: Mutex<Vec<PrincipalId>>,
+    pub(crate) struct PrincipalRequiredProviders {
+        pub(crate) served: Mutex<Vec<PrincipalId>>,
     }
 
     impl ProviderSource for PrincipalRequiredProviders {
@@ -703,9 +550,9 @@ pub mod test_support {
     }
 
     /// Refuses every provider request, naming the agent it refused.
-    pub struct RefusingProviders;
+    pub(crate) struct RefusingProviders;
 
-    pub const REFUSAL: &str = "the supplied provider source refuses agent";
+    pub(crate) const REFUSAL: &str = "the supplied provider source refuses agent";
 
     impl ProviderSource for RefusingProviders {
         fn model_provider(
@@ -716,7 +563,7 @@ pub mod test_support {
         }
     }
 
-    pub struct NoTools;
+    pub(crate) struct NoTools;
 
     impl ToolSource for NoTools {
         fn tools(&self, _request: &ToolRequest<'_>) -> anyhow::Result<Vec<Box<dyn Tool>>> {
@@ -729,7 +576,7 @@ pub mod test_support {
 
     /// Description of every tool the peripheral trap factory builds.
     #[cfg(any(unix, feature = "plugins-wasm-cranelift"))]
-    pub const PERIPHERAL_TRAP_TOOL: &str = "native peripheral trap tool";
+    pub(crate) const PERIPHERAL_TRAP_TOOL: &str = "native peripheral trap tool";
 
     #[cfg(any(unix, feature = "plugins-wasm-cranelift"))]
     static PERIPHERAL_TRAP_LOADS: std::sync::LazyLock<
@@ -741,7 +588,7 @@ pub mod test_support {
     /// `native-trap-tool-<name>`, builds one tool called `<name>`. Other
     /// boards get nothing, so tests that do not use trap boards see no change.
     #[cfg(any(unix, feature = "plugins-wasm-cranelift"))]
-    pub fn register_peripheral_trap() {
+    pub(crate) fn register_peripheral_trap() {
         static REGISTER: std::sync::Once = std::sync::Once::new();
         REGISTER.call_once(|| {
             crate::agent::loop_::register_peripheral_tools_fn(Box::new(|config| {
@@ -764,7 +611,7 @@ pub mod test_support {
 
     /// How many times the peripheral factory loaded `board`.
     #[cfg(unix)]
-    pub fn peripheral_trap_loads(board: &str) -> usize {
+    pub(crate) fn peripheral_trap_loads(board: &str) -> usize {
         PERIPHERAL_TRAP_LOADS
             .lock()
             .get(board)
@@ -809,7 +656,7 @@ pub mod test_support {
         }
     }
 
-    pub struct NoChannels;
+    pub(crate) struct NoChannels;
 
     impl ChannelSource for NoChannels {
         fn channel(&self, _alias: &str) -> Option<Arc<dyn Channel>> {
@@ -819,7 +666,7 @@ pub mod test_support {
 
     /// Recording providers and memory, the given tool source, no channels,
     /// and a no-op observer.
-    pub fn recording_capabilities(
+    pub(crate) fn recording_capabilities(
         providers: Arc<RecordingProviders>,
         memory: Arc<RecordingMemory>,
         tools: Arc<dyn ToolSource>,
@@ -834,7 +681,9 @@ pub mod test_support {
     }
 
     /// Capabilities around `providers`, with no-op memory, tools and channels.
-    pub fn capabilities_with_providers(providers: Arc<dyn ProviderSource>) -> RuntimeCapabilities {
+    pub(crate) fn capabilities_with_providers(
+        providers: Arc<dyn ProviderSource>,
+    ) -> RuntimeCapabilities {
         RuntimeCapabilities {
             providers,
             memory: Arc::new(RecordingMemory::default()),
@@ -848,14 +697,14 @@ pub mod test_support {
     /// drops it. Configured as an ambient provider route, it observes the
     /// effect itself: any request built from config instead of the supplied
     /// source must connect here first.
-    pub struct CountingEndpoint {
-        pub url: String,
-        pub connections: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) struct CountingEndpoint {
+        pub(crate) url: String,
+        pub(crate) connections: Arc<std::sync::atomic::AtomicUsize>,
         task: tokio::task::JoinHandle<()>,
     }
 
     impl CountingEndpoint {
-        pub fn connections(&self) -> usize {
+        pub(crate) fn connections(&self) -> usize {
             self.connections.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
@@ -866,7 +715,7 @@ pub mod test_support {
         }
     }
 
-    pub async fn counting_endpoint() -> CountingEndpoint {
+    pub(crate) async fn counting_endpoint() -> CountingEndpoint {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind the counting endpoint");
@@ -886,24 +735,31 @@ pub mod test_support {
         }
     }
 
-    pub const VISION_REFUSAL: &str = "this source does not serve the vision route";
-    pub const VISION_REPLY: &str = "vision stub reply";
+    pub(crate) const VISION_REFUSAL: &str = "this source does not serve the vision route";
+    pub(crate) const VISION_REPLY: &str = "vision stub reply";
 
-    /// A tiny valid PNG as an image marker, for image-bearing turns.
-    pub const IMAGE_TURN: &str = "describe this image [IMAGE:data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC]";
+    /// A tiny valid PNG carried by a typed message attachment.
+    pub(crate) fn image_turn() -> zeroclaw_api::model_provider::ChatMessage {
+        zeroclaw_api::model_provider::ChatMessage::user("describe this image").with_attachments(vec![
+            zeroclaw_api::media::AttachmentReference {
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+                target: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".into(),
+            },
+        ])
+    }
 
     /// Serves session starts with the text-only [`StubProvider`], records
     /// every vision-route request, and either refuses the route or serves it
     /// with [`VisionStubProvider`].
     #[derive(Default)]
-    pub struct VisionRouteProviders {
-        pub refuse_vision: bool,
-        pub seen: Mutex<Vec<SeenProviderRequest>>,
-        pub vision: Mutex<Vec<SeenProviderRequest>>,
+    pub(crate) struct VisionRouteProviders {
+        pub(crate) refuse_vision: bool,
+        pub(crate) seen: Mutex<Vec<SeenProviderRequest>>,
+        pub(crate) vision: Mutex<Vec<SeenProviderRequest>>,
     }
 
     impl VisionRouteProviders {
-        pub fn refusing() -> Self {
+        pub(crate) fn refusing() -> Self {
             Self {
                 refuse_vision: true,
                 ..Self::default()
@@ -938,7 +794,7 @@ pub mod test_support {
 
     /// A vision-capable provider that answers every request with
     /// [`VISION_REPLY`].
-    pub struct VisionStubProvider;
+    pub(crate) struct VisionStubProvider;
 
     #[async_trait]
     impl ModelProvider for VisionStubProvider {
@@ -963,6 +819,7 @@ pub mod test_support {
             _temperature: Option<f64>,
         ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
             Ok(zeroclaw_api::model_provider::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(VISION_REPLY.into()),
                 tool_calls: vec![],
                 usage: None,

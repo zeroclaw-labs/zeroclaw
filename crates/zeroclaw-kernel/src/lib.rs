@@ -7,6 +7,7 @@
 //! Core ZeroClaw kernel: agent loop, runtime composition, control plane,
 //! live config authority, hooks, identity, peers, subagent orchestration,
 //! narrow subsystem ports, and core agent-callable tools.
+pub mod session;
 
 pub use zeroclaw_i18n as i18n;
 pub use zeroclaw_infra::cli_input;
@@ -38,3 +39,5 @@ pub mod subagent;
 pub mod tools;
 
 pub use live_config_authority::{AgentExecutionCapability, LiveConfigAuthority};
+pub mod approval_gate;
+pub mod tool_execution;

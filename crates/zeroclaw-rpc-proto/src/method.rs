@@ -29,10 +29,13 @@ pub enum Method {
     SessionConfigure,
     SessionCancel,
     SessionGitBranch,
-    SessionReloadContext,
     SessionList,
     SessionListAcp,
     SessionMessages,
+    SessionEvents,
+    SessionEventsSubscribe,
+    SessionPayload,
+    SessionCompact,
     SessionState,
     SessionDelete,
     SessionApprove,
@@ -135,12 +138,6 @@ pub enum Method {
 
     // Certificates (mTLS client-cert lifecycle)
     CertRenew,
-    /// Redeem the presenting device's refresh grant. Admitted by the
-    /// certificate, not by `initialize`.
-    OidcRefresh,
-    /// Delete the presenting device's refresh grant. Admitted by the
-    /// certificate, not by `initialize`.
-    OidcSignOut,
 
     SopsList,
     SopsGet,
@@ -175,10 +172,13 @@ impl Method {
         (Method::SessionConfigure, "session/configure"),
         (Method::SessionCancel, "session/cancel"),
         (Method::SessionGitBranch, "session/git_branch"),
-        (Method::SessionReloadContext, "session/reload_context"),
         (Method::SessionList, "session/list"),
         (Method::SessionListAcp, "session/list-acp"),
         (Method::SessionMessages, "session/messages"),
+        (Method::SessionEvents, "session/events"),
+        (Method::SessionEventsSubscribe, "session/events-subscribe"),
+        (Method::SessionPayload, "session/payload"),
+        (Method::SessionCompact, "session/compact"),
         (Method::SessionState, "session/state"),
         (Method::SessionDelete, "session/delete"),
         (Method::SessionApprove, "session/approve"),
@@ -269,8 +269,6 @@ impl Method {
         (Method::QuickstartApply, "quickstart/apply"),
         (Method::QuickstartDismiss, "quickstart/dismiss"),
         (Method::CertRenew, "cert/renew"),
-        (Method::OidcRefresh, "auth/refresh"),
-        (Method::OidcSignOut, "auth/sign_out"),
         (Method::SopsList, "sops/list"),
         (Method::SopsGet, "sops/get"),
         (Method::SopsGraph, "sops/graph"),
@@ -334,10 +332,6 @@ impl Method {
             ),
             M::SessionCancel => (Typed("SessionIdParams"), Typed("SessionCancelResult")),
             M::SessionGitBranch => (Typed("SessionIdParams"), Typed("SessionGitBranchResult")),
-            M::SessionReloadContext => (
-                Typed("SessionIdParams"),
-                Typed("SessionReloadContextResult"),
-            ),
             M::SessionList => (Typed("SessionListParams"), Typed("SessionListResult")),
             M::SessionListAcp => (None, Typed("SessionListResult")),
             M::SessionMessages => (
@@ -345,7 +339,11 @@ impl Method {
                 Typed("SessionMessagesResult"),
             ),
             M::SessionState => (Typed("SessionIdParams"), Typed("SessionStateResult")),
-            M::SessionDelete => (Typed("SessionDeleteParams"), Typed("SessionDeleteResult")),
+            // These history endpoints expose the event API's cursor and
+            // payload shapes rather than defining a second wire model.
+            M::SessionEvents | M::SessionEventsSubscribe | M::SessionPayload => (Untyped, Untyped),
+            M::SessionCompact => (Typed("SessionIdParams"), Typed("SessionAppendResult")),
+            M::SessionDelete => (Typed("SessionIdParams"), Typed("SessionDeleteResult")),
             M::SessionApprove => (Typed("SessionApproveParams"), Typed("SessionApproveResult")),
             M::SessionKill => (Typed("SessionKillParams"), Typed("SessionKillResult")),
             M::SessionSteer => (Typed("SessionSteerParams"), Typed("SessionSteerResult")),
@@ -476,8 +474,6 @@ impl Method {
 
             // Transport-authenticated certificate renewal
             M::CertRenew => (Untyped, Untyped),
-            M::OidcRefresh => (Typed("OidcDeviceAuthParams"), Typed("OidcRefreshResult")),
-            M::OidcSignOut => (Typed("OidcDeviceAuthParams"), Typed("OidcSignOutResult")),
 
             // SOPs
             M::SopsList => (None, Untyped),

@@ -66,6 +66,7 @@ impl ScriptedModelProvider {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
             .collect();
         Self {
@@ -431,6 +432,7 @@ async fn run_tool_call_loop_enforces_sop_step_tool_scope() {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
             ChatResponse {
                 text: None,
@@ -442,6 +444,7 @@ async fn run_tool_call_loop_enforces_sop_step_tool_scope() {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
             ChatResponse {
                 text: None,
@@ -453,18 +456,21 @@ async fn run_tool_call_loop_enforces_sop_step_tool_scope() {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
             ChatResponse {
                 text: Some("step recovered".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
             ChatResponse {
                 text: Some("outer done".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
         ];
         if !native {

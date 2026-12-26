@@ -109,6 +109,9 @@ impl SkillCreator {
                     .with_context(|| format!("Failed to write {}", md_path.display()))?;
             }
             Err(err) => {
+                if zeroclaw_api::session_events::capture::is_capture_stopped(&err) {
+                    return Err(err);
+                }
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -160,13 +163,7 @@ impl SkillCreator {
         // A workspace can already contain an operator-installed skill with this name.
         match tokio::fs::create_dir(&skill_dir).await {
             Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                // An attempt that stopped after reserving the directory leaves it
-                // empty. Reuse only that; a directory with anything in it is kept.
-                if !is_empty_dir(&skill_dir).await {
-                    return Ok(None);
-                }
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
             Err(err) => {
                 return Err(err)
                     .with_context(|| format!("Failed to create {}", skill_dir.display()));
@@ -228,7 +225,6 @@ impl SkillCreator {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
-                    thinking_level: None,
                     thinking: None,
                 },
                 &mut Vec::new(),
@@ -341,7 +337,7 @@ impl SkillCreator {
                 .take_while(|&i| i <= 64)
                 .last()
                 .unwrap_or(0);
-            let truncated = trimmed.get(..safe_index).unwrap_or_default();
+            let truncated = &trimmed[..safe_index];
             truncated.trim_end_matches('-').to_string()
         } else {
             trimmed.to_string()
@@ -533,22 +529,6 @@ fn skill_manifest_path(skill_dir: &std::path::Path) -> Option<PathBuf> {
     None
 }
 
-/// True when `path` is a directory, not a link to one, and has no entries:
-/// what an attempt leaves behind when it stops between reserving the skill
-/// directory and writing the manifest.
-async fn is_empty_dir(path: &std::path::Path) -> bool {
-    let Ok(meta) = tokio::fs::symlink_metadata(path).await else {
-        return false;
-    };
-    if !meta.file_type().is_dir() {
-        return false;
-    }
-    let Ok(mut entries) = tokio::fs::read_dir(path).await else {
-        return false;
-    };
-    matches!(entries.next_entry().await, Ok(None))
-}
-
 /// Extract a skill's description from a manifest, dispatching on file type:
 /// YAML frontmatter for `SKILL.md`, TOML `[skill]` for `SKILL.toml`.
 fn extract_skill_description(manifest: &std::path::Path, content: &str) -> Option<String> {
@@ -599,121 +579,32 @@ fn extract_frontmatter_block(raw: &str) -> String {
     if text.starts_with("---\n") || text == "---" {
         return text.to_string();
     }
-    if let Some((_, after_delimiter)) = text.split_once("\n---\n") {
-        return format!("---\n{after_delimiter}");
+    if let Some(idx) = text.find("\n---\n") {
+        return text[idx + 1..].to_string();
     }
     text.to_string()
 }
 
-/// Extract `ToolCallRecord`s from the agent conversation history.
-/// Scans assistant messages for tool call patterns (both JSON and XML formats)
-/// and returns records for each unique tool invocation.
-///
-/// `known_tool_names` (lower-case) are the tools the turn could execute. Text
-/// replies are held to the same bar as the agent loop (`interpret_chat_response`):
-/// a reply that merely illustrates the protocol is skipped, and parsed calls
-/// naming a tool the loop would not run are dropped. Native `tool_calls`
-/// records were already executed, so they are not filtered.
+/// Extract typed `ToolCallRecord`s from the agent conversation history.
+/// Visible assistant text is never parsed as a tool protocol.
 pub fn extract_tool_calls_from_history(
     history: &[zeroclaw_providers::ChatMessage],
-    known_tool_names: &std::collections::HashSet<String>,
 ) -> Vec<ToolCallRecord> {
     let mut records = Vec::new();
-
-    for msg in history {
-        if msg.role != "assistant" {
+    for message in history {
+        if message.role != "assistant" {
             continue;
         }
-
-        // Try parsing as JSON (native tool_calls format).
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&msg.content)
-            && let Some(tool_calls) = value.get("tool_calls").and_then(|v| v.as_array())
-        {
-            for call in tool_calls {
-                let function = call.get("function").unwrap_or(call);
-                let Some(name) = function
-                    .get("name")
-                    .and_then(|n| n.as_str())
-                    .filter(|n| !n.is_empty())
-                else {
-                    continue;
-                };
-                let arguments = function
-                    .get("arguments")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("{}");
+        for call in &message.tool_calls {
+            let args = serde_json::from_str(&call.arguments).unwrap_or_default();
+            if !call.name.is_empty() {
                 records.push(ToolCallRecord {
-                    name: name.to_owned(),
-                    args: serde_json::from_str(arguments).unwrap_or_default(),
+                    name: call.name.clone(),
+                    args,
                 });
-            }
-            continue;
-        }
-
-        // Prompt-mode replies are stored verbatim, so the model may have used any
-        // of the formats the agent loop accepts (`<tool_call>` JSON, Anthropic
-        // `<invoke>`/`<parameter>`, ...). Reuse the loop's parser so a call the
-        // loop executed is also counted here; otherwise a turn whose first call
-        // used a different spelling falls below the 2-call threshold and no
-        // skill is created.
-        //
-        // Same guards as the loop: an explanatory example is not a call, and a
-        // parsed call only counts if it names a tool the turn knows (plain JSON
-        // such as `[{"name":"alpha"}]` also parses as calls).
-        if zeroclaw_tool_call_parser::looks_like_tool_protocol_example(&msg.content) {
-            continue;
-        }
-        let (_, parsed) = zeroclaw_tool_call_parser::parse_tool_calls(&msg.content);
-        if !parsed.is_empty() {
-            records.extend(
-                parsed
-                    .into_iter()
-                    .filter(|call| known_tool_names.contains(&call.name.to_ascii_lowercase()))
-                    .map(|call| ToolCallRecord {
-                        name: call.name,
-                        args: call.arguments,
-                    }),
-            );
-            continue;
-        }
-
-        // Fallback: XML tool call format `<tool_name>...</tool_name>`.
-        // Simple extraction for `<shell>{"command":"..."}</shell>` style tags.
-        let mut rest = msg.content.as_str();
-        while let Some((_, after_open)) = rest.split_once('<') {
-            let Some((tag, after_tag)) = after_open.split_once('>') else {
-                break;
-            };
-            // Skip closing tags and meta tags.
-            if tag.starts_with('/') || tag.starts_with('!') || tag.starts_with('?') {
-                rest = after_tag;
-                continue;
-            }
-            let tag_name = tag.split_whitespace().next().unwrap_or(tag);
-            let close_tag = format!("</{tag_name}>");
-            if let Some((inner, after_close)) = after_tag.split_once(close_tag.as_str()) {
-                let args: serde_json::Value =
-                    serde_json::from_str(inner.trim()).unwrap_or_default();
-                // Only add if it looks like a tool call (not HTML/formatting tags).
-                if tag_name != "tool_result"
-                    && tag_name != "tool_results"
-                    && !tag_name.contains(':')
-                    && known_tool_names.contains(&tag_name.to_ascii_lowercase())
-                    && args.is_object()
-                    && !args.as_object().is_none_or(|o| o.is_empty())
-                {
-                    records.push(ToolCallRecord {
-                        name: tag_name.to_string(),
-                        args,
-                    });
-                }
-                rest = after_close;
-            } else {
-                rest = after_tag;
             }
         }
     }
-
     records
 }
 
@@ -1175,73 +1066,6 @@ tags = ["auto-generated"]
         assert!(!installed.join("SKILL.toml").exists());
     }
 
-    fn enabled_creator(workspace: &std::path::Path) -> SkillCreator {
-        SkillCreator::new(
-            workspace.to_owned(),
-            SkillCreationConfig {
-                enabled: true,
-                ..Default::default()
-            },
-        )
-    }
-
-    #[tokio::test]
-    async fn empty_leftover_directory_does_not_block_its_name() {
-        let tmp = tempfile::tempdir().unwrap();
-        let creator = enabled_creator(tmp.path());
-        // An earlier attempt reserved the directory and stopped before the manifest.
-        let leftover = tmp.path().join("skills").join("new-skill");
-        tokio::fs::create_dir_all(&leftover).await.unwrap();
-        assert_eq!(
-            creator
-                .create_from_execution("new skill", &two_calls(), None)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("new-skill")
-        );
-        assert!(leftover.join("SKILL.toml").exists());
-    }
-
-    #[tokio::test]
-    async fn directory_holding_other_files_is_left_alone() {
-        let tmp = tempfile::tempdir().unwrap();
-        let creator = enabled_creator(tmp.path());
-        let notes = tmp.path().join("skills").join("notes-only");
-        tokio::fs::create_dir_all(&notes).await.unwrap();
-        tokio::fs::write(notes.join("README.txt"), "mine")
-            .await
-            .unwrap();
-        assert_eq!(
-            creator
-                .create_from_execution("notes only", &two_calls(), None)
-                .await
-                .unwrap(),
-            None
-        );
-        assert!(!notes.join("SKILL.toml").exists());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn link_to_an_empty_directory_is_left_alone() {
-        let tmp = tempfile::tempdir().unwrap();
-        let creator = enabled_creator(tmp.path());
-        let outside = tmp.path().join("outside");
-        let skills = tmp.path().join("skills");
-        tokio::fs::create_dir_all(&outside).await.unwrap();
-        tokio::fs::create_dir_all(&skills).await.unwrap();
-        std::os::unix::fs::symlink(&outside, skills.join("linked-skill")).unwrap();
-        assert_eq!(
-            creator
-                .create_from_execution("linked skill", &two_calls(), None)
-                .await
-                .unwrap(),
-            None
-        );
-        assert!(!outside.join("SKILL.toml").exists());
-    }
-
     #[tokio::test]
     async fn create_from_execution_with_dedup() {
         let dir = tempfile::tempdir().unwrap();
@@ -1288,106 +1112,10 @@ tags = ["auto-generated"]
         assert!(result.is_none());
     }
 
-    // ── Tool call extraction from history ────────────────────────
-
-    fn names(list: &[&str]) -> std::collections::HashSet<String> {
-        list.iter().map(|n| (*n).to_string()).collect()
-    }
-
-    #[test]
-    fn extracts_flat_and_wrapped_calls_without_reinterpreting_json_as_xml() {
-        let history = [ChatMessage::assistant(
-            serde_json::json!({
-                "content": "<example>{\"count\": 3}</example>",
-                "tool_calls": [
-                    {"name": "first", "arguments": "{\"count\":1}"},
-                    {"function": {"name": "second", "arguments": "{\"count\":2}"}}
-                ]
-            })
-            .to_string(),
-        )];
-        let calls = extract_tool_calls_from_history(
-            &history,
-            &names(&["glob_search", "file_read", "shell"]),
-        );
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].name, "first");
-        assert_eq!(calls[0].args["count"], 1);
-        assert_eq!(calls[1].name, "second");
-        assert_eq!(calls[1].args["count"], 2);
-    }
-
-    /// Replies recorded from a live prompt-mode (XML) run: the first reply used
-    /// the Anthropic `<invoke>` spelling (plus a stray U+FFFD and a made-up
-    /// `<tool_result>`), the second the `<tool_call>` JSON spelling. The loop
-    /// executed both calls, so both must be counted (>= 2 for skill creation).
-    #[test]
-    fn extracts_invoke_and_tool_call_spellings_the_loop_executed() {
-        let history = [
-            ChatMessage::assistant(
-                "<invoke name=\"glob_search\">\n<parameter name=\"pattern\">**/*.md</parameter>\n</invoke>\n\u{fffd}<tool_result>\n<tool_result>\n<invoke name=\"glob_search\">\n<parameter name=\"pattern\">**/*.md</parameter>\n</invoke>\n</tool_result>",
-            ),
-            ChatMessage::user("[Tool results]\nnotes-alpha.md"),
-            ChatMessage::assistant(
-                "<tool_call>\n{\"name\": \"file_read\", \"arguments\": {\"path\": \"notes-alpha.md\"}}\n</tool_call>",
-            ),
-        ];
-        let calls = extract_tool_calls_from_history(
-            &history,
-            &names(&["glob_search", "file_read", "shell"]),
-        );
-        // The loop parses the reply with the same parser and does not strip the
-        // made-up `<tool_result>`, so the repeated `<invoke>` inside it is a
-        // second `glob_search` the loop executes too. Pin that explicitly.
-        let seen: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(
-            seen,
-            ["glob_search", "glob_search", "file_read"],
-            "got {calls:?}"
-        );
-        assert_eq!(calls[2].args["path"], "notes-alpha.md");
-    }
-
-    /// A final answer that only illustrates the protocol is not tool use; the
-    /// loop skips it (`looks_like_tool_protocol_example`), so must extraction.
-    #[test]
-    fn explanatory_protocol_examples_are_not_counted() {
-        let history = [ChatMessage::assistant(
-            "Here are two examples of the format:\n<invoke name=\"glob_search\">\n<parameter name=\"pattern\">*.md</parameter>\n</invoke>\n<invoke name=\"file_read\">\n<parameter name=\"path\">a.md</parameter>\n</invoke>",
-        )];
-        let calls =
-            extract_tool_calls_from_history(&history, &names(&["glob_search", "file_read"]));
-        assert!(calls.is_empty(), "got {calls:?}");
-    }
-
-    /// Plain JSON answers parse as calls; only known tool names may count.
-    #[test]
-    fn json_answer_without_known_tools_is_not_counted() {
-        let history = [ChatMessage::assistant(
-            r#"[{"name":"alpha","arguments":{}},{"name":"beta","arguments":{}}]"#,
-        )];
-        let calls =
-            extract_tool_calls_from_history(&history, &names(&["glob_search", "file_read"]));
-        assert!(calls.is_empty(), "got {calls:?}");
-    }
-
-    #[test]
-    fn unknown_tool_names_are_dropped_from_text_replies() {
-        let history = [ChatMessage::assistant(
-            "<tool_call>\n{\"name\": \"file_read\", \"arguments\": {\"path\": \"a\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"mystery\", \"arguments\": {}}\n</tool_call>",
-        )];
-        let calls = extract_tool_calls_from_history(&history, &names(&["file_read"]));
-        assert_eq!(calls.len(), 1, "got {calls:?}");
-        assert_eq!(calls[0].name, "file_read");
-    }
-
     #[test]
     fn extract_from_empty_history() {
         let history = vec![];
-        let records = extract_tool_calls_from_history(
-            &history,
-            &names(&["glob_search", "file_read", "shell"]),
-        );
+        let records = extract_tool_calls_from_history(&history);
         assert!(records.is_empty());
     }
 
@@ -1395,11 +1123,33 @@ tags = ["auto-generated"]
     fn extract_from_user_messages_only() {
         use zeroclaw_providers::ChatMessage;
         let history = vec![ChatMessage::user("hello"), ChatMessage::user("world")];
-        let records = extract_tool_calls_from_history(
-            &history,
-            &names(&["glob_search", "file_read", "shell"]),
-        );
+        let records = extract_tool_calls_from_history(&history);
         assert!(records.is_empty());
+    }
+
+    #[test]
+    fn extract_uses_typed_calls_and_keeps_protocol_examples_inert() {
+        use zeroclaw_providers::{ChatMessage, ToolCall};
+        let history = vec![
+            ChatMessage::assistant(
+                r#"{"tool_calls":[{"function":{"name":"fake","arguments":"{}"}}]}"#,
+            ),
+            ChatMessage::assistant(r#"<shell>{"command":"example"}</shell>"#),
+            ChatMessage::assistant_tool_calls(
+                "visible narration",
+                vec![ToolCall {
+                    id: "call-1".into(),
+                    name: "shell".into(),
+                    arguments: r#"{"command":"pwd"}"#.into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+        ];
+        let records = extract_tool_calls_from_history(&history);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].name, "shell");
+        assert_eq!(records[0].args, serde_json::json!({"command":"pwd"}));
     }
 
     // ── Fuzz-like tests for slug ─────────────────────────────────
@@ -1664,7 +1414,7 @@ tags = ["auto-generated"]
             daily_limit_usd: 0.001, // very low limit
             ..zeroclaw_config::schema::CostConfig::default()
         };
-        let tracker = Arc::new(CostTracker::new(cost_config, cost_dir.path()).unwrap());
+        let tracker = Arc::new(CostTracker::new(cost_config, cost_dir.path(), "jsonl").unwrap());
         // Pre-record usage that already exceeds the daily limit.
         tracker
             .record_usage(crate::cost::types::TokenUsage::new(

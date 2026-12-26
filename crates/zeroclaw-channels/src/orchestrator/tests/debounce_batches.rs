@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use zeroclaw_api::channel::ChannelMessage;
-use zeroclaw_api::media::{MarkerKind, MediaAttachment, RenderedMarker};
+use zeroclaw_api::media::{AttachmentKind, AttachmentReference, MediaAttachment};
 use zeroclaw_config::schema::{ChannelsConfig, Config};
 use zeroclaw_runtime::hooks::{HookHandler, HookResult, HookRunner};
 
@@ -65,9 +65,9 @@ fn photo() -> ChannelMessage {
         file_name: "original.png".into(),
         data: vec![1, 2, 3],
         mime_type: Some("image/png".into()),
-        marker: Some(RenderedMarker {
+        marker: Some(AttachmentReference {
             target: "signal_files/saved.png".into(),
-            kind: MarkerKind::Image,
+            kind: AttachmentKind::Image,
         }),
     });
     message

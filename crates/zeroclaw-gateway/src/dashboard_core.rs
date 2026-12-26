@@ -169,20 +169,15 @@ struct TuiIdentity {
 /// leaves the place taken while the creation is still under way. A creation
 /// the chat stopped waiting for lets go of the session's place but keeps the
 /// account's share until the core's answer settles it.
-pub(crate) type Place = Arc<PlaceGuard>;
+type Place = Arc<PlaceGuard>;
 
-pub(crate) struct PlaceGuard {
+struct PlaceGuard {
     binding: Arc<CoreBinding>,
     core_id: parking_lot::Mutex<Option<String>>,
     account: parking_lot::Mutex<Option<AccountPlace>>,
 }
 
 impl PlaceGuard {
-    /// Whether this place is charged to the given dashboard sign-in.
-    pub(crate) fn belongs_to_sign_in(&self, binding: &Arc<CoreBinding>) -> bool {
-        Arc::ptr_eq(&self.binding, binding)
-    }
-
     fn hold(&self, core_id: &str, chat: OpenChat) {
         self.binding
             .held
@@ -576,7 +571,7 @@ pub(crate) struct CoreChat {
     /// The connection the conversation was created or last rebound on: the
     /// one its turns' updates and approval requests reach.
     bound: Arc<RpcClient>,
-    /// How many times [`Self::renew`] has replaced `client`, counted here
+    /// How many times [`Self::renew`] renewed the binding, counted here
     /// and nowhere else. A renewal can wait on the identity provider, so a
     /// caller that checked the session before a call compares this to tell
     /// whether one came between.
@@ -784,10 +779,9 @@ impl CoreChat {
         Arc::clone(&self.bound)
     }
 
-    /// A new connection in place of one whose binding the core no longer
-    /// honours (`AUTH_REQUIRED`), presenting the chat's own identity, so the
-    /// conversation stays the chat's. The old one is not cut off: a turn
-    /// running on it ends normally. A second refusal ends the session.
+    /// Revalidate a live connection in place, so a turn waiting on approval
+    /// observes the same identity's refreshed credential. A lost connection is
+    /// replaced using the chat's identity. A second refusal ends the session.
     ///
     /// Signing out ends the session, not the token kept here, which may
     /// still verify: the wait stops when the session ends. The handshake
@@ -798,6 +792,39 @@ impl CoreChat {
     /// ([`Redial`]), not through this.
     pub(crate) async fn renew(&mut self) -> Result<(), CoreFailure> {
         let ended = self.ended();
+        if self.client.state() == ConnectionState::Connected {
+            let params = serde_json::to_value(
+                ConnectOptions {
+                    auth_token: Some(self.credential.bearer.to_string()),
+                    auth_provider: Some(format!("oidc.{}", self.caller.session.alias)),
+                    tui_id: Some(self.identity.id.clone()),
+                    tui_sig: Some(self.identity.sig.clone()),
+                    ..ConnectOptions::default()
+                }
+                .initialize_params(),
+            )
+            .map_err(|error| CoreFailure::Lost(error.to_string()))?;
+            let published = self.caller.auth.inbound.generation();
+            let revalidate = async {
+                let mut result = self
+                    .client
+                    .request(Method::Initialize, params.clone())
+                    .await;
+                if matches!(&result, Err(ClientError::Rpc(error)) if error.code == AUTH_REQUIRED)
+                    && self.caller.auth.inbound.generation() != published
+                {
+                    result = self.client.request(Method::Initialize, params).await;
+                }
+                result.map_err(|error| self.caller.failure(error))
+            };
+            tokio::select! {
+                biased;
+                () = ended.cancelled() => return Err(CoreFailure::SessionEnded),
+                result = revalidate => { result?; }
+            }
+            self.renewals += 1;
+            return Ok(());
+        }
         let kept = self
             .closing
             .as_ref()
@@ -1280,15 +1307,6 @@ pub(crate) fn core_caller(
     })
 }
 
-/// Share the sign-in and account conversation budgets across dashboard transports.
-pub(crate) fn take_conversation_place(
-    core: &CoreRpc,
-    binding: &Arc<CoreBinding>,
-    principal: &str,
-) -> Result<Place, CoreFailure> {
-    binding.take_place(core.accounts.take(principal)?)
-}
-
 impl CoreCaller {
     /// A connection of its own presenting `credential`, and `identity` when
     /// there is one. A refusal ends the session, without asking the identity
@@ -1342,11 +1360,11 @@ impl CoreCaller {
         if self.session.ended.is_cancelled() {
             return Err(CoreFailure::SessionEnded);
         }
-        let place = take_conversation_place(
-            &self.core,
-            &self.binding,
-            self.session.principal().id.as_str(),
-        )?;
+        let account = self
+            .core
+            .accounts
+            .take(self.session.principal().id.as_str())?;
+        let place = self.binding.take_place(account)?;
         let credential = self
             .auth
             .core_credential(&self.session)
@@ -1711,103 +1729,16 @@ pub(crate) fn agent_not_allowed() -> Response {
 // serves goes to the core, anything else (an administrator's session
 // included) to the handler unchanged.
 
-use zeroclaw_infra::acp_session_store::AcpSessionStore;
-
-#[derive(Clone)]
-pub(crate) struct CutoverWebChat {
-    pub(crate) store: Arc<AcpSessionStore>,
-    pub(crate) turns: Arc<crate::acp::AcpTurnHub>,
-}
-
-pub(crate) type Cutover = Option<Extension<CutoverWebChat>>;
-
-fn is_legacy_session(state: &AppState, headers: &HeaderMap, id: &str) -> bool {
-    !id.starts_with(crate::GW_SESSION_PREFIX)
-        && crate::api::require_auth(state, headers).is_ok()
-        && state
-            .session_backend
-            .as_ref()
-            .is_some_and(|store| store.session_exists(id))
-}
-
-async fn operator_webchat_id(
-    store: &Arc<AcpSessionStore>,
-    id: String,
-) -> anyhow::Result<Option<String>> {
-    let store = Arc::clone(store);
-    tokio::task::spawn_blocking(move || store.operator_webchat_id(&id)).await?
-}
-
-fn webchat_store_error(error: impl std::fmt::Display) -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({"error": error.to_string()})),
-    )
-        .into_response()
-}
-
-async fn webchat_store_result(
-    state: &AppState,
-    headers: &HeaderMap,
-    store: Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
-    op: impl FnOnce(
-        &zeroclaw_infra::acp_session_store::AcpSessionStore,
-    ) -> anyhow::Result<Option<Value>>
-    + Send
-    + 'static,
-) -> Response {
-    if let Err(e) = crate::api::require_auth(state, headers) {
-        return e.into_response();
-    }
-    match tokio::task::spawn_blocking(move || op(&store)).await {
-        Ok(Ok(Some(value))) => Json(value).into_response(),
-        Ok(Ok(None)) => CoreFailure::NotFound.into_response(),
-        Ok(Err(e)) => webchat_store_error(e),
-        Err(e) => webchat_store_error(e),
-    }
-}
-
 /// `GET /api/sessions`.
-pub(crate) async fn sessions_list(
+pub async fn sessions_list(
     State(state): State<AppState>,
-    cutover: Cutover,
     core: Option<Extension<CoreRpc>>,
     dashboard: Option<Extension<Arc<DashboardAuth>>>,
     headers: HeaderMap,
 ) -> Response {
-    match (
-        core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly),
-        cutover,
-    ) {
-        (Some(caller), _) => caller.sessions_list(),
-        (None, Some(Extension(CutoverWebChat { store, .. }))) => {
-            let legacy_state = state.clone();
-            webchat_store_result(&state, &headers, store, move |s| {
-                let show_titles = legacy_state.config.read().gateway.session_titles;
-                let mut sessions = s
-                    .operator_webchats()?
-                    .into_iter()
-                    .map(|(session, name)| {
-                        let mut entry = json!({
-                            "session_id": session.session_uuid,
-                            "session_key": format!("{}{}", crate::GW_SESSION_PREFIX, session.session_uuid),
-                            "channel_id": null,
-                            "agent_alias": session.agent_alias,
-                            "created_at": session.created_at,
-                            "last_activity": session.last_activity,
-                            "message_count": session.message_count,
-                        });
-                        crate::api::add_session_labels(&mut entry, name, session.title, show_titles);
-                        entry
-                    })
-                    .collect::<Vec<_>>();
-                sessions.extend(crate::api::legacy_session_list(&legacy_state, false));
-                sessions.sort_by(|a, b| b["last_activity"].as_str().cmp(&a["last_activity"].as_str()));
-                Ok(Some(json!({"sessions":sessions})))
-            })
-            .await
-        }
-        (None, None) => crate::api::handle_api_sessions_list(State(state), headers)
+    match core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly) {
+        Some(caller) => caller.sessions_list(),
+        None => crate::api::handle_api_sessions_list(State(state), headers)
             .await
             .into_response(),
     }
@@ -1815,311 +1746,69 @@ pub(crate) async fn sessions_list(
 
 /// `GET /api/sessions/{id}/messages`. A scoped session's conversation ends
 /// with its chat and is never reopened, so it has no transcript to load.
-pub(crate) async fn session_messages(
+pub async fn session_messages(
     State(state): State<AppState>,
-    cutover: Cutover,
     core: Option<Extension<CoreRpc>>,
     dashboard: Option<Extension<Arc<DashboardAuth>>>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    match (
-        core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly),
-        cutover,
-    ) {
-        (Some(_), _) => CoreFailure::NotFound.into_response(),
-        (None, Some(Extension(CutoverWebChat { store, .. })))
-            if !is_legacy_session(&state, &headers, &id) =>
-        {
-            webchat_store_result(&state, &headers, store, move |s| {
-                let rows = match s.operator_webchat_id(&id)? {
-                    Some(session_id) => s.operator_webchat_history(&session_id)?,
-                    None => Vec::new(),
-                };
-                let messages = rows
-                    .into_iter()
-                    .map(|row| {
-                        json!({
-                            "role": row.message.role,
-                            "content": row.message.content,
-                            "created_at": row.created_at,
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                Ok(Some(
-                    json!({"session_id":id,"messages":messages,"session_persistence":true}),
-                ))
-            })
-            .await
-        }
-        (None, _) => crate::api::handle_api_session_messages(State(state), headers, Path(id))
+    match core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly) {
+        Some(_) => CoreFailure::NotFound.into_response(),
+        None => crate::api::handle_api_session_messages(State(state), headers, Path(id))
             .await
             .into_response(),
     }
 }
 
 /// `PUT /api/sessions/{id}`. Not offered for a scoped session's chats.
-pub(crate) async fn session_rename(
+pub async fn session_rename(
     State(state): State<AppState>,
-    cutover: Cutover,
     core: Option<Extension<CoreRpc>>,
     dashboard: Option<Extension<Arc<DashboardAuth>>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    match (
-        core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly),
-        cutover,
-    ) {
-        (Some(_), _) => CoreFailure::NotFound.into_response(),
-        (None, Some(Extension(CutoverWebChat { store, .. })))
-            if !is_legacy_session(&state, &headers, &id) =>
-        {
-            let Some(name) = body["name"]
-                .as_str()
-                .map(str::trim)
-                .filter(|n| !n.is_empty())
-                .map(str::to_owned)
-            else {
-                return StatusCode::BAD_REQUEST.into_response();
-            };
-            webchat_store_result(&state, &headers, store, move |s| {
-                let Some(session_id) = s.operator_webchat_id(&id)? else {
-                    return Ok(None);
-                };
-                Ok(s.rename_operator_webchat(&session_id, &name)?
-                    .then(|| json!({"session_id":id,"name":name})))
-            })
-            .await
-        }
-        (None, _) => {
-            crate::api::handle_api_session_rename(State(state), headers, Path(id), Json(body))
-                .await
-                .into_response()
-        }
-    }
-}
-
-/// `DELETE /api/sessions/{id}`. Not offered for a scoped session's chats,
-/// whose conversations close when the chat does.
-pub(crate) async fn session_delete(
-    State(state): State<AppState>,
-    cutover: Cutover,
-    core: Option<Extension<CoreRpc>>,
-    dashboard: Option<Extension<Arc<DashboardAuth>>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    match (
-        core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly),
-        cutover,
-    ) {
-        (Some(_), _) => CoreFailure::NotFound.into_response(),
-        (None, Some(Extension(CutoverWebChat { store, turns })))
-            if !is_legacy_session(&state, &headers, &id) =>
-        {
-            if let Err(e) = crate::api::require_auth(&state, &headers) {
-                return e.into_response();
-            }
-            let id = match operator_webchat_id(&store, id).await {
-                Ok(Some(id)) => id,
-                Ok(None) => return CoreFailure::NotFound.into_response(),
-                Err(error) => return webchat_store_error(error),
-            };
-            let Ok(permit) = turns.acquire_for_webchat_delete(&id).await else {
-                return StatusCode::CONFLICT.into_response();
-            };
-            let queue = Arc::clone(&state.session_queue);
-            let legacy = state.session_backend.clone();
-            webchat_store_result(&state, &headers, store, move |s| {
-                Ok(s.delete_operator_webchat(&id, legacy.as_deref())?.then(|| {
-                    turns.forget_deleted_webchat(&permit);
-                    queue.advance_generation(&id);
-                    json!({"session_id":id,"deleted":true})
-                }))
-            })
-            .await
-        }
-        (None, _) => crate::api::handle_api_session_delete(State(state), headers, Path(id))
+    match core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly) {
+        Some(_) => CoreFailure::NotFound.into_response(),
+        None => crate::api::handle_api_session_rename(State(state), headers, Path(id), Json(body))
             .await
             .into_response(),
     }
 }
 
-/// `POST /api/sessions/{id}/messages`.
-pub(crate) async fn session_message_post(
+/// `DELETE /api/sessions/{id}`. Not offered for a scoped session's chats,
+/// whose conversations close when the chat does.
+pub async fn session_delete(
     State(state): State<AppState>,
-    cutover: Cutover,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(body): Json<crate::api::SessionMessagePostBody>,
-) -> Response {
-    let Some(Extension(CutoverWebChat { store, .. })) =
-        cutover.filter(|_| !is_legacy_session(&state, &headers, &id))
-    else {
-        return crate::api::handle_api_session_message_post(
-            State(state),
-            headers,
-            Path(id),
-            Json(body),
-        )
-        .await
-        .into_response();
-    };
-    if let Err(denied) = crate::api::require_auth(&state, &headers) {
-        return denied.into_response();
-    }
-    if body.content.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":"content is required"})),
-        )
-            .into_response();
-    }
-    let id = match operator_webchat_id(&store, id).await {
-        Ok(Some(id)) => id,
-        Ok(None) => return CoreFailure::NotFound.into_response(),
-        Err(error) => return webchat_store_error(error),
-    };
-    let permit = match state.session_queue.acquire(&id).await {
-        Ok(permit) => permit,
-        Err(e) => {
-            let status = match e {
-                crate::session_queue::SessionQueueError::QueueFull { .. } => {
-                    StatusCode::TOO_MANY_REQUESTS
-                }
-                crate::session_queue::SessionQueueError::Timeout { .. } => {
-                    StatusCode::REQUEST_TIMEOUT
-                }
-            };
-            return (status, Json(json!({"error":e.to_string()}))).into_response();
-        }
-    };
-    let queue = Arc::clone(&state.session_queue);
-    let events = state.event_tx.clone();
-    webchat_store_result(&state, &headers, store, move |store| {
-        let _permit = permit;
-        if !store.append_operator_webchat_message(&id, &body.content)? {
-            return Ok(None);
-        }
-        queue.advance_generation(&id);
-        let _ = events.send(json!({
-            "type": "message",
-            "session_id": id,
-            "role": "assistant",
-            "content": body.content,
-            "source": "api",
-            "chat_transport": "acp",
-            "timestamp": chrono::Utc::now().to_rfc3339(),
-        }));
-        Ok(Some(json!({
-            "status": "ok",
-            "session_id": id,
-            "message": {"role": "assistant", "content": body.content},
-            "session_persistence": true,
-        })))
-    })
-    .await
-}
-
-/// `GET /api/sessions/running`.
-pub(crate) async fn sessions_running(
-    State(state): State<AppState>,
-    cutover: Cutover,
-    headers: HeaderMap,
-    query: Query<crate::api::RunningSessionsQuery>,
-) -> Response {
-    let Some(Extension(CutoverWebChat { store, turns })) = cutover else {
-        return crate::api::handle_api_sessions_running(State(state), headers, query)
-            .await
-            .into_response();
-    };
-    if query.activity_only {
-        return crate::api::handle_api_sessions_running(State(state), headers, query)
-            .await
-            .into_response();
-    }
-    let busy_state = state.clone();
-    webchat_store_result(&state, &headers, store, move |store| {
-        let sessions: Vec<_> = store
-            .operator_webchats()?
-            .into_iter()
-            .filter(|(session, _)| turns.operator_running_turn(&session.session_uuid).is_some())
-            .map(|(session, _)| {
-                json!({
-                    "session_id": session.session_uuid,
-                    "created_at": session.created_at,
-                    "last_activity": session.last_activity,
-                    "message_count": session.message_count,
-                })
-            })
-            .collect();
-        Ok(Some(json!({
-            "busy": crate::api::runtime_work_is_busy(&busy_state),
-            "sessions": sessions,
-        })))
-    })
-    .await
-}
-
-/// `GET /api/sessions/{id}/state`.
-pub(crate) async fn session_state(
-    State(state): State<AppState>,
-    cutover: Cutover,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    let Some(Extension(CutoverWebChat { store, turns })) =
-        cutover.filter(|_| !is_legacy_session(&state, &headers, &id))
-    else {
-        return crate::api::handle_api_session_state(State(state), headers, Path(id))
-            .await
-            .into_response();
-    };
-    webchat_store_result(&state, &headers, store, move |store| {
-        let Some(session_id) = store.operator_webchat_id(&id)? else { return Ok(None); };
-        Ok(Some(match turns.operator_running_turn(&session_id) {
-            Some((turn_id, started_at)) => json!({
-                "session_id": id, "state": "running", "turn_id": turn_id.to_string(), "turn_started_at": started_at.to_rfc3339(),
-            }),
-            None => json!({"session_id": id, "state": "idle"}),
-        }))
-    })
-    .await
-}
-
-/// `POST /api/sessions/{id}/abort`.
-pub(crate) async fn session_abort(
-    State(state): State<AppState>,
-    cutover: Cutover,
     core: Option<Extension<CoreRpc>>,
     dashboard: Option<Extension<Arc<DashboardAuth>>>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Some(caller) = core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly) {
-        return caller.session_abort(&id).await;
-    }
-    let Some(Extension(CutoverWebChat { store, turns })) =
-        cutover.filter(|_| !is_legacy_session(&state, &headers, &id))
-    else {
-        return crate::api::handle_api_session_abort(State(state), headers, Path(id))
+    match core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly) {
+        Some(_) => CoreFailure::NotFound.into_response(),
+        None => crate::api::handle_api_session_delete(State(state), headers, Path(id))
             .await
-            .into_response();
-    };
-    webchat_store_result(&state, &headers, store, move |store| {
-        let aborted = store
-            .operator_webchat_id(&id)?
-            .is_some_and(|id| turns.cancel_turn(&id, None) == Ok(true));
-        let status = if aborted {
-            "aborted"
-        } else {
-            "no_active_response"
-        };
-        Ok(Some(json!({"status": status})))
-    })
-    .await
+            .into_response(),
+    }
+}
+
+/// `POST /api/sessions/{id}/abort`.
+pub async fn session_abort(
+    State(state): State<AppState>,
+    core: Option<Extension<CoreRpc>>,
+    dashboard: Option<Extension<Arc<DashboardAuth>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    match core_caller(&state, &headers, core, dashboard, Reach::ScopedOnly) {
+        Some(caller) => caller.session_abort(&id).await,
+        None => crate::api::handle_api_session_abort(State(state), headers, Path(id))
+            .await
+            .into_response(),
+    }
 }
 
 /// `GET /api/status`.
@@ -2191,7 +1880,7 @@ mod tests {
         AliasedAgentConfig, Config, OidcConfig, OidcValidation, PermissionProfileConfig,
         RiskProfileConfig, RuntimeProfileConfig, WireApi,
     };
-    use zeroclaw_infra::session_backend::SessionBackend as _;
+    use zeroclaw_infra::session_repository::SessionRepository;
     use zeroclaw_rpc_proto::MAX_FRAME_BYTES;
     use zeroclaw_runtime::rpc::context::RpcContext;
     use zeroclaw_runtime::rpc::inproc::InprocConnector;
@@ -2591,10 +2280,13 @@ mod tests {
             ctx.tui_registry = Arc::new(zeroclaw_runtime::rpc::tui_identity::TuiRegistry::new(
                 &key_dir,
             ));
-            ctx.session_backend = Some(Arc::new(
-                zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&config.data_dir)
-                    .expect("sqlite session backend"),
+            ctx.session_repository = Some(Arc::new(
+                zeroclaw_session_host::open_repository(config)
+                    .expect("standard session repository"),
             ));
+            ctx.native_sessions = Some(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                ctx.config.clone(),
+            )));
             let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
             hooks.register(Box::new(GatedHooks {
                 start: Arc::clone(gates.0),
@@ -2861,12 +2553,6 @@ mod tests {
                 .route("/api/sessions/{id}/abort", post(session_abort))
                 .route("/api/status", get(status))
                 .route("/api/agents/available", get(agents_available))
-                .route(
-                    "/acp",
-                    get(crate::acp::handle_ws_acp).layer(Extension(Arc::new(
-                        crate::acp::AcpTurnHub::new(Arc::clone(&self.state.session_queue)),
-                    ))),
-                )
                 .route("/ws/chat", get(crate::ws::handle_ws_chat))
                 .with_state(self.state.clone())
                 .layer(Extension(self.core.clone()))
@@ -2952,388 +2638,6 @@ mod tests {
         addr
     }
 
-    async fn open_scoped_acp(
-        addr: SocketAddr,
-        cookie: &str,
-        agent: Option<&str>,
-        resume: Option<&str>,
-    ) -> Result<ChatSocket, tokio_tungstenite::tungstenite::Error> {
-        let mut path =
-            agent.map_or_else(|| "/acp".to_owned(), |agent| format!("/acp?agent={agent}"));
-        if let Some(sid) = resume {
-            path.push_str(&format!("&resumeSession={sid}"));
-        }
-        let mut request = dashboard_ws_request(addr, cookie, &path);
-        request
-            .headers_mut()
-            .insert("sec-websocket-protocol", "zeroclaw.acp.v1".parse().unwrap());
-        connect_async(request).await.map(|(socket, _)| socket)
-    }
-
-    async fn send_acp(socket: &mut ChatSocket, id: u64, method: &str, params: Value) {
-        socket
-            .send(ClientMessage::Text(
-                json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
-                    .to_string()
-                    .into(),
-            ))
-            .await
-            .unwrap();
-    }
-
-    async fn receive_acp(socket: &mut ChatSocket, id: u64) -> Value {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let message = socket.next().await.unwrap().unwrap();
-                let frame: Value = serde_json::from_str(&message.into_text().unwrap()).unwrap();
-                if frame["id"] == id {
-                    return frame;
-                }
-            }
-        })
-        .await
-        .expect("ACP response")
-    }
-
-    async fn call_acp(socket: &mut ChatSocket, id: u64, method: &str, params: Value) -> Value {
-        send_acp(socket, id, method, params).await;
-        receive_acp(socket, id).await
-    }
-
-    #[tokio::test]
-    async fn scoped_acp_preserves_owner_and_tool_grants_and_closes_when_grants_narrow() {
-        let fixture = Fixture::new().await;
-        let addr = serve(fixture.router()).await;
-        let (alice, _) = fixture.sign_in("alice").await;
-        let (bob, _) = fixture.sign_in("bob").await;
-        let mut alice = open_scoped_acp(addr, &alice, Some("support"), None)
-            .await
-            .unwrap();
-        let mut bob = open_scoped_acp(addr, &bob, Some("support"), None)
-            .await
-            .unwrap();
-        let created = call_acp(
-            &mut alice,
-            1,
-            "session/new",
-            json!({
-                "interactionSurface": "webchat",
-            }),
-        )
-        .await;
-        let sid = created["result"]["sessionId"].as_str().unwrap();
-        let restore = call_acp(&mut bob, 1, "session/resume", json!({"sessionId":sid})).await;
-        assert_eq!(restore["error"]["code"], FORBIDDEN, "{restore}");
-
-        let marker = "scoped-acp-tool-ceiling";
-        let prompt = call_acp(
-            &mut alice,
-            2,
-            "session/prompt",
-            json!({
-                "sessionId":sid,"prompt":[{"type":"text","text":marker}],
-            }),
-        )
-        .await;
-        assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
-        assert!(prompt.get("_meta").is_none(), "{prompt}");
-        assert_eq!(prompt["result"]["_meta"]["zeroclawTurn"]["sessionId"], sid);
-        assert!(model_requests_with(&fixture._model, marker).await > 0);
-        assert!(offered_tools(&fixture._model, marker).await.is_empty());
-
-        fixture.narrow_profile("chat-user", |profile| {
-            profile
-                .grants
-                .get_mut(&Resource::Sessions)
-                .unwrap()
-                .retain(|verb| *verb != Verb::Delete);
-        });
-        send_acp(&mut alice, 3, "session/list", json!({})).await;
-        let (frames, code) = read_to_close(&mut alice).await;
-        assert!(frames.is_empty(), "{frames:?}");
-        assert_eq!(code, Some(crate::dashboard_session::WS_CLOSE_ACCESS_LOST));
-    }
-
-    #[tokio::test]
-    async fn scoped_acp_shares_the_sign_in_budget_and_denies_steering() {
-        use zeroclaw_api::jsonrpc::error_codes::{SESSION_BUSY, SESSION_LIMIT_REACHED};
-
-        let fixture = Fixture::new().await;
-        let addr = serve(fixture.router()).await;
-        let (cookie, _) = fixture.sign_in("alice").await;
-        let mut legacy = open_chat(addr, &cookie, "support", "web-1").await.unwrap();
-        let _ = legacy.next().await.unwrap().unwrap();
-        let mut sockets = Vec::new();
-        for _ in 1..MAX_LIVE_CONVERSATIONS {
-            sockets.push(
-                open_scoped_acp(addr, &cookie, Some("support"), None)
-                    .await
-                    .unwrap(),
-            );
-        }
-        let mut over_budget = open_scoped_acp(addr, &cookie, Some("support"), None)
-            .await
-            .unwrap();
-        let (_, code) = read_to_close(&mut over_budget).await;
-        assert_eq!(code, Some(WS_CLOSE_CONVERSATION_LIMIT));
-
-        let socket = sockets.first_mut().unwrap();
-        let missing = call_acp(
-            socket,
-            1,
-            "session/prompt",
-            json!({
-                "sessionId":"missing","prompt":[{"type":"text","text":"hello"}],
-            }),
-        )
-        .await;
-        assert_eq!(missing["error"]["code"], SESSION_NOT_FOUND, "{missing}");
-        let created = call_acp(socket, 2, "session/new", json!({})).await;
-        let sid = created["result"]["sessionId"].as_str().unwrap();
-        let over_limit = call_acp(socket, 3, "session/new", json!({})).await;
-        assert_eq!(
-            over_limit["error"]["code"], SESSION_LIMIT_REACHED,
-            "{over_limit}"
-        );
-
-        send_acp(
-            socket,
-            4,
-            "session/prompt",
-            json!({
-                "sessionId":sid,"prompt":[{"type":"text","text":"slow please"}],
-            }),
-        )
-        .await;
-        let busy = call_acp(
-            socket,
-            5,
-            "session/prompt",
-            json!({
-                "sessionId":sid,"prompt":[{"type":"text","text":"second prompt"}],
-            }),
-        )
-        .await;
-        assert_eq!(busy["error"]["code"], SESSION_BUSY, "{busy}");
-        let denied = call_acp(
-            socket,
-            6,
-            "_zeroclaw/session/steer",
-            json!({
-                "sessionId":sid,"content":"another step",
-            }),
-        )
-        .await;
-        assert_eq!(denied["error"]["code"], FORBIDDEN, "{denied}");
-        assert_eq!(
-            receive_acp(socket, 4).await["result"]["stopReason"],
-            "end_turn"
-        );
-        assert_eq!(
-            model_requests_with(&fixture._model, "second prompt").await,
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn scoped_acp_limits_the_websocket_message_before_decoding() {
-        let fixture = Fixture::new().await;
-        let addr = serve(fixture.router()).await;
-        let (cookie, _) = fixture.sign_in("alice").await;
-        for (agent, status) in [(None, 400), (Some("forbidden"), 403)] {
-            let refused = open_scoped_acp(addr, &cookie, agent, None)
-                .await
-                .unwrap_err();
-            assert!(matches!(
-                refused,
-                tokio_tungstenite::tungstenite::Error::Http(response)
-                    if response.status().as_u16() == status
-            ));
-        }
-        let mut socket = open_scoped_acp(addr, &cookie, Some("support"), None)
-            .await
-            .unwrap();
-        assert_eq!(
-            call_acp(&mut socket, 1, "initialize", json!({"protocolVersion":1})).await["result"]["protocolVersion"],
-            1
-        );
-        let oversized = json!({
-            "jsonrpc":"2.0","id":2,"method":"initialize",
-            "params":{"protocolVersion":1,"padding":"x".repeat(MAX_FRAME_BYTES as usize)},
-        });
-        if let Err(error) = socket
-            .send(ClientMessage::Text(oversized.to_string().into()))
-            .await
-        {
-            assert!(matches!(
-                error,
-                tokio_tungstenite::tungstenite::Error::Io(error)
-                    if matches!(error.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe)
-            ));
-            return;
-        }
-        let (frames, _) = read_to_close(&mut socket).await;
-        assert!(frames.is_empty(), "{frames:?}");
-    }
-
-    async fn receive_acp_method(socket: &mut ChatSocket, method: &str) -> Value {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let message = socket.next().await.unwrap().unwrap();
-                let frame: Value = serde_json::from_str(&message.into_text().unwrap()).unwrap();
-                if frame["method"] == method {
-                    return frame;
-                }
-            }
-        })
-        .await
-        .expect("ACP method")
-    }
-
-    #[tokio::test]
-    async fn scoped_acp_reconnected_close_and_stop_wait_for_the_original_turn() {
-        let fixture = Fixture::with_config(asking_file_read).await;
-        let addr = serve(fixture.router()).await;
-        let (cookie, _) = fixture.sign_in("alice").await;
-        for method in ["session/close", "session/stop"] {
-            let mut origin = open_scoped_acp(addr, &cookie, Some("support"), None)
-                .await
-                .unwrap();
-            let created = call_acp(&mut origin, 1, "session/new", json!({})).await;
-            let sid = created["result"]["sessionId"].as_str().unwrap();
-            let params = json!({"sessionId":sid});
-            send_acp(
-                &mut origin,
-                2,
-                "session/prompt",
-                json!({"sessionId":sid,"prompt":"please read the note"}),
-            )
-            .await;
-            receive_acp_method(&mut origin, "session/request_permission").await;
-            origin.close(None).await.unwrap();
-            read_to_close(&mut origin).await;
-
-            let mut replacement = open_scoped_acp(addr, &cookie, Some("support"), Some(sid))
-                .await
-                .unwrap();
-            let resume = call_acp(&mut replacement, 3, "session/resume", params.clone()).await;
-            assert!(resume["result"].is_object(), "{resume}");
-            let attached = call_acp(
-                &mut replacement,
-                4,
-                "_zeroclaw/session/reattach",
-                params.clone(),
-            )
-            .await;
-            assert_eq!(attached["result"]["inFlight"], true, "{attached}");
-            let ended = call_acp(&mut replacement, 5, method, params.clone()).await;
-            assert!(ended["result"].is_object(), "{ended}");
-            assert!(
-                fixture.state.session_queue.try_acquire(sid).await.is_ok(),
-                "{method} returned while the original turn still held its permit"
-            );
-            let resumed = call_acp(&mut replacement, 6, "session/resume", params.clone()).await;
-            assert!(resumed["result"].is_object(), "{resumed}");
-            let replay = call_acp(&mut replacement, 7, "_zeroclaw/session/reattach", params).await;
-            assert_eq!(replay["result"]["inFlight"], false, "{replay}");
-            let done = receive_acp_method(&mut replacement, "_zeroclaw/turn_complete").await;
-            assert_eq!(
-                done["params"]["result"]["stopReason"], "cancelled",
-                "{done}"
-            );
-            replacement.close(None).await.unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn scoped_acp_reconnects_at_capacity_and_answers_pending_approval() {
-        let fixture = Fixture::with_config(asking_file_read).await;
-        let note = fixture
-            .config
-            .agent_workspace_dir("support")
-            .join("note.txt");
-        std::fs::create_dir_all(note.parent().unwrap()).unwrap();
-        let marker = "reconnected ACP read this fixture note";
-        std::fs::write(note, marker).unwrap();
-        let addr = serve(fixture.router()).await;
-        let (cookie, _) = fixture.sign_in("alice").await;
-        let mut sockets = Vec::new();
-        for _ in 0..MAX_LIVE_CONVERSATIONS {
-            sockets.push(
-                open_scoped_acp(addr, &cookie, Some("support"), None)
-                    .await
-                    .unwrap(),
-            );
-        }
-        let mut origin = sockets.pop().unwrap();
-        let created = call_acp(&mut origin, 1, "session/new", json!({})).await;
-        let sid = created["result"]["sessionId"].as_str().unwrap();
-        send_acp(
-            &mut origin,
-            2,
-            "session/prompt",
-            json!({
-                "sessionId":sid,"prompt":[{"type":"text","text":"please read the note"}],
-            }),
-        )
-        .await;
-        let original = receive_acp_method(&mut origin, "session/request_permission").await;
-        origin.close(None).await.unwrap();
-        read_to_close(&mut origin).await;
-
-        let mut replacement = open_scoped_acp(addr, &cookie, Some("support"), Some(sid))
-            .await
-            .unwrap();
-        let forbidden = call_acp(&mut replacement, 3, "session/new", json!({})).await;
-        assert_eq!(forbidden["error"]["code"], FORBIDDEN);
-        let resume = call_acp(
-            &mut replacement,
-            4,
-            "session/resume",
-            json!({"sessionId":sid}),
-        )
-        .await;
-        assert!(resume["result"].is_object(), "{resume}");
-        let reattach = call_acp(
-            &mut replacement,
-            5,
-            "_zeroclaw/session/reattach",
-            json!({"sessionId":sid}),
-        )
-        .await;
-        assert_eq!(reattach["result"]["inFlight"], true, "{reattach}");
-        let replay = receive_acp_method(&mut replacement, "session/request_permission").await;
-        assert_eq!(replay["id"], original["id"]);
-        let mut duplicate = open_scoped_acp(addr, &cookie, Some("support"), Some(sid))
-            .await
-            .unwrap();
-        assert_eq!(
-            read_to_close(&mut duplicate).await.1,
-            Some(WS_CLOSE_CONVERSATION_LIMIT)
-        );
-
-        let allowed = replay["params"]["options"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|option| option["kind"] == "allow_once")
-            .unwrap();
-        replacement
-            .send(ClientMessage::Text(
-                json!({
-                    "jsonrpc":"2.0","id":replay["id"],
-                    "result":{"outcome":{"outcome":"selected","optionId":allowed["optionId"]}}
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
-            .unwrap();
-        let done = receive_acp_method(&mut replacement, "_zeroclaw/turn_complete").await;
-        assert_eq!(done["params"]["result"]["stopReason"], "end_turn", "{done}");
-        assert!(model_requests_with(&fixture._model, marker).await > 0);
-    }
-
     /// Drive `open` until the core has started creating its session behind
     /// the armed start gate, then drop it there, as a caller that gives up
     /// mid-creation does. Waiting on the gate, not a fixed timeout, keeps a
@@ -3370,28 +2674,7 @@ mod tests {
         agent: &str,
         session_id: &str,
     ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
-        dashboard_ws_request(
-            addr,
-            cookie,
-            &format!("/ws/chat?agent={agent}&session_id={session_id}"),
-        )
-    }
-
-    fn dashboard_ws_request(
-        addr: SocketAddr,
-        cookie: &str,
-        path: &str,
-    ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
-        assert!(
-            addr.ip().is_loopback(),
-            "the test fixture serves only loopback"
-        );
-        let mut request = axum::http::Uri::builder()
-            .scheme("ws")
-            .authority(addr.to_string())
-            .path_and_query(path)
-            .build()
-            .unwrap()
+        let mut request = format!("ws://{addr}/ws/chat?agent={agent}&session_id={session_id}")
             .into_client_request()
             .unwrap();
         let headers = request.headers_mut();
@@ -3535,6 +2818,21 @@ mod tests {
         .expect("the handshake succeeds")
     }
 
+    fn stored_transcript(
+        fixture: &Fixture,
+        core_id: &str,
+    ) -> Vec<zeroclaw_api::model_provider::ChatMessage> {
+        SessionRepository::new(&fixture.config.data_dir)
+            .expect("standard session repository")
+            .load_session(core_id)
+            .expect("stored context")
+            .expect("stored session")
+            .messages
+            .iter()
+            .flat_map(zeroclaw_api::model_provider::ConversationMessage::chat_messages)
+            .collect()
+    }
+
     /// Wait until the core no longer holds `core_id` live, then show its
     /// transcript is still there: closed, not deleted.
     async fn assert_closed_not_deleted(fixture: &Fixture, core_id: &str) {
@@ -3551,10 +2849,7 @@ mod tests {
         })
         .await
         .expect("the conversation is closed");
-        let durable =
-            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&fixture.config.data_dir)
-                .expect("sqlite session backend");
-        let transcript = durable.load(&format!("rpc_{core_id}"));
+        let transcript = stored_transcript(fixture, core_id);
         assert!(
             transcript
                 .iter()
@@ -3705,12 +3000,12 @@ mod tests {
         // The core ran the chat as alice: on disk, where it outlives every
         // connection, the conversation is hers.
         let durable =
-            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&fixture.config.data_dir)
-                .expect("sqlite session backend");
+            SessionRepository::new(&fixture.config.data_dir).expect("standard session repository");
         assert_eq!(
             durable
-                .get_session_metadata(&format!("rpc_{core_id}"))
-                .and_then(|metadata| metadata.principal_id)
+                .session_principal(&core_id)
+                .expect("stored owner")
+                .flatten()
                 .as_deref(),
             Some(alice_session.principal().id.as_str()),
             "the conversation belongs to the signed-in principal"
@@ -4587,10 +3882,7 @@ mod tests {
             Some(crate::dashboard_session::WS_CLOSE_SESSION_ENDED),
             "{frames:?}"
         );
-        let durable =
-            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&fixture.config.data_dir)
-                .expect("sqlite session backend");
-        let transcript = durable.load(&format!("rpc_{core_id}"));
+        let transcript = stored_transcript(&fixture, &core_id);
         assert!(
             !transcript
                 .iter()
@@ -4622,10 +3914,7 @@ mod tests {
             "{frames:?}"
         );
         assert_closed_not_deleted(&fixture, &core_id).await;
-        let durable =
-            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(&fixture.config.data_dir)
-                .expect("sqlite session backend");
-        let transcript = durable.load(&format!("rpc_{core_id}"));
+        let transcript = stored_transcript(&fixture, &core_id);
         assert!(
             !transcript
                 .iter()
@@ -5725,7 +5014,7 @@ mod tests {
                 ),
                 (
                     Method::SessionRename,
-                    json!({ "session_id": core_id, "name": "taken" }),
+                    json!({ "session_id": core_id, "title": "taken" }),
                 ),
                 (
                     Method::SessionNew,
@@ -8556,269 +7845,5 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_still_charged(&fixture, &caller, before, held_from, (0, 1)).await;
         assert_charge_returned(&fixture, &caller).await;
-    }
-
-    #[derive(Default)]
-    struct ParkedAcpUsageLookup {
-        calls: std::sync::atomic::AtomicUsize,
-        entered: tokio::sync::Notify,
-        release: tokio::sync::Notify,
-        dropped: CancellationToken,
-    }
-
-    struct UsageDropGuard(CancellationToken);
-    impl Drop for UsageDropGuard {
-        fn drop(&mut self) {
-            self.0.cancel();
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl crate::api_codex_usage::CodexUsageLookup for ParkedAcpUsageLookup {
-        async fn lookup(
-            &self,
-            _config: &Config,
-            _route: &str,
-        ) -> Result<
-            zeroclaw_providers::openai_codex::usage::CodexUsage,
-            zeroclaw_providers::openai_codex::usage::CodexUsageError,
-        > {
-            use zeroclaw_providers::openai_codex::usage::{CodexUsage, CodexUsageWindow};
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let _guard = UsageDropGuard(self.dropped.clone());
-            self.entered.notify_one();
-            self.release.notified().await;
-            Ok(CodexUsage {
-                five_hour: Some(CodexUsageWindow {
-                    used_percent: Some(37.5),
-                    resets_at: None,
-                }),
-                weekly: None,
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn acp_codex_usage_enforces_operator_auth_live_route_and_revocation() {
-        let fixture = Fixture::new().await;
-        let lookup = Arc::new(ParkedAcpUsageLookup::default());
-        let lookup_ext: Arc<dyn crate::api_codex_usage::CodexUsageLookup> = lookup.clone();
-        let addr = serve(fixture.router().layer(Extension(lookup_ext))).await;
-
-        // Scoped users cannot inspect the shared server Codex subscription.
-        let (alice_cookie, _) = fixture.sign_in("alice").await;
-        let mut scoped_ws = open_scoped_acp(addr, &alice_cookie, Some("support"), None)
-            .await
-            .unwrap();
-        let _ = call_acp(
-            &mut scoped_ws,
-            1,
-            "initialize",
-            json!({"protocolVersion": 1}),
-        )
-        .await;
-        let scoped_sid =
-            call_acp(&mut scoped_ws, 2, "session/new", json!({})).await["result"]["sessionId"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-        let denied = call_acp(
-            &mut scoped_ws,
-            3,
-            "_zeroclaw/session/codex_usage",
-            json!({"sessionId": scoped_sid}),
-        )
-        .await;
-        assert_eq!(denied["result"]["status"], "unavailable");
-        assert_eq!(denied["result"]["reason"], "not_permitted");
-        assert_eq!(lookup.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-
-        // Signed-in administrators check the live ACP session's route, supersede
-        // older checks, and drop results if the route changes in flight.
-        let (root_cookie, _) = fixture.sign_in("root").await;
-        let mut admin_ws = open_scoped_acp(addr, &root_cookie, Some("support"), None)
-            .await
-            .unwrap();
-        let _ = call_acp(
-            &mut admin_ws,
-            1,
-            "initialize",
-            json!({"protocolVersion": 1}),
-        )
-        .await;
-        let admin_sid = call_acp(
-            &mut admin_ws,
-            2,
-            "session/new",
-            json!({"agentAlias": "support", "interactionSurface": "webchat"}),
-        )
-        .await["result"]["sessionId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-
-        send_acp(
-            &mut admin_ws,
-            10,
-            "_zeroclaw/session/codex_usage",
-            json!({"sessionId": admin_sid, "route": "caller.ignored"}),
-        )
-        .await;
-        tokio::time::timeout(Duration::from_secs(3), lookup.entered.notified())
-            .await
-            .expect("first lookup entered");
-        send_acp(
-            &mut admin_ws,
-            11,
-            "_zeroclaw/session/codex_usage",
-            json!({"sessionId": admin_sid}),
-        )
-        .await;
-        let superseded = receive_acp(&mut admin_ws, 10).await;
-        assert_eq!(superseded["result"]["status"], "unavailable");
-        assert_eq!(superseded["result"]["reason"], "unavailable");
-        tokio::time::timeout(Duration::from_secs(3), lookup.entered.notified())
-            .await
-            .expect("second lookup entered");
-        lookup.release.notify_one();
-        let ok = receive_acp(&mut admin_ws, 11).await;
-        assert_eq!(ok["result"]["status"], "ok", "{ok}");
-        assert_eq!(ok["result"]["route"], "openai.test-provider");
-        assert_eq!(ok["result"]["five_hour"]["used_percent"], 37.5);
-
-        send_acp(
-            &mut admin_ws,
-            12,
-            "_zeroclaw/session/codex_usage",
-            json!({"sessionId": admin_sid}),
-        )
-        .await;
-        tokio::time::timeout(Duration::from_secs(3), lookup.entered.notified())
-            .await
-            .expect("third lookup entered");
-        fixture.state.publish_test_config(|config| {
-            let provider = config
-                .providers
-                .models
-                .ensure("openai", "replacement")
-                .unwrap();
-            provider.api_key = Some("test-key".into());
-            provider.model = Some("test-model".into());
-            config.agents.get_mut("support").unwrap().model_provider = "openai.replacement".into();
-        });
-        lookup.release.notify_one();
-        let stale = receive_acp(&mut admin_ws, 12).await;
-        assert_eq!(stale["result"]["status"], "unavailable");
-        assert_eq!(stale["result"]["reason"], "route_unavailable");
-
-        // Revoking administrator privilege mid-lookup withholds the completed
-        // usage reply and closes the socket with 4403.
-        let fixture = Fixture::new().await;
-        let lookup = Arc::new(ParkedAcpUsageLookup::default());
-        let lookup_ext: Arc<dyn crate::api_codex_usage::CodexUsageLookup> = lookup.clone();
-        let router = fixture.router().layer(Extension(lookup_ext));
-        let addr = serve(router.clone()).await;
-        let (root_cookie, _) = fixture.sign_in("root").await;
-        let mut admin_ws = open_scoped_acp(addr, &root_cookie, Some("support"), None)
-            .await
-            .unwrap();
-        let _ = call_acp(
-            &mut admin_ws,
-            1,
-            "initialize",
-            json!({"protocolVersion": 1}),
-        )
-        .await;
-        let admin_sid = call_acp(
-            &mut admin_ws,
-            2,
-            "session/new",
-            json!({"agentAlias": "support", "interactionSurface": "webchat"}),
-        )
-        .await["result"]["sessionId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        send_acp(
-            &mut admin_ws,
-            13,
-            "_zeroclaw/session/codex_usage",
-            json!({"sessionId": admin_sid}),
-        )
-        .await;
-        tokio::time::timeout(Duration::from_secs(3), lookup.entered.notified())
-            .await
-            .expect("revoked lookup entered");
-        fixture.narrow_profile("admin", |profile| profile.admin = false);
-        lookup.release.notify_one();
-        let close_code = tokio::time::timeout(Duration::from_secs(5), async {
-            while let Some(msg) = admin_ws.next().await {
-                match msg.unwrap() {
-                    ClientMessage::Close(frame) => return frame.map(|f| f.code.into()),
-                    ClientMessage::Text(text) => {
-                        let frame: Value = serde_json::from_str(&text).unwrap();
-                        assert_ne!(frame["id"], 13, "revoked socket must not receive usage");
-                    }
-                    _ => {}
-                }
-            }
-            None
-        })
-        .await
-        .expect("socket should close on admin revocation");
-        assert_eq!(close_code, Some(4403_u16));
-
-        // Signing out while a lookup is still parked aborts the lookup future
-        // immediately and closes the socket with 4401.
-        let lookup = Arc::new(ParkedAcpUsageLookup::default());
-        let lookup_ext: Arc<dyn crate::api_codex_usage::CodexUsageLookup> = lookup.clone();
-        let fixture = Fixture::new().await;
-        let addr = serve(fixture.router().layer(Extension(lookup_ext))).await;
-        let (root_cookie, root_session) = fixture.sign_in("root").await;
-        let mut admin_ws = open_scoped_acp(addr, &root_cookie, Some("support"), None)
-            .await
-            .unwrap();
-        let _ = call_acp(
-            &mut admin_ws,
-            1,
-            "initialize",
-            json!({"protocolVersion": 1}),
-        )
-        .await;
-        let admin_sid = call_acp(
-            &mut admin_ws,
-            2,
-            "session/new",
-            json!({"agentAlias": "support", "interactionSurface": "webchat"}),
-        )
-        .await["result"]["sessionId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        send_acp(
-            &mut admin_ws,
-            14,
-            "_zeroclaw/session/codex_usage",
-            json!({"sessionId": admin_sid}),
-        )
-        .await;
-        tokio::time::timeout(Duration::from_secs(3), lookup.entered.notified())
-            .await
-            .expect("signed-out lookup entered");
-        fixture.auth.end(&root_session);
-        tokio::time::timeout(Duration::from_secs(3), lookup.dropped.cancelled())
-            .await
-            .expect("lookup future must be dropped immediately on sign-out");
-        let close_code = tokio::time::timeout(Duration::from_secs(5), async {
-            while let Some(msg) = admin_ws.next().await {
-                if let ClientMessage::Close(frame) = msg.unwrap() {
-                    return frame.map(|f| f.code.into());
-                }
-            }
-            None
-        })
-        .await
-        .expect("socket should close on sign-out");
-        assert_eq!(close_code, Some(4401_u16));
     }
 }

@@ -152,6 +152,7 @@ impl Tool for RoundCountingTool {
 
 fn round_response(text: &str, ids: &[&str], input_tokens: u64) -> zeroclaw_providers::ChatResponse {
     zeroclaw_providers::ChatResponse {
+        output_blocks: Vec::new(),
         text: Some(text.into()),
         tool_calls: ids
             .iter()

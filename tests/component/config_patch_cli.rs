@@ -117,15 +117,13 @@ fn test_state(config: Config) -> AppState {
         mdns_peer_registry: gateway::nodes::mdns::MdnsPeerRegistry::default(),
         path_prefix: String::new(),
         web_dist_dir: None,
-        session_backend: None,
+        native_sessions: None,
         session_queue: Arc::new(gateway::session_queue::SessionActorQueue::new(8, 30, 600)),
         device_registry: None,
         canvas_store: zeroclaw_runtime::tools::CanvasStore::new(),
         #[cfg(feature = "webauthn")]
         webauthn: None,
-        cancel_tokens: Arc::new(std::sync::Mutex::new(
-            gateway::GatewayCancellationRegistry::default(),
-        )),
+        cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         tui_registry: None,
         sop_engine: None,
@@ -289,58 +287,6 @@ fn run_cli_set_output(config_dir: &std::path::Path, prop: &str, value: &str) -> 
         .stderr(Stdio::piped())
         .output()
         .expect("run zeroclaw config set")
-}
-
-#[test]
-fn config_set_and_patch_persist_a2a_peers() {
-    let dir = tempfile::tempdir().unwrap();
-    let config_path = dir.path().join("config.toml");
-    std::fs::write(
-        &config_path,
-        r#"schema_version = 4
-[[a2a.client.peers]]
-name = "existing"
-base_url = "http://localhost:9000"
-"#,
-    )
-    .unwrap();
-
-    for (name, port) in [("existing", 9001), ("from_set", 9002)] {
-        let output = run_cli_set_output(
-            dir.path(),
-            &format!("a2a.client.peers.{name}.base_url"),
-            &format!("http://localhost:{port}"),
-        );
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    run_cli_patch_success(
-        dir.path(),
-        br#"[{"op":"add","path":"/a2a/client/peers/from_patch/base_url","value":"http://localhost:9003"}]"#,
-    );
-
-    let invalid = run_cli_set_output(dir.path(), "a2a.client.peers.typo.unknown_field", "value");
-    assert!(!invalid.status.success());
-
-    let saved: Config = toml::from_str(&std::fs::read_to_string(config_path).unwrap()).unwrap();
-    let peers: Vec<_> = saved
-        .a2a
-        .client
-        .peers
-        .iter()
-        .map(|peer| (peer.name.as_str(), peer.base_url.as_str()))
-        .collect();
-    assert_eq!(
-        peers,
-        [
-            ("existing", "http://localhost:9001"),
-            ("from_set", "http://localhost:9002"),
-            ("from_patch", "http://localhost:9003"),
-        ]
-    );
 }
 
 fn saved_vector_weight(config_dir: &std::path::Path) -> f64 {
@@ -562,152 +508,6 @@ fn config_patch_json_missing_value_field_emits_structured_error_envelope() {
             .expect("message")
             .contains("missing `value` field"),
         "message should describe the missing `value` field: {envelope}"
-    );
-}
-
-/// The rejection is recorded just before the process exits with status 1. It
-/// has to be in the trace log afterwards: the exit waits for the log writer
-/// instead of ending with the event still queued for it.
-#[test]
-fn config_patch_json_rejection_is_in_the_trace_log_after_the_exit() {
-    let config_dir = tempfile::tempdir().expect("temp config dir");
-    let out = Command::new(env!("CARGO_BIN_EXE_zeroclaw"))
-        .env("ZEROCLAW_CONFIG_DIR", config_dir.path())
-        .env_remove("RUST_LOG")
-        .args(["config", "patch", "--json", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .and_then(|mut child| {
-            {
-                use std::io::Write;
-                child
-                    .stdin
-                    .as_mut()
-                    .expect("child stdin")
-                    .write_all(br#"[{"op":"add","path":"/gateway/host"}]"#)?;
-            }
-            child.wait_with_output()
-        })
-        .expect("run zeroclaw config patch");
-    assert_eq!(out.status.code(), Some(1), "the patch should be rejected");
-
-    let log = config_dir.path().join("data/state/runtime-trace.jsonl");
-    let text = std::fs::read_to_string(&log)
-        .unwrap_or_else(|err| panic!("no trace log at {}: {err}", log.display()));
-    let rows: Vec<serde_json::Value> = text
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("every trace row is one JSON object"))
-        .collect();
-    assert!(
-        rows.iter().any(|row| {
-            row["message"] == "config patch op rejected: missing `value` field"
-                && row["attributes"]["op_index"] == 0
-        }),
-        "the rejection is not in the trace log:\n{text}"
-    );
-}
-
-/// A config whose trace log cannot be written: a directory sits where the
-/// file should be. `verifiable_intent` is enabled so that start-up records an
-/// event, which then fails to write and gives the exit something to report.
-fn config_dir_with_unwritable_trace_log() -> tempfile::TempDir {
-    let config_dir = tempfile::tempdir().expect("temp config dir");
-    let blocked_log = config_dir.path().join("blocked-runtime-log");
-    std::fs::create_dir(&blocked_log).expect("occupy the log destination with a directory");
-    let log_path = toml::Value::String(blocked_log.to_string_lossy().into_owned());
-    std::fs::write(
-        config_dir.path().join("config.toml"),
-        format!(
-            "schema_version = 4\n\n[observability]\nlog_persistence = \"rolling\"\n\
-             log_persistence_path = {log_path}\n\n[verifiable_intent]\nenabled = true\n"
-        ),
-    )
-    .expect("write config.toml");
-    config_dir
-}
-
-/// Run `zeroclaw config <args>` with `patch_doc` on stdin. `RUST_LOG=warn`,
-/// unlike the `off` the other helpers here use, lets the start-up warning be
-/// recorded, so that there is a write to fail.
-fn run_config_with_warnings_recorded(
-    config_dir: &std::path::Path,
-    args: &[&str],
-    patch_doc: &[u8],
-) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_zeroclaw"))
-        .env("ZEROCLAW_CONFIG_DIR", config_dir)
-        .env("RUST_LOG", "warn")
-        .arg("config")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .and_then(|mut child| {
-            {
-                use std::io::Write;
-                child
-                    .stdin
-                    .as_mut()
-                    .expect("child stdin")
-                    .write_all(patch_doc)?;
-            }
-            child.wait_with_output()
-        })
-        .expect("run zeroclaw config")
-}
-
-/// With `--json` the caller reads stderr as one JSON document. A trace log
-/// that could not be written must not add a warning line to it.
-#[test]
-fn config_patch_json_rejection_stays_one_json_document_when_the_trace_log_is_unwritable() {
-    let config_dir = config_dir_with_unwritable_trace_log();
-    let out = run_config_with_warnings_recorded(
-        config_dir.path(),
-        &["patch", "--json", "-"],
-        br#"[{"op":"add","path":"/gateway/host"}]"#,
-    );
-    assert_eq!(out.status.code(), Some(1), "the patch should be rejected");
-    let stderr = String::from_utf8(out.stderr).expect("stderr is UTF-8");
-    let envelope: serde_json::Value = serde_json::from_str(&stderr)
-        .unwrap_or_else(|err| panic!("stderr is not one JSON document ({err}):\n{stderr}"));
-    assert_eq!(envelope["op_index"], 0, "{envelope}");
-}
-
-/// The same for `config get --json` on a property that does not exist.
-#[test]
-fn config_get_json_error_stays_one_json_document_when_the_trace_log_is_unwritable() {
-    let config_dir = config_dir_with_unwritable_trace_log();
-    let out = run_config_with_warnings_recorded(
-        config_dir.path(),
-        &["get", "no.such.property", "--json"],
-        b"",
-    );
-    assert_eq!(out.status.code(), Some(1), "the property does not exist");
-    let stderr = String::from_utf8(out.stderr).expect("stderr is UTF-8");
-    let envelope: serde_json::Value = serde_json::from_str(&stderr)
-        .unwrap_or_else(|err| panic!("stderr is not one JSON document ({err}):\n{stderr}"));
-    assert_eq!(envelope["path"], "no.such.property", "{envelope}");
-}
-
-/// Without `--json` the same failure is said on stderr, with its cause.
-#[test]
-fn an_unwritable_trace_log_is_reported_when_the_command_exits() {
-    let config_dir = config_dir_with_unwritable_trace_log();
-    let out = run_config_with_warnings_recorded(
-        config_dir.path(),
-        &["patch", "-"],
-        br#"[{"op":"add","path":"/gateway/host"}]"#,
-    );
-    assert_eq!(out.status.code(), Some(1), "the patch should be rejected");
-    let stderr = String::from_utf8(out.stderr).expect("stderr is UTF-8");
-    assert!(
-        stderr.contains("warning: the trace log may be missing events:")
-            && stderr.contains("opening log file")
-            && stderr.contains("blocked-runtime-log"),
-        "the exit did not say the trace log could not be written:\n{stderr}"
     );
 }
 
@@ -1287,6 +1087,240 @@ fn agent_targeting_config_commands_fail_closed_while_daemon_owns_config() {
     assert!(!config.agents.contains_key("recreated"));
 }
 
+fn seed_provider_rename_config(config_dir: &std::path::Path) {
+    let config = format!(
+        r#"schema_version = {}
+locale = "en"
+
+[providers.models.ollama.original]
+model = "local-model"
+
+[providers.tts.elevenlabs.original]
+
+[risk_profiles.default]
+
+[agents.fixture]
+model_provider = "ollama.original"
+tts_provider = "elevenlabs.original"
+risk_profile = "default"
+"#,
+        zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+    );
+    std::fs::write(config_dir.join("config.toml"), config).expect("seed provider aliases");
+}
+
+fn run_provider_rename(config_dir: &std::path::Path, category: &str, family: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_zeroclaw"))
+        .current_dir(config_dir)
+        .env("ZEROCLAW_CONFIG_DIR", config_dir)
+        .env_remove("ZEROCLAW_DATA_DIR")
+        .env_remove("ZEROCLAW_WORKSPACE")
+        .env("RUST_LOG", "off")
+        .arg("--config-dir")
+        .arg(config_dir)
+        .args([
+            "providers",
+            "rename",
+            category,
+            family,
+            "original",
+            "renamed",
+        ])
+        .output()
+        .expect("run provider rename CLI")
+}
+
+fn seed_native_provider_rename_family(
+    data_dir: &std::path::Path,
+    backend: zeroclaw_infra::session_events::installation::NativeBackend,
+) {
+    use zeroclaw_api::session_events::{
+        AppendRequest, BranchId, CaptureMode, EventActor, EventCursor, EventData, SessionEvent,
+        SessionStreamId,
+    };
+    use zeroclaw_infra::session_events::installation::NativeBackend;
+
+    zeroclaw_infra::session_events::upgrade::upgrade_installation(data_dir, backend, |_| {
+        "fixture".into()
+    })
+    .expect("upgrade format");
+
+    let store = zeroclaw_infra::session_events::open_event_store(
+        data_dir,
+        match backend {
+            NativeBackend::Sqlite => "sqlite",
+            NativeBackend::Jsonl => "jsonl",
+        },
+    )
+    .expect("open native store");
+    let stream = SessionStreamId::new();
+    let mut event = SessionEvent::typed(
+        stream,
+        EventData::SessionStarted {
+            session_id: zeroclaw_api::session_events::SessionId::from(stream.to_string()),
+            owning_agent: "fixture".into(),
+            capture_mode: CaptureMode::Native,
+            owner_principal_id: None,
+        },
+        EventActor::System {
+            component: "fixture".into(),
+        },
+    )
+    .expect("native event");
+    event.branch_id = Some(BranchId::new());
+    store
+        .append_batch(AppendRequest {
+            stream_id: stream,
+            expected_head: EventCursor::beginning(stream),
+            idempotency_key: "initialize".into(),
+            events: vec![event],
+            payloads: vec![],
+            erasure_reference_commitment: None,
+        })
+        .expect("initialize native family");
+}
+
+#[test]
+fn model_provider_rename_cli_without_native_history_updates_saved_config() {
+    let config_dir = tempfile::tempdir().unwrap();
+    seed_provider_rename_config(config_dir.path());
+    let output = run_provider_rename(config_dir.path(), "models", "ollama");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let config: Config =
+        toml::from_str(&std::fs::read_to_string(config_dir.path().join("config.toml")).unwrap())
+            .unwrap();
+    assert!(config.providers.models.find("ollama", "original").is_none());
+    assert!(config.providers.models.find("ollama", "renamed").is_some());
+    assert_eq!(config.agents["fixture"].model_provider, "ollama.renamed");
+    assert_eq!(config.agents["fixture"].tts_provider, "elevenlabs.original");
+}
+
+#[test]
+fn model_provider_rename_cli_preserves_native_frozen_and_migrating_history() {
+    use zeroclaw_infra::session_events::installation::{InstallationGuard, NativeBackend};
+    for phase in ["sqlite", "jsonl", "frozen", "migrating"] {
+        let config_dir = tempfile::tempdir().unwrap();
+        seed_provider_rename_config(config_dir.path());
+        let data_dir = config_dir.path().join("data");
+        if phase == "frozen" {
+            std::fs::create_dir_all(data_dir.join("sessions")).unwrap();
+            std::fs::write(data_dir.join("sessions/broken.jsonl"), b"invalid json\n").unwrap();
+            assert!(
+                zeroclaw_infra::session_events::upgrade::upgrade_installation(
+                    &data_dir,
+                    NativeBackend::Sqlite,
+                    |_| "fixture".into(),
+                )
+                .is_err()
+            );
+        } else {
+            seed_native_provider_rename_family(
+                &data_dir,
+                if phase == "jsonl" {
+                    NativeBackend::Jsonl
+                } else {
+                    NativeBackend::Sqlite
+                },
+            );
+            if phase == "migrating" {
+                // A failed target open leaves the actual migration's durable fence.
+                std::fs::write(
+                    data_dir.join("sessions/session-events-jsonl"),
+                    b"blocked target",
+                )
+                .unwrap();
+                assert!(
+                    zeroclaw_infra::session_events::migration::migrate_installation(
+                        &data_dir,
+                        NativeBackend::Jsonl
+                    )
+                    .is_err()
+                );
+                let format = InstallationGuard::acquire(&data_dir.join("sessions")).unwrap();
+                assert!(format.active().is_err());
+            }
+        }
+        let config_path = config_dir.path().join("config.toml");
+        let locator_path = data_dir.join("sessions/session-format.json");
+        let before_locator = std::fs::read(&locator_path).unwrap();
+        let output = run_provider_rename(config_dir.path(), "models", "ollama");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{phase}: {stderr}");
+        let config: Config =
+            toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(config.agents["fixture"].model_provider, "ollama.renamed");
+        assert_eq!(
+            config.get_map_keys("providers.models.ollama").unwrap(),
+            vec!["renamed".to_string()],
+            "{phase}"
+        );
+        assert_eq!(
+            std::fs::read(&locator_path).unwrap(),
+            before_locator,
+            "{phase}"
+        );
+    }
+}
+
+#[cfg(feature = "agent-runtime")]
+#[test]
+fn model_provider_rename_cli_cannot_bypass_live_owner_without_endpoint() {
+    let config_dir = tempfile::tempdir().unwrap();
+    seed_provider_rename_config(config_dir.path());
+    let config_path = config_dir.path().join("config.toml");
+    let before = std::fs::read(&config_path).unwrap();
+    let owner = zeroclaw_runtime::live_config_authority::ConfigOwnershipGuard::acquire(
+        &config_dir.path().join("data"),
+    )
+    .unwrap();
+    let output = run_provider_rename(config_dir.path(), "models", "ollama");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("ownership could not be acquired"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(&config_path).unwrap(), before);
+    drop(owner);
+    let output = run_provider_rename(config_dir.path(), "models", "ollama");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn non_model_provider_rename_cli_preserves_native_history() {
+    let config_dir = tempfile::tempdir().unwrap();
+    seed_provider_rename_config(config_dir.path());
+    seed_native_provider_rename_family(
+        &config_dir.path().join("data"),
+        zeroclaw_infra::session_events::installation::NativeBackend::Sqlite,
+    );
+    let output = run_provider_rename(config_dir.path(), "tts", "elevenlabs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let config: Config =
+        toml::from_str(&std::fs::read_to_string(config_dir.path().join("config.toml")).unwrap())
+            .unwrap();
+    assert_eq!(config.agents["fixture"].tts_provider, "elevenlabs.renamed");
+    assert_eq!(config.agents["fixture"].model_provider, "ollama.original");
+    assert!(
+        config
+            .get_map_keys("providers.tts.elevenlabs")
+            .unwrap()
+            .contains(&"renamed".to_string())
+    );
+}
+
 #[cfg(feature = "agent-runtime")]
 #[test]
 fn standalone_agent_ownership_uses_resolved_temp_data_dir_and_preserves_alias_validation() {
@@ -1391,9 +1425,16 @@ fn standalone_acp_ownership_refuses_before_store_open_and_retains_stdio_authorit
         String::from_utf8_lossy(&started.stderr)
     );
     assert!(
-        store_path.exists(),
-        "successful startup must open the ACP store"
+        resolved_data_dir
+            .join("sessions/session-events.db")
+            .is_file(),
+        "successful startup must prepare the standard session store"
     );
+    assert!(
+        !store_path.exists(),
+        "fresh startup must not create an ACP DB"
+    );
+    assert!(!store_path.with_extension("db.backup").exists());
 
     // The server must retain ownership even after its construction authority is dropped.
     let config = Config {
@@ -1410,4 +1451,32 @@ fn standalone_acp_ownership_refuses_before_store_open_and_retains_stdio_authorit
     drop(server);
     let _released = ConfigOwnershipGuard::acquire(&resolved_data_dir)
         .expect("dropping the final server owner must release ownership");
+}
+
+#[cfg(all(feature = "agent-runtime", feature = "channel-acp-server"))]
+#[test]
+fn standalone_acp_refuses_startup_when_standard_session_storage_is_unavailable() {
+    let config_dir = tempfile::tempdir().expect("temp config dir");
+    run_cli_patch_success(
+        config_dir.path(),
+        br#"[{"op":"replace","path":"/gateway/host","value":"127.0.0.8"}]"#,
+    );
+    let data_dir = config_dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("data directory");
+    std::fs::write(data_dir.join("sessions"), b"fixture storage obstruction")
+        .expect("block session directory");
+    let output = Command::new(env!("CARGO_BIN_EXE_zeroclaw"))
+        .env("ZEROCLAW_CONFIG_DIR", config_dir.path())
+        .env_remove("ZEROCLAW_DATA_DIR")
+        .env_remove("ZEROCLAW_WORKSPACE")
+        .env("RUST_LOG", "off")
+        .arg("acp")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run ACP with unavailable standard storage");
+    assert!(
+        !output.status.success(),
+        "ACP must propagate persistent storage initialization failure"
+    );
+    assert!(data_dir.join("sessions").is_file());
 }
