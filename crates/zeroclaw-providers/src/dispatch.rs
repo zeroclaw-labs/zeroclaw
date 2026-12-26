@@ -14,6 +14,12 @@ use zeroclaw_api::model_provider::{
 
 pub(crate) mod accounting;
 
+/// Display label for usage whose serving model could not be established.
+///
+/// The label alone does not determine priceability: a real model may have the
+/// same name. Use the attempt's `is_model_attributed()` method instead.
+pub const UNATTRIBUTED_MODEL: &str = "(unattributed)";
+
 tokio::task_local! {
     static PROFILE_EFFORT_ENABLED: bool;
 }
@@ -53,7 +59,7 @@ pub enum AttemptUsageOutcome {
     },
 }
 
-/// Derived completeness of all physical leaves in one call report.
+/// Derived completeness of all reported model attempts in one call report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallAccountingState {
     Complete,
@@ -72,20 +78,42 @@ impl AttemptUsageOutcome {
     }
 }
 
-/// One actual physical provider leaf, in first-poll order.
+/// Whether the provider bills a reported attempt, independently of its usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptChargeability {
+    /// Apply the ordinary rate sheet to this attempt.
+    Billable,
+    /// Provider evidence establishes that the attempt is not billed.
+    NotBilled,
+    /// The available provider evidence does not establish chargeability.
+    Unknown,
+}
+
+/// One provider/model attempt, in dispatch order. A provider may report more
+/// than one attempt within a single physical request.
 #[derive(Debug, Clone)]
 pub struct AccountedAttempt {
     provider_ref: String,
     model: String,
+    model_attributed: bool,
     outcome: AttemptUsageOutcome,
+    chargeability: AttemptChargeability,
 }
 
 impl AccountedAttempt {
-    pub(crate) fn new(provider_ref: String, model: String, outcome: AttemptUsageOutcome) -> Self {
+    pub(crate) fn new(
+        provider_ref: String,
+        model: String,
+        model_attributed: bool,
+        outcome: AttemptUsageOutcome,
+        chargeability: AttemptChargeability,
+    ) -> Self {
         Self {
             provider_ref,
             model,
+            model_attributed,
             outcome,
+            chargeability,
         }
     }
 
@@ -94,14 +122,27 @@ impl AccountedAttempt {
         &self.provider_ref
     }
 
+    /// Serving model, or [`UNATTRIBUTED_MODEL`] when it was not established.
     #[must_use]
     pub fn model(&self) -> &str {
         &self.model
     }
 
+    /// Whether `model()` identifies the model that performed this attempt.
+    #[must_use]
+    pub fn is_model_attributed(&self) -> bool {
+        self.model_attributed
+    }
+
     #[must_use]
     pub fn outcome(&self) -> &AttemptUsageOutcome {
         &self.outcome
+    }
+
+    /// Provider billing classification, independent of usage completeness.
+    #[must_use]
+    pub fn chargeability(&self) -> AttemptChargeability {
+        self.chargeability
     }
 }
 
@@ -113,19 +154,25 @@ impl AccountedAttempt {
 pub struct RejectedAttempt {
     provider_ref: String,
     model: String,
+    model_attributed: bool,
     usage: crate::traits::TokenUsage,
+    chargeability: AttemptChargeability,
 }
 
 impl RejectedAttempt {
     pub(crate) fn new(
         provider_ref: String,
         model: String,
+        model_attributed: bool,
         usage: crate::traits::TokenUsage,
+        chargeability: AttemptChargeability,
     ) -> Self {
         Self {
             provider_ref,
             model,
+            model_attributed,
             usage,
+            chargeability,
         }
     }
 
@@ -136,15 +183,27 @@ impl RejectedAttempt {
     }
 
     #[must_use]
-    /// Served model used for rejected-cost attribution.
+    /// Served model, or [`UNATTRIBUTED_MODEL`] if it was not established.
     pub fn model(&self) -> &str {
         &self.model
     }
 
+    /// Whether `model()` identifies the model that performed this attempt.
     #[must_use]
-    /// Final cumulative usage snapshot for this one physical attempt.
+    pub fn is_model_attributed(&self) -> bool {
+        self.model_attributed
+    }
+
+    #[must_use]
+    /// Final cumulative usage snapshot for this rejected model attempt.
     pub fn usage(&self) -> &crate::traits::TokenUsage {
         &self.usage
+    }
+
+    /// Provider billing classification, independent of usage completeness.
+    #[must_use]
+    pub fn chargeability(&self) -> AttemptChargeability {
+        self.chargeability
     }
 
     #[must_use]
@@ -158,7 +217,9 @@ impl RejectedAttempt {
     }
 }
 
-/// Immutable actual route of a transport-successful Reliable completion.
+/// Immutable selected dispatch route of a transport-successful completion.
+/// A provider's server-side fallback can report a different serving model in
+/// the accounted attempts without changing this route's selected model.
 #[derive(Debug, Clone)]
 pub struct AcceptedRoute {
     provider_ref: String,
@@ -186,7 +247,8 @@ impl AcceptedRoute {
     }
 
     #[must_use]
-    /// Served model that produced the accepted candidate.
+    /// Model selected for the accepted dispatch route. It need not be the
+    /// model reported by a provider's server-side fallback.
     pub fn model(&self) -> &str {
         &self.model
     }
@@ -258,7 +320,9 @@ impl AccountedCallReport {
                 } => Some(RejectedAttempt::new(
                     attempt.provider_ref().to_string(),
                     attempt.model().to_string(),
+                    attempt.is_model_attributed(),
                     usage.clone(),
+                    attempt.chargeability(),
                 )),
                 _ => None,
             })
@@ -267,7 +331,7 @@ impl AccountedCallReport {
         self
     }
 
-    /// Actual physical provider leaves, in first-poll order.
+    /// Reported provider/model attempts, in dispatch order.
     #[must_use]
     pub fn attempts(&self) -> &[AccountedAttempt] {
         &self.attempts
@@ -304,7 +368,8 @@ impl AccountedCallReport {
     }
 
     #[must_use]
-    /// Rejected attempts, in dispatch order, for cost-only accounting.
+    /// Rejected attempts, in dispatch order, with reported usage. An attempt
+    /// can report tokens even when the provider confirms it was not billed.
     pub fn rejected_attempts(&self) -> &[RejectedAttempt] {
         &self.rejected_attempts
     }
@@ -343,8 +408,9 @@ impl AccountedCallReport {
     }
 }
 
-/// A successful response plus billed usage from Reliable attempts that were
-/// rejected before that response was accepted.
+/// A successful response plus reported usage from attempts rejected before
+/// that response was accepted. Reported tokens do not by themselves imply
+/// that an attempt was billed.
 ///
 /// `response.usage` always describes the accepted attempt. The sidecar is for
 /// cost accounting only; it must not be used as context-window usage or
@@ -453,8 +519,8 @@ impl AccountedChatScope {
     }
 
     /// Record usage for a terminal stream response rejected by runtime semantic
-    /// validation. It preserves the physical leaf and changes only its usage
-    /// completeness to an interrupted lower bound.
+    /// validation. It preserves the physical leaf and valid lower-bound usage
+    /// without treating incomplete counters as reported zero.
     pub fn record_stream_semantic_rejection_usage(&self, usage: crate::traits::TokenUsage) {
         accounting::record_stream_semantic_rejection_usage(usage);
     }

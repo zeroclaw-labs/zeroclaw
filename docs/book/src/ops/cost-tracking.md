@@ -8,7 +8,7 @@ pricing rules live in config so operators can edit them without a rebuild.
 
 This page describes the schema, the lookup pipeline, and the operator
 surfaces. The code lives in `crates/zeroclaw-config/src/cost/` and
-`crates/zeroclaw-runtime/src/agent/cost.rs`.
+`crates/zeroclaw-kernel/src/agent/cost.rs`.
 
 ## Config schema
 
@@ -69,12 +69,10 @@ The pipeline from `[cost.rates.*]` to a recorded `cost_usd` value is:
    (See `crates/zeroclaw-channels/src/orchestrator/mod.rs`,
    the closure under `cost_tracking: CostTracker::get_or_init_global(...).map(|tracker| ...)`.)
 
-2. **Recording inside the agent loop.** Every successful LLM response
-   reaches `record_tool_loop_cost_usage(provider_name, model, usage)`
-   in `crates/zeroclaw-runtime/src/agent/cost.rs`. The function pulls
-   the pricing map slot for `provider_name`, calls `resolve_rates(map,
-   model)`, multiplies by token counts, and stores a `CostRecord` via
-   the global `CostTracker`.
+2. **Recording inside the agent loop.** The provider's reported attempts
+   are settled in `crates/zeroclaw-kernel/src/agent/cost.rs`. Known usage
+   is retained per attempt, including failed or declined attempts with
+   usable measurements, and recorded through `CostTracker`.
 
 3. **Per-dimension resolution and validation.** `resolve_rates_opt` tries the model id first, then the path-suffix
    form for `provider/model` strings (so `anthropic/claude-opus-4-7`
@@ -151,9 +149,9 @@ is populated; there's no retroactive repricing of past records.
 ## Persistence
 
 `CostTracker::record_usage_with_agent` appends one `CostRecord` per
-token-bearing response to `<workspace>/state/costs.jsonl`, one JSON object
-per line. The ledger is read on startup so the dashboard's current-month
-per-agent rollup survives restarts.
+recorded token-bearing attempt to `<workspace>/state/costs.jsonl`, one JSON
+object per line. One response can report several attempts. The ledger is read
+on startup so the dashboard's current-month per-agent rollup survives restarts.
 
 Each `TokenUsage` record carries two pricing-provenance fields:
 
@@ -163,6 +161,14 @@ Each `TokenUsage` record carries two pricing-provenance fields:
   whose `0.0` cached-input rate fell back to the standard input rate.
 - `pricing_available`: compatibility summary of that provenance. New records
   set it to `false` when `unpriced_tokens > 0`.
+
+An `(unattributed)` lower-bound row stays unpriced even if a rate is configured
+under that name, unless it identifies an actual model with that literal name.
+An attributed Anthropic server-side fallback refusal known not to be billed
+retains its reported tokens with known zero cost. If its chargeability cannot
+be determined, its tokens are retained as unpriced and its recorded cost is a
+lower bound. An unattributed attempt remains unpriced even when provider
+evidence establishes that it was not billed.
 
 Ledger rows written before these fields existed deserialize with
 `pricing_available = true` and `unpriced_tokens = 0`. Zero spend on a legacy
