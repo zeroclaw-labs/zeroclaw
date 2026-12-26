@@ -30,6 +30,10 @@ pub(crate) fn profile_effort_enabled() -> bool {
         .unwrap_or(false)
 }
 
+fn share_stream_error<T>(result: Poll<Option<StreamResult<T>>>) -> Poll<Option<StreamResult<T>>> {
+    result.map(|item| item.map(|result| result.map_err(crate::traits::share_typed_stream_source)))
+}
+
 /// Why a provider supplied usage observation cannot be billed as complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidUsageReason {
@@ -43,6 +47,10 @@ pub enum InvalidUsageReason {
 #[derive(Debug, Clone)]
 pub enum AttemptUsageOutcome {
     Complete(crate::traits::TokenUsage),
+    /// The provider proved termination before sending any model request.
+    /// Generation did not occur and accounting is complete, but usage was not
+    /// observed; this is not a fabricated zero-usage measurement.
+    RejectedBeforeGeneration,
     Missing,
     Invalid {
         observed: crate::traits::TokenUsage,
@@ -67,7 +75,7 @@ impl AttemptUsageOutcome {
         match self {
             Self::Complete(usage) => Some(usage.clone()),
             Self::OutcomeUnknown { observed } => observed.clone(),
-            Self::Missing | Self::Invalid { .. } => None,
+            Self::RejectedBeforeGeneration | Self::Missing | Self::Invalid { .. } => None,
         }
     }
 }
@@ -285,7 +293,10 @@ impl AccountedCallReport {
                     }
                     AttemptUsageOutcome::Invalid { .. } => CallAccountingState::Invalid,
                     AttemptUsageOutcome::Missing => CallAccountingState::Missing,
-                    AttemptUsageOutcome::Complete(_) => CallAccountingState::Complete,
+                    AttemptUsageOutcome::Complete(_)
+                    | AttemptUsageOutcome::RejectedBeforeGeneration => {
+                        CallAccountingState::Complete
+                    }
                 };
                 match (state, next) {
                     (CallAccountingState::OutcomeUnknown, _)
@@ -427,6 +438,22 @@ impl AccountedChatScope {
     /// later candidates without replaying the failed stream entry.
     pub fn record_stream_recovery_failure(&self, error: &anyhow::Error) {
         crate::reliable::record_stream_recovery_failure(error);
+    }
+
+    /// True when the recorded typed failure has no Reliable owner that can
+    /// continue on a distinct profile. Buffered dispatch would replay it.
+    #[must_use]
+    pub fn blocks_direct_stream_recovery(&self) -> bool {
+        self.inner.blocks_direct_stream_recovery()
+    }
+
+    /// Classify an exact-profile rejection when no Reliable stream owns recovery.
+    /// Buffered recovery of that direct stream would recheck the same profile.
+    pub fn direct_stream_profile_rejection(
+        &self,
+        error: &anyhow::Error,
+    ) -> Option<crate::reliable::ReliableProviderTerminalFailure> {
+        self.inner.direct_stream_profile_rejection(error)
     }
 
     /// Bind a pre-output native limit recovery to the exact selected Reliable entry.
@@ -911,7 +938,7 @@ where
                     Poll::Pending | Poll::Ready(Some(Ok(_))) => {}
                 }
             }
-            result
+            share_stream_error(result)
         })
         .boxed()
     }
@@ -950,7 +977,7 @@ where
                     Poll::Pending | Poll::Ready(Some(Ok(_))) => {}
                 }
             }
-            result
+            share_stream_error(result)
         })
         .boxed()
     }
@@ -985,7 +1012,7 @@ where
                     Poll::Pending | Poll::Ready(Some(Ok(_))) => {}
                 }
             }
-            result
+            share_stream_error(result)
         })
         .boxed()
     }
@@ -2002,6 +2029,7 @@ mod tests {
             .map(|attempt| {
                 let outcome = match attempt.outcome() {
                     AttemptUsageOutcome::Complete(_) => "complete",
+                    AttemptUsageOutcome::RejectedBeforeGeneration => "rejected-before-generation",
                     AttemptUsageOutcome::Missing => "missing",
                     AttemptUsageOutcome::Invalid { .. } => "invalid",
                     AttemptUsageOutcome::OutcomeUnknown { .. } => "unknown",

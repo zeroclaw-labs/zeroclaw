@@ -2631,14 +2631,20 @@ mod tests {
     fn resolve_peer_token_fails_encrypted_without_zeroclaw_dir() {
         // An encrypted token with no zeroclaw dir (no config path) must fail
         // clearly rather than emit ciphertext as the Authorization header.
-        let store = zeroclaw_config::secrets::SecretStore::new(&std::env::temp_dir(), true);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = zeroclaw_config::secrets::SecretStore::new(tmp.path(), true);
         let encrypted = store.encrypt("secret").unwrap();
         let live =
             zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default())
                 .handle();
         let source = A2aPeerSourceHost::new(live, None);
         // No zeroclaw dir: encrypted resolution must error.
-        assert!(zeroclaw_a2a::A2aPeerSource::resolve_token(&source, &encrypted).is_err());
+        let error = zeroclaw_a2a::A2aPeerSource::resolve_token(&source, &encrypted).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no config path (SecretStore) is available")
+        );
     }
 
     #[test]

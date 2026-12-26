@@ -311,6 +311,7 @@ fn collector_key(collector: &Arc<Mutex<CollectorState>>) -> usize {
     Arc::as_ptr(collector) as usize
 }
 
+/// Resolve the nearest poll frame owned by this collector, not another scope.
 fn current_node(key: usize) -> Option<DispatchNodeId> {
     POLL_STACK
         .try_with(|stack| {
@@ -360,6 +361,15 @@ struct Node {
     outcome: Option<AttemptUsageOutcome>,
     stream: Option<Box<StructuredStream>>,
     cap_walk: bool,
+}
+
+impl Node {
+    fn rejected_before_generation(&self) -> bool {
+        matches!(
+            self.outcome,
+            Some(AttemptUsageOutcome::RejectedBeforeGeneration)
+        )
+    }
 }
 
 #[derive(Debug, Default)]
@@ -468,7 +478,11 @@ impl CallAccountingCollector {
                 .iter()
                 .rev()
                 .find(|node| {
-                    node.finalized && !node.composite && !node.suppressed && !node.native_incomplete
+                    node.finalized
+                        && !node.composite
+                        && !node.suppressed
+                        && !node.native_incomplete
+                        && !node.rejected_before_generation()
                 })
                 .map(|node| (node.provider_ref.clone(), node.model.clone()))
         } else {
@@ -615,17 +629,7 @@ impl AttemptLease {
                     return None;
                 }
                 let key = collector_key(collector);
-                let synchronous_parent = POLL_STACK
-                    .try_with(|stack| {
-                        stack
-                            .borrow()
-                            .iter()
-                            .rev()
-                            .find_map(|(stack_key, node)| (*stack_key == key).then_some(*node))
-                    })
-                    .ok()
-                    .flatten();
-                let parent = synchronous_parent;
+                let parent = current_node(key);
                 let node = DispatchNodeId(state.nodes.len());
                 let _ = CAP_BRANCH.try_with(|(scope, from, root)| {
                     if *scope == key && parent == Some(*from) {
@@ -743,6 +747,9 @@ impl AttemptLease {
             return;
         }
         if let Some(node) = state.nodes.get_mut(self.node.0) {
+            if node.rejected_before_generation() {
+                return;
+            }
             node.outcome = Some(classify_usage(response.usage.clone()));
             node.finalized = true;
         }
@@ -754,6 +761,9 @@ impl AttemptLease {
             return;
         }
         if let Some(node) = state.nodes.get_mut(self.node.0) {
+            if node.rejected_before_generation() {
+                return;
+            }
             node.outcome = Some(AttemptUsageOutcome::Missing);
             node.finalized = true;
         }
@@ -767,6 +777,7 @@ impl AttemptLease {
         match classify_usage(Some(usage)) {
             AttemptUsageOutcome::Complete(usage) => self.set_unknown_with_observed(Some(usage)),
             AttemptUsageOutcome::Invalid { .. }
+            | AttemptUsageOutcome::RejectedBeforeGeneration
             | AttemptUsageOutcome::Missing
             | AttemptUsageOutcome::OutcomeUnknown { .. } => self.set_unknown_with_observed(None),
         }
@@ -788,6 +799,9 @@ impl AttemptLease {
         let Some(node) = state.nodes.get_mut(self.node.0) else {
             return;
         };
+        if node.rejected_before_generation() {
+            return;
+        }
         if node.outcome.is_none() {
             node.outcome = Some(AttemptUsageOutcome::Missing);
         }
@@ -1001,16 +1015,7 @@ impl Drop for AttemptLease {
 pub(crate) fn mark_current_composite() {
     let _ = ACTIVE_COLLECTOR.try_with(|collector| {
         let key = collector_key(collector);
-        let node = POLL_STACK
-            .try_with(|stack| {
-                stack
-                    .borrow()
-                    .iter()
-                    .rev()
-                    .find_map(|(stack_key, node)| (*stack_key == key).then_some(*node))
-            })
-            .ok()
-            .flatten();
+        let node = current_node(key);
         let Some(node) = node else {
             return;
         };
@@ -1028,16 +1033,7 @@ pub(crate) fn mark_current_composite() {
 pub(crate) fn suppress_current_attempt() {
     let _ = ACTIVE_COLLECTOR.try_with(|collector| {
         let key = collector_key(collector);
-        let node = POLL_STACK
-            .try_with(|stack| {
-                stack
-                    .borrow()
-                    .iter()
-                    .rev()
-                    .find_map(|(stack_key, node)| (*stack_key == key).then_some(*node))
-            })
-            .ok()
-            .flatten();
+        let node = current_node(key);
         let Some(node) = node else {
             return;
         };
@@ -1048,6 +1044,28 @@ pub(crate) fn suppress_current_attempt() {
             current.suppressed = true;
             current.finalized = true;
             current.outcome = None;
+        }
+    });
+}
+
+/// Finalize only the currently polled physical leaf with the provider's
+/// pre-send rejection fact. No collector or already-finalized leaf is changed.
+pub(crate) fn mark_current_attempt_rejected_before_generation() {
+    let _ = ACTIVE_COLLECTOR.try_with(|collector| {
+        let key = collector_key(collector);
+        let node = current_node(key);
+        let Some(node) = node else {
+            return;
+        };
+        let mut state = collector.lock();
+        if !state.closed
+            && let Some(current) = state.nodes.get_mut(node.0)
+            && !current.finalized
+            && !current.suppressed
+            && !current.composite
+        {
+            current.outcome = Some(AttemptUsageOutcome::RejectedBeforeGeneration);
+            current.finalized = true;
         }
     });
 }
@@ -1075,7 +1093,9 @@ pub(crate) fn record_stream_interruption_usage(usage: TokenUsage) {
                 AttemptUsageOutcome::Invalid { .. } => {
                     AttemptUsageOutcome::OutcomeUnknown { observed: None }
                 }
-                AttemptUsageOutcome::Missing | AttemptUsageOutcome::OutcomeUnknown { .. } => {
+                AttemptUsageOutcome::RejectedBeforeGeneration
+                | AttemptUsageOutcome::Missing
+                | AttemptUsageOutcome::OutcomeUnknown { .. } => {
                     AttemptUsageOutcome::OutcomeUnknown { observed: None }
                 }
             });
@@ -1095,12 +1115,17 @@ pub(crate) fn record_stream_semantic_rejection_usage(usage: TokenUsage) {
         }
         state.logical_success = false;
         if let Some(node) = state.nodes.iter_mut().rev().find(|node| !node.composite) {
+            if node.rejected_before_generation() {
+                return;
+            }
             node.outcome = Some(match classify_usage(Some(usage)) {
                 AttemptUsageOutcome::Complete(usage) => AttemptUsageOutcome::OutcomeUnknown {
                     observed: Some(usage),
                 },
                 invalid @ AttemptUsageOutcome::Invalid { .. } => invalid,
-                AttemptUsageOutcome::Missing | AttemptUsageOutcome::OutcomeUnknown { .. } => {
+                AttemptUsageOutcome::RejectedBeforeGeneration
+                | AttemptUsageOutcome::Missing
+                | AttemptUsageOutcome::OutcomeUnknown { .. } => {
                     AttemptUsageOutcome::OutcomeUnknown { observed: None }
                 }
             });
@@ -1214,6 +1239,89 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn successful_route_excludes_both_native_limit_and_presend_rejection() {
+        let collector = CallAccountingCollector::default();
+        collector
+            .scope(async {
+                let accepted = AttemptLease::begin("accepted".into(), "model".into()).unwrap();
+                accepted.finish_missing_response();
+                let rejected = AttemptLease::begin("rejected".into(), "model".into()).unwrap();
+                rejected.poll_scope(mark_current_attempt_rejected_before_generation);
+                let capped = AttemptLease::begin("capped".into(), "model".into()).unwrap();
+                capped.record_native_incomplete(Some(TokenUsage {
+                    input_tokens: Some(6),
+                    output_tokens: Some(2),
+                    ..Default::default()
+                }));
+                capped.finish_stream();
+                collector.mark_logical_success();
+            })
+            .await;
+        let (attempts, route) = collector.close();
+        assert_eq!(route, Some(("accepted".into(), "model".into())));
+        assert_eq!(attempts.len(), 3);
+        assert!(matches!(
+            attempts[1].outcome(),
+            AttemptUsageOutcome::RejectedBeforeGeneration
+        ));
+        assert!(matches!(
+            attempts[2].outcome(),
+            AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                if usage.input_tokens == Some(6)
+        ));
+    }
+
+    #[tokio::test]
+    async fn presend_rejection_survives_every_finalization_and_never_selects_a_route() {
+        let usage = TokenUsage {
+            input_tokens: Some(3),
+            output_tokens: Some(4),
+            ..Default::default()
+        };
+        for finish in 0..7 {
+            let collector = CallAccountingCollector::default();
+            collector
+                .scope(async {
+                    mark_current_attempt_rejected_before_generation();
+                    let lease =
+                        AttemptLease::begin("anthropic.sub_alias".into(), "m1".into()).unwrap();
+                    lease.poll_scope(mark_current_attempt_rejected_before_generation);
+                    match finish {
+                        0 => lease.set_unknown(),
+                        1 => lease.finish_error_with_usage(Some(usage.clone())),
+                        2 => lease.finish_response(&ChatResponse {
+                            text: Some("ok".into()),
+                            tool_calls: Vec::new(),
+                            usage: Some(usage.clone()),
+                            reasoning_content: None,
+                        }),
+                        3 => lease.finish_missing_response(),
+                        4 => lease.finish_stream(),
+                        5 => record_stream_interruption_usage(usage.clone()),
+                        6 => record_stream_semantic_rejection_usage(usage.clone()),
+                        _ => unreachable!(),
+                    }
+                    assert!(current_billable_usage().is_none());
+                    drop(lease);
+                    collector.mark_logical_success();
+                })
+                .await;
+            let (attempts, route) = collector.close();
+            assert_eq!(attempts.len(), 1, "finish={finish}");
+            assert!(
+                matches!(
+                    attempts[0].outcome(),
+                    AttemptUsageOutcome::RejectedBeforeGeneration
+                ),
+                "finish={finish}"
+            );
+            assert!(attempts[0].outcome().observed_usage().is_none());
+            assert!(route.is_none(), "finish={finish}");
+            assert!(collector.close().0.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn native_output_limit_recovery_requires_one_returned_root() {
         use std::task::Poll;
         use zeroclaw_api::model_provider::{AnthropicIncompleteReason, StreamError};
@@ -1294,6 +1402,52 @@ mod tests {
                 })
                 .await;
         }
+    }
+
+    #[tokio::test]
+    async fn presend_rejection_marks_only_the_current_unfinalized_leaf() {
+        let collector = CallAccountingCollector::default();
+        let usage = TokenUsage {
+            input_tokens: Some(3),
+            output_tokens: Some(4),
+            ..Default::default()
+        };
+        collector
+            .scope(async {
+                let complete = AttemptLease::begin("stub.complete".into(), "m1".into()).unwrap();
+                complete.finish_response(&ChatResponse {
+                    text: Some("ok".into()),
+                    tool_calls: Vec::new(),
+                    usage: Some(usage.clone()),
+                    reasoning_content: None,
+                });
+                complete.poll_scope(mark_current_attempt_rejected_before_generation);
+                let rejected = AttemptLease::begin("stub.rejected".into(), "m2".into()).unwrap();
+                rejected.poll_scope(mark_current_attempt_rejected_before_generation);
+                let unknown = AttemptLease::begin("stub.unknown".into(), "m3".into()).unwrap();
+                unknown.finish_error_with_usage(Some(usage.clone()));
+                let suppressed =
+                    AttemptLease::begin("stub.suppressed".into(), "m4".into()).unwrap();
+                suppressed.poll_scope(|| {
+                    suppress_current_attempt();
+                    mark_current_attempt_rejected_before_generation();
+                });
+            })
+            .await;
+        let (attempts, _) = collector.close();
+        assert_eq!(attempts.len(), 3);
+        assert!(matches!(
+            attempts[0].outcome(),
+            AttemptUsageOutcome::Complete(_)
+        ));
+        assert!(matches!(
+            attempts[1].outcome(),
+            AttemptUsageOutcome::RejectedBeforeGeneration
+        ));
+        assert!(matches!(
+            attempts[2].outcome(),
+            AttemptUsageOutcome::OutcomeUnknown { observed: Some(_) }
+        ));
     }
 
     #[tokio::test]

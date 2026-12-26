@@ -7805,6 +7805,7 @@ data: {\"type\":\"message_stop\"}\n\n",
                     ..Default::default()
                 },
                 server_fallback_models: Vec::new(),
+                ..Default::default()
             },
         );
         config.risk_profiles.insert(
@@ -8163,6 +8164,7 @@ data: {\"type\":\"message_stop\"}\n\n",
                     ..Default::default()
                 },
                 server_fallback_models: Vec::new(),
+                ..Default::default()
             },
         );
         config.risk_profiles.insert(
@@ -9572,6 +9574,39 @@ data: {\"type\":\"message_stop\"}\n\n",
         // to an unrelated entry.
         assert!(ws_consolidation_model(&config, "ollama.gone", "m").is_none());
         assert!(ws_consolidation_model(&config, "not-dotted", "m").is_none());
+    }
+
+    #[test]
+    fn ws_consolidation_model_keeps_configured_anthropic_oauth_alias() {
+        use zeroclaw_api::attribution::Attributable;
+        use zeroclaw_config::schema::{
+            AnthropicAuthMode, AnthropicModelProviderConfig, ModelProviderConfig,
+        };
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.providers.models.anthropic.insert(
+            "subscription".to_string(),
+            AnthropicModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("claude-sonnet-4-6".to_string()),
+                    ..Default::default()
+                },
+                auth_mode: Some(AnthropicAuthMode::OAuth),
+                ..Default::default()
+            },
+        );
+
+        let (provider, model, temperature) =
+            ws_consolidation_model(&config, "anthropic.subscription", "")
+                .expect("the configured OAuth alias must remain resolvable for consolidation");
+
+        assert_eq!(model, "claude-sonnet-4-6");
+        assert_eq!(temperature, None);
+        assert_eq!(
+            provider.alias(),
+            "subscription",
+            "WebSocket consolidation must construct the configured OAuth alias"
+        );
     }
 
     #[test]

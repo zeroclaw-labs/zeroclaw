@@ -118,8 +118,14 @@ pub(crate) fn take_stream_refusal_recovery() -> Option<AnthropicRefusalError> {
         .flatten()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
+struct RecoveryOwner;
+
+/// Coordinates are meaningful only within the Reliable instance that selected
+/// them. Holding its token also prevents identity reuse during this call.
+#[derive(Debug, Clone)]
 struct ReliableEntryId {
+    owner: Arc<RecoveryOwner>,
     model_slot: usize,
     entry_index: usize,
 }
@@ -142,7 +148,14 @@ enum RetryDecision {
 #[derive(Debug, Default)]
 pub(crate) struct ReliableCallAccounting {
     accepted_route: Option<AcceptedRoute>,
-    stream_resume_after: Option<ReliableEntryId>,
+    stream_resume_after: Vec<ReliableEntryId>,
+    stream_failed_cooldown_key: Option<String>,
+    stream_failed_candidate: Option<String>,
+    stream_recovery_non_retryable: bool,
+    /// Typed-terminal profile keys shared by every layer of this call's cap
+    /// walk. Ordinary recovery never reads or updates this set.
+    cap_walk_terminal_keys: HashSet<String>,
+    stream_recovery_terminal_cause: Option<crate::traits::SharedProviderError>,
     stream_recovery_semantic_empty: bool,
     stream_recovery_semantic_empty_permission: bool,
     stream_recovery_image_replacement_permission: bool,
@@ -186,6 +199,24 @@ impl ReliableCallAccountingScope {
     pub(crate) fn take(&self) -> AccountedCallReport {
         std::mem::take(&mut *self.accounting.lock()).into_report()
     }
+
+    pub(crate) fn blocks_direct_stream_recovery(&self) -> bool {
+        let accounting = self.accounting.lock();
+        accounting.stream_recovery_non_retryable && accounting.stream_failed_cooldown_key.is_none()
+    }
+
+    pub(crate) fn direct_stream_profile_rejection(
+        &self,
+        error: &anyhow::Error,
+    ) -> Option<ReliableProviderTerminalFailure> {
+        // Reliable registers the selected entry on first poll and can recover
+        // through a different profile. A direct stream has no such ladder.
+        let has_recovery_owner = self.accounting.lock().stream_failed_cooldown_key.is_some();
+        if has_recovery_owner || !is_exact_profile_rejection(error) {
+            return None;
+        }
+        Some(ReliableProviderTerminalFailure::from_error(error))
+    }
 }
 
 #[cfg(test)]
@@ -204,29 +235,56 @@ fn accounted_rejected_attempt_usage() -> Option<TokenUsage> {
 /// Preserve Reliable's exact-entry recovery policy, but only once the selected
 /// stream has actually been polled.  Billing ownership belongs to dispatch;
 /// this is continuation state, not an attempt record.
-fn activate_stream_recovery_after_first_poll(model_slot: usize, entry_index: usize) {
+fn activate_stream_recovery_after_first_poll(
+    owner: Arc<RecoveryOwner>,
+    model_slot: usize,
+    entry_index: usize,
+    cooldown_key: String,
+    candidate: String,
+) {
     let _ = RELIABLE_CALL_ACCOUNTING.try_with(|accounting| {
-        accounting.lock().stream_resume_after = Some(ReliableEntryId {
+        let mut accounting = accounting.lock();
+        accounting.stream_failed_cooldown_key = Some(cooldown_key);
+        accounting.stream_failed_candidate = Some(candidate);
+        let selection = ReliableEntryId {
+            owner,
             model_slot,
             entry_index,
-        });
+        };
+        if let Some(previous) = accounting
+            .stream_resume_after
+            .iter_mut()
+            .find(|previous| Arc::ptr_eq(&previous.owner, &selection.owner))
+        {
+            *previous = selection;
+        } else {
+            accounting.stream_resume_after.push(selection);
+        }
     });
 }
 
 fn stream_with_recovery_identity<T>(
     stream: stream::BoxStream<'static, StreamResult<T>>,
+    owner: Arc<RecoveryOwner>,
     model_slot: usize,
     entry_index: usize,
+    cooldown_key: String,
+    candidate: String,
 ) -> stream::BoxStream<'static, StreamResult<T>>
 where
     T: Send + 'static,
 {
     let mut stream = stream;
-    let mut started = false;
+    let mut identity = Some((owner, cooldown_key, candidate));
     stream::poll_fn(move |cx| {
-        if !started {
-            started = true;
-            activate_stream_recovery_after_first_poll(model_slot, entry_index);
+        if let Some((owner, cooldown_key, candidate)) = identity.take() {
+            activate_stream_recovery_after_first_poll(
+                owner,
+                model_slot,
+                entry_index,
+                cooldown_key,
+                candidate,
+            );
         }
         stream.as_mut().poll_next(cx)
     })
@@ -314,6 +372,9 @@ pub fn permit_exact_image_recovery() {
 /// Preserve the classified stream failure while runtime attempts eligible
 /// non-streaming recovery candidates.
 ///
+/// Typed non-retryable causes are retained through the shared carrier that
+/// dispatch egress installs for typed `ModelProviderSource` errors.
+///
 /// The diagnostic is presentation-only. The recovery exception is decided
 /// from the error chain itself: it is granted only when some cause
 /// downcasts to `StreamError::ConnectFailed`, which a streaming adapter
@@ -322,6 +383,16 @@ pub fn permit_exact_image_recovery() {
 /// connect failures on the same entry; the redirect limit on that variant
 /// applies equally to both paths. Provider error text never grants it.
 pub(crate) fn record_stream_recovery_failure(error: &anyhow::Error) {
+    let non_retryable = has_typed_non_retryable_marker(error);
+    let terminal_cause = non_retryable
+        .then(|| {
+            error.chain().find_map(|cause| {
+                cause
+                    .downcast_ref::<crate::traits::SharedProviderError>()
+                    .cloned()
+            })
+        })
+        .flatten();
     let stream_recovery_connect_failed = error.chain().any(|cause| {
         matches!(
             cause.downcast_ref::<StreamError>(),
@@ -329,10 +400,69 @@ pub(crate) fn record_stream_recovery_failure(error: &anyhow::Error) {
         )
     });
     let _ = RELIABLE_CALL_ACCOUNTING.try_with(|accounting| {
+        // Provider source, Display and Drop callbacks may re-enter accounting
+        // through public hooks, so run them outside this guard.
+        let diagnostic = provider_error_diagnostic(error);
         let mut accounting = accounting.lock();
+        accounting.stream_recovery_non_retryable = non_retryable;
+        let previous_cause = std::mem::replace(
+            &mut accounting.stream_recovery_terminal_cause,
+            terminal_cause,
+        );
         accounting.stream_recovery_connect_failed = stream_recovery_connect_failed;
-        accounting.stream_recovery_failure = Some(provider_error_diagnostic(error));
+        accounting.stream_recovery_failure = Some(diagnostic);
+        previous_cause
     });
+}
+
+fn stream_recovery_terminal_provider_keys() -> HashSet<String> {
+    RELIABLE_CALL_ACCOUNTING
+        .try_with(|accounting| {
+            let accounting = accounting.lock();
+            if accounting.stream_recovery_non_retryable {
+                accounting
+                    .stream_failed_cooldown_key
+                    .iter()
+                    .cloned()
+                    .collect()
+            } else {
+                HashSet::new()
+            }
+        })
+        .unwrap_or_default()
+}
+
+fn cap_walk_excludes(key: &str) -> bool {
+    RELIABLE_CALL_ACCOUNTING
+        .try_with(|accounting| accounting.lock().cap_walk_terminal_keys.contains(key))
+        .unwrap_or(false)
+}
+
+fn exclude_for_cap_walk(key: &str) {
+    let _ = RELIABLE_CALL_ACCOUNTING.try_with(|accounting| {
+        accounting
+            .lock()
+            .cap_walk_terminal_keys
+            .insert(key.to_owned());
+    });
+}
+
+fn stream_recovery_terminal_cause() -> Option<(Option<String>, anyhow::Error)> {
+    RELIABLE_CALL_ACCOUNTING
+        .try_with(|accounting| {
+            let accounting = accounting.lock();
+            accounting
+                .stream_recovery_terminal_cause
+                .clone()
+                .map(|cause| {
+                    (
+                        accounting.stream_failed_candidate.clone(),
+                        anyhow::Error::new(cause),
+                    )
+                })
+        })
+        .ok()
+        .flatten()
 }
 
 fn stream_recovery_was_semantic_empty() -> bool {
@@ -341,9 +471,36 @@ fn stream_recovery_was_semantic_empty() -> bool {
         .unwrap_or(false)
 }
 
-fn stream_recovery_failure_diagnostic() -> Option<ProviderErrorDiagnostic> {
+fn carries_recorded_stream_cause(error: &anyhow::Error) -> bool {
+    let recorded = RELIABLE_CALL_ACCOUNTING
+        .try_with(|accounting| accounting.lock().stream_recovery_terminal_cause.clone())
+        .ok()
+        .flatten();
+    recorded.is_some_and(|recorded| {
+        error.chain().any(|cause| {
+            cause
+                .downcast_ref::<crate::traits::SharedProviderError>()
+                .is_some_and(|cause| cause.is_same_failure(&recorded))
+        })
+    })
+}
+
+fn stream_recovery_failed_candidate() -> Option<String> {
     RELIABLE_CALL_ACCOUNTING
-        .try_with(|accounting| accounting.lock().stream_recovery_failure.clone())
+        .try_with(|accounting| accounting.lock().stream_failed_candidate.clone())
+        .ok()
+        .flatten()
+}
+
+fn stream_recovery_failure_diagnostic() -> Option<(Option<String>, ProviderErrorDiagnostic)> {
+    RELIABLE_CALL_ACCOUNTING
+        .try_with(|accounting| {
+            let accounting = accounting.lock();
+            accounting
+                .stream_recovery_failure
+                .clone()
+                .map(|diagnostic| (accounting.stream_failed_candidate.clone(), diagnostic))
+        })
         .ok()
         .flatten()
 }
@@ -726,10 +883,11 @@ pub fn is_non_retryable(err: &anyhow::Error) -> bool {
     // A provider's typed classification is definitive. Check the full chain
     // before text or status heuristics so recoverable-looking wording cannot
     // override an explicit provider safety decision.
-    if has_typed_non_retryable_marker(err) {
-        return true;
-    }
+    has_typed_non_retryable_marker(err) || is_non_retryable_without_marker(err)
+}
 
+/// Apply legacy heuristics only after the definitive provider marker check.
+fn is_non_retryable_without_marker(err: &anyhow::Error) -> bool {
     // A typed model refusal cannot be repaired by replaying the same request
     // against the same candidate. Advance directly to the next configured
     // provider/model entry.
@@ -806,18 +964,28 @@ pub fn is_non_retryable(err: &anyhow::Error) -> bool {
     has_model_not_found_hint(&msg_lower)
 }
 
-/// The single terminal-failure predicate the four non-streaming retry arms
-/// consult. Typed provider decisions (`NonRetryableProviderError`), typed
-/// refusals, and business-quota rate limits are definitive and never
-/// retried — overload wording cannot clear them. Overload downgrades only
-/// the heuristic non-retryable classification (status text, auth keyword
-/// hints), where the same wording can describe a transient server shed.
-/// Centralising the precedence here means the four arms cannot drift.
-fn is_terminal_provider_failure(err: &anyhow::Error) -> bool {
-    has_typed_non_retryable_marker(err)
-        || err.downcast_ref::<AnthropicRefusalError>().is_some()
-        || is_non_retryable_rate_limit(err)
-        || (is_non_retryable(err) && !is_overloaded(err))
+struct AttemptFailureSignals {
+    non_retryable: bool,
+    typed_terminal: bool,
+    rate_limited: bool,
+    non_retryable_rate_limit: bool,
+}
+
+/// Derive the four retry arms' signals once. Explicit provider decisions win
+/// over rate/overload wording; overload downgrades only legacy heuristics.
+fn attempt_failure_signals(error: &anyhow::Error) -> AttemptFailureSignals {
+    let typed_terminal = has_typed_non_retryable_marker(error);
+    let rate_limited = !typed_terminal && is_rate_limited(error);
+    let non_retryable_rate_limit = rate_limited && has_business_quota_hint(error);
+    AttemptFailureSignals {
+        non_retryable: typed_terminal
+            || error.downcast_ref::<AnthropicRefusalError>().is_some()
+            || non_retryable_rate_limit
+            || (is_non_retryable_without_marker(error) && !is_overloaded(error)),
+        typed_terminal,
+        rate_limited,
+        non_retryable_rate_limit,
+    }
 }
 
 /// Check if an error indicates an authentication/authorization failure.
@@ -888,6 +1056,23 @@ pub fn is_context_window_exceeded(err: &anyhow::Error) -> bool {
     {
         return true;
     }
+    // Profile names are diagnostic data, not evidence of a context failure.
+    if is_exact_profile_rejection(err) {
+        return false;
+    }
+    // A typed terminal stream cause remains non-retryable when it reaches
+    // the turn's context recovery, including after Reliable retains it.
+    if has_typed_non_retryable_marker(err)
+        && err.chain().any(|cause| {
+            cause.is::<crate::traits::SharedProviderError>()
+                || matches!(
+                    cause.downcast_ref::<StreamError>(),
+                    Some(StreamError::ModelProviderSource(_))
+                )
+        })
+    {
+        return false;
+    }
     let hints = [
         "exceeds the context window",
         "exceeds the available context size",
@@ -941,7 +1126,7 @@ fn is_rate_limited(err: &anyhow::Error) -> bool {
 /// Residual: a status-shaped `529` (space or punctuation on both sides) in
 /// a message with no recognised status marker and no typed classification
 /// is treated as overload — the price of the text fallback.
-/// `is_terminal_provider_failure` keeps that residual from overriding
+/// `attempt_failure_signals` keeps that residual from overriding
 /// typed or quota decisions. Consulted on error values only — successful
 /// response text never reaches it. A plain 503 (even one whose body
 /// mentions "overload") is not an overload signal; it keeps the ordinary
@@ -968,11 +1153,8 @@ fn is_overloaded(err: &anyhow::Error) -> bool {
     lower.contains("overloaded") || embedded_status_code(&lower, |code| code == 529).is_some()
 }
 
-fn is_non_retryable_rate_limit(err: &anyhow::Error) -> bool {
-    if !is_rate_limited(err) {
-        return false;
-    }
-
+/// Business-quota evidence is terminal only when the owner also proves 429.
+fn has_business_quota_hint(err: &anyhow::Error) -> bool {
     let msg = err.to_string();
     let lower = msg.to_lowercase();
 
@@ -1428,7 +1610,21 @@ fn has_model_not_found_hint(message: &str) -> bool {
     })
 }
 
+fn is_exact_profile_rejection(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<crate::auth::ExactProfileRejection>())
+}
+
 fn provider_error_diagnostic(err: &anyhow::Error) -> ProviderErrorDiagnostic {
+    if is_exact_profile_rejection(err) {
+        return ProviderErrorDiagnostic {
+            kind: "credentials_missing",
+            phase: "configuration",
+            hint: "stored credential profile name does not exactly match the configured alias; store the token again under the exact alias name",
+            endpoint: None,
+        };
+    }
     let error_detail = compact_error_detail(err);
     let lower = error_detail.to_lowercase();
     let endpoint = err
@@ -1823,6 +2019,12 @@ fn is_semantic_empty_completion_error(error: &anyhow::Error) -> bool {
         .any(|cause| cause.is::<zeroclaw_api::model_provider::SemanticEmptyTerminalCompletion>())
 }
 
+/// A semantic-empty heuristic cannot override a provider's typed no-replay
+/// decision. Such errors follow the ordinary typed terminal path instead.
+fn is_replayable_semantic_empty_error(error: &anyhow::Error) -> bool {
+    is_semantic_empty_completion_error(error) && !has_typed_non_retryable_marker(error)
+}
+
 /// Extract billing metadata a Reliable terminal error preserves alongside its
 /// actual cause. The caller still returns the original error unchanged.
 pub(crate) fn terminal_error_usage(error: &anyhow::Error) -> Option<TokenUsage> {
@@ -1931,6 +2133,27 @@ fn reliable_terminal_error_with_cause(
         });
     }
 
+    let (recovered_provider, recovered_cause) = if final_cause.is_none() {
+        stream_recovery_terminal_cause()
+            .map(|(candidate, cause)| (candidate, Some(cause)))
+            .unwrap_or_default()
+    } else {
+        (None, None)
+    };
+    // A skipped stream retains its first-polled candidate, even when a
+    // delegated provider has already wrapped the same recorded cause.
+    let retained = (recovered_cause.is_none()
+        && final_cause
+            .as_ref()
+            .is_some_and(carries_recorded_stream_cause))
+    .then(stream_recovery_failed_candidate)
+    .flatten();
+    let provider = if recovered_cause.is_some() {
+        recovered_provider.as_deref()
+    } else {
+        retained.as_deref().or(provider)
+    };
+    let final_cause = final_cause.or(recovered_cause);
     let terminal_failure = if let Some(cause) = final_cause {
         Some(ReliableProviderTerminalFailure::with_cause(
             provider,
@@ -1939,13 +2162,13 @@ fn reliable_terminal_error_with_cause(
             cause,
         ))
     } else {
-        stream_recovery_failure_diagnostic().map(|diagnostic| {
+        stream_recovery_failure_diagnostic().map(|(candidate, diagnostic)| {
             ReliableProviderTerminalFailure::new(
                 ReliableProviderTerminalFailureKind::from_diagnostic_kind(diagnostic.kind),
                 diagnostic.endpoint,
                 failure_aggregate(&failures),
             )
-            .with_provider(provider.unwrap_or_default())
+            .with_provider(candidate.as_deref().or(provider).unwrap_or_default())
         })
     }
     .map(anyhow::Error::new);
@@ -2266,6 +2489,7 @@ impl ReliableModelProviderEntry {
 pub struct ReliableModelProvider {
     /// `[providers.models.<family>.<alias>]` config-key alias.
     alias: String,
+    recovery_owner: Arc<RecoveryOwner>,
     cap_route_owner: CapRouteOwner,
     model_providers: Vec<ReliableModelProviderEntry>,
     max_retries: u32,
@@ -2306,6 +2530,7 @@ impl ReliableModelProvider {
     ) -> Self {
         Self {
             alias: alias.to_string(),
+            recovery_owner: Arc::new(RecoveryOwner),
             cap_route_owner: CapRouteOwner::default(),
             model_providers,
             max_retries,
@@ -2521,9 +2746,9 @@ impl ReliableModelProvider {
         cooled_down
     }
 
-    /// Admit an entry with its configured retry budget, except for the exact
-    /// stream-failed entry, which is skipped to avoid replaying it. Image
-    /// replacement and semantic-empty (with budget) each permit one atomic
+    /// Admit an entry with its configured retry budget, except for this
+    /// owner's exact stream-failed entry, which is skipped to avoid replaying
+    /// it. Image replacement and semantic-empty (with budget) each permit one atomic
     /// non-stream attempt. A typed connect failure and the single-candidate
     /// case instead carry the full configured budget. An explicit one-attempt
     /// grant takes precedence when these exceptions overlap.
@@ -2537,9 +2762,12 @@ impl ReliableModelProvider {
         RELIABLE_CALL_ACCOUNTING
             .try_with(|accounting| {
                 let mut accounting = accounting.lock();
-                let exact_failed_entry = accounting.stream_resume_after.is_some_and(|failed| {
-                    model_slot == failed.model_slot && entry_index == failed.entry_index
+                let failed_selection = accounting.stream_resume_after.iter().position(|failed| {
+                    Arc::ptr_eq(&self.recovery_owner, &failed.owner)
+                        && model_slot == failed.model_slot
+                        && entry_index == failed.entry_index
                 });
+                let exact_failed_entry = failed_selection.is_some();
                 // Connect-failed is a transport fact, not an error-text
                 // reading: the flag is set only when the recorded failure
                 // carries `StreamError::ConnectFailed`, which adapters emit
@@ -2560,7 +2788,7 @@ impl ReliableModelProvider {
                     RetryDecision::Admit(limit) => {
                         if exact_failed_entry {
                             // Consume one-shot recovery grants so each fires at
-                            // most once. Clearing the resume marker merges the
+                            // most once. Clearing this owner's resume marker merges the
                             // single-candidate and connect-failed grants into
                             // an explicit one-attempt recovery when more than
                             // one applies, and keeps connect-failed from firing
@@ -2568,8 +2796,10 @@ impl ReliableModelProvider {
                             // own ordinary budget.
                             accounting.stream_recovery_semantic_empty_permission = false;
                             accounting.stream_recovery_image_replacement_permission = false;
-                            if !has_other_candidate || connect_failed {
-                                accounting.stream_resume_after = None;
+                            if (!has_other_candidate || connect_failed)
+                                && let Some(index) = failed_selection
+                            {
+                                accounting.stream_resume_after.remove(index);
                             }
                         }
                         Some(limit)
@@ -2578,6 +2808,20 @@ impl ReliableModelProvider {
                 }
             })
             .unwrap_or(Some(max_retries))
+    }
+
+    fn stream_recovery_selection(&self) -> Option<(usize, usize)> {
+        RELIABLE_CALL_ACCOUNTING
+            .try_with(|accounting| {
+                accounting
+                    .lock()
+                    .stream_resume_after
+                    .iter()
+                    .find(|failed| Arc::ptr_eq(&self.recovery_owner, &failed.owner))
+                    .map(|failed| (failed.model_slot, failed.entry_index))
+            })
+            .ok()
+            .flatten()
     }
 
     /// Pure retry policy for a single entry: precedence is encoded in this
@@ -2805,7 +3049,7 @@ impl ReliableModelProvider {
         let mut refusal_seen = streamed_refusal.clone();
         let mut final_cause_is_semantic_empty =
             cap_mode.is_none() && stream_recovery_was_semantic_empty();
-        let mut terminal_provider_keys = HashSet::new();
+        let mut terminal_provider_keys = stream_recovery_terminal_provider_keys();
         let mut effective_messages = request.messages.to_vec();
         let mut context_truncated = false;
         let mut rejected_attempt_usage = RejectedAttemptUsage {
@@ -2814,22 +3058,32 @@ impl ReliableModelProvider {
                 .and_then(|refusal| refusal.usage.as_deref().cloned()),
             ..Default::default()
         };
-        // A streamed refusal is already a terminal typed failure for its
-        // exact physical candidate. Retain it while skipping that candidate's
-        // non-streaming replay; a later distinct failure deliberately
-        // overwrites this cause below.
-        let mut final_cause = streamed_refusal
-            .as_ref()
-            .cloned()
-            .map(anyhow::Error::new)
-            .or_else(|| witnessed.map(|cursor| anyhow::Error::new(cursor.origin().1.clone())));
+        // A cap walk keeps its witnessed origin instead of the ordinary
+        // stream-recovery seed. Later failures replace both cause and owner.
+        let stream_seed = cap_mode.is_none();
+        let (mut final_cause_provider, mut final_cause) = stream_recovery_terminal_cause()
+            .filter(|(_, cause)| stream_seed && crate::model_refusal_from_error(cause).is_some())
+            .map(|(candidate, cause)| (candidate, Some(cause)))
+            .or_else(|| {
+                witnessed.map(|cursor| {
+                    (
+                        Some(cursor.origin().0.to_owned()),
+                        Some(anyhow::Error::new(cursor.origin().1.clone())),
+                    )
+                })
+            })
+            .unwrap_or_else(|| {
+                (
+                    streamed_refusal
+                        .as_ref()
+                        .and_then(|refusal| refusal.attempted_candidate.clone())
+                        .or_else(|| stream_seed.then(stream_recovery_failed_candidate).flatten()),
+                    streamed_refusal.as_ref().cloned().map(anyhow::Error::new),
+                )
+            });
         rejected_attempt_usage.includes_native_limit = final_cause
             .as_ref()
             .is_some_and(|cause| crate::anthropic_incomplete_from_error(cause).is_some());
-        let mut final_cause_provider = streamed_refusal
-            .as_ref()
-            .and_then(|refusal| refusal.attempted_candidate.clone())
-            .or_else(|| witnessed.map(|cursor| cursor.origin().0.to_owned()));
 
         let has_other_candidate = models.len().saturating_mul(self.eligible_provider_count()) > 1;
 
@@ -2853,6 +3107,9 @@ impl ReliableModelProvider {
                     continue;
                 }
                 let skip_streamed_refusal = streamed_refusal.as_ref().is_some_and(|refusal| {
+                    if let Some(selection) = self.stream_recovery_selection() {
+                        return selection == (model_slot, entry_index);
+                    }
                     refusal.requested_model == *current_model
                         && model_slot == 0
                         && refusal.attempted_candidate_index.map_or_else(
@@ -2868,7 +3125,6 @@ impl ReliableModelProvider {
                         )
                 });
                 if skip_streamed_refusal {
-                    final_cause_provider = Some(entry.candidate_name().to_string());
                     streamed_refusal = None;
                     continue;
                 }
@@ -2893,12 +3149,13 @@ impl ReliableModelProvider {
                     let Some(limit) =
                         self.effective_retry_limit(model_slot, entry_index, has_other_candidate)
                     else {
-                        final_cause_provider = Some(entry.candidate_name().to_string());
                         continue;
                     };
                     limit
                 };
-                if terminal_provider_keys.contains(&entry.cooldown_key) {
+                if terminal_provider_keys.contains(&entry.cooldown_key)
+                    || (cap_mode.is_some() && cap_walk_excludes(&entry.cooldown_key))
+                {
                     continue;
                 }
                 let provider_name = entry.display_name.as_str();
@@ -3128,12 +3385,12 @@ impl ReliableModelProvider {
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if actual.as_ref().is_some_and(|attempt| attempt.delegated) {
                                 final_cause_is_semantic_empty =
-                                    is_semantic_empty_completion_error(&e);
+                                    is_replayable_semantic_empty_error(&e);
                                 final_cause_provider = Some(actual_provider.to_owned());
                                 final_cause = Some(e);
                                 break;
                             }
-                            if is_semantic_empty_completion_error(&e) {
+                            if is_replayable_semantic_empty_error(&e) {
                                 if budget.is_some() {
                                     final_cause_is_semantic_empty = true;
                                     final_cause_provider = Some(entry.candidate_name().to_string());
@@ -3186,11 +3443,8 @@ impl ReliableModelProvider {
                                     record_provider_context_truncation();
                                     context_truncated = true;
                                     ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "model": served_model, "dropped": dropped, "remaining": effective_messages.len()})), "Context window exceeded; truncated history and retrying");
-                                    if budget.is_some() {
-                                        final_cause = Some(e);
-                                        final_cause_provider =
-                                            Some(entry.candidate_name().to_string());
-                                    }
+                                    final_cause = Some(e);
+                                    final_cause_provider = Some(entry.candidate_name().to_string());
                                     continue; // Retry with truncated messages (counts as an attempt)
                                 }
                                 // No complete older turn can be removed safely.
@@ -3215,13 +3469,12 @@ impl ReliableModelProvider {
                                 .context(context_error));
                             }
 
-                            let non_retryable_rate_limit = is_non_retryable_rate_limit(&e);
-                            // Typed terminal decisions and business quota
-                            // win; overload wording only downgrades
-                            // heuristic non-retryable text (see
-                            // `is_terminal_provider_failure`).
-                            let non_retryable = is_terminal_provider_failure(&e);
-                            let rate_limited = is_rate_limited(&e);
+                            let AttemptFailureSignals {
+                                non_retryable,
+                                typed_terminal,
+                                rate_limited,
+                                non_retryable_rate_limit,
+                            } = attempt_failure_signals(&e);
                             let failure_reason = failure_reason(rate_limited, non_retryable);
                             let error_detail = compact_error_detail(&e);
                             let diagnostic = provider_error_diagnostic(&e);
@@ -3263,8 +3516,11 @@ impl ReliableModelProvider {
                                     ),
                                     "Non-retryable error, moving on"
                                 );
-                                if has_typed_non_retryable_marker(&e) {
+                                if typed_terminal {
                                     terminal_provider_keys.insert(entry.cooldown_key.clone());
+                                    if cap_mode.is_some() {
+                                        exclude_for_cap_walk(&entry.cooldown_key);
+                                    }
                                 }
                                 // A quota refusal that states its reset time
                                 // keeps the provider out until then, not only
@@ -3455,7 +3711,7 @@ impl ModelProvider for ReliableModelProvider {
         let mut final_cause_is_semantic_empty = stream_recovery_was_semantic_empty();
         let mut final_cause = None;
         let mut final_cause_provider = None;
-        let mut terminal_provider_keys = HashSet::new();
+        let mut terminal_provider_keys = stream_recovery_terminal_provider_keys();
 
         // Outer: model fallback chain. Middle: model_provider priority. Inner: retries.
         // Each iteration: attempt one (model_provider, model) call. On success, return
@@ -3590,7 +3846,7 @@ impl ModelProvider for ReliableModelProvider {
                                 break;
                             }
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
-                            if is_semantic_empty_completion_error(&e) {
+                            if is_replayable_semantic_empty_error(&e) {
                                 if attempt < self.max_retries {
                                     self.backoff_after_empty_completion(
                                         &mut failures,
@@ -3638,13 +3894,12 @@ impl ModelProvider for ReliableModelProvider {
                                 .context(context_error));
                             }
 
-                            let non_retryable_rate_limit = is_non_retryable_rate_limit(&e);
-                            // Typed terminal decisions and business quota
-                            // win; overload wording only downgrades
-                            // heuristic non-retryable text (see
-                            // `is_terminal_provider_failure`).
-                            let non_retryable = is_terminal_provider_failure(&e);
-                            let rate_limited = is_rate_limited(&e);
+                            let AttemptFailureSignals {
+                                non_retryable,
+                                typed_terminal,
+                                rate_limited,
+                                non_retryable_rate_limit,
+                            } = attempt_failure_signals(&e);
                             let failure_reason = failure_reason(rate_limited, non_retryable);
                             let error_detail = compact_error_detail(&e);
                             let diagnostic = provider_error_diagnostic(&e);
@@ -3688,7 +3943,7 @@ impl ModelProvider for ReliableModelProvider {
                                     ),
                                     "Non-retryable error, moving on"
                                 );
-                                if has_typed_non_retryable_marker(&e) {
+                                if typed_terminal {
                                     terminal_provider_keys.insert(entry.cooldown_key.clone());
                                 }
                                 // A quota refusal that states its reset time
@@ -3795,7 +4050,7 @@ impl ModelProvider for ReliableModelProvider {
         let mut final_cause_is_semantic_empty = stream_recovery_was_semantic_empty();
         let mut final_cause = None;
         let mut final_cause_provider = None;
-        let mut terminal_provider_keys = HashSet::new();
+        let mut terminal_provider_keys = stream_recovery_terminal_provider_keys();
         let mut effective_messages = messages.to_vec();
         let mut context_truncated = false;
 
@@ -3928,7 +4183,7 @@ impl ModelProvider for ReliableModelProvider {
                                 break;
                             }
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
-                            if is_semantic_empty_completion_error(&e) {
+                            if is_replayable_semantic_empty_error(&e) {
                                 if attempt < self.max_retries {
                                     self.backoff_after_empty_completion(
                                         &mut failures,
@@ -3976,6 +4231,9 @@ impl ModelProvider for ReliableModelProvider {
                                     record_provider_context_truncation();
                                     context_truncated = true;
                                     ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "model": served_model, "dropped": dropped, "remaining": effective_messages.len()})), "Context window exceeded; truncated history and retrying");
+                                    // Keep the actual failure and owner if no later attempt runs.
+                                    final_cause = Some(e);
+                                    final_cause_provider = Some(entry.candidate_name().to_string());
                                     continue; // Retry with truncated messages (counts as an attempt)
                                 }
                                 // No complete older turn can be removed safely.
@@ -4000,13 +4258,12 @@ impl ModelProvider for ReliableModelProvider {
                                 .context(context_error));
                             }
 
-                            let non_retryable_rate_limit = is_non_retryable_rate_limit(&e);
-                            // Typed terminal decisions and business quota
-                            // win; overload wording only downgrades
-                            // heuristic non-retryable text (see
-                            // `is_terminal_provider_failure`).
-                            let non_retryable = is_terminal_provider_failure(&e);
-                            let rate_limited = is_rate_limited(&e);
+                            let AttemptFailureSignals {
+                                non_retryable,
+                                typed_terminal,
+                                rate_limited,
+                                non_retryable_rate_limit,
+                            } = attempt_failure_signals(&e);
                             let failure_reason = failure_reason(rate_limited, non_retryable);
                             let error_detail = compact_error_detail(&e);
                             let diagnostic = provider_error_diagnostic(&e);
@@ -4048,7 +4305,7 @@ impl ModelProvider for ReliableModelProvider {
                                     ),
                                     "Non-retryable error, moving on"
                                 );
-                                if has_typed_non_retryable_marker(&e) {
+                                if typed_terminal {
                                     terminal_provider_keys.insert(entry.cooldown_key.clone());
                                 }
                                 // A quota refusal that states its reset time
@@ -4270,7 +4527,7 @@ impl ModelProvider for ReliableModelProvider {
         let mut failures = FailureEvents::default();
         let mut refusal_seen = None;
         let mut final_cause_is_semantic_empty = stream_recovery_was_semantic_empty();
-        let mut terminal_provider_keys = HashSet::new();
+        let mut terminal_provider_keys = stream_recovery_terminal_provider_keys();
         let mut effective_messages = messages.to_vec();
         let mut context_truncated = false;
         let mut rejected_attempt_usage = RejectedAttemptUsage::default();
@@ -4288,7 +4545,6 @@ impl ModelProvider for ReliableModelProvider {
                 let Some(retry_limit) =
                     self.effective_retry_limit(model_slot, entry_index, has_other_candidate)
                 else {
-                    final_cause_provider = Some(entry.candidate_name().to_string());
                     continue;
                 };
                 if terminal_provider_keys.contains(&entry.cooldown_key) {
@@ -4423,7 +4679,7 @@ impl ModelProvider for ReliableModelProvider {
                                 break;
                             }
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
-                            if is_semantic_empty_completion_error(&e) {
+                            if is_replayable_semantic_empty_error(&e) {
                                 if attempt < retry_limit {
                                     self.backoff_after_empty_completion(
                                         &mut failures,
@@ -4469,6 +4725,9 @@ impl ModelProvider for ReliableModelProvider {
                                     record_provider_context_truncation();
                                     context_truncated = true;
                                     ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "model": served_model, "dropped": dropped, "remaining": effective_messages.len()})), "Context window exceeded; truncated history and retrying");
+                                    // Keep the actual failure and owner if no later attempt runs.
+                                    final_cause = Some(e);
+                                    final_cause_provider = Some(entry.candidate_name().to_string());
                                     continue; // Retry with truncated messages (counts as an attempt)
                                 }
                                 // No complete older turn can be removed safely.
@@ -4493,13 +4752,12 @@ impl ModelProvider for ReliableModelProvider {
                                 .context(context_error));
                             }
 
-                            let non_retryable_rate_limit = is_non_retryable_rate_limit(&e);
-                            // Typed terminal decisions and business quota
-                            // win; overload wording only downgrades
-                            // heuristic non-retryable text (see
-                            // `is_terminal_provider_failure`).
-                            let non_retryable = is_terminal_provider_failure(&e);
-                            let rate_limited = is_rate_limited(&e);
+                            let AttemptFailureSignals {
+                                non_retryable,
+                                typed_terminal,
+                                rate_limited,
+                                non_retryable_rate_limit,
+                            } = attempt_failure_signals(&e);
                             let failure_reason = failure_reason(rate_limited, non_retryable);
                             let error_detail = compact_error_detail(&e);
                             let diagnostic = provider_error_diagnostic(&e);
@@ -4541,7 +4799,7 @@ impl ModelProvider for ReliableModelProvider {
                                     ),
                                     "Non-retryable error, moving on"
                                 );
-                                if has_typed_non_retryable_marker(&e) {
+                                if typed_terminal {
                                     terminal_provider_keys.insert(entry.cooldown_key.clone());
                                 }
                                 // A quota refusal that states its reset time
@@ -4782,7 +5040,14 @@ impl ModelProvider for ReliableModelProvider {
                     event
                 })
                 .boxed();
-            let stream = stream_with_recovery_identity(stream, 0, entry_index);
+            let stream = stream_with_recovery_identity(
+                stream,
+                Arc::clone(&self.recovery_owner),
+                0,
+                entry_index,
+                entry.cooldown_key.clone(),
+                entry.candidate_name().to_string(),
+            );
             let stream = cap_route_stream(
                 CapRouteStep::Reliable {
                     owner: self.cap_route_owner.clone(),
@@ -5346,6 +5611,3674 @@ mod tests {
 
     struct RefusalThenFailureStub {
         mode: RefusalThenFailureMode,
+    }
+
+    struct CredentialProxy {
+        _guard: crate::RuntimeProxyTestGuard,
+        connections: Arc<AtomicUsize>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl CredentialProxy {
+        async fn start() -> Self {
+            let guard = crate::RuntimeProxyTestGuard::acquire().await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            zeroclaw_config::schema::set_runtime_proxy_config(
+                zeroclaw_config::schema::ProxyConfig {
+                    enabled: true,
+                    all_proxy: Some(format!("http://{address}")),
+                    no_proxy: vec!["127.0.0.1".into(), "localhost".into(), "::1".into()],
+                    scope: zeroclaw_config::schema::ProxyScope::Services,
+                    services: vec!["model_provider.anthropic".into()],
+                    ..Default::default()
+                },
+            );
+            let connections = Arc::new(AtomicUsize::new(0));
+            let accepted = Arc::clone(&connections);
+            let server = ::zeroclaw_spawn::spawn!(async move {
+                while let Ok((connection, _)) = listener.accept().await {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    drop(connection);
+                }
+            });
+            Self {
+                _guard: guard,
+                connections,
+                server,
+            }
+        }
+    }
+
+    impl Drop for CredentialProxy {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    fn credential_binding_fixture(
+        recorded_provider: &str,
+        recorded_name: &str,
+    ) -> (tempfile::TempDir, crate::auth::AuthService) {
+        let state = tempfile::tempdir().unwrap();
+        let profiles = serde_json::json!({"profiles":{"anthropic:sub_alias":{
+            "model_provider":recorded_provider,
+            "profile_name":recorded_name,
+            "kind":"token",
+            "token":"sk-ant-oat01-synthetic-fixture",
+            "metadata":{"auth_kind":"authorization"}
+        }}});
+        std::fs::write(
+            state.path().join("auth-profiles.json"),
+            serde_json::to_vec(&profiles).unwrap(),
+        )
+        .unwrap();
+        let auth = crate::auth::AuthService::new(state.path(), false);
+        (state, auth)
+    }
+
+    fn credential_binding_entry(
+        auth: &crate::auth::AuthService,
+        alias: &str,
+        model: &str,
+    ) -> ReliableModelProviderEntry {
+        ReliableModelProviderEntry::new_pinned(
+            "anthropic.sub_alias",
+            "anthropic.sub_alias",
+            alias,
+            model,
+            Box::new(
+                crate::anthropic::AnthropicModelProvider::builder(alias)
+                    .auth_profile(auth.clone())
+                    .build(),
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_is_one_non_retryable_accounted_attempt() {
+        let proxy = CredentialProxy::start().await;
+        let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![credential_binding_entry(&auth, "sub_alias", "m1")],
+            2,
+            1000,
+        );
+        let messages = [ChatMessage::user("hello")];
+        let started = std::time::Instant::now();
+        let outcome = ProviderDispatch::from_ref(&provider)
+            .chat_accounted_outcome(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking_level: None,
+                    thinking: None,
+                },
+                "m1",
+                None,
+            )
+            .await;
+        let error = outcome.result.err().expect("invalid binding must fail");
+        assert_eq!(outcome.accounting.attempts().len(), 1, "{error:#}");
+        assert!(has_typed_non_retryable_marker(&error), "{error:#}");
+        assert!(error.chain().any(|cause| matches!(
+            cause.downcast_ref::<crate::auth::ExactProfileRejection>(),
+            Some(crate::auth::ExactProfileRejection::NameMismatch { .. })
+        )));
+        assert!(matches!(
+            outcome.accounting.attempts()[0].outcome(),
+            crate::dispatch::AttemptUsageOutcome::RejectedBeforeGeneration
+        ));
+        assert_eq!(
+            outcome.accounting.accounting_state(),
+            crate::dispatch::CallAccountingState::Complete
+        );
+        assert!(outcome.accounting.rejected_attempts().is_empty());
+        assert_eq!(
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>())
+                .expect("terminal diagnostic must survive the exhaustion wrapper")
+                .kind(),
+            ReliableProviderTerminalFailureKind::CredentialsMissing
+        );
+        assert!(started.elapsed() < Duration::from_millis(1000));
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_excludes_same_alias_pinned_models() {
+        let proxy = CredentialProxy::start().await;
+        let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                credential_binding_entry(&auth, "sub_alias", "m1"),
+                credential_binding_entry(&auth, "sub_alias", "m2"),
+            ],
+            2,
+            1,
+        );
+        let scope = crate::dispatch::AccountedChatScope::new();
+        assert!(
+            scope
+                .scope(
+                    ProviderDispatch::from_ref(&provider)
+                        .chat_with_system(None, "hello", "m1", None)
+                )
+                .await
+                .is_err()
+        );
+        let report = scope.take();
+        assert_eq!(report.attempts().len(), 1);
+        assert_eq!(report.attempts()[0].model(), "m1");
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_stream_recovery_preserves_terminal_cause_without_replay() {
+        let proxy = CredentialProxy::start().await;
+        let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![credential_binding_entry(&auth, "sub_alias", "m1")],
+            2,
+            1,
+        );
+        let messages = [ChatMessage::user("hello")];
+        let scope = crate::dispatch::AccountedChatScope::new();
+        let error = scope
+            .scope(async {
+                let mut stream = ProviderDispatch::from_ref(&provider).stream_chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking_level: None,
+                        thinking: None,
+                    },
+                    "m1",
+                    None,
+                    StreamOptions::new(true),
+                );
+                let error = stream.next().await.unwrap().unwrap_err();
+                assert!(matches!(&error, StreamError::ModelProviderSource(_)));
+                let error = runtime_stream_error_wrap(error);
+                scope.record_stream_recovery_failure(&error);
+                drop(stream);
+                ProviderDispatch::from_ref(&provider)
+                    .chat_with_system(None, "hello", "m1", None)
+                    .await
+                    .unwrap_err()
+            })
+            .await;
+        let report = scope.take();
+        assert_eq!(report.attempts().len(), 1, "{error:#}");
+        assert!(has_typed_non_retryable_marker(&error), "{error:#}");
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<crate::auth::ExactProfileRejection>())
+        );
+        assert_eq!(
+            report.accounting_state(),
+            crate::dispatch::CallAccountingState::Complete
+        );
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_stream_recovery_attributes_allowed_fallback() {
+        let proxy = CredentialProxy::start().await;
+        for allow_later_failure in [false, true] {
+            let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+            let primary_calls = Arc::new(AtomicUsize::new(0));
+            let later_calls = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new_with_entries(
+                "test",
+                vec![
+                    credential_fallback_entry(Arc::clone(&primary_calls)),
+                    ReliableModelProviderEntry::new_with_candidate(
+                        "OAuth display",
+                        "oauth-cooldown-key",
+                        "anthropic.allowed",
+                        Box::new(
+                            crate::anthropic::AnthropicModelProvider::builder("sub_alias")
+                                .auth_profile(auth)
+                                .build(),
+                        ),
+                    ),
+                    ReliableModelProviderEntry::new(
+                        "later",
+                        "stub.later",
+                        Box::new(MockModelProvider {
+                            calls: Arc::clone(&later_calls),
+                            fail_until_attempt: usize::MAX,
+                            response: "unused",
+                            error: "500 later actual failure",
+                        }),
+                    ),
+                ],
+                0,
+                1,
+            );
+            let mut allowed = HashSet::from(["anthropic.allowed".to_string()]);
+            if allow_later_failure {
+                allowed.insert("later".to_string());
+            }
+            let messages = [ChatMessage::user("hello")];
+            let scope = crate::dispatch::AccountedChatScope::new();
+            let error = scope
+                .scope(scope_provider_attempt_allowlist(
+                    Some(Arc::new(allowed)),
+                    async {
+                        let mut stream = ProviderDispatch::from_ref(&provider).stream_chat(
+                            ChatRequest {
+                                messages: &messages,
+                                tools: None,
+                                thinking_level: None,
+                                thinking: None,
+                            },
+                            "m1",
+                            None,
+                            StreamOptions::new(true),
+                        );
+                        let error =
+                            runtime_stream_error_wrap(stream.next().await.unwrap().unwrap_err());
+                        scope.record_stream_recovery_failure(&error);
+                        drop(stream);
+                        ProviderDispatch::from_ref(&provider)
+                            .chat_with_tool_round_policy(
+                                ChatRequest {
+                                    messages: &messages,
+                                    tools: None,
+                                    thinking_level: None,
+                                    thinking: None,
+                                },
+                                "m1",
+                                None,
+                                zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                            )
+                            .await
+                            .unwrap_err()
+                    },
+                ))
+                .await;
+            let terminal = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>())
+                .expect("the terminal envelope retains the actual cause and identity");
+            let report = scope.take();
+            assert_eq!(primary_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                later_calls.load(Ordering::SeqCst),
+                usize::from(allow_later_failure)
+            );
+            assert_eq!(
+                report.attempts().len(),
+                1 + usize::from(allow_later_failure)
+            );
+            assert_eq!(report.attempts()[0].provider_ref(), "oauth-cooldown-key");
+            assert!(matches!(
+                report.attempts()[0].outcome(),
+                crate::dispatch::AttemptUsageOutcome::RejectedBeforeGeneration
+            ));
+            assert!(report.accepted_route().is_none());
+            if allow_later_failure {
+                assert_eq!(terminal.provider(), Some("later"));
+                assert!(!has_typed_non_retryable_marker(&error));
+                assert!(
+                    error
+                        .chain()
+                        .last()
+                        .unwrap()
+                        .to_string()
+                        .contains("later actual failure")
+                );
+            } else {
+                assert_eq!(terminal.provider(), Some("anthropic.allowed"));
+                assert_eq!(
+                    terminal.kind(),
+                    ReliableProviderTerminalFailureKind::CredentialsMissing
+                );
+                assert!(has_typed_non_retryable_marker(&error));
+                assert!(
+                    error
+                        .chain()
+                        .any(|cause| cause.is::<crate::auth::ExactProfileRejection>())
+                );
+                assert_eq!(
+                    report.accounting_state(),
+                    crate::dispatch::CallAccountingState::Complete
+                );
+            }
+        }
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn warmup_rejection_does_not_classify_enclosing_chat() {
+        // Warmup has no dispatch lease; its rejection cannot finalize the
+        // enclosing custom provider's successful, billable chat leaf.
+        struct WarmupDuringChat(crate::anthropic::AnthropicModelProvider);
+
+        #[async_trait]
+        impl ModelProvider for WarmupDuringChat {
+            async fn chat_with_system(
+                &self,
+                _system: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                anyhow::bail!("fixture requires structured chat")
+            }
+
+            async fn chat(
+                &self,
+                _request: ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<ChatResponse> {
+                let error = ProviderDispatch::from_ref(&self.0)
+                    .warmup()
+                    .await
+                    .unwrap_err();
+                assert!(has_typed_non_retryable_marker(&error));
+                Ok(ChatResponse {
+                    text: Some("valid response".into()),
+                    tool_calls: Vec::new(),
+                    usage: Some(TokenUsage {
+                        input_tokens: Some(10),
+                        output_tokens: Some(5),
+                        ..Default::default()
+                    }),
+                    reasoning_content: None,
+                })
+            }
+        }
+
+        impl zeroclaw_api::attribution::Attributable for WarmupDuringChat {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Attributable::role(&self.0)
+            }
+
+            fn alias(&self) -> &str {
+                "warmup-parent"
+            }
+        }
+
+        let proxy = CredentialProxy::start().await;
+        let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+        let provider = WarmupDuringChat(
+            crate::anthropic::AnthropicModelProvider::builder("sub_alias")
+                .auth_profile(auth)
+                .build(),
+        );
+        let messages = [ChatMessage::user("hello")];
+        let outcome = ProviderDispatch::from_ref(&provider)
+            .chat_accounted_outcome(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking_level: None,
+                    thinking: None,
+                },
+                "m1",
+                None,
+            )
+            .await;
+        assert_eq!(
+            outcome.result.unwrap().response.text.as_deref(),
+            Some("valid response")
+        );
+        assert_eq!(outcome.accounting.attempts().len(), 1);
+        assert_eq!(
+            outcome.accounting.attempts()[0].provider_ref(),
+            "warmup-parent"
+        );
+        assert!(matches!(
+            outcome.accounting.attempts()[0].outcome(),
+            crate::dispatch::AttemptUsageOutcome::Complete(usage)
+                if usage.input_tokens == Some(10) && usage.output_tokens == Some(5)
+        ));
+        assert_eq!(
+            outcome.accounting.accounting_state(),
+            crate::dispatch::CallAccountingState::Complete
+        );
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_covers_padded_selector_and_wrong_provider() {
+        let proxy = CredentialProxy::start().await;
+        for (recorded_provider, recorded_name, alias) in [
+            ("anthropic", "other_name", "sub_alias"),
+            ("other", "sub_alias", "sub_alias"),
+            ("anthropic", "sub_alias", " sub_alias "),
+        ] {
+            let (_state, auth) = credential_binding_fixture(recorded_provider, recorded_name);
+            let provider = ReliableModelProvider::new_with_entries(
+                "test",
+                vec![credential_binding_entry(&auth, alias, "m1")],
+                2,
+                1,
+            );
+            let scope = crate::dispatch::AccountedChatScope::new();
+            let error = scope
+                .scope(
+                    ProviderDispatch::from_ref(&provider)
+                        .chat_with_system(None, "hello", "m1", None),
+                )
+                .await
+                .unwrap_err();
+            assert!(has_typed_non_retryable_marker(&error), "{alias}: {error:#}");
+            assert_eq!(scope.take().attempts().len(), 1);
+        }
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum CredentialFailureMethod {
+        System,
+        History,
+        Tools,
+        Policy,
+    }
+
+    impl CredentialFailureMethod {
+        async fn invoke(self, provider: &ReliableModelProvider) -> anyhow::Result<String> {
+            let messages = [ChatMessage::user("hello")];
+            match self {
+                Self::System => provider.chat_with_system(None, "hello", "m1", None).await,
+                Self::History => provider.chat_with_history(&messages, "m1", None).await,
+                Self::Tools => provider
+                    .chat_with_tools(&messages, &[], "m1", None)
+                    .await
+                    .map(|response| response.text.unwrap_or_default()),
+                Self::Policy => provider
+                    .chat_with_tool_round_policy(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking_level: None,
+                            thinking: None,
+                        },
+                        "m1",
+                        None,
+                        zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                    )
+                    .await
+                    .map(|response| response.text.unwrap_or_default()),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct GenericNestedCause {
+        code: u8,
+    }
+
+    impl std::fmt::Display for GenericNestedCause {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "synthetic nested cause {}", self.code)
+        }
+    }
+
+    impl std::error::Error for GenericNestedCause {}
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RecordingCallback {
+        Source,
+        Display,
+        Drop,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RecordingLockState {
+        Available,
+        Held,
+        NoScope,
+    }
+
+    type RecordingObservations = Arc<ParkingMutex<Vec<(RecordingCallback, RecordingLockState)>>>;
+
+    // Observe foreign callbacks without blocking, even on the unfixed path.
+    #[derive(Debug)]
+    struct RecordingProbeError {
+        observations: RecordingObservations,
+        inner: Option<StreamError>,
+    }
+
+    impl RecordingProbeError {
+        fn observe(&self, callback: RecordingCallback) {
+            let state = match RELIABLE_CALL_ACCOUNTING
+                .try_with(|accounting| accounting.try_lock().is_some())
+            {
+                Ok(true) => RecordingLockState::Available,
+                Ok(false) => RecordingLockState::Held,
+                Err(_) => RecordingLockState::NoScope,
+            };
+            self.observations.lock().push((callback, state));
+        }
+    }
+
+    impl std::fmt::Display for RecordingProbeError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.observe(RecordingCallback::Display);
+            formatter.write_str("synthetic recording probe")
+        }
+    }
+
+    impl std::error::Error for RecordingProbeError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.observe(RecordingCallback::Source);
+            self.inner
+                .as_ref()
+                .map(|error| error as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    impl Drop for RecordingProbeError {
+        fn drop(&mut self) {
+            self.observe(RecordingCallback::Drop);
+        }
+    }
+
+    struct RecordingProbeProvider {
+        observations: RecordingObservations,
+        stream_calls: Arc<AtomicUsize>,
+        chat_calls: Arc<AtomicUsize>,
+        refusal: bool,
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for RecordingProbeProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "recording-probe"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for RecordingProbeProvider {
+        async fn chat_with_system(
+            &self,
+            _system: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.chat_calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("500 unexpected recording-probe replay")
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn stream_chat(
+            &self,
+            _request: ChatRequest<'_>,
+            model: &str,
+            _temperature: Option<f64>,
+            _options: StreamOptions,
+        ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+            let observations = Arc::clone(&self.observations);
+            let stream_calls = Arc::clone(&self.stream_calls);
+            let refusal = self.refusal;
+            let model = model.to_owned();
+            Box::pin(stream::once(async move {
+                stream_calls.fetch_add(1, Ordering::SeqCst);
+                let inner = refusal.then(|| {
+                    StreamError::ModelRefusal(Box::new(AnthropicRefusalError {
+                        requested_model: model,
+                        category: Some("synthetic".into()),
+                        usage: Some(Box::new(four_case_usage(5, 1))),
+                        attempted_candidate: None,
+                        attempted_candidate_index: None,
+                    }))
+                });
+                Err(StreamError::ModelProviderSource(Box::new(
+                    crate::traits::NonRetryableProviderError::with_source(
+                        "synthetic recording failure",
+                        RecordingProbeError {
+                            observations,
+                            inner,
+                        },
+                    ),
+                )))
+            }))
+        }
+    }
+
+    fn recording_probe_error(
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> anyhow::Error {
+        runtime_stream_error_wrap(crate::traits::share_typed_stream_source(
+            StreamError::ModelProviderSource(Box::new(
+                crate::traits::NonRetryableProviderError::with_source(
+                    "synthetic recording failure",
+                    source,
+                ),
+            )),
+        ))
+    }
+
+    #[tokio::test]
+    async fn four_case_record_callbacks_run_outside_accounting_lock() {
+        for refusal in [false, true] {
+            let observations = Arc::new(ParkingMutex::new(Vec::new()));
+            let stream_calls = Arc::new(AtomicUsize::new(0));
+            let chat_calls = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new(
+                "test",
+                vec![(
+                    "lock.primary".into(),
+                    Box::new(RecordingProbeProvider {
+                        observations: Arc::clone(&observations),
+                        stream_calls: Arc::clone(&stream_calls),
+                        chat_calls: Arc::clone(&chat_calls),
+                        refusal,
+                    }),
+                )],
+                2,
+                1,
+            );
+            let scope = crate::dispatch::AccountedChatScope::new();
+            let (result, record_window) = scope
+                .scope(async {
+                    let dispatch = ProviderDispatch::from_ref(&provider);
+                    let messages = [ChatMessage::user("synthetic question")];
+                    let request = ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking_level: None,
+                        thinking: None,
+                    };
+                    let mut stream =
+                        dispatch.stream_chat(request, "m1", None, StreamOptions::new(true));
+                    let error =
+                        runtime_stream_error_wrap(stream.next().await.unwrap().unwrap_err());
+                    let start = observations.lock().len();
+                    scope.record_stream_recovery_failure(&error);
+                    let record_window = observations.lock()[start..].to_vec();
+                    let seed =
+                        refusal.then(|| crate::model_refusal_from_error(&error).unwrap().clone());
+                    if let Some(seed) = &seed {
+                        scope.record_stream_interruption_usage(
+                            seed.usage.as_deref().unwrap().clone(),
+                        );
+                    }
+                    drop(stream);
+                    let result = if let Some(seed) = seed {
+                        dispatch
+                            .chat_after_stream_refusal_with_tool_round_policy(
+                                request,
+                                "m1",
+                                None,
+                                seed,
+                                zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                            )
+                            .await
+                    } else {
+                        dispatch
+                            .chat_with_tool_round_policy(
+                                request,
+                                "m1",
+                                None,
+                                zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                            )
+                            .await
+                    };
+                    (result, record_window)
+                })
+                .await;
+            let report = scope.take();
+            assert!(
+                record_window
+                    .iter()
+                    .any(|(callback, _)| *callback == RecordingCallback::Display)
+            );
+            assert!(
+                record_window
+                    .iter()
+                    .all(|(_, state)| *state == RecordingLockState::Available),
+                "{record_window:?}"
+            );
+            assert!(
+                observations
+                    .lock()
+                    .iter()
+                    .all(|(_, state)| *state != RecordingLockState::Held)
+            );
+            let error = result.unwrap_err();
+            assert!(has_typed_non_retryable_marker(&error));
+            assert!(error.chain().any(|cause| cause.is::<RecordingProbeError>()));
+            assert_four_case_owner(&error, "lock.primary");
+            assert_eq!(report.attempts().len(), 1);
+            assert_eq!(stream_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
+            if refusal {
+                let usage = crate::rejected_attempt_usage_from_error(&error).unwrap();
+                assert_eq!(usage.input_tokens, Some(5));
+                assert_eq!(usage.output_tokens, Some(1));
+                assert_eq!(usage.cached_input_tokens, None);
+                assert_eq!(usage.cache_creation_input_tokens, None);
+                assert_eq!(
+                    crate::model_refusal_from_error(&error)
+                        .unwrap()
+                        .category
+                        .as_deref(),
+                    Some("synthetic")
+                );
+            } else {
+                assert!(matches!(
+                    report.attempts()[0].outcome(),
+                    crate::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: None }
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn four_case_replaced_recorded_cause_drops_outside_accounting_lock() {
+        let observations = Arc::new(ParkingMutex::new(Vec::new()));
+        let scope = crate::dispatch::AccountedChatScope::new();
+        scope
+            .scope(async {
+                let first = recording_probe_error(RecordingProbeError {
+                    observations: Arc::clone(&observations),
+                    inner: None,
+                });
+                assert!(
+                    first
+                        .chain()
+                        .any(|cause| cause.is::<crate::traits::SharedProviderError>())
+                );
+                let first_diagnostic = provider_error_diagnostic(&first);
+                scope.record_stream_recovery_failure(&first);
+                drop(first);
+                assert!(
+                    !observations
+                        .lock()
+                        .iter()
+                        .any(|(callback, _)| *callback == RecordingCallback::Drop)
+                );
+                let start = observations.lock().len();
+                let second = recording_probe_error(GenericNestedCause { code: 7 })
+                    .context("synthetic provider timeout");
+                let second_diagnostic = provider_error_diagnostic(&second);
+                assert_ne!(first_diagnostic, second_diagnostic);
+                scope.record_stream_recovery_failure(&second);
+                let drops: Vec<_> = observations.lock()[start..]
+                    .iter()
+                    .copied()
+                    .filter(|(callback, _)| *callback == RecordingCallback::Drop)
+                    .collect();
+                assert_eq!(
+                    drops,
+                    vec![(RecordingCallback::Drop, RecordingLockState::Available)]
+                );
+                let (_, cause) = stream_recovery_terminal_cause().unwrap();
+                assert_eq!(
+                    cause
+                        .chain()
+                        .find_map(|cause| cause.downcast_ref::<GenericNestedCause>())
+                        .unwrap()
+                        .code,
+                    7
+                );
+                assert!(!cause.chain().any(|cause| cause.is::<RecordingProbeError>()));
+                assert_eq!(
+                    stream_recovery_failure_diagnostic().unwrap().1,
+                    second_diagnostic
+                );
+            })
+            .await;
+        let _ = scope.take();
+        assert!(
+            observations
+                .lock()
+                .iter()
+                .all(|(_, state)| *state != RecordingLockState::Held)
+        );
+    }
+
+    #[test]
+    fn four_case_record_without_scope_renders_no_diagnostic() {
+        assert!(!has_reliable_call_accounting());
+        let observations = Arc::new(ParkingMutex::new(Vec::new()));
+        let error = recording_probe_error(RecordingProbeError {
+            observations: Arc::clone(&observations),
+            inner: None,
+        });
+        let start = observations.lock().len();
+        crate::dispatch::AccountedChatScope::new().record_stream_recovery_failure(&error);
+        let window = observations.lock()[start..].to_vec();
+        assert!(
+            !window
+                .iter()
+                .any(|(callback, _)| *callback == RecordingCallback::Display)
+        );
+        assert!(
+            window
+                .iter()
+                .any(|(callback, _)| *callback == RecordingCallback::Source)
+        );
+        assert!(
+            window
+                .iter()
+                .all(|(_, state)| *state == RecordingLockState::NoScope)
+        );
+    }
+
+    struct GenericTypedStreamProvider {
+        stream_calls: Arc<AtomicUsize>,
+        chat_calls: Arc<AtomicUsize>,
+        typed: bool,
+    }
+
+    fn generic_fixture_stream_error(typed: bool) -> StreamError {
+        let source: Box<dyn std::error::Error + Send + Sync> = if typed {
+            Box::new(crate::traits::NonRetryableProviderError::with_source(
+                "synthetic generic terminal",
+                GenericNestedCause { code: 7 },
+            ))
+        } else {
+            Box::new(GenericNestedCause { code: 9 })
+        };
+        StreamError::ModelProviderSource(source)
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for GenericTypedStreamProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "generic"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for GenericTypedStreamProvider {
+        async fn chat_with_system(
+            &self,
+            _system: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.chat_calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("500 generic buffered failure")
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn stream_chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+            _options: StreamOptions,
+        ) -> futures_util::stream::BoxStream<'static, crate::traits::StreamResult<StreamEvent>>
+        {
+            let stream_calls = Arc::clone(&self.stream_calls);
+            let typed = self.typed;
+            Box::pin(futures_util::stream::once(async move {
+                stream_calls.fetch_add(1, Ordering::SeqCst);
+                Err(generic_fixture_stream_error(typed))
+            }))
+        }
+
+        fn stream_chat_with_system(
+            &self,
+            _system: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+            _options: StreamOptions,
+        ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
+            let stream_calls = Arc::clone(&self.stream_calls);
+            let typed = self.typed;
+            Box::pin(stream::once(async move {
+                stream_calls.fetch_add(1, Ordering::SeqCst);
+                Err(generic_fixture_stream_error(typed))
+            }))
+        }
+    }
+
+    struct GenericRecoveryObservation {
+        result: anyhow::Result<String>,
+        shared: bool,
+        top_nested_code: Option<u8>,
+        initial_display: String,
+    }
+
+    async fn generic_stream_recovery(
+        provider: &ReliableModelProvider,
+        scope: &crate::dispatch::AccountedChatScope,
+        method: CredentialFailureMethod,
+    ) -> GenericRecoveryObservation {
+        generic_stream_recovery_with_messages(
+            provider,
+            scope,
+            method,
+            &[ChatMessage::user("hello")],
+        )
+        .await
+    }
+
+    async fn generic_stream_recovery_with_messages(
+        provider: &ReliableModelProvider,
+        scope: &crate::dispatch::AccountedChatScope,
+        method: CredentialFailureMethod,
+        messages: &[ChatMessage],
+    ) -> GenericRecoveryObservation {
+        scope
+            .scope(async {
+                let dispatch = ProviderDispatch::from_ref(provider);
+                let mut stream = dispatch.stream_chat(
+                    ChatRequest {
+                        messages,
+                        tools: None,
+                        thinking_level: None,
+                        thinking: None,
+                    },
+                    "m1",
+                    None,
+                    StreamOptions::new(true),
+                );
+                let error = stream.next().await.unwrap().unwrap_err();
+                let StreamError::ModelProviderSource(source) = &error else {
+                    panic!("unexpected stream variant: {error:?}")
+                };
+                let shared = source.is::<crate::traits::SharedProviderError>();
+                let initial_display = error.to_string();
+                let top_nested_code = source
+                    .downcast_ref::<GenericNestedCause>()
+                    .map(|cause| cause.code);
+                let error = runtime_stream_error_wrap(error);
+                scope.record_stream_recovery_failure(&error);
+                drop(stream);
+                let result = match method {
+                    CredentialFailureMethod::System => {
+                        dispatch.chat_with_system(None, "hello", "m1", None).await
+                    }
+                    CredentialFailureMethod::History => {
+                        dispatch.chat_with_history(messages, "m1", None).await
+                    }
+                    CredentialFailureMethod::Tools => dispatch
+                        .chat_with_tools(messages, &[], "m1", None)
+                        .await
+                        .map(|r| r.text.unwrap_or_default()),
+                    CredentialFailureMethod::Policy => dispatch
+                        .chat_with_tool_round_policy(
+                            ChatRequest {
+                                messages,
+                                tools: None,
+                                thinking_level: None,
+                                thinking: None,
+                            },
+                            "m1",
+                            None,
+                            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                        )
+                        .await
+                        .map(|r| r.text.unwrap_or_default()),
+                };
+                GenericRecoveryObservation {
+                    result,
+                    shared,
+                    top_nested_code,
+                    initial_display,
+                }
+            })
+            .await
+    }
+
+    #[derive(Clone, Copy)]
+    enum FourCaseEmpty {
+        Typed,
+        Unmarked,
+        WithUsage,
+    }
+
+    struct FourCaseEmptyProvider {
+        calls: Arc<AtomicUsize>,
+        result: FourCaseEmpty,
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for FourCaseEmptyProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "four-case-empty"
+        }
+    }
+
+    impl FourCaseEmptyProvider {
+        fn response(&self) -> anyhow::Result<ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.result {
+                FourCaseEmpty::Typed => Err(anyhow::Error::new(
+                    crate::traits::NonRetryableProviderError::with_source(
+                        "completed, do not repeat",
+                        zeroclaw_api::model_provider::SemanticEmptyTerminalCompletion,
+                    ),
+                )),
+                FourCaseEmpty::Unmarked => Err(anyhow::Error::new(
+                    zeroclaw_api::model_provider::SemanticEmptyTerminalCompletion,
+                )),
+                FourCaseEmpty::WithUsage => Ok(ChatResponse {
+                    text: None,
+                    tool_calls: Vec::new(),
+                    usage: Some(four_case_usage(3, 2)),
+                    reasoning_content: None,
+                }),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for FourCaseEmptyProvider {
+        async fn chat_with_system(
+            &self,
+            _system: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.response().map(|r| r.text.unwrap_or_default())
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.response()
+        }
+
+        async fn chat_with_tools(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &[serde_json::Value],
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.response()
+        }
+    }
+
+    fn four_case_usage(input: u64, output: u64) -> TokenUsage {
+        TokenUsage {
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            ..TokenUsage::default()
+        }
+    }
+
+    fn four_case_buffered(calls: &Arc<AtomicUsize>, succeeds: bool) -> Box<dyn ModelProvider> {
+        Box::new(MockModelProvider {
+            calls: Arc::clone(calls),
+            fail_until_attempt: if succeeds { 0 } else { usize::MAX },
+            response: "four-case success",
+            error: "500 actual A failure",
+        })
+    }
+
+    fn assert_four_case_owner(error: &anyhow::Error, provider: &str) {
+        assert_eq!(
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>())
+                .unwrap()
+                .provider(),
+            Some(provider),
+            "{error:#}"
+        );
+    }
+
+    const FOUR_CASE_METHODS: [CredentialFailureMethod; 4] = [
+        CredentialFailureMethod::System,
+        CredentialFailureMethod::History,
+        CredentialFailureMethod::Tools,
+        CredentialFailureMethod::Policy,
+    ];
+    const FOUR_CASE_STRUCTURED_METHODS: [CredentialFailureMethod; 2] = [
+        CredentialFailureMethod::Tools,
+        CredentialFailureMethod::Policy,
+    ];
+
+    #[tokio::test]
+    async fn four_case_typed_empty_never_retries_same_entry() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "typed.empty".into(),
+                Box::new(FourCaseEmptyProvider {
+                    calls: Arc::clone(&calls),
+                    result: FourCaseEmpty::Typed,
+                }),
+            )],
+            1,
+            1,
+        );
+        for (index, method) in FOUR_CASE_METHODS.into_iter().enumerate() {
+            let error = method.invoke(&provider).await.unwrap_err();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                index + 1,
+                "{method:?}: {error:#}"
+            );
+            assert!(has_typed_non_retryable_marker(&error));
+            assert!(is_semantic_empty_completion_error(&error));
+            assert_four_case_owner(&error, "typed.empty");
+            assert!(!provider.provider_cooldown_active("typed.empty"));
+        }
+    }
+
+    #[tokio::test]
+    async fn four_case_typed_empty_excludes_same_key_not_distinct_fallback() {
+        for method in FOUR_CASE_METHODS {
+            let x = Arc::new(AtomicUsize::new(0));
+            let s = Arc::new(AtomicUsize::new(0));
+            let b = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new_pinned_for_test(
+                "test",
+                vec![
+                    (
+                        "typed.alias",
+                        "typed.alias",
+                        "m1",
+                        Arc::new(FourCaseEmptyProvider {
+                            calls: Arc::clone(&x),
+                            result: FourCaseEmpty::Typed,
+                        }) as Arc<dyn ModelProvider>,
+                    ),
+                    (
+                        "typed.alias",
+                        "typed.alias",
+                        "m2",
+                        Arc::from(four_case_buffered(&s, true)),
+                    ),
+                    (
+                        "stub.b",
+                        "stub.b",
+                        "m1",
+                        Arc::from(four_case_buffered(&b, true)),
+                    ),
+                ],
+                0,
+                1,
+            );
+            assert_eq!(method.invoke(&provider).await.unwrap(), "four-case success");
+            assert_eq!(s.load(Ordering::SeqCst), 0, "{method:?}: same key replayed");
+            assert_eq!(x.load(Ordering::SeqCst), 1);
+            assert_eq!(b.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn four_case_typed_empty_retains_prior_rejected_usage() {
+        for method in FOUR_CASE_STRUCTURED_METHODS {
+            let e = Arc::new(AtomicUsize::new(0));
+            let x = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new(
+                "test",
+                vec![
+                    (
+                        "stub.e".into(),
+                        Box::new(FourCaseEmptyProvider {
+                            calls: Arc::clone(&e),
+                            result: FourCaseEmpty::WithUsage,
+                        }) as Box<dyn ModelProvider>,
+                    ),
+                    (
+                        "typed.x".into(),
+                        Box::new(FourCaseEmptyProvider {
+                            calls: Arc::clone(&x),
+                            result: FourCaseEmpty::Typed,
+                        }),
+                    ),
+                ],
+                0,
+                1,
+            );
+            let error = method.invoke(&provider).await.unwrap_err();
+            assert!(
+                has_typed_non_retryable_marker(&error),
+                "{method:?}: {error:#}"
+            );
+            assert!(is_semantic_empty_completion_error(&error));
+            assert_four_case_owner(&error, "typed.x");
+            let usage = crate::rejected_attempt_usage_from_error(&error).unwrap();
+            assert_eq!(usage.input_tokens, Some(3));
+            assert_eq!(usage.output_tokens, Some(2));
+            assert_eq!(e.load(Ordering::SeqCst), 1);
+            assert_eq!(x.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn four_case_empty_controls_preserve_later_failure_and_unmarked_retry() {
+        for method in FOUR_CASE_METHODS {
+            let x = Arc::new(AtomicUsize::new(0));
+            let l = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new(
+                "test",
+                vec![
+                    (
+                        "typed.x".into(),
+                        Box::new(FourCaseEmptyProvider {
+                            calls: x,
+                            result: FourCaseEmpty::Typed,
+                        }) as Box<dyn ModelProvider>,
+                    ),
+                    ("stub.l".into(), four_case_buffered(&l, false)),
+                ],
+                0,
+                1,
+            );
+            let error = method.invoke(&provider).await.unwrap_err();
+            assert_four_case_owner(&error, "stub.l");
+            assert!(!has_typed_non_retryable_marker(&error));
+            assert_eq!(l.load(Ordering::SeqCst), 1);
+            assert!(
+                error
+                    .chain()
+                    .last()
+                    .unwrap()
+                    .to_string()
+                    .contains("actual A failure")
+            );
+            let calls = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new(
+                "test",
+                vec![(
+                    "empty".into(),
+                    Box::new(FourCaseEmptyProvider {
+                        calls: Arc::clone(&calls),
+                        result: FourCaseEmpty::Unmarked,
+                    }),
+                )],
+                1,
+                1,
+            );
+            let error = method.invoke(&provider).await.unwrap_err();
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert!(
+                error
+                    .chain()
+                    .any(|c| c.is::<ReliableSemanticEmptyCompletion>())
+            );
+            assert!(!has_typed_non_retryable_marker(&error));
+        }
+    }
+
+    struct FourCaseNestedRefusalProvider {
+        streams: Arc<AtomicUsize>,
+        chats: Arc<AtomicUsize>,
+        transparent: bool,
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for FourCaseNestedRefusalProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "four-case-refusal"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for FourCaseNestedRefusalProvider {
+        async fn chat_with_system(
+            &self,
+            _system: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.chats.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("500 unexpected refusal replay")
+        }
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+        fn stream_chat(
+            &self,
+            _request: ChatRequest<'_>,
+            model: &str,
+            _temperature: Option<f64>,
+            _options: StreamOptions,
+        ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+            let streams = Arc::clone(&self.streams);
+            let model = model.to_string();
+            let transparent = self.transparent;
+            Box::pin(stream::once(async move {
+                streams.fetch_add(1, Ordering::SeqCst);
+                let refusal = AnthropicRefusalError {
+                    requested_model: model,
+                    category: Some("synthetic".into()),
+                    usage: Some(Box::new(four_case_usage(5, 1))),
+                    attempted_candidate: None,
+                    attempted_candidate_index: None,
+                };
+                let cause = if transparent {
+                    crate::traits::NonRetryableProviderError::with_source(
+                        "synthetic nested refusal",
+                        StreamError::ModelRefusal(Box::new(refusal)),
+                    )
+                } else {
+                    crate::traits::NonRetryableProviderError::with_source(
+                        "synthetic nested refusal",
+                        refusal,
+                    )
+                };
+                Err(StreamError::ModelProviderSource(Box::new(cause)))
+            }))
+        }
+    }
+
+    async fn four_case_refusal_recovery(
+        provider: &Arc<ReliableModelProvider>,
+        scope: &crate::dispatch::AccountedChatScope,
+        owned: bool,
+        explicit_policy: bool,
+    ) -> anyhow::Result<ChatResponse> {
+        four_case_refusal_recovery_with_messages(
+            provider,
+            scope,
+            owned,
+            explicit_policy,
+            true,
+            &[ChatMessage::user("hello")],
+        )
+        .await
+    }
+
+    async fn four_case_refusal_recovery_with_messages(
+        provider: &Arc<ReliableModelProvider>,
+        scope: &crate::dispatch::AccountedChatScope,
+        owned: bool,
+        explicit_policy: bool,
+        seed: bool,
+        messages: &[ChatMessage],
+    ) -> anyhow::Result<ChatResponse> {
+        scope
+            .scope(async {
+                macro_rules! recover {
+                    ($dispatch:expr) => {{
+                        let dispatch = $dispatch;
+                        let request = ChatRequest {
+                            messages,
+                            tools: None,
+                            thinking_level: None,
+                            thinking: None,
+                        };
+                        let mut stream =
+                            dispatch.stream_chat(request, "m1", None, StreamOptions::new(true));
+                        let error =
+                            runtime_stream_error_wrap(stream.next().await.unwrap().unwrap_err());
+                        scope.record_stream_recovery_failure(&error);
+                        let refusal = crate::model_refusal_from_error(&error).unwrap().clone();
+                        scope.record_stream_interruption_usage(
+                            refusal.usage.as_deref().unwrap().clone(),
+                        );
+                        drop(stream);
+                        let request = ChatRequest {
+                            messages,
+                            tools: None,
+                            thinking_level: None,
+                            thinking: None,
+                        };
+                        if !seed {
+                            dispatch
+                                .chat_with_tool_round_policy(
+                                    request,
+                                    "m1",
+                                    None,
+                                    zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                                )
+                                .await
+                        } else if explicit_policy {
+                            dispatch
+                                .chat_after_stream_refusal_with_tool_round_policy(
+                                    request,
+                                    "m1",
+                                    None,
+                                    refusal,
+                                    zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+                                )
+                                .await
+                        } else {
+                            dispatch
+                                .chat_after_stream_refusal(request, "m1", None, refusal)
+                                .await
+                        }
+                    }};
+                }
+                if owned {
+                    let provider: Arc<dyn ModelProvider> =
+                        Arc::clone(provider) as Arc<dyn ModelProvider>;
+                    recover!(ProviderDispatch::new(provider))
+                } else {
+                    recover!(ProviderDispatch::from_ref(provider.as_ref()))
+                }
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn four_case_nested_refusal_retains_original_cause_all_dispatch_forms() {
+        for owned in [false, true] {
+            for explicit_policy in [false, true] {
+                let streams = Arc::new(AtomicUsize::new(0));
+                let chats = Arc::new(AtomicUsize::new(0));
+                let provider = Arc::new(ReliableModelProvider::new(
+                    "test",
+                    vec![(
+                        "refusal.primary".into(),
+                        Box::new(FourCaseNestedRefusalProvider {
+                            streams: Arc::clone(&streams),
+                            chats: Arc::clone(&chats),
+                            transparent: false,
+                        }),
+                    )],
+                    2,
+                    1,
+                ));
+                let scope = crate::dispatch::AccountedChatScope::new();
+                let error = four_case_refusal_recovery(&provider, &scope, owned, explicit_policy)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    has_typed_non_retryable_marker(&error),
+                    "owned={owned} policy={explicit_policy}: {error:#}"
+                );
+                let refusal = crate::model_refusal_from_error(&error).unwrap();
+                assert_eq!(refusal.category.as_deref(), Some("synthetic"));
+                assert_four_case_owner(&error, "refusal.primary");
+                let usage = crate::rejected_attempt_usage_from_error(&error).unwrap();
+                assert_eq!(usage.input_tokens, Some(5));
+                assert_eq!(usage.output_tokens, Some(1));
+                assert_eq!(scope.take().attempts().len(), 1);
+                assert_eq!(streams.load(Ordering::SeqCst), 1);
+                assert_eq!(chats.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn four_case_refusal_missing_metadata_preserves_healthy_predecessor() {
+        for owned in [false, true] {
+            let healthy = Arc::new(AtomicUsize::new(0));
+            let chats = Arc::new(AtomicUsize::new(0));
+            let provider = Arc::new(ReliableModelProvider::new(
+                "test",
+                vec![
+                    ("refusal.healthy".into(), four_case_buffered(&healthy, true)),
+                    (
+                        "refusal.failed".into(),
+                        Box::new(FourCaseNestedRefusalProvider {
+                            streams: Arc::new(AtomicUsize::new(0)),
+                            chats: Arc::clone(&chats),
+                            transparent: false,
+                        }),
+                    ),
+                ],
+                0,
+                1,
+            ));
+            let scope = crate::dispatch::AccountedChatScope::new();
+            assert_eq!(
+                four_case_refusal_recovery(&provider, &scope, owned, true)
+                    .await
+                    .unwrap()
+                    .text
+                    .as_deref(),
+                Some("four-case success")
+            );
+            assert_eq!(healthy.load(Ordering::SeqCst), 1);
+            assert_eq!(chats.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn four_case_refusal_later_actual_failure_supersedes_original() {
+        for owned in [false, true] {
+            let later = Arc::new(AtomicUsize::new(0));
+            let chats = Arc::new(AtomicUsize::new(0));
+            let provider = Arc::new(ReliableModelProvider::new(
+                "test",
+                vec![
+                    (
+                        "refusal.failed".into(),
+                        Box::new(FourCaseNestedRefusalProvider {
+                            streams: Arc::new(AtomicUsize::new(0)),
+                            chats: Arc::clone(&chats),
+                            transparent: false,
+                        }) as Box<dyn ModelProvider>,
+                    ),
+                    ("refusal.later".into(), four_case_buffered(&later, false)),
+                ],
+                0,
+                1,
+            ));
+            let scope = crate::dispatch::AccountedChatScope::new();
+            let error = four_case_refusal_recovery(&provider, &scope, owned, true)
+                .await
+                .unwrap_err();
+            assert_four_case_owner(&error, "refusal.later");
+            assert!(!has_typed_non_retryable_marker(&error));
+            assert_eq!(later.load(Ordering::SeqCst), 1);
+            assert_eq!(chats.load(Ordering::SeqCst), 0);
+            let usage = crate::rejected_attempt_usage_from_error(&error).unwrap();
+            assert_eq!(usage.input_tokens, Some(5));
+            assert_eq!(usage.output_tokens, Some(1));
+        }
+    }
+
+    fn four_case_refusal_fixture(
+        transparent: bool,
+        streams: &Arc<AtomicUsize>,
+        chats: &Arc<AtomicUsize>,
+    ) -> Box<dyn ModelProvider> {
+        Box::new(FourCaseNestedRefusalProvider {
+            streams: Arc::clone(streams),
+            chats: Arc::clone(chats),
+            transparent,
+        })
+    }
+
+    fn assert_four_case_refusal_usage(error: &anyhow::Error) {
+        let usage = crate::rejected_attempt_usage_from_error(error).unwrap();
+        assert_eq!(usage.input_tokens, Some(5));
+        assert_eq!(usage.output_tokens, Some(1));
+    }
+
+    #[tokio::test]
+    async fn four_case_transparent_refusal_retains_original_cause_all_dispatch_forms() {
+        for owned in [false, true] {
+            for explicit_policy in [false, true] {
+                let streams = Arc::new(AtomicUsize::new(0));
+                let chats = Arc::new(AtomicUsize::new(0));
+                let provider = Arc::new(ReliableModelProvider::new(
+                    "test",
+                    vec![(
+                        "refusal.primary".into(),
+                        four_case_refusal_fixture(true, &streams, &chats),
+                    )],
+                    2,
+                    1,
+                ));
+                let scope = crate::dispatch::AccountedChatScope::new();
+                let error = four_case_refusal_recovery(&provider, &scope, owned, explicit_policy)
+                    .await
+                    .unwrap_err();
+                assert!(has_typed_non_retryable_marker(&error), "{error:#}");
+                assert_four_case_owner(&error, "refusal.primary");
+                assert_eq!(
+                    crate::model_refusal_from_error(&error)
+                        .unwrap()
+                        .category
+                        .as_deref(),
+                    Some("synthetic")
+                );
+                assert!(error.chain().any(|cause| matches!(
+                    cause.downcast_ref::<StreamError>(),
+                    Some(StreamError::ModelRefusal(_))
+                )));
+                assert!(
+                    !error
+                        .chain()
+                        .any(|cause| cause.is::<AnthropicRefusalError>())
+                );
+                assert_four_case_refusal_usage(&error);
+                assert_eq!(scope.take().attempts().len(), 1);
+                assert_eq!(streams.load(Ordering::SeqCst), 1);
+                assert_eq!(chats.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn four_case_transparent_refusal_fallback_controls() {
+        for owned in [false, true] {
+            for healthy_first in [false, true] {
+                let streams = Arc::new(AtomicUsize::new(0));
+                let chats = Arc::new(AtomicUsize::new(0));
+                let other = Arc::new(AtomicUsize::new(0));
+                let mut entries = vec![(
+                    "refusal.failed".into(),
+                    four_case_refusal_fixture(true, &streams, &chats),
+                )];
+                let buffered = (
+                    if healthy_first {
+                        "refusal.healthy"
+                    } else {
+                        "refusal.later"
+                    }
+                    .into(),
+                    four_case_buffered(&other, healthy_first),
+                );
+                if healthy_first {
+                    entries.insert(0, buffered);
+                } else {
+                    entries.push(buffered);
+                }
+                let provider = Arc::new(ReliableModelProvider::new("test", entries, 0, 1));
+                let scope = crate::dispatch::AccountedChatScope::new();
+                let result = four_case_refusal_recovery(&provider, &scope, owned, true).await;
+                if healthy_first {
+                    assert_eq!(result.unwrap().text.as_deref(), Some("four-case success"));
+                } else {
+                    let error = result.unwrap_err();
+                    assert_four_case_owner(&error, "refusal.later");
+                    assert!(!has_typed_non_retryable_marker(&error));
+                    assert_four_case_refusal_usage(&error);
+                }
+                assert_eq!(other.load(Ordering::SeqCst), 1);
+                assert_eq!(chats.load(Ordering::SeqCst), 0);
+            }
+            let streams = Arc::new(AtomicUsize::new(0));
+            let chats = Arc::new(AtomicUsize::new(0));
+            let sibling = Arc::new(AtomicUsize::new(0));
+            let fallback = Arc::new(AtomicUsize::new(0));
+            let provider = Arc::new(ReliableModelProvider::new_pinned_for_test(
+                "test",
+                vec![
+                    (
+                        "refusal.alias",
+                        "refusal.alias",
+                        "m1",
+                        Arc::from(four_case_refusal_fixture(true, &streams, &chats)),
+                    ),
+                    (
+                        "refusal.alias",
+                        "refusal.alias",
+                        "m2",
+                        Arc::from(four_case_buffered(&sibling, true)),
+                    ),
+                    (
+                        "stub.b",
+                        "stub.b",
+                        "m1",
+                        Arc::from(four_case_buffered(&fallback, true)),
+                    ),
+                ],
+                0,
+                1,
+            ));
+            let scope = crate::dispatch::AccountedChatScope::new();
+            assert_eq!(
+                four_case_refusal_recovery(&provider, &scope, owned, true)
+                    .await
+                    .unwrap()
+                    .text
+                    .as_deref(),
+                Some("four-case success")
+            );
+            assert_eq!(fallback.load(Ordering::SeqCst), 1);
+            assert_eq!(sibling.load(Ordering::SeqCst), 0);
+            assert_eq!(chats.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn four_case_refusal_without_seed_keeps_recorded_cause() {
+        for transparent in [false, true] {
+            for owned in [false, true] {
+                let streams = Arc::new(AtomicUsize::new(0));
+                let chats = Arc::new(AtomicUsize::new(0));
+                let provider = Arc::new(ReliableModelProvider::new(
+                    "test",
+                    vec![(
+                        "refusal.primary".into(),
+                        four_case_refusal_fixture(transparent, &streams, &chats),
+                    )],
+                    2,
+                    1,
+                ));
+                let scope = crate::dispatch::AccountedChatScope::new();
+                let error = four_case_refusal_recovery_with_messages(
+                    &provider,
+                    &scope,
+                    owned,
+                    true,
+                    false,
+                    &[ChatMessage::user("hello")],
+                )
+                .await
+                .unwrap_err();
+                assert!(has_typed_non_retryable_marker(&error), "{error:#}");
+                assert_four_case_owner(&error, "refusal.primary");
+                assert!(crate::model_refusal_from_error(&error).is_some());
+                if crate::rejected_attempt_usage_from_error(&error).is_some() {
+                    assert_four_case_refusal_usage(&error);
+                }
+                assert_eq!(chats.load(Ordering::SeqCst), 0);
+                assert_eq!(scope.take().attempts().len(), 1);
+            }
+        }
+    }
+
+    fn four_case_context_messages() -> [ChatMessage; 3] {
+        [
+            ChatMessage::user("old question"),
+            ChatMessage::assistant("old answer"),
+            ChatMessage::user("current question"),
+        ]
+    }
+
+    fn four_case_overflow(calls: &Arc<AtomicUsize>) -> Box<dyn ModelProvider> {
+        Box::new(ContextOverflowMock {
+            calls: Arc::clone(calls),
+            fail_until_attempt: usize::MAX,
+            post_context_error: None,
+            message_counts: parking_lot::Mutex::new(Vec::new()),
+        })
+    }
+
+    #[tokio::test]
+    async fn four_case_context_overflow_after_typed_stream_keeps_actual_cause() {
+        for method in [
+            CredentialFailureMethod::History,
+            CredentialFailureMethod::Tools,
+            CredentialFailureMethod::Policy,
+        ] {
+            let streams = Arc::new(AtomicUsize::new(0));
+            let chats = Arc::new(AtomicUsize::new(0));
+            let ctx = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new(
+                "test",
+                vec![
+                    (
+                        "attr.g".into(),
+                        Box::new(GenericTypedStreamProvider {
+                            stream_calls: Arc::clone(&streams),
+                            chat_calls: Arc::clone(&chats),
+                            typed: true,
+                        }) as Box<dyn ModelProvider>,
+                    ),
+                    ("ctx.b".into(), four_case_overflow(&ctx)),
+                ],
+                0,
+                1,
+            );
+            let scope = crate::dispatch::AccountedChatScope::new();
+            let (error, truncated) = scope_provider_fallback(async {
+                let error = generic_stream_recovery_with_messages(
+                    &provider,
+                    &scope,
+                    method,
+                    &four_case_context_messages(),
+                )
+                .await
+                .result
+                .unwrap_err();
+                (error, take_last_provider_context_truncation())
+            })
+            .await;
+            assert_four_case_owner(&error, "ctx.b");
+            assert!(!has_typed_non_retryable_marker(&error));
+            assert!(!error.chain().any(|cause| cause.is::<GenericNestedCause>()));
+            assert!(is_context_window_exceeded(&error));
+            assert_eq!(
+                error
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<ReliableProviderTerminalFailure>())
+                    .unwrap()
+                    .kind(),
+                ReliableProviderTerminalFailureKind::ContextWindow
+            );
+            assert!(error.to_string().contains("context_window"));
+            assert!(!error.to_string().contains("8968 tokens"));
+            assert!(truncated);
+            assert_eq!(ctx.load(Ordering::SeqCst), 1);
+            assert_eq!(streams.load(Ordering::SeqCst), 1);
+            assert_eq!(chats.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn four_case_context_overflow_after_refusal_keeps_actual_cause() {
+        for transparent in [false, true] {
+            for owned in [false, true] {
+                let streams = Arc::new(AtomicUsize::new(0));
+                let chats = Arc::new(AtomicUsize::new(0));
+                let ctx = Arc::new(AtomicUsize::new(0));
+                let provider = Arc::new(ReliableModelProvider::new(
+                    "test",
+                    vec![
+                        (
+                            "refusal.primary".into(),
+                            four_case_refusal_fixture(transparent, &streams, &chats),
+                        ),
+                        ("ctx.b".into(), four_case_overflow(&ctx)),
+                    ],
+                    0,
+                    1,
+                ));
+                let scope = crate::dispatch::AccountedChatScope::new();
+                let error = four_case_refusal_recovery_with_messages(
+                    &provider,
+                    &scope,
+                    owned,
+                    true,
+                    true,
+                    &four_case_context_messages(),
+                )
+                .await
+                .unwrap_err();
+                assert_four_case_owner(&error, "ctx.b");
+                assert!(!has_typed_non_retryable_marker(&error));
+                assert!(crate::model_refusal_from_error(&error).is_none());
+                assert_four_case_refusal_usage(&error);
+                assert!(is_context_window_exceeded(&error));
+                assert_eq!(ctx.load(Ordering::SeqCst), 1);
+                assert_eq!(chats.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+
+    async fn four_case_context_call(
+        provider: &ReliableModelProvider,
+        method: CredentialFailureMethod,
+        messages: &[ChatMessage],
+    ) -> anyhow::Result<String> {
+        match method {
+            CredentialFailureMethod::System => {
+                provider
+                    .chat_with_system(None, "current question", "m1", None)
+                    .await
+            }
+            CredentialFailureMethod::History => {
+                provider.chat_with_history(messages, "m1", None).await
+            }
+            CredentialFailureMethod::Tools => provider
+                .chat_with_tools(messages, &[], "m1", None)
+                .await
+                .map(|r| r.text.unwrap_or_default()),
+            CredentialFailureMethod::Policy => provider
+                .chat(
+                    ChatRequest {
+                        messages,
+                        tools: None,
+                        thinking_level: None,
+                        thinking: None,
+                    },
+                    "m1",
+                    None,
+                )
+                .await
+                .map(|r| r.text.unwrap_or_default()),
+        }
+    }
+
+    #[tokio::test]
+    async fn four_case_context_overflow_plain_zero_budget_keeps_actual_cause() {
+        for method in [
+            CredentialFailureMethod::History,
+            CredentialFailureMethod::Tools,
+            CredentialFailureMethod::Policy,
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let provider = all_non_stream_context_overflow_provider(Arc::clone(&calls));
+            let error = four_case_context_call(&provider, method, &four_case_context_messages())
+                .await
+                .unwrap_err();
+            assert_four_case_owner(&error, "local");
+            assert_eq!(
+                error
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<ReliableProviderTerminalFailure>())
+                    .unwrap()
+                    .kind(),
+                ReliableProviderTerminalFailureKind::ContextWindow
+            );
+            assert!(is_context_window_exceeded(&error));
+            assert_single_safe_context_failure(error, &calls);
+        }
+        let first = Arc::new(AtomicUsize::new(0));
+        let second = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![
+                ("plain.a".into(), four_case_buffered(&first, false)),
+                ("plain.b".into(), four_case_overflow(&second)),
+            ],
+            0,
+            1,
+        );
+        let error = four_case_context_call(
+            &provider,
+            CredentialFailureMethod::History,
+            &four_case_context_messages(),
+        )
+        .await
+        .unwrap_err();
+        assert_four_case_owner(&error, "plain.b");
+        assert!(is_context_window_exceeded(&error));
+        assert_eq!(first.load(Ordering::SeqCst), 1);
+        assert_eq!(second.load(Ordering::SeqCst), 1);
+    }
+
+    struct FourCaseObservedContext {
+        inner: ContextOverflowMock,
+        histories: Arc<ParkingMutex<Vec<Vec<ChatMessage>>>>,
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for FourCaseObservedContext {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            self.inner.role()
+        }
+        fn alias(&self) -> &str {
+            "four-case-context"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for FourCaseObservedContext {
+        async fn chat_with_system(
+            &self,
+            system: Option<&str>,
+            message: &str,
+            model: &str,
+            temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.inner
+                .chat_with_system(system, message, model, temperature)
+                .await
+        }
+        async fn chat_with_history(
+            &self,
+            messages: &[ChatMessage],
+            model: &str,
+            temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.histories.lock().push(messages.to_vec());
+            self.inner
+                .chat_with_history(messages, model, temperature)
+                .await
+        }
+        async fn chat(
+            &self,
+            request: ChatRequest<'_>,
+            model: &str,
+            temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.histories.lock().push(request.messages.to_vec());
+            self.inner.chat(request, model, temperature).await
+        }
+    }
+
+    #[tokio::test]
+    async fn four_case_context_overflow_controls() {
+        for method in [
+            CredentialFailureMethod::History,
+            CredentialFailureMethod::Policy,
+        ] {
+            for scenario in 0..3 {
+                let streams = Arc::new(AtomicUsize::new(0));
+                let chats = Arc::new(AtomicUsize::new(0));
+                let calls = Arc::new(AtomicUsize::new(0));
+                let histories = Arc::new(ParkingMutex::new(Vec::new()));
+                let later_calls = Arc::new(AtomicUsize::new(0));
+                let later_histories = Arc::new(ParkingMutex::new(Vec::new()));
+                let mut entries = vec![
+                    (
+                        "attr.g".into(),
+                        Box::new(GenericTypedStreamProvider {
+                            stream_calls: streams,
+                            chat_calls: chats,
+                            typed: true,
+                        }) as Box<dyn ModelProvider>,
+                    ),
+                    (
+                        "ctx.b".into(),
+                        Box::new(FourCaseObservedContext {
+                            inner: ContextOverflowMock {
+                                calls: Arc::clone(&calls),
+                                fail_until_attempt: if scenario == 0 { usize::MAX } else { 1 },
+                                post_context_error: if scenario == 2 {
+                                    Some("500 later actual failure")
+                                } else {
+                                    None
+                                },
+                                message_counts: ParkingMutex::new(Vec::new()),
+                            },
+                            histories: Arc::clone(&histories),
+                        }) as Box<dyn ModelProvider>,
+                    ),
+                ];
+                if scenario == 0 {
+                    entries.push((
+                        "ctx.c".into(),
+                        Box::new(FourCaseObservedContext {
+                            inner: ContextOverflowMock {
+                                calls: Arc::clone(&later_calls),
+                                fail_until_attempt: 0,
+                                post_context_error: None,
+                                message_counts: ParkingMutex::new(Vec::new()),
+                            },
+                            histories: Arc::clone(&later_histories),
+                        }),
+                    ));
+                }
+                let provider = ReliableModelProvider::new(
+                    "test",
+                    entries,
+                    if scenario == 0 { 0 } else { 1 },
+                    1,
+                );
+                let scope = crate::dispatch::AccountedChatScope::new();
+                let (result, truncated, fallback) = scope_provider_fallback(async {
+                    let result = generic_stream_recovery_with_messages(
+                        &provider,
+                        &scope,
+                        method,
+                        &four_case_context_messages(),
+                    )
+                    .await
+                    .result;
+                    (
+                        result,
+                        take_last_provider_context_truncation(),
+                        take_last_provider_fallback_attribution(),
+                    )
+                })
+                .await;
+                if scenario == 2 {
+                    let error = result.unwrap_err();
+                    assert_four_case_owner(&error, "ctx.b");
+                    assert!(
+                        error
+                            .chain()
+                            .last()
+                            .unwrap()
+                            .to_string()
+                            .contains("500 later actual failure")
+                    );
+                    assert!(!is_context_window_exceeded(&error));
+                } else {
+                    assert_eq!(result.unwrap(), "recovered after truncation");
+                }
+                assert!(truncated);
+                if scenario == 0 {
+                    assert_eq!(calls.load(Ordering::SeqCst), 1);
+                    assert_eq!(later_calls.load(Ordering::SeqCst), 1);
+                    assert!(later_histories.lock()[0].len() < histories.lock()[0].len());
+                    assert_eq!(
+                        later_histories.lock()[0].last().unwrap().content,
+                        "current question"
+                    );
+                    assert_eq!(fallback.unwrap().actual_candidate, "ctx.c");
+                } else {
+                    assert_eq!(calls.load(Ordering::SeqCst), 2);
+                    let histories = histories.lock();
+                    assert!(histories[1].len() < histories[0].len());
+                }
+            }
+        }
+        for method in [
+            CredentialFailureMethod::System,
+            CredentialFailureMethod::Policy,
+        ] {
+            let ctx = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new(
+                "test",
+                vec![
+                    (
+                        "attr.g".into(),
+                        Box::new(GenericTypedStreamProvider {
+                            stream_calls: Arc::new(AtomicUsize::new(0)),
+                            chat_calls: Arc::new(AtomicUsize::new(0)),
+                            typed: true,
+                        }) as Box<dyn ModelProvider>,
+                    ),
+                    ("ctx.b".into(), four_case_overflow(&ctx)),
+                ],
+                0,
+                1,
+            );
+            let scope = crate::dispatch::AccountedChatScope::new();
+            let error = generic_stream_recovery_with_messages(
+                &provider,
+                &scope,
+                method,
+                &[ChatMessage::user("current question")],
+            )
+            .await
+            .result
+            .unwrap_err();
+            assert_four_case_owner(&error, "ctx.b");
+            assert_eq!(ctx.load(Ordering::SeqCst), 1);
+            assert!(error.to_string().contains(
+                if matches!(method, CredentialFailureMethod::System) {
+                    "Request exceeds model context window."
+                } else {
+                    "cannot be reduced without breaking message/tool pairing"
+                }
+            ));
+        }
+    }
+
+    async fn four_case_attribution(method: CredentialFailureMethod, typed: bool) {
+        let a = Arc::new(AtomicUsize::new(0));
+        let g = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![
+                ("attr.a".into(), four_case_buffered(&a, false)),
+                (
+                    "attr.g".into(),
+                    Box::new(GenericTypedStreamProvider {
+                        stream_calls: Arc::new(AtomicUsize::new(0)),
+                        chat_calls: Arc::clone(&g),
+                        typed,
+                    }),
+                ),
+            ],
+            0,
+            1,
+        );
+        let scope = crate::dispatch::AccountedChatScope::new();
+        let error = generic_stream_recovery(&provider, &scope, method)
+            .await
+            .result
+            .unwrap_err();
+        assert_four_case_owner(&error, "attr.a");
+        assert_eq!(a.load(Ordering::SeqCst), 1);
+        assert_eq!(g.load(Ordering::SeqCst), 0);
+        assert!(
+            error
+                .chain()
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("actual A failure")
+        );
+        assert!(!has_typed_non_retryable_marker(&error));
+    }
+
+    #[tokio::test]
+    async fn four_case_cause_owner_pair_typed_system_history() {
+        for method in [
+            CredentialFailureMethod::System,
+            CredentialFailureMethod::History,
+        ] {
+            four_case_attribution(method, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn four_case_cause_owner_pair_typed_tools_policy() {
+        for method in FOUR_CASE_STRUCTURED_METHODS {
+            four_case_attribution(method, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn four_case_cause_owner_pair_untyped_tools_policy() {
+        for method in FOUR_CASE_STRUCTURED_METHODS {
+            four_case_attribution(method, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn four_case_attribution_success_and_diagnostic_only_controls() {
+        for method in FOUR_CASE_STRUCTURED_METHODS {
+            for cooldown in [false, true] {
+                let a = Arc::new(AtomicUsize::new(0));
+                let g = Arc::new(AtomicUsize::new(0));
+                let provider = ReliableModelProvider::new(
+                    "test",
+                    vec![
+                        ("attr.b".into(), four_case_buffered(&a, true)),
+                        (
+                            "attr.g".into(),
+                            Box::new(GenericTypedStreamProvider {
+                                stream_calls: Arc::new(AtomicUsize::new(0)),
+                                chat_calls: Arc::clone(&g),
+                                typed: false,
+                            }),
+                        ),
+                    ],
+                    0,
+                    1,
+                );
+                if cooldown {
+                    provider.set_rate_limit_cooldown(
+                        "attr.b",
+                        &anyhow::Error::msg("429 retry-after: 60"),
+                    );
+                }
+                let scope = crate::dispatch::AccountedChatScope::new();
+                let result = generic_stream_recovery(&provider, &scope, method)
+                    .await
+                    .result;
+                if cooldown {
+                    assert_four_case_owner(&result.unwrap_err(), "attr.g");
+                    assert_eq!(a.load(Ordering::SeqCst), 0);
+                } else {
+                    assert_eq!(result.unwrap(), "four-case success");
+                    assert_eq!(a.load(Ordering::SeqCst), 1);
+                }
+                assert_eq!(g.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+
+    async fn four_case_nested_owner(
+        inner_has_a: bool,
+        outer_has_z: bool,
+        a_succeeds: bool,
+        method: CredentialFailureMethod,
+    ) {
+        let a = Arc::new(AtomicUsize::new(0));
+        let g = Arc::new(AtomicUsize::new(0));
+        let z = Arc::new(AtomicUsize::new(0));
+        let mut inner_entries = Vec::new();
+        if inner_has_a {
+            inner_entries.push(("inner.a".into(), four_case_buffered(&a, a_succeeds)));
+        }
+        inner_entries.push((
+            "inner.g".into(),
+            Box::new(GenericTypedStreamProvider {
+                stream_calls: Arc::new(AtomicUsize::new(0)),
+                chat_calls: Arc::clone(&g),
+                typed: true,
+            }) as Box<dyn ModelProvider>,
+        ));
+        let inner = ReliableModelProvider::new("inner", inner_entries, 0, 1);
+        let mut outer_entries = vec![(
+            "outer.inner".into(),
+            Box::new(inner) as Box<dyn ModelProvider>,
+        )];
+        if outer_has_z {
+            outer_entries.push(("outer.z".into(), four_case_buffered(&z, true)));
+        }
+        let outer = ReliableModelProvider::new("outer", outer_entries, 0, 1);
+        let scope = crate::dispatch::AccountedChatScope::new();
+        let result = generic_stream_recovery(&outer, &scope, method).await.result;
+        if outer_has_z {
+            assert_eq!(result.unwrap(), "four-case success");
+            assert_eq!(z.load(Ordering::SeqCst), 1);
+            assert_eq!(a.load(Ordering::SeqCst), 0);
+        } else {
+            if a_succeeds {
+                assert_eq!(result.unwrap(), "four-case success");
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .chain()
+                        .last()
+                        .unwrap()
+                        .to_string()
+                        .contains("actual A failure")
+                );
+            }
+            assert_eq!(a.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(g.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn four_case_nested_owner_skips_only_its_failed_composite() {
+        for method in FOUR_CASE_STRUCTURED_METHODS {
+            four_case_nested_owner(true, true, false, method).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn four_case_nested_owner_sole_outer_and_coincident_index_controls() {
+        for method in FOUR_CASE_STRUCTURED_METHODS {
+            four_case_nested_owner(true, false, false, method).await;
+            four_case_nested_owner(true, false, true, method).await;
+            four_case_nested_owner(false, true, false, method).await;
+        }
+    }
+
+    fn assert_generic_terminal_cause(error: &anyhow::Error, provider: &str) {
+        assert_eq!(
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>())
+                .unwrap()
+                .provider(),
+            Some(provider)
+        );
+        assert!(has_typed_non_retryable_marker(error), "{error:#}");
+        assert_eq!(
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<GenericNestedCause>())
+                .unwrap()
+                .code,
+            7
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_typed_stream_cause_survives_all_buffered_entrypoints_without_replay() {
+        let stream_calls = Arc::new(AtomicUsize::new(0));
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "generic.primary".into(),
+                Box::new(GenericTypedStreamProvider {
+                    stream_calls: Arc::clone(&stream_calls),
+                    chat_calls: Arc::clone(&chat_calls),
+                    typed: true,
+                }),
+            )],
+            2,
+            1,
+        );
+        let mut observations = Vec::new();
+        for method in [
+            CredentialFailureMethod::System,
+            CredentialFailureMethod::History,
+            CredentialFailureMethod::Tools,
+            CredentialFailureMethod::Policy,
+        ] {
+            let scope = crate::dispatch::AccountedChatScope::new();
+            observations.push(generic_stream_recovery(&provider, &scope, method).await);
+            let report = scope.take();
+            assert_eq!(report.attempts().len(), 1);
+            assert!(matches!(
+                report.attempts()[0].outcome(),
+                crate::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: None }
+            ));
+        }
+        assert_eq!(stream_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
+        assert!(!provider.provider_cooldown_active("generic.primary"));
+        // Check the lost final cause before asserting its internal representation.
+        for observation in observations {
+            assert_generic_terminal_cause(&observation.result.unwrap_err(), "generic.primary");
+            assert!(observation.shared);
+            assert_eq!(
+                observation.initial_display,
+                "ModelProvider error: synthetic generic terminal"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn generic_typed_stream_cause_attributes_allowed_candidate() {
+        let mut observations = Vec::new();
+        for method in [
+            CredentialFailureMethod::System,
+            CredentialFailureMethod::History,
+            CredentialFailureMethod::Tools,
+            CredentialFailureMethod::Policy,
+        ] {
+            let denied_calls = Arc::new(AtomicUsize::new(0));
+            let stream_calls = Arc::new(AtomicUsize::new(0));
+            let chat_calls = Arc::new(AtomicUsize::new(0));
+            let later_calls = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new(
+                "test",
+                vec![
+                    (
+                        "generic.denied".into(),
+                        Box::new(MockModelProvider {
+                            calls: Arc::clone(&denied_calls),
+                            fail_until_attempt: 0,
+                            response: "denied",
+                            error: "unused",
+                        }),
+                    ),
+                    (
+                        "generic.allowed".into(),
+                        Box::new(GenericTypedStreamProvider {
+                            stream_calls: Arc::clone(&stream_calls),
+                            chat_calls: Arc::clone(&chat_calls),
+                            typed: true,
+                        }),
+                    ),
+                    (
+                        "generic.later".into(),
+                        Box::new(MockModelProvider {
+                            calls: Arc::clone(&later_calls),
+                            fail_until_attempt: usize::MAX,
+                            response: "unused",
+                            error: "500 later actual failure",
+                        }),
+                    ),
+                ],
+                0,
+                1,
+            );
+            let scope = crate::dispatch::AccountedChatScope::new();
+            let observation = scope_provider_attempt_allowlist(
+                Some(Arc::new(HashSet::from(["generic.allowed".to_string()]))),
+                generic_stream_recovery(&provider, &scope, method),
+            )
+            .await;
+            assert_eq!(denied_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(later_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(stream_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(scope.take().attempts().len(), 1);
+            observations.push(observation);
+        }
+        for observation in observations {
+            assert_generic_terminal_cause(&observation.result.unwrap_err(), "generic.allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn generic_typed_stream_cause_yields_to_later_allowed_failure() {
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let later_calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![
+                (
+                    "generic.denied".into(),
+                    Box::new(MockModelProvider {
+                        calls: Arc::new(AtomicUsize::new(0)),
+                        fail_until_attempt: 0,
+                        response: "denied",
+                        error: "unused",
+                    }),
+                ),
+                (
+                    "generic.allowed".into(),
+                    Box::new(GenericTypedStreamProvider {
+                        stream_calls: Arc::new(AtomicUsize::new(0)),
+                        chat_calls: Arc::clone(&chat_calls),
+                        typed: true,
+                    }),
+                ),
+                (
+                    "generic.later".into(),
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&later_calls),
+                        fail_until_attempt: usize::MAX,
+                        response: "unused",
+                        error: "500 later actual failure",
+                    }),
+                ),
+            ],
+            0,
+            1,
+        );
+        let scope = crate::dispatch::AccountedChatScope::new();
+        let observation = scope_provider_attempt_allowlist(
+            Some(Arc::new(HashSet::from([
+                "generic.allowed".to_string(),
+                "generic.later".to_string(),
+            ]))),
+            generic_stream_recovery(&provider, &scope, CredentialFailureMethod::Policy),
+        )
+        .await;
+        let error = observation.result.unwrap_err();
+        assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(later_calls.load(Ordering::SeqCst), 1);
+        assert!(!has_typed_non_retryable_marker(&error));
+        assert_eq!(
+            error.chain().last().unwrap().to_string(),
+            "500 later actual failure"
+        );
+        assert_eq!(
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>())
+                .unwrap()
+                .provider(),
+            Some("generic.later")
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_typed_stream_cause_excludes_same_alias_but_preserves_distinct_fallback() {
+        for (response, failure, retries, expected_calls) in [
+            ("backup", false, 2, 1),
+            ("unused", true, 1, 2),
+            ("", false, 0, 1),
+        ] {
+            let generic_calls = Arc::new(AtomicUsize::new(0));
+            let backup_calls = Arc::new(AtomicUsize::new(0));
+            let entries = ["m1", "m2"]
+                .into_iter()
+                .map(|model| {
+                    ReliableModelProviderEntry::new_dispatch_observed_pinned(
+                        "generic",
+                        "generic.alias",
+                        model,
+                        Box::new(GenericTypedStreamProvider {
+                            stream_calls: Arc::new(AtomicUsize::new(0)),
+                            chat_calls: Arc::clone(&generic_calls),
+                            typed: true,
+                        }),
+                    )
+                })
+                .chain(std::iter::once(ReliableModelProviderEntry::new(
+                    "stub.b",
+                    "stub.b",
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&backup_calls),
+                        fail_until_attempt: if failure { usize::MAX } else { 0 },
+                        response,
+                        error: "500 backup actual failure",
+                    }),
+                )))
+                .collect();
+            let provider = ReliableModelProvider::new_with_entries("test", entries, retries, 1);
+            let scope = crate::dispatch::AccountedChatScope::new();
+            let (result, fallback) = scope_provider_fallback(async {
+                let result =
+                    generic_stream_recovery(&provider, &scope, CredentialFailureMethod::Policy)
+                        .await
+                        .result;
+                (result, take_last_provider_fallback_attribution())
+            })
+            .await;
+            assert_eq!(generic_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(backup_calls.load(Ordering::SeqCst), expected_calls);
+            if !failure && !response.is_empty() {
+                assert_eq!(result.unwrap(), "backup");
+                assert_eq!(fallback.unwrap().actual_candidate, "stub.b");
+            } else {
+                let error = result.unwrap_err();
+                assert!(!has_typed_non_retryable_marker(&error));
+                if failure {
+                    assert_eq!(
+                        error
+                            .chain()
+                            .find_map(
+                                |cause| cause.downcast_ref::<ReliableProviderTerminalFailure>()
+                            )
+                            .unwrap()
+                            .provider(),
+                        Some("stub.b")
+                    );
+                    assert_eq!(
+                        error.chain().last().unwrap().to_string(),
+                        "500 backup actual failure"
+                    );
+                } else {
+                    assert!(
+                        error
+                            .chain()
+                            .any(|cause| cause.is::<ReliableSemanticEmptyCompletion>())
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn generic_typed_stream_cause_leaves_untyped_recovery_budget_unchanged() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "generic".into(),
+                Box::new(GenericTypedStreamProvider {
+                    stream_calls: Arc::new(AtomicUsize::new(0)),
+                    chat_calls: Arc::clone(&calls),
+                    typed: false,
+                }),
+            )],
+            1,
+            1,
+        );
+        let scope = crate::dispatch::AccountedChatScope::new();
+        let observation =
+            generic_stream_recovery(&provider, &scope, CredentialFailureMethod::Policy).await;
+        assert!(!observation.shared);
+        assert_eq!(observation.top_nested_code, Some(9));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(!has_typed_non_retryable_marker(
+            &observation.result.unwrap_err()
+        ));
+    }
+
+    #[tokio::test]
+    async fn generic_typed_stream_cause_dispatch_egress_is_shared_once_and_lazy() {
+        fn assert_one_carrier(error: StreamError) {
+            let StreamError::ModelProviderSource(source) = error else {
+                panic!("variant changed")
+            };
+            assert!(source.is::<crate::traits::SharedProviderError>());
+            assert_eq!(
+                std::iter::successors(
+                    Some(source.as_ref() as &(dyn std::error::Error + 'static)),
+                    |cause| { (*cause).source() }
+                )
+                .filter(|cause| cause.is::<crate::traits::SharedProviderError>())
+                .count(),
+                1
+            );
+            assert_eq!(
+                source
+                    .source()
+                    .unwrap()
+                    .downcast_ref::<crate::traits::NonRetryableProviderError>()
+                    .unwrap()
+                    .to_string(),
+                "synthetic generic terminal"
+            );
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(GenericTypedStreamProvider {
+            stream_calls: Arc::clone(&calls),
+            chat_calls: Arc::new(AtomicUsize::new(0)),
+            typed: true,
+        });
+        let messages = [ChatMessage::user("hello")];
+        let scope = crate::dispatch::AccountedChatScope::new();
+        scope
+            .scope(async {
+                let unpolled = ProviderDispatch::from_ref(&*provider).stream_chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking_level: None,
+                        thinking: None,
+                    },
+                    "m1",
+                    None,
+                    StreamOptions::new(true),
+                );
+                drop(unpolled);
+            })
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(scope.take().attempts().is_empty());
+        let owned = ProviderDispatch::new(provider.clone());
+        let borrowed = ProviderDispatch::from_ref(&*provider);
+        for mut stream in [
+            owned.stream_chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking_level: None,
+                    thinking: None,
+                },
+                "m1",
+                None,
+                StreamOptions::new(true),
+            ),
+            borrowed.stream_chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking_level: None,
+                    thinking: None,
+                },
+                "m1",
+                None,
+                StreamOptions::new(true),
+            ),
+        ] {
+            assert_one_carrier(stream.next().await.unwrap().unwrap_err());
+        }
+        for mut stream in [
+            owned.stream_chat_with_system(None, "hello", "m1", None, StreamOptions::new(true)),
+            borrowed.stream_chat_with_system(None, "hello", "m1", None, StreamOptions::new(true)),
+            owned.stream_chat_with_history(&messages, "m1", None, StreamOptions::new(true)),
+            borrowed.stream_chat_with_history(&messages, "m1", None, StreamOptions::new(true)),
+        ] {
+            assert_one_carrier(stream.next().await.unwrap().unwrap_err());
+        }
+        let reliable = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "generic".into(),
+                Box::new(GenericTypedStreamProvider {
+                    stream_calls: Arc::clone(&calls),
+                    chat_calls: Arc::new(AtomicUsize::new(0)),
+                    typed: true,
+                }),
+            )],
+            2,
+            1,
+        );
+        let mut stream = ProviderDispatch::from_ref(&reliable).stream_chat(
+            ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking_level: None,
+                thinking: None,
+            },
+            "m1",
+            None,
+            StreamOptions::new(true),
+        );
+        assert_one_carrier(stream.next().await.unwrap().unwrap_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
+    }
+
+    fn credential_fallback_entry(calls: Arc<AtomicUsize>) -> ReliableModelProviderEntry {
+        ReliableModelProviderEntry::new(
+            "backup",
+            "stub.backup",
+            Box::new(MockModelProvider {
+                calls,
+                fail_until_attempt: 0,
+                response: "backup",
+                error: "unused",
+            }),
+        )
+    }
+
+    struct CredentialFallbackWithUsage {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for CredentialFallbackWithUsage {
+        async fn chat_with_system(
+            &self,
+            _system: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok("backup".into())
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ChatResponse {
+                text: Some("backup".into()),
+                tool_calls: Vec::new(),
+                usage: Some(TokenUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(5),
+                    ..Default::default()
+                }),
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl zeroclaw_api::attribution::Attributable for CredentialFallbackWithUsage {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "usage-backup"
+        }
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_distinct_fallback_retains_usage_and_serving_route() {
+        let proxy = CredentialProxy::start().await;
+        let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                credential_binding_entry(&auth, "sub_alias", "m1"),
+                ReliableModelProviderEntry::new(
+                    "backup",
+                    "stub.backup",
+                    Box::new(CredentialFallbackWithUsage {
+                        calls: Arc::clone(&calls),
+                    }),
+                ),
+            ],
+            2,
+            1,
+        );
+        let messages = [ChatMessage::user("hello")];
+        let outcome = ProviderDispatch::from_ref(&provider)
+            .chat_accounted_outcome(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking_level: None,
+                    thinking: None,
+                },
+                "m1",
+                None,
+            )
+            .await;
+        assert_eq!(
+            outcome.result.unwrap().response.text.as_deref(),
+            Some("backup")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let report = outcome.accounting;
+        assert_eq!(report.attempts().len(), 2);
+        assert!(matches!(
+            report.attempts()[0].outcome(),
+            crate::dispatch::AttemptUsageOutcome::RejectedBeforeGeneration
+        ));
+        assert!(matches!(
+            report.attempts()[1].outcome(),
+            crate::dispatch::AttemptUsageOutcome::Complete(_)
+        ));
+        assert!(report.rejected_attempts().is_empty());
+        let route = report.accepted_route().unwrap();
+        assert_eq!(route.provider_ref(), "stub.backup");
+        assert!(route.fallback().is_some());
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_stream_skips_same_alias_models_through_router() {
+        let proxy = CredentialProxy::start().await;
+        for routed in [false, true] {
+            let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let reliable = ReliableModelProvider::new_with_entries(
+                "test",
+                vec![
+                    credential_binding_entry(&auth, "sub_alias", "m1"),
+                    credential_binding_entry(&auth, "sub_alias", "m2"),
+                    ReliableModelProviderEntry::new(
+                        "backup",
+                        "stub.backup",
+                        Box::new(CredentialFallbackWithUsage {
+                            calls: Arc::clone(&calls),
+                        }),
+                    ),
+                ],
+                2,
+                1,
+            );
+            let provider: Box<dyn ModelProvider> = if routed {
+                Box::new(RouterModelProvider::new(
+                    "router",
+                    vec![("reliable".into(), Box::new(reliable))],
+                    vec![(
+                        "route".into(),
+                        Route {
+                            provider_name: "reliable".into(),
+                            model: "m1".into(),
+                        },
+                    )],
+                    "m1".into(),
+                ))
+            } else {
+                Box::new(reliable)
+            };
+            let messages = [ChatMessage::user("hello")];
+            let scope = crate::dispatch::AccountedChatScope::new();
+            let response = scope
+                .scope(async {
+                    let mut stream = ProviderDispatch::from_ref(&*provider).stream_chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking_level: None,
+                            thinking: None,
+                        },
+                        "m1",
+                        None,
+                        StreamOptions::new(true),
+                    );
+                    let error = stream.next().await.unwrap().unwrap_err();
+                    scope.record_stream_recovery_failure(&runtime_stream_error_wrap(error));
+                    drop(stream);
+                    ProviderDispatch::from_ref(&*provider)
+                        .chat(
+                            ChatRequest {
+                                messages: &messages,
+                                tools: None,
+                                thinking_level: None,
+                                thinking: None,
+                            },
+                            "m1",
+                            None,
+                        )
+                        .await
+                        .unwrap()
+                })
+                .await;
+            scope.mark_logical_success();
+            assert_eq!(response.text.as_deref(), Some("backup"));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let report = scope.take();
+            assert_eq!(report.attempts().len(), 2, "routed={routed}");
+            assert!(matches!(
+                report.attempts()[0].outcome(),
+                crate::dispatch::AttemptUsageOutcome::RejectedBeforeGeneration
+            ));
+            assert_eq!(
+                report.accepted_route().unwrap().provider_ref(),
+                "stub.backup"
+            );
+        }
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn nested_sole_profile_rejection_keeps_first_polled_leaf_identity() {
+        let proxy = CredentialProxy::start().await;
+        let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+        let inner = ReliableModelProvider::new_with_entries(
+            "inner",
+            vec![credential_binding_entry(&auth, "sub_alias", "m1")],
+            0,
+            1,
+        );
+        let outer =
+            ReliableModelProvider::new("outer", vec![("wrap".into(), Box::new(inner))], 0, 1);
+        for method in FOUR_CASE_METHODS {
+            let scope = crate::dispatch::AccountedChatScope::new();
+            let error = scope
+                .scope(recover_nested_profile_rejection(&outer, &scope, method))
+                .await;
+            assert_four_case_owner(&error, "anthropic.sub_alias");
+            assert!(
+                has_typed_non_retryable_marker(&error),
+                "{method:?}: {error:#}"
+            );
+            assert!(is_exact_profile_rejection(&error), "{method:?}: {error:#}");
+            let report = scope.take();
+            let [attempt] = report.attempts() else {
+                panic!("expected only the rejected stream attempt for {method:?}: {report:?}");
+            };
+            assert!(matches!(
+                attempt.outcome(),
+                crate::dispatch::AttemptUsageOutcome::RejectedBeforeGeneration
+            ));
+            assert!(report.rejected_attempts().is_empty());
+        }
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn nested_profile_rejection_later_distinct_failure_replaces_identity() {
+        let proxy = CredentialProxy::start().await;
+        let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+        for later_is_nested in [false, true] {
+            let later_calls = Arc::new(AtomicUsize::new(0));
+            let mut inner_entries = vec![credential_binding_entry(&auth, "sub_alias", "m1")];
+            if later_is_nested {
+                inner_entries.push(ReliableModelProviderEntry::new(
+                    "typed.y",
+                    "typed.y",
+                    Box::new(MarkerErrorProvider {
+                        calls: Arc::clone(&later_calls),
+                        error: "synthetic typed.y later failure",
+                    }),
+                ));
+            }
+            let inner = ReliableModelProvider::new_with_entries("inner", inner_entries, 0, 1);
+            let mut outer_entries = vec![ReliableModelProviderEntry::new(
+                "wrap",
+                "wrap",
+                Box::new(inner),
+            )];
+            if !later_is_nested {
+                outer_entries.push(ReliableModelProviderEntry::new(
+                    "later.fail",
+                    "later.fail",
+                    native_limit_fixture(NativeLimitFixtureReply::Failure, [0; 4], &later_calls),
+                ));
+            }
+            let outer = ReliableModelProvider::new_with_entries("outer", outer_entries, 0, 1);
+            let scope = crate::dispatch::AccountedChatScope::new();
+            let error = scope
+                .scope(recover_nested_profile_rejection(
+                    &outer,
+                    &scope,
+                    CredentialFailureMethod::History,
+                ))
+                .await;
+            if later_is_nested {
+                let terminal = error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>())
+                    .unwrap();
+                assert_ne!(
+                    terminal.provider(),
+                    Some("anthropic.sub_alias"),
+                    "{error:#}"
+                );
+                assert!(
+                    error
+                        .chain()
+                        .any(|cause| cause.to_string() == "synthetic typed.y later failure")
+                );
+            } else {
+                assert_four_case_owner(&error, "later.fail");
+            }
+            assert!(!is_exact_profile_rejection(&error), "{error:#}");
+            assert_eq!(later_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(scope.take().attempts().len(), 2);
+        }
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    async fn recover_nested_profile_rejection(
+        outer: &ReliableModelProvider,
+        scope: &crate::dispatch::AccountedChatScope,
+        method: CredentialFailureMethod,
+    ) -> anyhow::Error {
+        let messages = [ChatMessage::user("hello")];
+        let mut stream = ProviderDispatch::from_ref(outer).stream_chat(
+            ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+                thinking_level: None,
+            },
+            "m1",
+            None,
+            StreamOptions::new(true),
+        );
+        let error = runtime_stream_error_wrap(stream.next().await.unwrap().unwrap_err());
+        assert!(is_exact_profile_rejection(&error), "{error:#}");
+        scope.record_stream_recovery_failure(&error);
+        assert!(scope.direct_stream_profile_rejection(&error).is_none());
+        drop(stream);
+        method.invoke(outer).await.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_static_credentials_do_not_read_profile_store() {
+        let proxy = CredentialProxy::start().await;
+        let (state, _auth) = credential_binding_fixture("anthropic", "other_name");
+        let before = std::fs::read(state.path().join("auth-profiles.json")).unwrap();
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "anthropic.sub_alias".into(),
+                Box::new(
+                    crate::anthropic::AnthropicModelProvider::builder("sub_alias")
+                        .credential(Some("sk-ant-oat01-synthetic-inline"))
+                        .build(),
+                ),
+            )],
+            0,
+            1,
+        );
+        let scope = crate::dispatch::AccountedChatScope::new();
+        let error = scope
+            .scope(
+                ProviderDispatch::from_ref(&provider).chat_with_system(None, "hello", "m1", None),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            !error
+                .chain()
+                .any(|cause| cause.is::<crate::auth::ExactProfileRejection>())
+        );
+        assert!(proxy.connections.load(Ordering::SeqCst) > 0);
+        assert_eq!(
+            std::fs::read(state.path().join("auth-profiles.json")).unwrap(),
+            before
+        );
+        assert_eq!(std::fs::read_dir(state.path()).unwrap().count(), 1);
+        assert!(!matches!(
+            scope.take().attempts()[0].outcome(),
+            crate::dispatch::AttemptUsageOutcome::RejectedBeforeGeneration
+        ));
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_rate_text_never_rotates_keys_or_cools_alias() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        let proxy = CredentialProxy::start().await;
+        for method in [
+            CredentialFailureMethod::System,
+            CredentialFailureMethod::History,
+            CredentialFailureMethod::Tools,
+            CredentialFailureMethod::Policy,
+        ] {
+            let (_state, auth) = credential_binding_fixture("anthropic", "burst-429-rate");
+            let backup_calls = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new_with_entries(
+                "test",
+                vec![
+                    credential_binding_entry(&auth, "sub_alias", "m1"),
+                    credential_fallback_entry(Arc::clone(&backup_calls)),
+                ],
+                2,
+                1,
+            )
+            .with_api_keys(vec!["synthetic-first".into(), "synthetic-second".into()]);
+            let scope = crate::dispatch::AccountedChatScope::new();
+            assert_eq!(
+                scope.scope(method.invoke(&provider)).await.unwrap(),
+                "backup"
+            );
+            assert!(
+                !provider.provider_cooldown_active("anthropic.sub_alias"),
+                "{method:?}"
+            );
+            assert_eq!(provider.rotate_key(), Some("synthetic-first"), "{method:?}");
+            assert_eq!(scope.take().attempts().len(), 2, "{method:?}");
+            assert_eq!(backup_calls.load(Ordering::SeqCst), 1);
+            let next = crate::dispatch::AccountedChatScope::new();
+            assert_eq!(
+                next.scope(method.invoke(&provider)).await.unwrap(),
+                "backup"
+            );
+            let next_report = next.take();
+            assert_eq!(next_report.attempts().len(), 2, "{method:?}");
+            assert!(matches!(
+                next_report.attempts()[0].outcome(),
+                crate::dispatch::AttemptUsageOutcome::RejectedBeforeGeneration
+            ));
+            assert_eq!(backup_calls.load(Ordering::SeqCst), 2);
+            let events = drain_captured_events(&mut rx);
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event["message"] == "Non-retryable error, moving on")
+            );
+            assert!(!events.iter().any(|event| {
+                event["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("key rotation"))
+            }));
+        }
+        zeroclaw_log::clear_broadcast_hook();
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_generic_marker_overrides_rate_limit_state_in_all_methods() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        for method in [
+            CredentialFailureMethod::System,
+            CredentialFailureMethod::History,
+            CredentialFailureMethod::Tools,
+            CredentialFailureMethod::Policy,
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new_with_entries(
+                "test",
+                vec![
+                    ReliableModelProviderEntry::new(
+                        "marked",
+                        "stub.marked",
+                        Box::new(MarkerErrorProvider {
+                            calls: Arc::clone(&calls),
+                            error: "upstream 429 rate limit \"resets_in_seconds\": 3600",
+                        }),
+                    ),
+                    credential_fallback_entry(Arc::new(AtomicUsize::new(0))),
+                ],
+                2,
+                1,
+            )
+            .with_api_keys(vec!["synthetic-first".into(), "synthetic-second".into()]);
+            assert_eq!(method.invoke(&provider).await.unwrap(), "backup");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(
+                !provider.provider_cooldown_active("stub.marked"),
+                "{method:?}"
+            );
+            assert_eq!(provider.rotate_key(), Some("synthetic-first"), "{method:?}");
+            let events = drain_captured_events(&mut rx);
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event["message"] == "Non-retryable error, moving on")
+            );
+            assert!(!events.iter().any(|event| {
+                event["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("key rotation"))
+            }));
+        }
+        zeroclaw_log::clear_broadcast_hook();
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_untyped_rate_limit_still_rotates_and_logs_in_all_methods() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        for method in [
+            CredentialFailureMethod::System,
+            CredentialFailureMethod::History,
+            CredentialFailureMethod::Tools,
+            CredentialFailureMethod::Policy,
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new(
+                "test",
+                vec![(
+                    "stub.rate".into(),
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&calls),
+                        fail_until_attempt: 1,
+                        response: "backup",
+                        error: "429 Too Many Requests",
+                    }),
+                )],
+                1,
+                1,
+            )
+            .with_api_keys(vec!["synthetic-first".into(), "synthetic-second".into()]);
+            assert_eq!(method.invoke(&provider).await.unwrap(), "backup");
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "{method:?}");
+            assert_eq!(
+                provider.rotate_key(),
+                Some("synthetic-second"),
+                "{method:?}"
+            );
+            let events = drain_captured_events(&mut rx);
+            assert!(
+                events.iter().any(|event| event["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("key rotation"))),
+                "{method:?}"
+            );
+        }
+        zeroclaw_log::clear_broadcast_hook();
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_terminal_summary_uses_non_retryable_reason_in_all_methods() {
+        let proxy = CredentialProxy::start().await;
+        for method in [
+            CredentialFailureMethod::System,
+            CredentialFailureMethod::History,
+            CredentialFailureMethod::Tools,
+            CredentialFailureMethod::Policy,
+        ] {
+            let (_state, auth) = credential_binding_fixture("anthropic", "burst-429-rate");
+            for entry in [
+                credential_binding_entry(&auth, "sub_alias", "m1"),
+                ReliableModelProviderEntry::new(
+                    "marked",
+                    "stub.marked",
+                    Box::new(MarkerErrorProvider {
+                        calls: Arc::new(AtomicUsize::new(0)),
+                        error: "upstream 429 rate limit \"resets_in_seconds\": 3600",
+                    }),
+                ),
+            ] {
+                let provider = ReliableModelProvider::new_with_entries("test", vec![entry], 2, 1);
+                let error = method.invoke(&provider).await.unwrap_err();
+                let detail = error.to_string();
+                assert!(detail.contains("non_retryable"), "{method:?}: {detail}");
+                assert!(
+                    !detail.contains("rate_limited_non_retryable"),
+                    "{method:?}: {detail}"
+                );
+            }
+        }
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_correction_on_fresh_call_reaches_nonforwarding_proxy() {
+        let proxy = CredentialProxy::start().await;
+        let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![credential_binding_entry(&auth, "sub_alias", "m1")],
+            2,
+            1,
+        );
+        let first = crate::dispatch::AccountedChatScope::new();
+        let error = first
+            .scope(
+                ProviderDispatch::from_ref(&provider).chat_with_system(None, "hello", "m1", None),
+            )
+            .await
+            .unwrap_err();
+        assert!(has_typed_non_retryable_marker(&error));
+        assert_eq!(first.take().attempts().len(), 1);
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+
+        auth.store_model_provider_token(
+            "anthropic",
+            "sub_alias",
+            "sk-ant-oat01-synthetic-fixture",
+            HashMap::from([("auth_kind".into(), "authorization".into())]),
+            false,
+        )
+        .await
+        .unwrap();
+        let second = crate::dispatch::AccountedChatScope::new();
+        let error = second
+            .scope(
+                ProviderDispatch::from_ref(&provider).chat_with_system(None, "hello", "m1", None),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            !error
+                .chain()
+                .any(|cause| cause.is::<crate::auth::ExactProfileRejection>()),
+            "{error:#}"
+        );
+        assert!(
+            proxy.connections.load(Ordering::SeqCst) > 0,
+            "valid credentials must reach the proxy positive control"
+        );
+        assert!(second.take().attempts().iter().all(|attempt| !matches!(
+            attempt.outcome(),
+            crate::dispatch::AttemptUsageOutcome::RejectedBeforeGeneration
+        )));
+        assert!(
+            auth.load_profiles()
+                .await
+                .unwrap()
+                .active_profiles
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_unpolled_stream_has_no_attempt_or_profile_effect() {
+        let proxy = CredentialProxy::start().await;
+        let (state, auth) = credential_binding_fixture("anthropic", "other_name");
+        let before = std::fs::read(state.path().join("auth-profiles.json")).unwrap();
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![credential_binding_entry(&auth, "sub_alias", "m1")],
+            2,
+            1,
+        );
+        let messages = [ChatMessage::user("hello")];
+        let scope = crate::dispatch::AccountedChatScope::new();
+        scope
+            .scope(async {
+                drop(ProviderDispatch::from_ref(&provider).stream_chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking_level: None,
+                        thinking: None,
+                    },
+                    "m1",
+                    None,
+                    StreamOptions::new(true),
+                ));
+            })
+            .await;
+        assert!(scope.take().attempts().is_empty());
+        assert_eq!(std::fs::read_dir(state.path()).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read(state.path().join("auth-profiles.json")).unwrap(),
+            before
+        );
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_does_not_select_an_active_unrelated_profile() {
+        let proxy = CredentialProxy::start().await;
+        let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+        auth.store_model_provider_token(
+            "anthropic",
+            "unrelated",
+            "sk-ant-oat01-synthetic-active",
+            HashMap::from([("auth_kind".into(), "authorization".into())]),
+            true,
+        )
+        .await
+        .unwrap();
+        let active = auth.load_profiles().await.unwrap().active_profiles;
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![credential_binding_entry(&auth, "sub_alias", "m1")],
+            2,
+            1,
+        );
+        let scope = crate::dispatch::AccountedChatScope::new();
+        let error = scope
+            .scope(
+                ProviderDispatch::from_ref(&provider).chat_with_system(None, "hello", "m1", None),
+            )
+            .await
+            .unwrap_err();
+        assert!(has_typed_non_retryable_marker(&error));
+        assert_eq!(scope.take().attempts().len(), 1);
+        assert_eq!(auth.load_profiles().await.unwrap().active_profiles, active);
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn bounded_identity_rejection_preserves_attempt_budget_without_replay() {
+        let proxy = CredentialProxy::start().await;
+        let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![credential_binding_entry(&auth, "sub_alias", "m1")],
+            2,
+            1,
+        );
+        let messages = [ChatMessage::user("hello")];
+        let budget = zeroclaw_api::model_provider::GenerationAttemptBudget::new(2);
+        let scope = crate::dispatch::AccountedChatScope::new();
+        let error = scope
+            .scope(
+                ProviderDispatch::from_ref(&provider).chat_with_attempt_budget(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking_level: None,
+                        thinking: None,
+                    },
+                    "m1",
+                    None,
+                    zeroclaw_api::model_provider::ToolRoundPolicy::Single,
+                    &budget,
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(is_exact_profile_rejection(&error));
+        assert_eq!(budget.remaining(), 2);
+        let report = scope.take();
+        assert_eq!(report.attempts().len(), 1);
+        assert!(matches!(
+            report.attempts()[0].outcome(),
+            crate::dispatch::AttemptUsageOutcome::RejectedBeforeGeneration
+        ));
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_missing_profile_keeps_retry_budget_but_known_presend_outcome() {
+        let proxy = CredentialProxy::start().await;
+        let state = tempfile::tempdir().unwrap();
+        let auth = crate::auth::AuthService::new(state.path(), false);
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![credential_binding_entry(&auth, "sub_alias", "m1")],
+            2,
+            1,
+        );
+        let scope = crate::dispatch::AccountedChatScope::new();
+        let error = scope
+            .scope(
+                ProviderDispatch::from_ref(&provider).chat_with_system(None, "hello", "m1", None),
+            )
+            .await
+            .unwrap_err();
+        assert!(!has_typed_non_retryable_marker(&error));
+        let report = scope.take();
+        assert_eq!(report.attempts().len(), 3);
+        assert!(report.attempts().iter().all(|attempt| matches!(
+            attempt.outcome(),
+            crate::dispatch::AttemptUsageOutcome::RejectedBeforeGeneration
+        )));
+        let terminal = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>())
+            .unwrap();
+        assert_eq!(
+            terminal.kind(),
+            ReliableProviderTerminalFailureKind::CredentialsMissing
+        );
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_diagnostic_precedes_name_text_and_scrubs_secret_like_names() {
+        let proxy = CredentialProxy::start().await;
+        for name in [
+            "timeout",
+            "dns",
+            "api error (401",
+            "sk-ant-synthetic-000000000000000000000000000000000000",
+        ] {
+            let (_state, auth) = credential_binding_fixture("anthropic", name);
+            let provider = ReliableModelProvider::new_with_entries(
+                "test",
+                vec![credential_binding_entry(&auth, "sub_alias", "m1")],
+                2,
+                1,
+            );
+            let scope = crate::dispatch::AccountedChatScope::new();
+            let error = scope
+                .scope(
+                    ProviderDispatch::from_ref(&provider)
+                        .chat_with_system(None, "hello", "m1", None),
+                )
+                .await
+                .unwrap_err();
+            let diagnostic = provider_error_diagnostic(&error);
+            assert_eq!(
+                (diagnostic.kind, diagnostic.phase),
+                ("credentials_missing", "configuration")
+            );
+            assert!(format!("{error:#}").contains("sub_alias"));
+            if name.starts_with("sk-ant-") {
+                assert!(!format!("{error:#}").contains(name));
+            }
+            assert_eq!(scope.take().attempts().len(), 1);
+            let stream_scope = crate::dispatch::AccountedChatScope::new();
+            let stream_error = stream_scope
+                .scope(async {
+                    let dispatch = ProviderDispatch::from_ref(&provider);
+                    let messages = [ChatMessage::user("hello")];
+                    let mut stream = dispatch.stream_chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking_level: None,
+                            thinking: None,
+                        },
+                        "m1",
+                        None,
+                        StreamOptions::new(true),
+                    );
+                    let error = stream.next().await.unwrap().unwrap_err();
+                    assert!(matches!(&error, StreamError::ModelProviderSource(_)));
+                    runtime_stream_error_wrap(error)
+                })
+                .await;
+            assert!(has_typed_non_retryable_marker(&stream_error));
+            assert_eq!(
+                provider_error_diagnostic(&stream_error).kind,
+                "credentials_missing"
+            );
+            if name.starts_with("sk-ant-") {
+                assert!(!format!("{stream_error:#}").contains(name));
+            }
+            assert_eq!(stream_scope.take().attempts().len(), 1);
+        }
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn identity_rejection_later_actual_failure_remains_final_cause() {
+        let proxy = CredentialProxy::start().await;
+        let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                credential_binding_entry(&auth, "sub_alias", "m1"),
+                ReliableModelProviderEntry::new(
+                    "backup",
+                    "stub.backup",
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&calls),
+                        fail_until_attempt: usize::MAX,
+                        response: "unused",
+                        error: "500 later actual failure",
+                    }),
+                ),
+            ],
+            1,
+            1,
+        );
+        let scope = crate::dispatch::AccountedChatScope::new();
+        let error = scope
+            .scope(
+                ProviderDispatch::from_ref(&provider).chat_with_system(None, "hello", "m1", None),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .chain()
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("later actual failure")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let report = scope.take();
+        assert_eq!(report.attempts().len(), 3);
+        assert!(matches!(
+            report.attempts()[0].outcome(),
+            crate::dispatch::AttemptUsageOutcome::RejectedBeforeGeneration
+        ));
+        assert!(report.attempts()[1..].iter().all(|attempt| matches!(
+            attempt.outcome(),
+            crate::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: None }
+        )));
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
     }
 
     impl RefusalThenFailureStub {
@@ -8547,6 +12480,8 @@ mod tests {
 
     #[test]
     fn terminal_provider_failure_outranks_overload_wording() {
+        let is_terminal_provider_failure =
+            |error: &anyhow::Error| attempt_failure_signals(error).non_retryable;
         // A typed provider decision is definitive even when its message
         // says "overloaded".
         let typed = anyhow::Error::new(crate::traits::NonRetryableProviderError::new(
@@ -9694,7 +13629,7 @@ mod tests {
             "API error (429 Too Many Requests): {\"code\":1311,\"message\":\"the current account plan does not include glm-5\"}",
         );
         assert!(
-            is_non_retryable_rate_limit(&err),
+            attempt_failure_signals(&err).non_retryable_rate_limit,
             "plan-restricted 429 should skip retries"
         );
     }
@@ -9705,7 +13640,7 @@ mod tests {
             "API error (429 Too Many Requests): {\"code\":1113,\"message\":\"insufficient balance\"}",
         );
         assert!(
-            is_non_retryable_rate_limit(&err),
+            attempt_failure_signals(&err).non_retryable_rate_limit,
             "insufficient-balance 429 should skip retries"
         );
     }
@@ -9714,7 +13649,7 @@ mod tests {
     fn non_retryable_rate_limit_does_not_flag_generic_429() {
         let err = anyhow::Error::msg("429 Too Many Requests: rate limit exceeded");
         assert!(
-            !is_non_retryable_rate_limit(&err),
+            !attempt_failure_signals(&err).non_retryable_rate_limit,
             "generic rate-limit 429 should remain retryable"
         );
     }
@@ -12053,6 +15988,26 @@ mod tests {
     }
 
     #[test]
+    fn is_context_window_exceeded_respects_typed_stream_classification() {
+        let source = || {
+            Box::new(crate::traits::NonRetryableProviderError::new(
+                "permanent refusal, not context_length_exceeded",
+            ))
+        };
+        let direct = anyhow::Error::new(StreamError::ModelProviderSource(source()));
+        let retained = anyhow::Error::new(crate::traits::SharedProviderError::from_boxed(source()))
+            .context("stream recovery exhausted");
+        for err in [direct, retained] {
+            assert!(!is_context_window_exceeded(&err));
+            let explicit = tag(
+                err,
+                TurnStop::fatal(TurnStopCode::ContextOverflow, "typed overflow"),
+            );
+            assert!(is_context_window_exceeded(&explicit));
+        }
+    }
+
+    #[test]
     fn truncate_for_context_drops_oldest_non_system() {
         let mut messages = vec![
             ChatMessage::system("sys"),
@@ -12410,6 +16365,37 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for NativeLimitFixture {
+        fn supports_streaming(&self) -> bool {
+            matches!(self.reply, NativeLimitFixtureReply::Limit)
+        }
+
+        fn stream_chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+            _options: StreamOptions,
+        ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+            assert!(self.supports_streaming());
+            let usage = self.usage.clone();
+            let calls = Arc::clone(&self.calls);
+            stream::once(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                crate::dispatch::accounting::NativeIncompleteObserver::current()
+                    .expect("dispatched cap stream must have a physical attempt")
+                    .record(Some(usage.clone()));
+                Err(StreamError::AnthropicIncomplete(Box::new(
+                    AnthropicIncompleteError::new(
+                        zeroclaw_api::model_provider::AnthropicIncompleteReason::OutputLimit,
+                        Some(usage),
+                        true,
+                        None,
+                    ),
+                )))
+            })
+            .boxed()
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -12495,6 +16481,440 @@ mod tests {
             },
             calls: Arc::clone(calls),
         })
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_witness_wins_over_ordinary_stream_failure_seed() {
+        let caps = Arc::new(AtomicUsize::new(0));
+        let skipped = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new(
+            "test",
+            vec![
+                (
+                    "anthropic.cap".into(),
+                    native_limit_fixture(NativeLimitFixtureReply::Limit, [12, 3, 4, 2], &caps),
+                ),
+                (
+                    "other.skipped".into(),
+                    native_limit_fixture(NativeLimitFixtureReply::Failure, [0; 4], &skipped),
+                ),
+            ],
+            2,
+            1,
+        );
+        let messages = [ChatMessage::user("request")];
+        let request = || ChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking: None,
+            thinking_level: None,
+        };
+        let scope = crate::dispatch::AccountedChatScope::new();
+        let error = scope
+            .scope(async {
+                let dispatch = ProviderDispatch::from_ref(&provider);
+                let mut stream =
+                    dispatch.stream_chat(request(), "model", None, StreamOptions::new(true));
+                let Some(Err(StreamError::AnthropicIncomplete(cap))) = stream.next().await else {
+                    panic!("expected a native output limit");
+                };
+                assert!(scope.prepare_anthropic_incomplete_recovery(&cap));
+                drop(stream);
+                RELIABLE_CALL_ACCOUNTING.with(|accounting| {
+                    let mut accounting = accounting.lock();
+                    accounting.stream_recovery_non_retryable = true;
+                    accounting.stream_failed_cooldown_key = Some("other.skipped".into());
+                    accounting.stream_failed_candidate = Some("other.skipped".into());
+                    accounting.stream_recovery_terminal_cause =
+                        Some(crate::traits::SharedProviderError::new(anyhow::Error::msg(
+                            "stale failure",
+                        )));
+                });
+                dispatch.chat(request(), "model", None).await.unwrap_err()
+            })
+            .await;
+        assert!(
+            crate::anthropic_incomplete_from_error(&error).is_some(),
+            "{error:#}"
+        );
+        let terminal = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>())
+            .unwrap();
+        assert_eq!(terminal.provider(), Some("anthropic.cap"));
+        assert_eq!(caps.load(Ordering::SeqCst), 1);
+        assert_eq!(skipped.load(Ordering::SeqCst), 0);
+        assert_eq!(scope.take().attempts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_then_profile_rejection_does_not_replay_alias() {
+        let proxy = CredentialProxy::start().await;
+        let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+        let caps = Arc::new(AtomicUsize::new(0));
+        let provider = ReliableModelProvider::new_with_entries(
+            "test",
+            vec![
+                ReliableModelProviderEntry::new(
+                    "anthropic.cap",
+                    "anthropic.cap",
+                    native_limit_fixture(NativeLimitFixtureReply::Limit, [12, 3, 4, 2], &caps),
+                ),
+                credential_binding_entry(&auth, "sub_alias", "model"),
+                credential_binding_entry(&auth, "sub_alias", "alternate-model"),
+            ],
+            2,
+            1,
+        );
+        let messages = [ChatMessage::user("request")];
+        let request = || ChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking: None,
+            thinking_level: None,
+        };
+        let scope = crate::dispatch::AccountedChatScope::new();
+        let error = scope
+            .scope(async {
+                let dispatch = ProviderDispatch::from_ref(&provider);
+                let mut stream =
+                    dispatch.stream_chat(request(), "model", None, StreamOptions::new(true));
+                let Some(Err(StreamError::AnthropicIncomplete(cap))) = stream.next().await else {
+                    panic!("expected a native output limit");
+                };
+                assert!(scope.prepare_anthropic_incomplete_recovery(&cap));
+                drop(stream);
+                dispatch.chat(request(), "model", None).await.unwrap_err()
+            })
+            .await;
+        assert!(has_typed_non_retryable_marker(&error), "{error:#}");
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<crate::auth::ExactProfileRejection>())
+        );
+        assert!(crate::anthropic_incomplete_from_error(&error).is_none());
+        let report = scope.take();
+        let [cap, rejection] = report.attempts() else {
+            panic!(
+                "expected one cap and one pre-send rejection: {:?}",
+                report.attempts()
+            );
+        };
+        assert!(matches!(
+            cap.outcome(),
+            crate::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                if usage.input_tokens == Some(12)
+        ));
+        assert!(matches!(
+            rejection.outcome(),
+            crate::dispatch::AttemptUsageOutcome::RejectedBeforeGeneration
+        ));
+        let [billable] = report.rejected_attempts() else {
+            panic!("only the capped attempt should be billable: {report:?}");
+        };
+        assert_eq!(billable.provider_ref(), cap.provider_ref());
+        assert_eq!(caps.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    async fn run_native_limit_rejection_walk(
+        provider: &ReliableModelProvider,
+    ) -> (
+        anyhow::Result<ChatResponse>,
+        crate::dispatch::AccountedCallReport,
+    ) {
+        let messages = [ChatMessage::user("request")];
+        let request = || ChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking: None,
+            thinking_level: None,
+        };
+        let scope = crate::dispatch::AccountedChatScope::new();
+        let result = scope
+            .scope(async {
+                let dispatch = ProviderDispatch::from_ref(provider);
+                let mut stream =
+                    dispatch.stream_chat(request(), "model", None, StreamOptions::new(true));
+                let Some(Err(StreamError::AnthropicIncomplete(cap))) = stream.next().await else {
+                    panic!("expected a native output limit");
+                };
+                assert!(scope.prepare_anthropic_incomplete_recovery(&cap));
+                drop(stream);
+                dispatch.chat(request(), "model", None).await
+            })
+            .await;
+        if result.is_ok() {
+            scope.mark_logical_success();
+        }
+        (result, scope.take())
+    }
+
+    fn assert_native_limit_rejection_accounting(report: &crate::dispatch::AccountedCallReport) {
+        use crate::dispatch::AttemptUsageOutcome;
+
+        let rejected_profiles: Vec<_> = report
+            .attempts()
+            .iter()
+            .filter(|attempt| {
+                matches!(
+                    attempt.outcome(),
+                    AttemptUsageOutcome::RejectedBeforeGeneration
+                )
+            })
+            .map(|attempt| (attempt.provider_ref(), attempt.model()))
+            .collect();
+        assert_eq!(rejected_profiles, [("anthropic.sub_alias", "model")]);
+        let [billable] = report.rejected_attempts() else {
+            panic!("only the cap should be billable among rejected attempts: {report:?}");
+        };
+        assert_eq!(billable.provider_ref(), "anthropic.cap");
+        assert!(report.attempts().iter().any(|attempt| matches!(
+            attempt.outcome(),
+            AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                if attempt.provider_ref() == "anthropic.cap" && usage.input_tokens == Some(12)
+        )));
+    }
+
+    fn native_limit_rejection_entry(caps: &Arc<AtomicUsize>) -> ReliableModelProviderEntry {
+        ReliableModelProviderEntry::new(
+            "anthropic.cap",
+            "anthropic.cap",
+            native_limit_fixture(NativeLimitFixtureReply::Limit, [12, 3, 4, 2], caps),
+        )
+    }
+
+    fn nested_native_limit_rejection_ladder(
+        auth: &crate::auth::AuthService,
+        caps: &Arc<AtomicUsize>,
+        healthy: Option<&Arc<AtomicUsize>>,
+    ) -> ReliableModelProvider {
+        let inner = ReliableModelProvider::new_with_entries(
+            "inner",
+            vec![
+                native_limit_rejection_entry(caps),
+                credential_binding_entry(auth, "sub_alias", "model"),
+            ],
+            2,
+            1,
+        );
+        let mut entries = vec![
+            ReliableModelProviderEntry::new("inner", "inner", Box::new(inner)),
+            credential_binding_entry(auth, "sub_alias", "alternate-model"),
+        ];
+        if let Some(healthy) = healthy {
+            entries.push(ReliableModelProviderEntry::new(
+                "healthy",
+                "healthy",
+                native_limit_fixture(
+                    NativeLimitFixtureReply::Completion(Some("ok")),
+                    [7, 1, 0, 0],
+                    healthy,
+                ),
+            ));
+        }
+        ReliableModelProvider::new_with_entries("outer", entries, 2, 1)
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_nested_rejection_excludes_parent_same_alias() {
+        let proxy = CredentialProxy::start().await;
+        let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+        for with_healthy in [true, false] {
+            let caps = Arc::new(AtomicUsize::new(0));
+            let healthy = Arc::new(AtomicUsize::new(0));
+            let outer = nested_native_limit_rejection_ladder(
+                &auth,
+                &caps,
+                with_healthy.then_some(&healthy),
+            );
+            let (result, report) = run_native_limit_rejection_walk(&outer).await;
+            assert_native_limit_rejection_accounting(&report);
+            if with_healthy {
+                assert_eq!(result.unwrap().text.as_deref(), Some("ok"));
+                assert_eq!(healthy.load(Ordering::SeqCst), 1);
+            } else {
+                let error = result.unwrap_err();
+                assert!(has_typed_non_retryable_marker(&error), "{error:#}");
+                assert!(
+                    error
+                        .chain()
+                        .any(|cause| cause.is::<crate::auth::ExactProfileRejection>())
+                );
+                assert!(crate::anthropic_incomplete_from_error(&error).is_none());
+                let terminal = error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>())
+                    .unwrap();
+                assert_eq!(terminal.provider(), Some("anthropic.sub_alias"));
+            }
+            assert_eq!(caps.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_rejection_exclusion_survives_later_untyped_failure() {
+        let proxy = CredentialProxy::start().await;
+        let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+        let caps = Arc::new(AtomicUsize::new(0));
+        let later_failure = Arc::new(AtomicUsize::new(0));
+        let healthy = Arc::new(AtomicUsize::new(0));
+        let inner = ReliableModelProvider::new_with_entries(
+            "inner",
+            vec![
+                native_limit_rejection_entry(&caps),
+                credential_binding_entry(&auth, "sub_alias", "model"),
+                ReliableModelProviderEntry::new(
+                    "other.a",
+                    "other",
+                    native_limit_fixture(NativeLimitFixtureReply::Failure, [0; 4], &later_failure),
+                ),
+            ],
+            2,
+            1,
+        );
+        let outer = ReliableModelProvider::new_with_entries(
+            "outer",
+            vec![
+                ReliableModelProviderEntry::new("inner", "inner", Box::new(inner)),
+                credential_binding_entry(&auth, "sub_alias", "alternate-model"),
+                ReliableModelProviderEntry::new(
+                    "other.b",
+                    "other",
+                    native_limit_fixture(
+                        NativeLimitFixtureReply::Completion(Some("ok")),
+                        [7, 1, 0, 0],
+                        &healthy,
+                    ),
+                ),
+            ],
+            2,
+            1,
+        );
+        let (result, report) = run_native_limit_rejection_walk(&outer).await;
+        assert_native_limit_rejection_accounting(&report);
+        assert_eq!(result.unwrap().text.as_deref(), Some("ok"));
+        assert_eq!(caps.load(Ordering::SeqCst), 1);
+        assert_eq!(later_failure.load(Ordering::SeqCst), 1);
+        assert_eq!(healthy.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_fresh_child_honors_parent_rejection() {
+        let proxy = CredentialProxy::start().await;
+        let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+        let caps = Arc::new(AtomicUsize::new(0));
+        let healthy = Arc::new(AtomicUsize::new(0));
+        let child = ReliableModelProvider::new_with_entries(
+            "child",
+            vec![
+                credential_binding_entry(&auth, "sub_alias", "alternate-model"),
+                ReliableModelProviderEntry::new(
+                    "healthy",
+                    "healthy",
+                    native_limit_fixture(
+                        NativeLimitFixtureReply::Completion(Some("ok")),
+                        [7, 1, 0, 0],
+                        &healthy,
+                    ),
+                ),
+            ],
+            2,
+            1,
+        );
+        let outer = ReliableModelProvider::new_with_entries(
+            "outer",
+            vec![
+                native_limit_rejection_entry(&caps),
+                credential_binding_entry(&auth, "sub_alias", "model"),
+                ReliableModelProviderEntry::new("child", "child", Box::new(child)),
+            ],
+            2,
+            1,
+        );
+        let (result, report) = run_native_limit_rejection_walk(&outer).await;
+        assert_native_limit_rejection_accounting(&report);
+        assert_eq!(result.unwrap().text.as_deref(), Some("ok"));
+        assert_eq!(caps.load(Ordering::SeqCst), 1);
+        assert_eq!(healthy.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_rejection_exclusion_ends_with_call() {
+        let proxy = CredentialProxy::start().await;
+        let (_state, auth) = credential_binding_fixture("anthropic", "other_name");
+        let caps = Arc::new(AtomicUsize::new(0));
+        let healthy = Arc::new(AtomicUsize::new(0));
+        let outer = nested_native_limit_rejection_ladder(&auth, &caps, Some(&healthy));
+        for call_count in 1..=2 {
+            let (result, report) = run_native_limit_rejection_walk(&outer).await;
+            assert_native_limit_rejection_accounting(&report);
+            assert_eq!(result.unwrap().text.as_deref(), Some("ok"));
+            assert!(!outer.provider_cooldown_active("anthropic.sub_alias"));
+            assert_eq!(caps.load(Ordering::SeqCst), call_count);
+            assert_eq!(healthy.load(Ordering::SeqCst), call_count);
+        }
+        assert_eq!(proxy.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_delegated_no_replay_retains_typed_empty_cause() {
+        let caps = Arc::new(AtomicUsize::new(0));
+        let terminal_calls = Arc::new(AtomicUsize::new(0));
+        let inner = ReliableModelProvider::new(
+            "inner",
+            vec![
+                (
+                    "anthropic.cap".into(),
+                    native_limit_fixture(NativeLimitFixtureReply::Limit, [12, 3, 4, 2], &caps),
+                ),
+                (
+                    "completed.empty".into(),
+                    Box::new(FourCaseEmptyProvider {
+                        calls: Arc::clone(&terminal_calls),
+                        result: FourCaseEmpty::Typed,
+                    }),
+                ),
+            ],
+            2,
+            1,
+        );
+        let outer =
+            ReliableModelProvider::new("outer", vec![("inner".into(), Box::new(inner))], 2, 1);
+        let messages = [ChatMessage::user("request")];
+        let request = || ChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking: None,
+            thinking_level: None,
+        };
+        let scope = crate::dispatch::AccountedChatScope::new();
+        let error = scope
+            .scope(async {
+                let dispatch = ProviderDispatch::from_ref(&outer);
+                let mut stream =
+                    dispatch.stream_chat(request(), "model", None, StreamOptions::new(true));
+                let Some(Err(StreamError::AnthropicIncomplete(cap))) = stream.next().await else {
+                    panic!("expected a native output limit");
+                };
+                assert!(scope.prepare_anthropic_incomplete_recovery(&cap));
+                drop(stream);
+                dispatch.chat(request(), "model", None).await.unwrap_err()
+            })
+            .await;
+        assert!(is_semantic_empty_completion_error(&error), "{error:#}");
+        assert!(has_typed_non_retryable_marker(&error), "{error:#}");
+        assert!(
+            !error
+                .chain()
+                .any(|cause| cause.is::<ReliableSemanticEmptyCompletion>())
+        );
+        assert_eq!(caps.load(Ordering::SeqCst), 1);
+        assert_eq!(terminal_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -15329,12 +19749,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn four_case_recovery_coordinates_are_bound_to_their_owner() {
+        let entries = || {
+            vec![
+                (
+                    "first".into(),
+                    four_case_buffered(&Arc::new(AtomicUsize::new(0)), false),
+                ),
+                (
+                    "second".into(),
+                    four_case_buffered(&Arc::new(AtomicUsize::new(0)), false),
+                ),
+            ]
+        };
+        let first = ReliableModelProvider::new("first", entries(), 2, 1);
+        let second = ReliableModelProvider::new("second", entries(), 3, 1);
+        scope_reliable_call_accounting(async {
+            activate_stream_recovery_after_first_poll(
+                Arc::clone(&first.recovery_owner),
+                0,
+                1,
+                "first.key".into(),
+                "first.candidate".into(),
+            );
+            assert_eq!(second.effective_retry_limit(0, 1, true), Some(3));
+            assert_eq!(first.effective_retry_limit(0, 1, true), None);
+            activate_stream_recovery_after_first_poll(
+                Arc::clone(&second.recovery_owner),
+                0,
+                1,
+                "second.key".into(),
+                "second.candidate".into(),
+            );
+            assert_eq!(first.effective_retry_limit(0, 1, true), None);
+            assert_eq!(second.effective_retry_limit(0, 1, true), None);
+            // Updating one owner neither duplicates it nor replaces the other.
+            activate_stream_recovery_after_first_poll(
+                Arc::clone(&first.recovery_owner),
+                0,
+                0,
+                "first.key".into(),
+                "first.other".into(),
+            );
+            assert_eq!(first.effective_retry_limit(0, 1, true), Some(2));
+            assert_eq!(first.effective_retry_limit(0, 0, true), None);
+            assert_eq!(second.effective_retry_limit(0, 1, true), None);
+            RELIABLE_CALL_ACCOUNTING
+                .with(|accounting| assert_eq!(accounting.lock().stream_resume_after.len(), 2));
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn semantic_stream_recovery_permission_is_one_shot_and_exact() {
         let provider = ReliableModelProvider::new("test", Vec::new(), 2, 1);
         let zero_budget = ReliableModelProvider::new("test", Vec::new(), 0, 1);
 
         scope_reliable_call_accounting(async {
-            activate_stream_recovery_after_first_poll(3, 4);
+            activate_stream_recovery_after_first_poll(
+                Arc::clone(&provider.recovery_owner),
+                3,
+                4,
+                "test.entry".into(),
+                "test.entry".into(),
+            );
             mark_stream_recovery_semantic_empty();
 
             assert_eq!(provider.effective_retry_limit(3, 3, true), Some(2));
@@ -15342,7 +19820,13 @@ mod tests {
             assert_eq!(provider.effective_retry_limit(3, 4, true), Some(0));
             assert_eq!(provider.effective_retry_limit(3, 4, true), None);
 
-            activate_stream_recovery_after_first_poll(5, 6);
+            activate_stream_recovery_after_first_poll(
+                Arc::clone(&zero_budget.recovery_owner),
+                5,
+                6,
+                "test.entry".into(),
+                "test.entry".into(),
+            );
             mark_stream_recovery_semantic_empty();
             assert_eq!(zero_budget.effective_retry_limit(5, 6, true), None);
             assert!(stream_recovery_was_semantic_empty());
@@ -15351,20 +19835,38 @@ mod tests {
             // attempt even with zero budget; the marker is consumed one-shot.
             // Uses a budgeted provider so consumption is observable: granted
             // once as Some(0), then normal budget Some(2) afterwards.
-            activate_stream_recovery_after_first_poll(7, 8);
+            activate_stream_recovery_after_first_poll(
+                Arc::clone(&provider.recovery_owner),
+                7,
+                8,
+                "test.entry".into(),
+                "test.entry".into(),
+            );
             assert_eq!(provider.effective_retry_limit(7, 8, false), Some(0));
             assert_eq!(provider.effective_retry_limit(7, 8, false), Some(2));
 
             // Single-candidate + semantic-empty on the same entry merges into
             // one single attempt (semantic-empty wins): granted once, then
             // normal budget — never two recovery attempts.
-            activate_stream_recovery_after_first_poll(9, 10);
+            activate_stream_recovery_after_first_poll(
+                Arc::clone(&provider.recovery_owner),
+                9,
+                10,
+                "test.entry".into(),
+                "test.entry".into(),
+            );
             mark_stream_recovery_semantic_empty();
             assert_eq!(provider.effective_retry_limit(9, 10, false), Some(0));
             assert_eq!(provider.effective_retry_limit(9, 10, false), Some(2));
             // Both grants are consumed: re-arming the same marker without a
             // fresh permission must skip when another candidate exists.
-            activate_stream_recovery_after_first_poll(9, 10);
+            activate_stream_recovery_after_first_poll(
+                Arc::clone(&provider.recovery_owner),
+                9,
+                10,
+                "test.entry".into(),
+                "test.entry".into(),
+            );
             assert_eq!(provider.effective_retry_limit(9, 10, true), None);
         })
         .await;
@@ -15376,7 +19878,13 @@ mod tests {
             for has_other_candidate in [false, true] {
                 let provider = ReliableModelProvider::new("test", Vec::new(), max_retries, 1);
                 scope_reliable_call_accounting(async {
-                    activate_stream_recovery_after_first_poll(3, 4);
+                    activate_stream_recovery_after_first_poll(
+                        Arc::clone(&provider.recovery_owner),
+                        3,
+                        4,
+                        "test.entry".into(),
+                        "test.entry".into(),
+                    );
                     mark_stream_recovery_semantic_empty();
                     permit_exact_image_recovery();
 
@@ -15403,7 +19911,13 @@ mod tests {
                         }
                     );
                     // Re-arming an identity must not resurrect either grant.
-                    activate_stream_recovery_after_first_poll(3, 4);
+                    activate_stream_recovery_after_first_poll(
+                        Arc::clone(&provider.recovery_owner),
+                        3,
+                        4,
+                        "test.entry".into(),
+                        "test.entry".into(),
+                    );
                     assert_eq!(provider.effective_retry_limit(3, 4, true), None);
                 })
                 .await;
