@@ -4872,6 +4872,7 @@ mod tests {
             "duplicate",
             "stray",
             "reordered",
+            "unexpected_user",
             "scope",
             "store",
             "retention",
@@ -4914,6 +4915,11 @@ mod tests {
                 "reordered" => vec![
                     assistant.clone(),
                     ChatMessage::tool(r#"{"tool_call_id":"call-b"}"#),
+                ],
+                "unexpected_user" => vec![
+                    ChatMessage::user("[Tool call parse error]\nUser-authored text"),
+                    assistant.clone(),
+                    result.clone(),
                 ],
                 _ => vec![
                     ChatMessage::system("transient goal context"),

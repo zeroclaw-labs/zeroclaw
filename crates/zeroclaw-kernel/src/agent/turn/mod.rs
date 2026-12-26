@@ -4571,7 +4571,14 @@ async fn run_tool_call_loop_body<'a>(
                      tool-call schema, or answer in natural language if no tool is needed.",
                     crate::agent::history_trim::RUNTIME_FEEDBACK_PREFIXES[0]
                 ));
-                turn_state.push_dual(msg);
+                if crate::agent::cost::goal_operation_accounting_is_scoped() {
+                    // Goal checkpoints are provider-replayable exchanges, not
+                    // synthetic user rows. Keep this retry prompt in the live
+                    // loop without exporting it as canonical session history.
+                    turn_state.history.push(msg);
+                } else {
+                    turn_state.push_dual(msg);
+                }
                 continue;
             }
 
@@ -17732,7 +17739,7 @@ mod tool_lifecycle_abandonment_tests {
 
     #[tokio::test]
     async fn malformed_protocol_stops_before_feedback_on_failed_settlement() {
-        for failed in [true, false] {
+        for (goal, failed) in [(true, true), (true, false), (false, false)] {
             let mut follow_up = text_response();
             follow_up.usage = Some(zeroclaw_providers::traits::TokenUsage {
                 input_tokens: Some(8),
@@ -17754,9 +17761,10 @@ mod tool_lifecycle_abandonment_tests {
             })]);
             let pacing = zeroclaw_config::schema::PacingConfig::default();
             let mut history = vec![ChatMessage::user("start")];
+            let mut checkpoint_rows = Vec::new();
             let result = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
-                .scope(Some(accountant), async {
-                    run_scripted_loop_with_budget(
+                .scope(goal.then_some(accountant), async {
+                    run_scripted_loop_observed(
                         &provider,
                         &tools,
                         &NoopObserver,
@@ -17767,6 +17775,11 @@ mod tool_lifecycle_abandonment_tests {
                         None,
                         &mut history,
                         0,
+                        None,
+                        None,
+                        Some(&mut checkpoint_rows),
+                        None,
+                        None,
                         None,
                     )
                     .await
@@ -17785,6 +17798,7 @@ mod tool_lifecycle_abandonment_tests {
                         .iter()
                         .any(|message| message.content.contains("[Tool call parse error]"))
                 );
+                assert!(checkpoint_rows.is_empty());
             } else {
                 assert_eq!(result.unwrap(), "done");
                 assert!(provider.responses.lock().unwrap().is_empty());
@@ -17793,6 +17807,15 @@ mod tool_lifecycle_abandonment_tests {
                         .iter()
                         .any(|message| message.content.contains("[Tool call parse error]"))
                 );
+                assert_eq!(
+                    checkpoint_rows.iter().any(|message| {
+                        message.role == "user"
+                            && message.content.contains("[Tool call parse error]")
+                    }),
+                    !goal,
+                    "transient parser feedback stays in the live Goal prompt, not its checkpoint"
+                );
+                assert!(checkpoint_rows.iter().any(|row| row.content == "done"));
             }
         }
     }
