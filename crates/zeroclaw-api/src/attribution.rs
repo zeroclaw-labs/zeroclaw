@@ -109,6 +109,8 @@ pub enum ChannelKind {
     Mattermost,
     #[strum(serialize = "mochat")]
     MoChat,
+    #[strum(serialize = "msteams")]
+    MsTeams,
     NextcloudTalk,
     Nostr,
     Notion,
@@ -383,6 +385,7 @@ pub enum MemoryKind {
     AgentScoped,
     Qdrant,
     Postgres,
+    Mariadb,
     None,
     Plugin,
 }

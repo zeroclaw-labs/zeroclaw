@@ -135,6 +135,7 @@ for arg do printf '%s\000' "$arg"; done
             None,
         )?;
         let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: AGENT,
             security: &policy,

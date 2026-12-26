@@ -35,10 +35,10 @@ pub use zeroclaw_api::model_provider::{
     MAX_BUDGET_TOKENS, MIN_BUDGET_TOKENS, NativeThinkingParams,
 };
 
-/// User-facing control for Anthropic's `thinking.display` beta
-/// (`thinking-display-updates-2026-08-18`), which shapes how thinking blocks
-/// come back: omitted, as progress updates, or summarized. `Off` (the default)
-/// leaves the field out of requests entirely, matching pre-beta behavior.
+/// User-facing control for Anthropic's `thinking.display` field, which shapes
+/// how thinking blocks come back: omitted, as progress updates, summarized, or
+/// as short titles. `Off` (the default) leaves the field out of requests
+/// entirely, matching pre-beta behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +48,7 @@ pub enum ThinkingDisplayMode {
     Omitted,
     Updates,
     Summarized,
+    Titles,
 }
 
 impl HasPropKind for ThinkingDisplayMode {
@@ -63,6 +64,7 @@ impl ThinkingDisplayMode {
             Self::Omitted => Some(zeroclaw_api::model_provider::ThinkingDisplay::Omitted),
             Self::Updates => Some(zeroclaw_api::model_provider::ThinkingDisplay::Updates),
             Self::Summarized => Some(zeroclaw_api::model_provider::ThinkingDisplay::Summarized),
+            Self::Titles => Some(zeroclaw_api::model_provider::ThinkingDisplay::Titles),
         }
     }
 }
