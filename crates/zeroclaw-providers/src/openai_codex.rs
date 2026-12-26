@@ -2055,7 +2055,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
                 request_builder,
                 &tx,
                 count_tokens,
-                provider.stream_idle_bound(),
+                provider.stream_idle_bound().into(),
             )
             .await;
         });

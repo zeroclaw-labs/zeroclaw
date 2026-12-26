@@ -5,6 +5,7 @@
 pub mod agent;
 pub mod asr;
 pub mod attribution;
+pub mod capability;
 pub mod channel;
 pub mod conversation_binding;
 pub mod decision;
@@ -41,6 +42,13 @@ pub mod tool_carrier;
 pub mod tts;
 pub mod turn_stop;
 pub mod webhook;
+
+/// Admitted model policy for extracting protocol data embedded in text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextExtraction {
+    pub reasoning: bool,
+    pub tool_calls: bool,
+}
 
 /// Reserved names for tools that manage durable session-prompt attachments.
 /// Every policy and presentation boundary must use this single vocabulary.

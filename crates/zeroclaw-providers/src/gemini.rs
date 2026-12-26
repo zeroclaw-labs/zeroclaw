@@ -68,6 +68,9 @@ pub struct GeminiModelProvider {
     replay_assistant_reasoning: bool,
     schema_cache: Arc<SchemaCleanCache>,
     auth: Option<GeminiAuth>,
+    /// Optional API base supplied by the selected connection, including its
+    /// protocol prefix (`/v1beta` for API keys or `/v1internal` for OAuth).
+    api_url: Option<String>,
     oauth_project: Arc<tokio::sync::Mutex<Option<String>>>,
     oauth_project_seed: Option<String>,
     oauth_cred_paths: Vec<PathBuf>,
@@ -821,6 +824,7 @@ pub struct GeminiBuilder {
     native_tools_enabled: bool,
     replay_assistant_reasoning: bool,
     api_key: Option<String>,
+    api_url: Option<String>,
     auth_service: Option<AuthService>,
     profile_override: Option<String>,
     oauth_project_seed: Option<String>,
@@ -835,6 +839,18 @@ impl GeminiBuilder {
         self.base_url = url
             .and_then(GeminiModelProvider::normalize_non_empty)
             .map(|u| u.trim_end_matches('/').to_string());
+        self
+    }
+
+    /// Override the API base for generation and credential/project probes.
+    /// OAuth token refresh continues to use Google's authentication service.
+    pub fn api_url(mut self, api_url: Option<&str>) -> Self {
+        self.api_url = api_url
+            .and_then(GeminiModelProvider::normalize_non_empty)
+            .map(|url| url.trim_end_matches('/').to_owned());
+        if let Some(url) = self.api_url.clone() {
+            self.base_url = Some(url);
+        }
         self
     }
 
@@ -1031,6 +1047,7 @@ impl GeminiBuilder {
             replay_assistant_reasoning: self.replay_assistant_reasoning,
             schema_cache: Arc::new(SchemaCleanCache::new()),
             auth,
+            api_url: self.api_url,
             oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
             oauth_project_seed: self.oauth_project_seed,
             oauth_cred_paths,
@@ -1070,6 +1087,7 @@ impl GeminiModelProvider {
             native_tools_enabled: true,
             replay_assistant_reasoning: true,
             api_key: None,
+            api_url: None,
             auth_service: None,
             profile_override: None,
             oauth_project_seed: None,
@@ -1321,20 +1339,15 @@ impl GeminiModelProvider {
             GeminiAuth::OAuthToken(_) | GeminiAuth::ManagedOAuth => {
                 // OAuth tokens are scoped for the internal Code Assist API.
                 // The model is passed in the request body, not the URL path.
-                #[cfg(test)]
-                if let Ok(url) = tests::TEST_CLOUDCODE_BASE_URL.try_with(|test_base| {
-                    if stream {
-                        format!("{test_base}:streamGenerateContent?alt=sse")
-                    } else {
-                        format!("{test_base}:generateContent")
-                    }
-                }) {
-                    return url;
-                }
-                if stream {
-                    format!("{CLOUDCODE_PA_ENDPOINT}:streamGenerateContent?alt=sse")
+                let base = if base_url.trim_end_matches('/') == BASE_URL {
+                    CLOUDCODE_PA_ENDPOINT
                 } else {
-                    format!("{CLOUDCODE_PA_ENDPOINT}:generateContent")
+                    base_url.trim_end_matches('/')
+                };
+                if stream {
+                    format!("{base}:streamGenerateContent?alt=sse")
+                } else {
+                    format!("{base}:generateContent")
                 }
             }
             _ => {
@@ -1626,12 +1639,11 @@ impl GeminiModelProvider {
 
         // Call loadCodeAssist
         let client = self.http_client();
-        #[cfg(test)]
-        let load_code_assist_url = tests::TEST_CLOUDCODE_BASE_URL
-            .try_with(|test_base| format!("{test_base}:loadCodeAssist"))
-            .unwrap_or_else(|_| LOAD_CODE_ASSIST_ENDPOINT.to_string());
-        #[cfg(not(test))]
-        let load_code_assist_url = LOAD_CODE_ASSIST_ENDPOINT;
+        let load_code_assist_url = if self.base_url.trim_end_matches('/') == BASE_URL {
+            LOAD_CODE_ASSIST_ENDPOINT.to_string()
+        } else {
+            format!("{}:loadCodeAssist", self.base_url.trim_end_matches('/'))
+        };
         let response = client
             .post(load_code_assist_url)
             .bearer_auth(token)
@@ -2698,6 +2710,7 @@ impl GeminiModelProvider {
             replay_assistant_reasoning: self.replay_assistant_reasoning,
             schema_cache: Arc::clone(&self.schema_cache),
             auth,
+            api_url: self.api_url.clone(),
             oauth_project: Arc::clone(&self.oauth_project),
             oauth_project_seed: self.oauth_project_seed.clone(),
             oauth_cred_paths: self.oauth_cred_paths.clone(),
@@ -3486,7 +3499,6 @@ pub(crate) mod tests {
 
     // Scope the API endpoint override to the chat call under test.
     tokio::task_local! { pub(crate) static TEST_BASE_URL: String; }
-    tokio::task_local! { pub(crate) static TEST_CLOUDCODE_BASE_URL: String; }
 
     pub(crate) async fn delayed_generate_content_server(expected_requests: u64) -> MockServer {
         let server = MockServer::start().await;
@@ -3532,6 +3544,7 @@ pub(crate) mod tests {
             replay_assistant_reasoning: true,
             schema_cache: Arc::new(SchemaCleanCache::new()),
             auth,
+            api_url: None,
             oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
             oauth_project_seed: None,
             oauth_cred_paths: Vec::new(),
@@ -3541,6 +3554,49 @@ pub(crate) mod tests {
             oauth_client_id: None,
             oauth_client_secret: None,
         }
+    }
+
+    #[tokio::test]
+    async fn configured_oauth_gateway_receives_discovery_and_generation() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/proxy/v1internal:loadCodeAssist"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "cloudaicompanionProject": "test-project"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/proxy/v1internal:generateContent"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "response": {"candidates": [{"content": {"parts": [{"text": "oauth gateway reply"}]}}]}
+            })))
+            .expect(1).mount(&server).await;
+        let mut provider = GeminiModelProvider::builder("gateway.prod")
+            .api_key(Some("test-key"))
+            .api_url(Some(&format!("{}/proxy/v1internal/", server.uri())))
+            .build();
+        provider.auth = Some(GeminiAuth::OAuthToken(Arc::new(tokio::sync::Mutex::new(
+            OAuthTokenState {
+                access_token: "test-token".into(),
+                refresh_token: None,
+                client_id: None,
+                client_secret: None,
+                expiry_millis: Some(i64::MAX),
+            },
+        ))));
+        assert_eq!(
+            provider
+                .chat_with_system(None, "ping", "gemini-test", None)
+                .await
+                .unwrap(),
+            "oauth gateway reply"
+        );
     }
 
     #[test]
@@ -5938,19 +5994,16 @@ pub(crate) mod tests {
         provider.oauth_cred_paths = vec![cred1_path, cred2_path];
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        let cloudcode_base = format!("{}/v1internal", server.uri());
-        TEST_CLOUDCODE_BASE_URL
-            .scope(
-                cloudcode_base,
-                provider.pump_stream_events(
-                    vec![ChatMessage::user("Hello")],
-                    None,
-                    None,
-                    "gemini-2.5-flash".to_string(),
-                    None,
-                    StreamOptions::new(true),
-                    tx,
-                ),
+        provider.base_url = format!("{}/v1internal", server.uri());
+        provider
+            .pump_stream_events(
+                vec![ChatMessage::user("Hello")],
+                None,
+                None,
+                "gemini-2.5-flash".to_string(),
+                None,
+                StreamOptions::new(true),
+                tx,
             )
             .await;
 
