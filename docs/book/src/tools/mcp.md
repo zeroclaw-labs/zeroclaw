@@ -486,9 +486,20 @@ printed URL is the fallback by design. The callback is awaited on an
 ephemeral loopback port (`http://127.0.0.1:<port>/callback`, never a
 non-loopback listener), waiting up to 5 minutes. The callback must carry
 `state`; when the authorization server advertises RFC 9207 support, the
-response must also carry a matching `iss`. The exchanged grant is bound to the
-canonical resource URL (RFC 8707 `resource` is sent on every token request),
-so a token minted for one MCP server is never replayed at another.
+response must also carry a matching `iss`. If the browser runs somewhere
+it cannot reach that port on this machine (ZeroClaw in a container, a
+remote host, an SSH tunnel that rewrote the address), start the sign-in
+as `zeroclaw mcp signin <server>` (see the pre-authorization note below):
+its terminal also accepts the browser's final redirect URL pasted back.
+Pasted URLs are judged by the same `state` and issuer rules as the
+socket callback, and the token exchange always posts the original
+`redirect_uri`, so the rewrite does not matter. A sign-in that starts
+during an agent turn stays browser + listener only, because that process
+needs the terminal for the conversation; use the explicit command for
+unreachable-port topologies. The exchanged grant is bound to
+the canonical resource URL (RFC 8707 `resource` is sent on every token
+request), so a token minted for one MCP server is never replayed at
+another.
 
 Sign-in only runs from an **interactive** ZeroClaw. The entry point that
 owns the human must declare the posture: the foreground `zeroclaw` run does,
@@ -497,11 +508,28 @@ delegated children, and streamed dashboard/RPC sessions never do, even when
 their process owns a terminal. The declaration must also be true in fact:
 both stdin and stderr attached to a terminal. Any assembly that fails either
 test never prints a URL, never binds a callback port, and fails a first
-sign-in with an actionable "connect once from an interactive session" error
+sign-in with an actionable error naming `zeroclaw mcp signin <server>`
 instead. Note in particular that `zeroclaw daemon` started in the foreground
 of a terminal is not interactive by this rule: its turns answer channel and
 dashboard traffic, so a sign-in attempted from one of them fails fast
-instead of holding that turn up to the 5-minute wait. For the first sign-in or after a grant expires permanently, stop the daemon that owns the instance's configuration and data directory. Run `zeroclaw agent` interactively with the same configuration and an agent that uses the MCP server, complete sign-in, and exit the CLI before starting the daemon again. The daemon can use the stored grant when connecting; a foreground CLI cannot acquire the same data-directory ownership while the daemon is running.
+instead of holding that turn up to the 5-minute wait. Unlike `zeroclaw agent`,
+which takes the data-directory ownership lock and cannot run alongside a
+running daemon, `zeroclaw mcp signin <server>` does not acquire that lock and
+shares the profile store safely through its file lock.
+
+Pre-authorization for a headless deployment: run `zeroclaw mcp signin
+<server>` from any terminal that owns a TTY, before or while the daemon runs.
+Pass `--no-browser` when no local browser exists on that host. On a container
+that is `docker exec -it <container> zeroclaw mcp signin --no-browser
+<server>`, where the command's own terminal and the pasted-URL fallback make
+the flow work even when the browser cannot reach the container's callback
+port. A daemon holding no live grant picks up a fresh sign-in on its next
+connect; if the daemon already holds a live grant, restart it so the new
+sign-in replaces the in-memory copy. `zeroclaw mcp status <server>` reports
+the stored grant (issuer, client, scope, expiry) and `zeroclaw mcp signout
+<server>` removes it; both stay usable even if `secrets.encrypt = false` was
+set after signing in, so previously encrypted grants remain inspectable and
+removable without creating plaintext tokens.
 
 Token lifecycle: tokens are refreshed proactively before expiry and once per
 401; a 401 challenge that advertises a different metadata location triggers
@@ -524,7 +552,7 @@ tracked follow-up.
 
 Storage: grants (access token, optional ID token, refresh token, client id,
 issuer, returned scope) live in the encrypted auth-profile store beside your
-`config.toml`, keyed per MCP resource, and never appear in logs or errors. OAuth **refuses to run** without
+`config.toml`, keyed per MCP resource and optional `oauth_account` slot, and never appear in logs or errors. OAuth **refuses to run** without
 encrypted secret storage: with `secrets.encrypt = false` the manager fails
 closed with an actionable message instead of persisting plaintext refresh
 tokens. While that sign-in exists every OTHER write to the profile store keeps
@@ -534,12 +562,10 @@ signed-in MCP grant is written back encrypted rather than dropped into
 plaintext. The requested `oauth_scopes` are sent verbatim; the scope string the
 AS returns is stored but not subset-checked, so the AS is the authority on
 what the token can do. A rotation the running daemon performs after you signed
-the same resource in at a DIFFERENT authorization server or with a different
-client (the CLI, for example) does not overwrite that sign-in: the stored
-profile is left exactly as the newer one wrote it, and the daemon keeps its own
-rotated token in memory. A newer sign-in at the SAME authorization server under
-the same client id is a newer token set for the same party, and a rotation of
-the older grant still replaces it.
+the same resource in from another process (for example, `zeroclaw mcp signin`)
+does not overwrite that sign-in, even at the same authorization server and under
+the same `oauth_client_id`: the newer sign-in remains on disk, and the daemon
+keeps its own rotated token in memory until restart.
 
 Security posture (all enforced before any token leaves): MCP OAuth URLs must
 use `https` except on loopback; discovery and metadata documents are fetched
@@ -625,16 +651,67 @@ firewall blocking loopback listens (wait times out after 5 minutes);
 `invalid_grant` → the
 stored grant was revoked server-side; the grant is cleared and a fresh sign-in
 is requested automatically. Changing the AS URL behind a stored grant likewise
-signs the server out by design. To sign out manually, delete the server's
-`mcp:oauth@…` profile from `auth-profiles.json` in the config directory while
-ZeroClaw is stopped.
+signs the server out by design. To sign out, run `zeroclaw mcp signout
+<server>`: it removes the stored grant, but the minted tokens are not revoked,
+so they stay valid at the authorization server until they expire, and a
+running daemon keeps its in-memory copy until then, so restart the daemon to
+make the removal effective.
 
-Aliases of one URL share one grant: the stored grant is keyed by the
-canonical MCP resource URL, not by `name`, so running two `[[mcp.servers]]`
-entries with the same URL (different names, different bundles) does not
-create per-user isolation; the second sign-in replaces the first
-account's tokens. Use a separate ZeroClaw instance or config directory per
-person until explicit credential slots or per-principal credentials exist.
+By default, aliases of one canonical URL share one grant, preserving the
+original behavior for existing configurations. Set the optional
+`oauth_account` field to keep independent accounts on the same MCP endpoint.
+Configurations without the field keep their existing resource-keyed grants;
+no migration or new sign-in is required.
+Values use the lowercase alias grammar: 1-63 lowercase letters, digits, or single
+underscores, starting and ending with a letter or digit.
+**Rust API upgrade note:** this additive Rust API change is intentional.
+Adding `oauth_account` is source-breaking for downstream Rust code that
+constructs the public `McpServerConfig` with exhaustive literals. Those callers
+must add `oauth_account: None` or use `..Default::default()`. Existing TOML
+configurations need no changes.
+Each distinct account has its own encrypted grant, live manager state, refresh
+coordination, and sign-out operation. The account is a local credential slot,
+not an OAuth protocol parameter, and does not change the RFC 8707 `resource`
+sent to the authorization server.
+
+For example, two Silpo accounts can be granted to different agents:
+
+```toml
+[[mcp.servers]]
+name = "silpo_home"
+transport = "http"
+url = "https://mcp.silpo.ua/mcp"
+oauth = true
+oauth_scopes = ["mcp:tools"]
+oauth_account = "home"
+
+[[mcp.servers]]
+name = "silpo_work"
+transport = "http"
+url = "https://mcp.silpo.ua/mcp"
+oauth = true
+oauth_scopes = ["mcp:tools"]
+oauth_account = "work"
+
+[mcp_bundles.groceries_home]
+servers = ["silpo_home"]
+
+[mcp_bundles.groceries_work]
+servers = ["silpo_work"]
+
+[agents.home_assistant]
+mcp_bundles = ["groceries_home"]
+
+[agents.work_assistant]
+mcp_bundles = ["groceries_work"]
+```
+
+Run `zeroclaw mcp signin silpo_home` and `zeroclaw mcp signin silpo_work`
+separately. Use a separate browser profile or incognito window when the identity
+provider remembers only one account in its cookies. `zeroclaw mcp status` shows
+the account slot, and `zeroclaw mcp signout <server>` removes only that slot.
+An agent granted both servers can use both accounts; grant only the bundle for
+the account it should access.
 
 ## Top-level fields
 

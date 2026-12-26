@@ -355,17 +355,18 @@ impl AuthProfilesStore {
 
     pub async fn remove_profile(&self, profile_id: &str) -> Result<bool> {
         let _lock = self.acquire_lock().await?;
-        let mut data = self.load_locked().await?;
+        let mut persisted = self.read_persisted_snapshot().await?;
 
-        let removed = data.profiles.remove(profile_id).is_some();
+        let removed = persisted.profiles.remove(profile_id).is_some();
         if !removed {
             return Ok(false);
         }
 
-        data.active_profiles
+        persisted
+            .active_profiles
             .retain(|_, active| active != profile_id);
-        data.updated_at = Utc::now();
-        self.save_locked(&data).await?;
+        persisted.updated_at = Utc::now().to_rfc3339();
+        self.write_persisted_locked(&persisted).await?;
         Ok(true)
     }
 
@@ -1225,6 +1226,77 @@ mod tests {
                 .map(|tokens| tokens.access_token.as_str()),
             Some("at-b"),
             "the remaining sign-in still decrypts for the next connect"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_profile_leaves_unrelated_encrypted_provider_profiles_sealed() {
+        // Removing one MCP row through a store handle with `encrypt_secrets = false`
+        // must not decrypt and rewrite unrelated provider profiles (which do not
+        // carry REQUIRES_ENCRYPTED_STORAGE) as plaintext.
+        let tmp = TempDir::new().unwrap();
+        let encrypted = AuthProfilesStore::new(tmp.path(), true);
+        let provider = AuthProfile::new_oauth(
+            "openai-codex",
+            "default",
+            TokenSet {
+                dpop_private_key_pkcs8: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+                access_token: "provider-access-secret".into(),
+                refresh_token: Some("provider-refresh-secret".into()),
+                id_token: None,
+                expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
+                token_type: Some("Bearer".into()),
+                scope: None,
+            },
+        );
+        let mut mcp = AuthProfile::new_oauth(
+            "mcp",
+            "resource-a",
+            TokenSet {
+                dpop_private_key_pkcs8: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+                access_token: "mcp-access-secret".into(),
+                refresh_token: None,
+                id_token: None,
+                expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
+                token_type: Some("Bearer".into()),
+                scope: None,
+            },
+        );
+        mcp.metadata
+            .insert(REQUIRES_ENCRYPTED_STORAGE.to_string(), "true".into());
+        encrypted
+            .upsert_profile(provider.clone(), true)
+            .await
+            .unwrap();
+        encrypted.upsert_profile(mcp.clone(), false).await.unwrap();
+
+        let plain = AuthProfilesStore::new(tmp.path(), false);
+        assert!(plain.remove_profile(&mcp.id).await.unwrap());
+
+        let raw = tokio::fs::read_to_string(plain.path()).await.unwrap();
+        assert!(!raw.contains("mcp-access-secret"));
+        assert!(
+            !raw.contains("provider-access-secret"),
+            "provider access token must remain encrypted on disk"
+        );
+        assert!(
+            !raw.contains("provider-refresh-secret"),
+            "provider refresh token must remain encrypted on disk"
+        );
+        let loaded = plain.load().await.unwrap();
+        let tokens = loaded
+            .profiles
+            .get(&provider.id)
+            .and_then(|profile| profile.token_set.as_ref())
+            .expect("provider profile survives");
+        assert_eq!(tokens.access_token, "provider-access-secret");
+        assert_eq!(
+            tokens.refresh_token.as_deref(),
+            Some("provider-refresh-secret")
         );
     }
 

@@ -7143,6 +7143,14 @@ pub struct McpServerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[credential_class = "public_value"]
     pub oauth_scopes: Option<Vec<String>>,
+    /// Optional OAuth credential slot for this server. Servers with the same
+    /// canonical URL and the same account share a grant; different accounts
+    /// keep independent encrypted grants even when they use one MCP endpoint.
+    /// Values use the lowercase alias grammar: 1-63 lowercase letters, digits,
+    /// or single underscores, starting and ending with a letter or digit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[credential_class = "public_value"]
+    pub oauth_account: Option<String>,
     /// Optional per-call timeout in seconds (hard capped in validation).
     #[serde(default)]
     pub tool_timeout_secs: Option<u64>,
@@ -7216,6 +7224,7 @@ impl Default for McpServerConfig {
             oauth: false,
             oauth_client_id: None,
             oauth_scopes: None,
+            oauth_account: None,
             tool_timeout_secs: None,
             max_response_bytes: None,
             deny_delegate_inheritance: false,
@@ -13402,7 +13411,10 @@ fn validate_mcp_config(config: &McpConfig) -> Result<()> {
                         );
                     }
                 }
-                if server.oauth || server.oauth_client_id.is_some() || server.oauth_scopes.is_some()
+                if server.oauth
+                    || server.oauth_client_id.is_some()
+                    || server.oauth_scopes.is_some()
+                    || server.oauth_account.is_some()
                 {
                     anyhow::bail!(
                         "mcp.servers[{i}] oauth settings require transport=http or transport=sse"
@@ -13478,8 +13490,13 @@ fn validate_mcp_oauth_fields(server: &McpServerConfig, i: usize) -> Result<()> {
                 "mcp.servers[{i}] cannot combine oauth = true with a configured authorization header; remove the header or set oauth = false"
             );
         }
-    } else if server.oauth_client_id.is_some() || server.oauth_scopes.is_some() {
-        anyhow::bail!("mcp.servers[{i}].oauth_client_id and oauth_scopes require oauth = true");
+    } else if server.oauth_client_id.is_some()
+        || server.oauth_scopes.is_some()
+        || server.oauth_account.is_some()
+    {
+        anyhow::bail!(
+            "mcp.servers[{i}].oauth_client_id, oauth_scopes and oauth_account require oauth = true"
+        );
     }
 
     if let Some(client_id) = server.oauth_client_id.as_deref() {
@@ -13523,6 +13540,19 @@ fn validate_mcp_oauth_fields(server: &McpServerConfig, i: usize) -> Result<()> {
                     "mcp.servers[{i}].oauth_scopes contains an invalid scope token (RFC 6749 scope-token grammar required, no whitespace): {scope:?}"
                 );
             }
+        }
+    }
+
+    if let Some(account) = server.oauth_account.as_deref() {
+        if account.trim().is_empty() {
+            validation_bail!(
+                RequiredFieldEmpty,
+                format!("mcp.servers[{i}].oauth_account"),
+                "mcp.servers[{i}].oauth_account must not be empty when set"
+            );
+        }
+        if let Err(err) = crate::helpers::validate_alias_key(account) {
+            anyhow::bail!("mcp.servers[{i}].oauth_account is invalid: {err}");
         }
     }
 
@@ -36715,6 +36745,26 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn mcp_server_config_oauth_account_defaults_none_and_round_trips() {
+        let cfg: McpServerConfig = serde_json::from_str(r#"{"name":"s","command":"x"}"#).unwrap();
+        assert!(cfg.oauth_account.is_none());
+        assert!(
+            !serde_json::to_value(&cfg)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("oauth_account")
+        );
+
+        let cfg: McpServerConfig = serde_json::from_str(
+            r#"{"name":"s","transport":"http","url":"https://example.invalid/mcp","oauth":true,"oauth_account":"home"}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.oauth_account.as_deref(), Some("home"));
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["oauth_account"], "home");
+    }
+
+    #[::core::prelude::v1::test]
     fn tool_filter_group_legacy_filter_builtins_key_still_parses() {
         // `filter_builtins` was declared-but-never-read and is removed.
         // `ToolFilterGroup` has no `deny_unknown_fields`, so configs
@@ -55759,6 +55809,80 @@ high_entropy_tokens = false
             ..Default::default()
         };
         validate_mcp_config(&cfg).expect("oauth http server should validate");
+    }
+
+    #[test]
+    async fn validate_mcp_config_accepts_distinct_oauth_account_slots() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![
+                McpServerConfig {
+                    name: "silpo_home".to_string(),
+                    oauth: true,
+                    oauth_account: Some("home".to_string()),
+                    ..http_server("silpo_home", "https://mcp.example.com/mcp")
+                },
+                McpServerConfig {
+                    name: "silpo_work".to_string(),
+                    oauth: true,
+                    oauth_account: Some("work_2".to_string()),
+                    ..http_server("silpo_work", "https://mcp.example.com/mcp")
+                },
+            ],
+            ..Default::default()
+        };
+        validate_mcp_config(&cfg).expect("different account slots should validate");
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_invalid_oauth_account() {
+        for account in [
+            "".to_string(),
+            " ".to_string(),
+            "Work".to_string(),
+            "work-ua".to_string(),
+            "work__other".to_string(),
+            "person@example.com".to_string(),
+            "a".repeat(64),
+        ] {
+            let cfg = McpConfig {
+                enabled: true,
+                servers: vec![McpServerConfig {
+                    oauth: true,
+                    oauth_account: Some(account.clone()),
+                    ..http_server("svc", "https://mcp.example.com/mcp")
+                }],
+                ..Default::default()
+            };
+            let err = validate_mcp_config(&cfg)
+                .expect_err(&format!("account {account:?} must be rejected"));
+            assert!(err.to_string().contains("oauth_account"), "got: {err}");
+        }
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_oauth_account_without_remote_oauth() {
+        let remote = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth_account: Some("home".to_string()),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        let err = validate_mcp_config(&remote).expect_err("account requires oauth = true");
+        assert!(err.to_string().contains("require oauth = true"));
+
+        let local = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth_account: Some("home".to_string()),
+                ..stdio_server("svc", "server")
+            }],
+            ..Default::default()
+        };
+        let err = validate_mcp_config(&local).expect_err("account is remote-only");
+        assert!(err.to_string().contains("require transport=http"));
     }
 
     #[test]
