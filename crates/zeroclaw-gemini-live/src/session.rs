@@ -722,13 +722,25 @@ async fn driver_task<T: Transport>(
             }
         };
 
+        drop(transport);
+        // A failed write can interrupt delivery halfway through a received
+        // frame. Finish it before reporting a reopen or terminal close. The
+        // caller may need a command receipt before it can read more events.
+        for event in pending {
+            if !matches!(
+                drain_until(&mut cmd_rx, events.send(event)).await,
+                ControlFlow::Continue(Ok(()))
+            ) {
+                return;
+            }
+        }
+
         // A no-progress close whose code says the request itself is invalid
         // (not a transient/server condition) can never succeed on retry: the
         // reconnect would re-send the identical, still-invalid setup. Terminate
         // instead of storming it forever. This is the WS-1007 class (a malformed
         // setup schema). Only fatal before any progress — a permanent-coded drop
         // on a session that already reached setupComplete stays retryable.
-        drop(transport);
         let ready = opening.is_none();
         if ready || !is_permanent_close(reason.code) {
             let next = tokio::select! {
@@ -929,7 +941,7 @@ async fn connect_attempt<T>(reconnect: &mut Reconnector<T>) -> Result<T, Session
 /// performs the same setup handshake on every transport.
 ///
 /// Crucially, throughout the backoff it **drains and discards** inbound commands
-/// (`drain_backoff`): audio queued during the outage is stale, and draining it
+/// (`drain_until`): audio queued during the outage is stale, and draining it
 /// keeps the caller's bounded command channel from blocking — this is what
 /// prevents caller audio traffic from starving the reconnect. The backoff sleep
 /// itself runs to completion regardless of how many commands arrive.
@@ -964,7 +976,9 @@ async fn reconnect_loop<T: Transport>(
 
     loop {
         // Back off before (re)connecting, draining stale commands meanwhile.
-        if let ControlFlow::Break(()) = drain_backoff(cmd_rx, backoff.next_delay()).await {
+        if let ControlFlow::Break(()) =
+            drain_until(cmd_rx, tokio::time::sleep(backoff.next_delay())).await
+        {
             return Err(()); // caller gone
         }
 
@@ -977,22 +991,19 @@ async fn reconnect_loop<T: Transport>(
     }
 }
 
-/// Sleep `delay` while draining (discarding) inbound commands, so the caller's
-/// bounded command channel never blocks during an outage. The `sleep` is pinned
-/// so draining commands does not restart the backoff. Returns `Break` if the
-/// command channel closed (caller gone).
-async fn drain_backoff(cmd_rx: &mut mpsc::Receiver<Command>, delay: Duration) -> ControlFlow<()> {
-    let sleep = tokio::time::sleep(delay);
-    tokio::pin!(sleep);
+/// Settle stale commands while disconnected, without restarting the
+/// in-flight event send or backoff timer. Stop if the caller leaves.
+async fn drain_until<T>(
+    cmd_rx: &mut mpsc::Receiver<Command>,
+    wait: impl Future<Output = T>,
+) -> ControlFlow<(), T> {
+    tokio::pin!(wait);
     loop {
         tokio::select! {
-            _ = &mut sleep => return ControlFlow::Continue(()),
+            result = &mut wait => return ControlFlow::Continue(result),
             cmd = cmd_rx.recv() => {
                 match cmd {
                     None => return ControlFlow::Break(()),
-                    // Drop the stale command and say so, so its sender can
-                    // tell a reply that reached the model from one that died
-                    // with the connection; keep waiting out the backoff.
                     Some(c) => discard(c),
                 }
             }
@@ -1331,6 +1342,71 @@ mod tests {
         })
         .await
         .expect("the two bounded queues deadlocked or lost an event");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_write_preserves_received_calls_before_reopening() {
+        let mut first = FakeTransport::failing_writes_after(1, true);
+        first.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        for _ in 0..EVENT_CAPACITY - 2 {
+            first.push_data(br#"{"serverContent":{"turnComplete":true}}"#.to_vec());
+        }
+        // The first call fills the queue, proving the driver has received
+        // both remaining calls in the same frame before the write fails.
+        first.push_data(
+            br#"{"toolCall":{"functionCalls":[
+                {"name":"consult_agent","id":"1"},
+                {"name":"consult_agent","id":"2"},
+                {"name":"end_session","id":"3"}
+            ]}}"#
+                .to_vec(),
+        );
+        let mut next = FakeTransport::new(true);
+        next.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        let mut session = Session::connect_with_transport(cfg(), first, once(next))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while session.events.len() < EVENT_CAPACITY {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let failed = session.send_tool_response("previous").await.unwrap();
+            assert!(matches!(
+                failed.outcome().await,
+                Ok(ControlOutcome::Failed(_))
+            ));
+            let stale = session.send_tool_response("stale").await.unwrap();
+            assert_eq!(stale.outcome().await.unwrap(), ControlOutcome::Discarded);
+
+            assert!(matches!(
+                session.recv_event().await,
+                Some(Event::SessionOpened { .. })
+            ));
+            for _ in 0..EVENT_CAPACITY - 2 {
+                assert!(matches!(
+                    session.recv_event().await,
+                    Some(Event::TurnComplete)
+                ));
+            }
+            for expected in ["1", "2", "3"] {
+                assert!(
+                    matches!(
+                        session.recv_event().await,
+                        Some(Event::ToolCall { id, .. }) if id == expected
+                    ),
+                    "missing or reordered tool call {expected}"
+                );
+            }
+            assert!(matches!(
+                session.recv_event().await,
+                Some(Event::SessionOpened {
+                    is_reconnect: true,
+                    ..
+                })
+            ));
+        })
+        .await
+        .expect("failed write stalled event delivery or command receipts");
     }
 
     #[tokio::test]
