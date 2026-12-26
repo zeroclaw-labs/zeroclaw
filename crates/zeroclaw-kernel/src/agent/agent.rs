@@ -2000,6 +2000,13 @@ impl Agent {
         )
     }
 
+    fn tool_status_mode(&self) -> zeroclaw_config::schema::ToolStatusMode {
+        self.config_generation.as_ref().map_or_else(
+            zeroclaw_config::schema::ToolStatusMode::default,
+            |generation| generation.read().channels.tool_status_mode,
+        )
+    }
+
     /// Re-read the workspace personality files (`AGENTS.md`, `SOUL.md`, ...)
     /// and rebuild the system prompt from them. A session otherwise keeps the
     /// text it captured on its first build, so edits reach new sessions only.
@@ -5119,6 +5126,7 @@ impl Agent {
             max_iteration_behavior: crate::agent::loop_::MaxIterationBehavior::ErrorAtCap,
             detect_protocol_without_tools: false,
             draft_reasoning: zeroclaw_config::schema::StreamReasoningMode::Status,
+            tool_status_mode: self.tool_status_mode(),
             provider_attempt_allowlist: attempt_allowlist.clone(),
             yield_to_steering: false,
             summary_compaction: crate::agent::loop_::SummaryCompaction::from_config(
@@ -5849,6 +5857,7 @@ impl Agent {
             max_iteration_behavior: crate::agent::loop_::MaxIterationBehavior::GracefulSummary,
             detect_protocol_without_tools: false,
             draft_reasoning: zeroclaw_config::schema::StreamReasoningMode::Status,
+            tool_status_mode: self.tool_status_mode(),
             provider_attempt_allowlist: attempt_allowlist.clone(),
             // This wrapper judges and writes steering itself; the loop only
             // stops after a tool round when a message is waiting.

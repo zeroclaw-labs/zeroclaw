@@ -1379,6 +1379,10 @@ async fn agent_turn_with_sop_reassembly(
                 context_limits,
                 context_limits_resolver: None,
                 knobs: &LoopKnobs {
+                    tool_status_mode: config.map_or(
+                        zeroclaw_config::schema::ToolStatusMode::default(),
+                        |config| config.channels.tool_status_mode,
+                    ),
                     provider_attempt_allowlist,
                     ..LoopKnobs::default()
                 },
@@ -1963,6 +1967,11 @@ async fn run_inner(
         execution_admission.as_ref(),
         &overrides,
     )?;
+    let tool_status_mode = execution_capability
+        .as_ref()
+        .map_or(config.channels.tool_status_mode, |capability| {
+            capability.config_handle().read().channels.tool_status_mode
+        });
     let capabilities = match source {
         AgentCapabilitySource::Supplied(capabilities) => capabilities,
         AgentCapabilitySource::FromConfig(build) => build(&config),
@@ -2838,6 +2847,7 @@ async fn run_inner(
                                         context_limits,
                                         context_limits_resolver: None,
                                         knobs: &LoopKnobs {
+                                            tool_status_mode,
                                             provider_attempt_allowlist:
                                                 active_effort_provider_refs.clone(),
                                             ..LoopKnobs::default()
@@ -3337,7 +3347,7 @@ async fn run_inner(
                     use std::io::Write;
                     while let Some(event) = delta_rx.recv().await {
                         match event {
-                            StreamDelta::Lifecycle(_) => {}
+                            StreamDelta::Lifecycle(_) | StreamDelta::NarrationBoundary => {}
                             StreamDelta::Status(text) => {
                                 if is_tty {
                                     let _ = write!(std::io::stderr(), "\x1b[2m{text}\x1b[0m");
@@ -3459,6 +3469,7 @@ async fn run_inner(
                                             context_limits,
                                             context_limits_resolver: None,
                                             knobs: &LoopKnobs {
+                                                tool_status_mode,
                                                 provider_attempt_allowlist:
                                                     active_effort_provider_refs.clone(),
                                                 summary_compaction:
@@ -13987,44 +13998,16 @@ This is an example, not an invocation."#;
         );
     }
 
-    #[tokio::test]
-    async fn run_tool_call_loop_sanitizes_native_tool_call_text_before_display_and_history() {
+    async fn run_native_count_tool_turn(
+        model_provider: ScriptedModelProvider,
+        knobs: LoopKnobs,
+    ) -> (String, Vec<DraftEvent>, Vec<ChatMessage>, Arc<AtomicUsize>) {
         let turn_id = uuid::Uuid::new_v4().to_string();
-        let model_provider = ScriptedModelProvider {
-            responses: Arc::new(Mutex::new(VecDeque::from(vec![
-                ChatResponse {
-                    text: Some(
-                        "<think>private chain of thought</think>Task started. Waiting 30 seconds before checking status."
-                            .into(),
-                    ),
-                    tool_calls: vec![ToolCall {
-                        id: "call_wait".into(),
-                        name: "count_tool".into(),
-                        arguments: r#"{"value":"A"}"#.into(),
-                        extra_content: None,
-                    }],
-                    usage: None,
-                    reasoning_content: Some("provider reasoning".into()),
-                },
-                ChatResponse {
-                    text: Some("Final answer".into()),
-                    tool_calls: Vec::new(),
-                    usage: None,
-                    reasoning_content: None,
-                },
-            ]))),
-            capabilities: ProviderCapabilities {
-                native_tool_calling: true,
-                ..ProviderCapabilities::default()
-            },
-        };
-
         let invocations = Arc::new(AtomicUsize::new(0));
         let tools_registry =
             crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
                 CountingTool::new("count_tool", Arc::clone(&invocations)),
             )]);
-
         let mut history = vec![
             ChatMessage::system("test-system"),
             ChatMessage::user("run tool calls"),
@@ -14066,7 +14049,7 @@ This is an example, not an invocation."#;
                 context_limits: test_context_limits(0),
                 context_limits_resolver: None,
                 receipt_generator: None,
-                knobs: &LoopKnobs::default(),
+                knobs: &knobs,
                 security: None,
             },
             history: &mut history,
@@ -14098,6 +14081,41 @@ This is an example, not an invocation."#;
         while let Some(delta) = rx.recv().await {
             deltas.push(delta);
         }
+        (result, deltas, history, invocations)
+    }
+
+    #[tokio::test]
+    async fn run_tool_call_loop_sanitizes_native_tool_call_text_before_display_and_history() {
+        let model_provider = ScriptedModelProvider {
+            responses: Arc::new(Mutex::new(VecDeque::from(vec![
+                ChatResponse {
+                    text: Some(
+                        "<think>private chain of thought</think>Task started. Waiting 30 seconds before checking status."
+                            .into(),
+                    ),
+                    tool_calls: vec![ToolCall {
+                        id: "call_wait".into(),
+                        name: "count_tool".into(),
+                        arguments: r#"{"value":"A"}"#.into(),
+                        extra_content: None,
+                    }],
+                    usage: None,
+                    reasoning_content: Some("provider reasoning".into()),
+                },
+                ChatResponse {
+                    text: Some("Final answer".into()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                },
+            ]))),
+            capabilities: ProviderCapabilities {
+                native_tool_calling: true,
+                ..ProviderCapabilities::default()
+            },
+        };
+        let (result, deltas, history, invocations) =
+            run_native_count_tool_turn(model_provider, LoopKnobs::default()).await;
 
         assert!(
             deltas
@@ -14108,8 +14126,15 @@ This is an example, not an invocation."#;
         assert!(
             deltas
                 .iter()
-                .any(|delta| matches!(delta, StreamDelta::Status(t) if t.starts_with("\u{1f4ac} Got 1 tool call(s)"))),
-            "tool-call progress line should still be relayed"
+                .any(|delta| matches!(delta, StreamDelta::Status(t) if t.starts_with("\u{1f914} Thinking"))),
+            "tool-round progress line should be relayed as a thinking status"
+        );
+        assert!(
+            deltas.iter().all(|delta| match delta {
+                StreamDelta::Status(t) | StreamDelta::Text(t) => !t.contains("tool call(s)"),
+                _ => true,
+            }),
+            "tool-call counts must not be exposed to channels by default: {deltas:?}"
         );
         assert_eq!(
             result, "Final answer",
@@ -14127,7 +14152,7 @@ This is an example, not an invocation."#;
                 StreamDelta::ToolStart { .. }
                 | StreamDelta::ToolComplete { .. }
                 | StreamDelta::Lifecycle(_) => true,
-                StreamDelta::FlushBarrier(_) => true,
+                StreamDelta::NarrationBoundary | StreamDelta::FlushBarrier(_) => true,
             }),
             "draft deltas must not expose inline think tags: {deltas:?}"
         );
@@ -14152,6 +14177,136 @@ This is an example, not an invocation."#;
         );
         assert!(!assistant_tool_history.content.contains("<think>"));
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn run_tool_call_loop_tool_round_status_respects_configured_mode() {
+        use zeroclaw_config::schema::{StreamReasoningMode, ToolStatusMode};
+
+        for mode in [
+            ToolStatusMode::Thinking,
+            ToolStatusMode::Detailed,
+            ToolStatusMode::Off,
+        ] {
+            let model_provider = ScriptedModelProvider::from_native_tool_calls(
+                vec![("call_1", "count_tool", r#"{"value":"A"}"#)],
+                "Final answer",
+            );
+            let knobs = LoopKnobs {
+                draft_reasoning: StreamReasoningMode::Off,
+                tool_status_mode: mode,
+                ..LoopKnobs::default()
+            };
+            let (result, deltas, _, _) = run_native_count_tool_turn(model_provider, knobs).await;
+            assert_eq!(
+                deltas
+                    .iter()
+                    .filter(|delta| matches!(delta, StreamDelta::NarrationBoundary))
+                    .count(),
+                1,
+                "every tool round must emit one narration boundary independent of status mode"
+            );
+            let statuses: Vec<String> = deltas
+                .into_iter()
+                .filter_map(|delta| match delta {
+                    StreamDelta::Status(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(result, "Final answer");
+
+            match mode {
+                ToolStatusMode::Thinking => {
+                    assert_eq!(
+                        statuses,
+                        vec!["\u{1f914} Thinking...\n".to_string()],
+                        "thinking mode emits only the liveness line for the tool round"
+                    );
+                }
+                ToolStatusMode::Detailed => {
+                    assert_eq!(
+                        statuses.len(),
+                        1,
+                        "detailed mode emits one tool-round status"
+                    );
+                    assert!(
+                        statuses[0].starts_with("\u{1f4ac} Got 1 tool call(s) ("),
+                        "detailed mode keeps the legacy tool-round summary: {:?}",
+                        statuses
+                    );
+                }
+                ToolStatusMode::Off => {
+                    assert!(
+                        statuses.is_empty(),
+                        "off mode must not emit the tool-round status: {:?}",
+                        statuses
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_tool_call_loop_off_mode_preserves_narration_boundary_before_tool_start() {
+        use zeroclaw_config::schema::{StreamReasoningMode, ToolStatusMode};
+
+        let model_provider = ScriptedModelProvider {
+            responses: Arc::new(Mutex::new(VecDeque::from(vec![
+                ChatResponse {
+                    text: Some("Searching the docs...".into()),
+                    tool_calls: vec![ToolCall {
+                        id: "call_1".into(),
+                        name: "count_tool".into(),
+                        arguments: r#"{"value":"A"}"#.into(),
+                        extra_content: None,
+                    }],
+                    usage: None,
+                    reasoning_content: None,
+                },
+                ChatResponse {
+                    text: Some("Final answer".into()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                },
+            ]))),
+            capabilities: ProviderCapabilities {
+                native_tool_calling: true,
+                ..ProviderCapabilities::default()
+            },
+        };
+        let knobs = LoopKnobs {
+            draft_reasoning: StreamReasoningMode::Off,
+            tool_status_mode: ToolStatusMode::Off,
+            ..LoopKnobs::default()
+        };
+        let (result, deltas, _, _) = run_native_count_tool_turn(model_provider, knobs).await;
+
+        assert_eq!(result, "Final answer");
+        assert!(
+            !deltas
+                .iter()
+                .any(|delta| matches!(delta, StreamDelta::Status(_))),
+            "off mode must not emit tool-round status text: {deltas:?}"
+        );
+        let narration = deltas
+            .iter()
+            .position(|delta| {
+                matches!(delta, StreamDelta::Text(text) if text.contains("Searching the docs..."))
+            })
+            .expect("pre-tool narration should be relayed");
+        let boundary = deltas
+            .iter()
+            .position(|delta| matches!(delta, StreamDelta::NarrationBoundary))
+            .expect("narration boundary should be emitted even when status is off");
+        let tool_start = deltas
+            .iter()
+            .position(|delta| matches!(delta, StreamDelta::ToolStart { .. }))
+            .expect("tool start should be emitted");
+        assert!(
+            narration < boundary && boundary < tool_start,
+            "narration ({narration}) must precede its boundary ({boundary}) and tool start ({tool_start}): {deltas:?}"
+        );
     }
 
     #[tokio::test]
@@ -14235,6 +14390,7 @@ This is an example, not an invocation."#;
             match delta {
                 StreamDelta::Status(_)
                 | StreamDelta::Lifecycle(_)
+                | StreamDelta::NarrationBoundary
                 | StreamDelta::FlushBarrier(_) => {}
                 StreamDelta::Text(text) => {
                     visible_deltas.push_str(&text);
@@ -14341,6 +14497,7 @@ This is an example, not an invocation."#;
             match delta {
                 StreamDelta::Status(_)
                 | StreamDelta::Lifecycle(_)
+                | StreamDelta::NarrationBoundary
                 | StreamDelta::FlushBarrier(_) => {}
                 StreamDelta::Text(text) => {
                     visible_deltas.push_str(&text);
@@ -15393,6 +15550,7 @@ This is an example, not an invocation."#;
             match delta {
                 StreamDelta::Status(_)
                 | StreamDelta::Lifecycle(_)
+                | StreamDelta::NarrationBoundary
                 | StreamDelta::FlushBarrier(_) => {}
                 StreamDelta::Text(text) => {
                     visible_deltas.push_str(&text);
@@ -15917,6 +16075,7 @@ This is an example, not an invocation."#;
             match delta {
                 StreamDelta::Status(_)
                 | StreamDelta::Lifecycle(_)
+                | StreamDelta::NarrationBoundary
                 | StreamDelta::FlushBarrier(_) => {}
                 StreamDelta::Text(text) => {
                     visible_deltas.push_str(&text);
@@ -18485,7 +18644,7 @@ This is an example, not an invocation."#;
                 StreamDelta::ToolStart { .. } | StreamDelta::ToolComplete { .. } => {
                     d.legacy_status().unwrap_or_default()
                 }
-                StreamDelta::Lifecycle(_) => String::new(),
+                StreamDelta::Lifecycle(_) | StreamDelta::NarrationBoundary => String::new(),
                 StreamDelta::FlushBarrier(_) => String::new(),
             })
             .collect();

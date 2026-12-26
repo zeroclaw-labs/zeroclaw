@@ -18954,6 +18954,11 @@ pub struct ChannelsConfig {
     /// not forwarded as individual channel messages. Default: `false`.
     #[serde(default = "default_false")]
     pub show_tool_calls: bool,
+    /// Controls the tool-round progress status emitted into streaming channel
+    /// drafts. Applies globally to orchestrated channels and CLI streaming,
+    /// and is read from live config at turn start.
+    #[serde(default)]
+    pub tool_status_mode: ToolStatusMode,
     /// Periodic plain-text liveness notices during channel turns. Zero disables
     /// them (default). Nonzero values are clamped to 15..3600 seconds. Notices
     /// contain no tool arguments, model reasoning or completion claims.
@@ -19562,6 +19567,7 @@ impl Default for ChannelsConfig {
             ack_reaction_done: default_ack_reaction_done(),
             ack_reaction_error: default_ack_reaction_error(),
             show_tool_calls: false,
+            tool_status_mode: ToolStatusMode::default(),
             message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -19678,6 +19684,23 @@ pub enum StreamReasoningMode {
     Status,
     /// Emit raw provider reasoning text into the Matrix progress draft.
     Full,
+}
+
+/// What the runtime emits as the tool-round progress status on streaming
+/// channel drafts after the model requests tool calls.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ToolStatusMode {
+    /// Emit the legacy tool-round summary with tool-call count and duration.
+    Detailed,
+    /// Emit the liveness-only thinking status line (default).
+    #[default]
+    Thinking,
+    /// Emit nothing for the tool-round status.
+    Off,
 }
 
 /// Base policy for Matrix single-message tool argument progress.
@@ -41034,9 +41057,34 @@ auto_save = true
         assert!(c.discord.is_empty());
         assert!(c.wecom_ws.is_empty());
         assert!(!c.show_tool_calls);
+        assert_eq!(c.tool_status_mode, ToolStatusMode::Thinking);
         assert_eq!(
             c.max_concurrent_per_channel,
             default_channel_max_concurrent_per_channel()
+        );
+    }
+
+    #[test]
+    async fn channels_tool_status_mode_defaults_and_round_trips() {
+        let parsed: ChannelsConfig = toml::from_str("cli = true").unwrap();
+        assert_eq!(parsed.tool_status_mode, ToolStatusMode::Thinking);
+
+        for (raw, expected) in [
+            ("thinking", ToolStatusMode::Thinking),
+            ("detailed", ToolStatusMode::Detailed),
+            ("off", ToolStatusMode::Off),
+        ] {
+            let parsed: ChannelsConfig =
+                toml::from_str(&format!("cli = true\ntool_status_mode = \"{raw}\"")).unwrap();
+            assert_eq!(parsed.tool_status_mode, expected);
+            let reparsed: ChannelsConfig =
+                toml::from_str(&toml::to_string(&parsed).unwrap()).unwrap();
+            assert_eq!(reparsed.tool_status_mode, expected);
+        }
+
+        assert!(
+            toml::from_str::<ChannelsConfig>("cli = true\ntool_status_mode = \"internal\"")
+                .is_err()
         );
     }
 
@@ -41404,6 +41452,7 @@ auto_save = true
                 max_in_flight_messages: default_channel_max_in_flight_messages(),
                 ack_reactions: true,
                 show_tool_calls: true,
+                tool_status_mode: ToolStatusMode::default(),
                 message_progress_interval_secs: 0,
                 model_fallback_notice: ModelFallbackNotice::default(),
                 provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -44564,6 +44613,7 @@ access_token = "tok"
             max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: true,
+            tool_status_mode: ToolStatusMode::default(),
             message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -45255,6 +45305,7 @@ allowed_numbers = ["+1", "+2"]
             max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: true,
+            tool_status_mode: ToolStatusMode::default(),
             message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -61425,6 +61476,10 @@ allowed_users = []
         assert!(
             direct_channel_paths.contains(&"channels.show_tool_calls"),
             "root [channels] settings should include show_tool_calls: {direct_channel_paths:?}"
+        );
+        assert!(
+            direct_channel_paths.contains(&"channels.tool_status_mode"),
+            "root [channels] settings should include tool_status_mode: {direct_channel_paths:?}"
         );
         assert!(
             direct_channel_paths.contains(&"channels.ack_reactions"),
