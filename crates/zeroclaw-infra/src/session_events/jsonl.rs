@@ -282,7 +282,7 @@ impl JsonlEventStore {
         for payload in &image.payloads {
             let r = &payload.reference;
             if let Some(existing) = snapshot.payloads.get(r.payload_id.as_str()) {
-                if existing.codec != r.codec {
+                if existing.codec != r.expected_codec {
                     return Err(AppendError::Corrupt(
                         "migration target payload conflict".into(),
                     ));
@@ -307,7 +307,7 @@ impl JsonlEventStore {
             }
             payloads.push(PayloadMeta {
                 payload_id: r.payload_id.clone(),
-                codec: r.codec.clone(),
+                codec: r.expected_codec.clone(),
             });
         }
         sync_directory(&self.root.join("payloads"))?;

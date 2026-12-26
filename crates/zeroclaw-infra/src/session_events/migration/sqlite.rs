@@ -182,7 +182,7 @@ impl SqliteEventStore {
                 .optional()
                 .map_err(map_sqlite)?;
             if let Some(existing) = existing {
-                if existing != (r.codec.clone(), payload.body.clone()) {
+                if existing != (r.expected_codec.clone(), payload.body.clone()) {
                     return Err(AppendError::Corrupt(
                         "migration target payload conflict".into(),
                     ));
@@ -190,7 +190,7 @@ impl SqliteEventStore {
             } else {
                 tx.execute(
                     "INSERT INTO event_payloads(payload_id,codec,body) VALUES(?1,?2,?3)",
-                    params![r.payload_id.as_str(), r.codec, payload.body],
+                    params![r.payload_id.as_str(), r.expected_codec, payload.body],
                 )
                 .map_err(map_sqlite)?;
             }
