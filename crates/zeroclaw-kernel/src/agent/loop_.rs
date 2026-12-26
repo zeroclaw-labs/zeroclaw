@@ -3464,6 +3464,7 @@ async fn run_inner(
                                                 summary_compaction:
                                                     SummaryCompaction::from_config(
                                                         &agent.resolved.context_compression,
+                                                        eff_max_history_turns,
                                                     ),
                                                 ..LoopKnobs::default()
                                             },
@@ -19092,6 +19093,7 @@ This is an example, not an invocation."#;
                 source_max_chars: 50_000,
                 timeout_secs: 0,
                 tool_result_chars: 2_000,
+                max_history_turns: 50,
             }),
             ..LoopKnobs::default()
         };
@@ -19188,6 +19190,119 @@ This is an example, not an invocation."#;
             )),
             "expected a summarized HistoryTrimmed event"
         );
+    }
+
+    #[tokio::test]
+    async fn summary_compaction_runs_when_short_turns_exceed_the_history_cap() {
+        let provider = ScriptedModelProvider::from_text_responses(vec![
+            "final answer",
+            "## Goal\nearlier short turns",
+        ]);
+        let remaining = Arc::clone(&provider.responses);
+        let observer = NoopObserver;
+        let mut history = vec![ChatMessage::system("system")];
+        for n in 0..6 {
+            history.push(ChatMessage::user(format!("q{n}")));
+            history.push(ChatMessage::assistant(format!("a{n}")));
+        }
+        history.push(ChatMessage::user("current question"));
+        let budget = 32_000;
+        let estimated = crate::agent::history::estimate_history_tokens(&history);
+        assert!(
+            estimated < budget / 2,
+            "short turns must stay below the token trigger: {estimated}"
+        );
+        let knobs = LoopKnobs {
+            summary_compaction: Some(SummaryCompaction {
+                threshold_ratio: 0.5,
+                summary_max_chars: 400,
+                source_max_chars: 50_000,
+                timeout_secs: 0,
+                tool_result_chars: 2_000,
+                max_history_turns: 5,
+            }),
+            ..LoopKnobs::default()
+        };
+        let mut crumb = false;
+
+        let result = run_tool_call_loop(ToolLoop {
+            parent_agent_alias: None,
+            served_route_sink: None,
+            sop_reassembly: None,
+            capability_binding: None,
+            exec: ResolvedAgentExecution {
+                model_access: ResolvedModelAccess {
+                    model_provider: &provider,
+                    provider_name: "scripted",
+                    model: "test-model",
+                    dispatch_model: "test-model",
+                    temperature: Some(0.0),
+                },
+                tools_registry: &crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                    vec![],
+                ),
+                observer: &observer,
+                silent: true,
+                approval: None,
+                multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                config: None,
+                max_tool_iterations: 2,
+                hooks: None,
+                excluded_tools: &[],
+                dedup_exempt_tools: &[],
+                activated_tools: None,
+                model_switch_callback: None,
+                pacing: &zeroclaw_config::schema::PacingConfig::default(),
+                strict_tool_parsing: false,
+                parallel_tools: false,
+                max_tool_result_chars: 0,
+                keep_tool_context_turns: 2,
+                context_limits: zeroclaw_config::schema::ResolvedContextLimits {
+                    model_context_window: 128_000,
+                    context_token_budget: budget,
+                    model_context_window_source:
+                        zeroclaw_config::schema::ModelContextWindowSource::Configured,
+                },
+                context_limits_resolver: None,
+                receipt_generator: None,
+                knobs: &knobs,
+                security: None,
+            },
+            history: &mut history,
+            history_has_trim_breadcrumb: &mut crumb,
+            injected_memory_preamble: &mut None,
+            channel_name: "test",
+            channel_reply_target: None,
+            cancellation_token: None,
+            on_delta: None,
+            shared_budget: None,
+            channel: None,
+            collected_receipts: None,
+            event_tx: None,
+            steering: None,
+            new_messages_out: None,
+            image_cache: None,
+            memory: None,
+            ingress: IngressContext::sub_turn(),
+            agent_alias: None,
+            turn_id: "summary-turn-limit-test",
+        })
+        .await
+        .expect("tool loop should complete");
+
+        assert_eq!(result, "final answer");
+        assert!(
+            remaining.lock().unwrap().is_empty(),
+            "the summary call must be made when the turn cap is exceeded"
+        );
+        assert!(crumb, "the summary occupies the breadcrumb slot");
+        assert!(
+            history[1].content.contains("## Goal\nearlier short turns"),
+            "summary row not installed: {:?}",
+            history[1].content
+        );
+        assert!(!history.iter().any(|m| m.content == "q0"));
+        assert_eq!(history.last().unwrap().content, "final answer");
     }
 
     #[tokio::test]

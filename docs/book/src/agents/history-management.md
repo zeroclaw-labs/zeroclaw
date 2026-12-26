@@ -174,12 +174,15 @@ With `context_compression.enabled = true` in the runtime profile, the oldest
 turns are summarized instead of dropped. After a turn's final answer, if the
 provider-reported input tokens (or the estimate, whichever is larger; the
 estimate alone when the response carries no usage) reach `threshold_ratio` of
-the token budget, the runtime:
+the token budget, or if the conversation already holds more complete turns
+than `max_history_messages`, the runtime:
 
-1. Keeps the newest turns that fit within 80% of that threshold, after reserving
-   room for the system prompt, tool schemas and the summary. The newest turn is
-   always kept. When the provider reports more tokens than the estimate, the
-   kept tail shrinks in proportion.
+1. When the token trigger fired, keeps the newest turns that fit within 80% of
+   that threshold, after reserving room for the system prompt, tool schemas
+   and the summary. When the turn-count trigger fired, keeps the newest 80% of
+   `max_history_messages` turns. If both fired, keeps the smaller of those
+   tails. The newest turn is always kept. When the provider reports more
+   tokens than the estimate, the token-trigger tail shrinks in proportion.
 2. Sends the older whole turns to the turn's own model as a plain-text
    transcript, with no tool definitions, so every provider accepts it. Tool
    results are cut to `tool_result_retrim_chars`, and the transcript is limited
@@ -188,17 +191,21 @@ the token budget, the runtime:
 3. Replaces those turns with one summary row in the breadcrumb slot. A later
    compaction passes the existing summary back as `<previous-summary>` so the
    model updates it rather than starting over; there is never more than one
-   summary row. The summary is capped at `summary_max_chars`.
+   summary row. The summary is capped at `summary_max_chars`. The later
+   whole-turn count trim keeps that summary row, and interactive CLI plus
+   structured Agent session restore keep it when the persisted breadcrumb
+   provenance flag is restored with the transcript.
 4. Emits `HistoryTrimmed` with the summarized reason.
 
 The summary call is metered and budget-gated like any other model call, honors
 turn cancellation, and gives up after `timeout_secs` (`0` disables the
 deadline). If it fails, times out, is cancelled or returns nothing, history is
-left unchanged and the regular token-budget trim runs as before. That trim
-always runs after compaction and remains the hard bound.
+left unchanged and the regular token-budget trim and later turn-count trim run
+as before. Those trims remain the hard bound.
 
-When the token budget is `0`, the threshold applies to the model's configured
-context window; with an unknown window compaction does not run.
+When the token budget is `0`, the token threshold applies to the model's
+configured context window; with an unknown window the token trigger does not
+run. The turn-count trigger still runs whenever compaction is enabled.
 
 Compaction applies to structured agent sessions and the interactive CLI, which
 both keep the rewritten history for the next turn. Channel conversations,
