@@ -1169,11 +1169,26 @@ impl OpenAiCompatibleModelProvider {
         headers
     }
 
+    fn request_timeout(&self) -> Option<std::time::Duration> {
+        (!self.timeout_disabled).then(|| std::time::Duration::from_secs(self.timeout_secs))
+    }
+
+    fn read_timeout(&self) -> Option<std::time::Duration> {
+        self.read_timeout_secs
+            .filter(|_| !self.read_timeout_disabled)
+            .map(std::time::Duration::from_secs)
+    }
+
     fn bounded_http_client(&self) -> anyhow::Result<Client> {
-        let builder = Client::builder()
-            .timeout(std::time::Duration::from_secs(self.timeout_secs))
+        let mut builder = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .default_headers(self.http_headers());
+        if let Some(timeout) = self.request_timeout() {
+            builder = builder.timeout(timeout);
+        }
+        if let Some(timeout) = self.read_timeout() {
+            builder = builder.read_timeout(timeout);
+        }
         crate::bounded::client(
             self.add_tls_cert_to_builder(builder),
             Some("model_provider.compatible"),
@@ -1183,12 +1198,8 @@ impl OpenAiCompatibleModelProvider {
     fn http_client(&self) -> anyhow::Result<Client> {
         let endpoint = self.chat_completions_url();
         crate::transport::ChatHttpPolicy {
-            request_timeout: (!self.timeout_disabled)
-                .then(|| std::time::Duration::from_secs(self.timeout_secs)),
-            read_timeout: self
-                .read_timeout_secs
-                .filter(|_| !self.read_timeout_disabled)
-                .map(std::time::Duration::from_secs),
+            request_timeout: self.request_timeout(),
+            read_timeout: self.read_timeout(),
             headers: self.http_headers(),
             redirect_endpoint: Some(&endpoint),
             tls_ca_cert_pem: self.tls_ca_cert_pem.as_deref(),
@@ -19595,6 +19606,51 @@ mod attempt_budget_tests {
             .credential(Some("fixture-key"))
             .build();
         fixture::assert_two_requests(&provider, &server).await;
+    }
+
+    #[tokio::test]
+    async fn budgeted_chat_honors_read_timeout_without_a_total_deadline() {
+        use std::time::Duration;
+
+        for read_timeout in [true, false] {
+            let server =
+                fixture::server(vec![fixture::Reply::json(200, fixture::CHAT_OK).held()]).await;
+            let builder = OpenAiCompatibleModelProvider::builder("fixture")
+                .display_name("fixture")
+                .auth_style(AuthStyle::Bearer)
+                .base_url(&server.url)
+                .credential(Some("fixture-key"))
+                .without_timeout();
+            let provider = if read_timeout {
+                builder.read_timeout_secs(1)
+            } else {
+                builder.without_read_timeout()
+            }
+            .build();
+            let budget = crate::traits::GenerationAttemptBudget::new(1);
+            let call = fixture::call(&provider, &budget, None);
+            tokio::pin!(call);
+            tokio::select! {
+                _ = server.received.notified() => {}
+                result = &mut call => panic!("unexpected early response: {result:?}"),
+            }
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(if read_timeout { 2 } else { 121 })).await;
+            tokio::time::resume();
+            server.release.notify_one();
+            if read_timeout {
+                let error = call.await.unwrap_err();
+                assert!(
+                    error
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(reqwest::Error::is_timeout),
+                    "{error:#}"
+                );
+            } else {
+                assert_eq!(call.await.unwrap().text.as_deref(), Some("ok"));
+            }
+            assert_eq!(server.requests.lock().len(), 1);
+        }
     }
 
     #[tokio::test]

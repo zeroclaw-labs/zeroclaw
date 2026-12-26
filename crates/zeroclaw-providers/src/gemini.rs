@@ -1339,16 +1339,6 @@ impl GeminiModelProvider {
             GeminiAuth::OAuthToken(_) | GeminiAuth::ManagedOAuth => {
                 // OAuth tokens are scoped for the internal Code Assist API.
                 // The model is passed in the request body, not the URL path.
-                #[cfg(test)]
-                if let Ok(url) = tests::TEST_CLOUDCODE_BASE_URL.try_with(|test_base| {
-                    if stream {
-                        format!("{test_base}:streamGenerateContent?alt=sse")
-                    } else {
-                        format!("{test_base}:generateContent")
-                    }
-                }) {
-                    return url;
-                }
                 let base = if base_url.trim_end_matches('/') == BASE_URL {
                     CLOUDCODE_PA_ENDPOINT
                 } else {
@@ -1649,11 +1639,6 @@ impl GeminiModelProvider {
 
         // Call loadCodeAssist
         let client = self.http_client();
-        #[cfg(test)]
-        let load_code_assist_url = tests::TEST_CLOUDCODE_BASE_URL
-            .try_with(|test_base| format!("{test_base}:loadCodeAssist"))
-            .unwrap_or_else(|_| LOAD_CODE_ASSIST_ENDPOINT.to_string());
-        #[cfg(not(test))]
         let load_code_assist_url = if self.base_url.trim_end_matches('/') == BASE_URL {
             LOAD_CODE_ASSIST_ENDPOINT.to_string()
         } else {
@@ -3514,7 +3499,6 @@ pub(crate) mod tests {
 
     // Scope the API endpoint override to the chat call under test.
     tokio::task_local! { pub(crate) static TEST_BASE_URL: String; }
-    tokio::task_local! { pub(crate) static TEST_CLOUDCODE_BASE_URL: String; }
 
     pub(crate) async fn delayed_generate_content_server(expected_requests: u64) -> MockServer {
         let server = MockServer::start().await;
@@ -6010,19 +5994,16 @@ pub(crate) mod tests {
         provider.oauth_cred_paths = vec![cred1_path, cred2_path];
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        let cloudcode_base = format!("{}/v1internal", server.uri());
-        TEST_CLOUDCODE_BASE_URL
-            .scope(
-                cloudcode_base,
-                provider.pump_stream_events(
-                    vec![ChatMessage::user("Hello")],
-                    None,
-                    None,
-                    "gemini-2.5-flash".to_string(),
-                    None,
-                    StreamOptions::new(true),
-                    tx,
-                ),
+        provider.base_url = format!("{}/v1internal", server.uri());
+        provider
+            .pump_stream_events(
+                vec![ChatMessage::user("Hello")],
+                None,
+                None,
+                "gemini-2.5-flash".to_string(),
+                None,
+                StreamOptions::new(true),
+                tx,
             )
             .await;
 
