@@ -2329,8 +2329,9 @@ mod tests {
         );
     }
 
-    /// A sandbox does not expand `~`, so it gets a forbidden path under the
-    /// home folder as an absolute one.
+    /// A sandbox does not expand `~` or know what a relative path is relative
+    /// to, so it gets every forbidden path as an absolute one. A relative entry
+    /// means the workspace, as it does to the path check.
     #[test]
     fn the_sandbox_is_told_which_paths_the_policy_forbids() {
         let home = std::env::var_os("HOME")
@@ -2349,6 +2350,10 @@ mod tests {
         assert_eq!(
             forbids("/srv/private"),
             [std::path::PathBuf::from("/srv/private")]
+        );
+        assert_eq!(
+            forbids("private"),
+            [SecurityPolicy::default().workspace_dir.join("private")]
         );
     }
 

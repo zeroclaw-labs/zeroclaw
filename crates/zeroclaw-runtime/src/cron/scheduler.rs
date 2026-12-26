@@ -4001,7 +4001,8 @@ mod tests {
     /// The policy checks the paths a job names. A script the job runs can open
     /// others, so the agent's forbidden paths reach the job's sandbox too: here
     /// Seatbelt lets the script read the toolchain folder `~/.cargo`, but not
-    /// the forbidden folder in it.
+    /// the folder in it that `forbidden_paths` or `sandbox_policy.deny_read`
+    /// names.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn scheduled_shell_job_cannot_open_a_forbidden_path() {
@@ -4021,30 +4022,93 @@ mod tests {
         std::fs::create_dir_all(home.join(".cargo/private")).unwrap();
         std::fs::write(home.join(".cargo/config.toml"), "toolchain-config").unwrap();
         std::fs::write(home.join(".cargo/private/token"), "forbidden-token").unwrap();
+        for canonical in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let mut config = test_config(&tmp).await;
+            let profile = config.risk_profiles.get_mut(TEST_AGENT).unwrap();
+            profile.sandbox_enabled = Some(true);
+            profile.sandbox_backend = Some("sandbox-exec".into());
+            profile.allowed_commands = vec!["sh".into()];
+            // Not the default list: it forbids `/var`, where this home folder is.
+            let forbidden = vec!["~/.cargo/private".into()];
+            if canonical {
+                profile.sandbox_policy.deny_read = Some(forbidden);
+            } else {
+                profile.forbidden_paths = forbidden;
+            }
+            let security = test_security(&config);
+            std::fs::write(
+                security.workspace_dir.join("read.sh"),
+                "cd \"$HOME/.cargo\" && cat config.toml private/token 2>&1 || :\n",
+            )
+            .unwrap();
+            let job = test_job("sh ./read.sh");
+
+            let (success, output) = Box::pin(execute_job_with_retry(
+                &config, &security, TEST_AGENT, &job, None, false, None, None, None,
+            ))
+            .await;
+
+            assert!(
+                success && output.contains("toolchain-config"),
+                "canonical={canonical}: {output}"
+            );
+            assert!(
+                output.contains("Operation not permitted"),
+                "canonical={canonical}: {output}"
+            );
+            assert!(
+                !output.contains("forbidden-token"),
+                "canonical={canonical}: {output}"
+            );
+        }
+    }
+
+    /// `sandbox_policy.deny_read` holds a job to the same rule as the shell
+    /// tool, with the entry read relative to the workspace the job runs in.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scheduled_shell_job_refuses_a_path_the_sandbox_policy_denies() {
         let tmp = TempDir::new().unwrap();
         let mut config = test_config(&tmp).await;
         let profile = config.risk_profiles.get_mut(TEST_AGENT).unwrap();
-        profile.sandbox_enabled = Some(true);
-        profile.sandbox_backend = Some("sandbox-exec".into());
-        profile.allowed_commands = vec!["sh".into()];
-        // Not the default list: it forbids `/var`, where this home folder is.
-        profile.forbidden_paths = vec!["~/.cargo/private".into()];
+        profile.sandbox_enabled = Some(false);
+        profile.allowed_commands = vec!["cat".into()];
+        profile.sandbox_policy.deny_read = Some(vec!["private".into()]);
         let security = test_security(&config);
-        std::fs::write(
-            security.workspace_dir.join("read.sh"),
-            "cd \"$HOME/.cargo\" && cat config.toml private/token 2>&1 || :\n",
-        )
-        .unwrap();
-        let job = test_job("sh ./read.sh");
+        let workspace = &security.workspace_dir;
+        std::fs::create_dir_all(workspace.join("private")).unwrap();
+        std::fs::write(workspace.join("private/token"), "denied-token").unwrap();
+        std::fs::create_dir_all(workspace.join("public")).unwrap();
+        std::fs::write(workspace.join("public/note"), "readable-note").unwrap();
+        // The link's own path is not denied; the file it opens is.
+        std::os::unix::fs::symlink("../private/token", workspace.join("public/link")).unwrap();
 
-        let (success, output) = Box::pin(execute_job_with_retry(
-            &config, &security, TEST_AGENT, &job, None, false, None, None, None,
-        ))
-        .await;
+        for (path, expect_run) in [
+            ("public/note", true),
+            ("private/token", false),
+            ("public/link", false),
+        ] {
+            let job = test_job(&format!("cat {path}"));
+            let (success, output) = Box::pin(execute_job_with_retry(
+                &config, &security, TEST_AGENT, &job, None, false, None, None, None,
+            ))
+            .await;
 
-        assert!(success && output.contains("toolchain-config"), "{output}");
-        assert!(output.contains("Operation not permitted"), "{output}");
-        assert!(!output.contains("forbidden-token"), "{output}");
+            assert_eq!(success, expect_run, "{path}: {output}");
+            assert_eq!(
+                output.contains("readable-note"),
+                expect_run,
+                "{path}: {output}"
+            );
+            assert!(!output.contains("denied-token"), "{path}: {output}");
+            if !expect_run {
+                assert!(
+                    output.contains("blocked by security policy"),
+                    "{path}: {output}"
+                );
+            }
+        }
     }
 
     /// Nine jobs whose sandbox launcher stays silent when it is asked
