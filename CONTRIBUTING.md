@@ -23,12 +23,35 @@ Check the actual branch, diff and PR before relying on an earlier chat.
 If GitHub is unavailable, state which remote facts are unverified. Keep
 credentials, personal prompts, private data and editor settings out of Git.
 
+## Branch naming
+
+Name every new work branch `<type>/<short-description>`. Choose the prefix
+that describes the primary purpose of the change. Use short English words
+in lowercase, with digits where useful and single hyphens between words.
+Use exactly one slash. Keep `master` as the integration branch.
+
+| Prefix | Use for | Example |
+| --- | --- | --- |
+| `feat/` | New functionality | `feat/local-llm-support` |
+| `fix/` | Bug fixes | `fix/launcher-path` |
+| `docs/` | Documentation | `docs/branch-naming` |
+| `chore/` | Maintenance and cleanup | `chore/remove-stale-assets` |
+| `refactor/` | Restructuring without behavior changes | `refactor/provider-routing` |
+| `perf/` | Performance improvements | `perf/reduce-startup-time` |
+| `test/` | Test coverage and fixtures | `test/launcher-arguments` |
+| `ci/` | CI/CD pipelines and GitHub Actions | `ci/check-markdown` |
+| `build/` | Build tooling and packaging | `build/linux-archive` |
+| `security/` | Security fixes and hardening | `security/validate-export-paths` |
+| `sync/` | [ZeroClaw updates](#bring-in-zeroclaw-updates) | `sync/zeroclaw-2026-12-26` |
+
+For upstream syncs, use `sync/zeroclaw-YYYY-MM-DD` with the actual date.
+Before pushing, check `git branch --show-current` against this table.
+
 ## Start one change
 
 `origin` is the [fork](https://github.com/pierelucas/0x1337Claw).
 `upstream` is [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw) for fetching.
-Check the remote names before pushing. Use a short branch such as
-`feat/local-model`, `fix/launcher`, `docs/setup` or `chore/tools`.
+Check the remote names before pushing. Follow the [branch naming rules](#branch-naming).
 
 With a clean checkout and no other session using it, start from the fork's latest master.
 
@@ -94,13 +117,13 @@ Use `git branch -d` for merged local branches. A refused deletion needs review.
 
 ## Bring in ZeroClaw updates
 
-Start from an updated fork master in a clean worktree. Substitute the current
-date in the branch name. Keep the upstream merge separate from new features.
+Start from an updated fork master in a clean worktree.
+Keep the upstream merge separate from new features.
 
 ```bash
 git fetch upstream
 git log --oneline HEAD..upstream/master
-git switch -c sync/zeroclaw-YYYY-MM-DD
+git switch -c "sync/zeroclaw-$(date +%F)"
 git merge --no-ff --no-commit upstream/master
 ```
 

@@ -18,7 +18,10 @@ terminals and agent clients.
    to find the owning code and any nested instructions. The book's team
    governance, release and review procedures describe upstream. Follow the
    [fork workflow](CONTRIBUTING.md) for this repository.
-4. Work on one branch per task. Use a separate worktree for concurrent
+4. Work on one branch per task. Follow the [branch naming rules](CONTRIBUTING.md#branch-naming)
+   when creating a branch or worktree. Verify the current name before
+   pushing. Do not rename an existing user branch without approval.
+   Use a separate worktree for concurrent
    agents. Preserve other sessions' edits and staging. Review the exact
    paths and the full branch diff before pushing. Never stash, discard,
    rewrite or publish someone else's work without authorization.
