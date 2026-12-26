@@ -136,8 +136,8 @@ reported setting and retry. If preflight outlasts `gateway.request_timeout_secs`
 (for example, waiting for a secret resolver), the gateway returns HTTP 408
 without scheduling a reload. Once the resolver is responsive, retry. The supervisor still reads the file again after
 drain: do not edit it between an accepted request and the new gateway becoming
-ready. The new gateway listens on the port in that file, unless `--port` or the
-environment sets it.
+ready. The new gateway listens on the host and port in that file, except where
+`--host`, `--port` or the environment sets them.
 This preflight does not change cold-start recovery or other reload triggers.
 
 Gateway config writes call `persist_and_swap()`: validate the staged authorization
@@ -167,6 +167,32 @@ daemon commits a `zeroclaw config set` or `config patch` edit to them and
 publishes it at save time; when it does not, the CLI saves the file and
 reports the edit pending reload, or fails without saving. See
 [When authorization edits take effect](../security/authentication.md#when-authorization-edits-take-effect).
+
+On Unix, direct edits to `pacing.step_timeout_secs`, `scheduler.max_tasks` and
+`scheduler.max_concurrent` are another exception. The supervised daemon watches
+the file it loaded and publishes a new value for these settings without a
+reload. The setting has to be in the file already and not come from an
+environment variable, and the other settings in the file have to stay as they
+were when the daemon started watching it. The file and its directory must
+belong to the daemon's user and not be writable by anyone else. If the daemon
+can't use the file when it starts, it logs the reason and direct edits need a
+reload.
+
+If another writer has just changed one of the three and the file still holds
+the older value, the daemon refuses that whole save. Save the file again with
+the other writer's value, or with a new one, to publish it. The daemon reads
+another writer's save within a few seconds. From then on it can't tell an old
+editor buffer from a deliberate change back, so reopen the file before you edit
+it.
+
+A setting the file leaves out counts as the value the daemon started with. Once
+another writer changes it, direct edits need a reload, or that setting put back
+as it was.
+
+A refused edit stays on disk, the running values stay in place, and the daemon
+logs `Disk config change not applied` with the reason. Saving through the
+dashboard, the CLI or RPC can also change the rest of the file. Direct edits
+then need a reload, or the other settings put back as they were.
 
 Standalone `zeroclaw gateway start` has no daemon supervisor. Its reload
 endpoint returns a restart-required response because there is no outer daemon
@@ -212,12 +238,39 @@ The HTTP view contains daemon records only. RPC session records additionally req
 
 The ledger keeps the latest observed change or attempt for each path and target, not a durable event history or an inventory of every subsystem. Retention is bounded by `record_limit`; `truncated` reports eviction. A missing record is not application evidence. An unrelated edit does not relabel earlier acknowledgements with the latest revision. A new authority after full reload starts a new epoch with no recorded live-change acknowledgements. Clearing `pending_reload` or returning a healthy response cannot change application outcomes. This slice adds no watcher delivery or watcher-health claim.
 
+### Changing one agent's default model
+
+With the supervised daemon running, select a configured V4 provider profile
+for one agent. For example, if the installation already has an agent named
+`research` and a profile named `custom.local`, run the following command.
+
+```sh
+zeroclaw config set agents.research.model_provider custom.local
+```
+
+The CLI sends a single `config/set` request. An idle session that inherits
+the default can use the new profile immediately. A running session finishes
+on its admitted profile and adopts the latest saved choice between turns.
+An explicit session selection takes precedence. If a request is cancelled,
+the next prompt can finish the handoff before using the model.
+
+Check the session's record in RPC `config/status`. A successful save can
+leave a session `pending` until it installs the change and reports
+`applied_live`. A retry that saves the same value can advance the published
+revision while the record still identifies the original change.
+
+Each profile owns its endpoint and model ID. Two profiles can point to the
+same endpoint and serve different models. Editing the shared profile itself,
+changing routes or sending a batch can still return `SESSION_BUSY`. Direct
+file edits and dashboard writes follow their existing reload rules.
+
 ## Reload access
 
 Local reload is allowed from loopback. Remote reload requires both:
 
 1. `gateway.allow_remote_admin = true`
-2. pairing enabled and a valid paired bearer token
+2. pairing enabled and a valid unbound (shared-operator) paired bearer
+   token; a token bound to a roster user is refused
 
 Opting into remote admin while pairing is disabled is rejected rather than
 treated as anonymous remote reload access.

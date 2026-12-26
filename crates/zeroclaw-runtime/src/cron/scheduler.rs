@@ -6214,7 +6214,7 @@ mod tests {
         // handler honours the `fail-delivery` failure contract used by the
         // delivery-classification tests so it composes regardless of order.
         register_delivery_fn(Box::new(
-            |_config, channel, _target, _thread, unfurl, output| {
+            |_config, channel, _target, _thread, unfurl, output, _addressing| {
                 Box::pin(async move {
                     if channel == UNFURL_CHANNEL {
                         UNFURL_SEEN
