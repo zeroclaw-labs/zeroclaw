@@ -2021,6 +2021,24 @@ async fn run_inner(
     // One record for the whole run: every message of an interactive session
     // belongs to the same conversation.
     let links = conversation_links(&config, None);
+    // A prompted subagent keeps the originating ledger payer and tracker.
+    // Its provider calls must never accumulate into the target's turn totals.
+    let child_cost = if overrides.is_subagent {
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .try_with(|context| {
+                let parent = context.as_ref()?;
+                parent.conversation_id_override.as_ref()?;
+                Some(ToolLoopCostTrackingContext {
+                    turn_usage: Default::default(),
+                    ..parent.clone()
+                })
+            })
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let child_usage = child_cost.as_ref().map(|ctx| Arc::clone(&ctx.turn_usage));
     let __zc_body = async move {
         let _execution_admission = execution_admission;
         let agent_alias: &str = __zc_alias.as_str();
@@ -2149,6 +2167,7 @@ async fn run_inner(
                     .map(AgentExecutionCapability::config_handle),
                 execution_capability: execution_capability.clone(),
                 acp_sessions: None,
+                session_prompts: false,
             })?,
             None => tools::supplied_registry_base()?,
         };
@@ -2588,8 +2607,9 @@ async fn run_inner(
         });
 
         // ── Cost tracking context (scoped for CLI / cron / web agents) ──
-        let cost_tracking_context =
-            crate::agent::cost::tool_loop_cost_tracking_context_for_agent(&config, agent_alias);
+        let cost_tracking_context = child_cost.or_else(|| {
+            crate::agent::cost::tool_loop_cost_tracking_context_for_agent(&config, agent_alias)
+        });
 
         // ── Execute ──────────────────────────────────────────────────
         let mut final_output = String::new();
@@ -3819,7 +3839,7 @@ async fn run_inner(
     // attachment-bearing protocol variants, preserving its own system prompt.
     // Forwarding access would also require deliberately propagating exact child
     // approval and privacy guarantees; that is outside the bounded proposal.
-    crate::agent::turn::without_attachment_protocol_prompts(Box::pin(
+    let run = crate::agent::turn::without_attachment_protocol_prompts(Box::pin(
         zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(
             false,
             zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
@@ -3827,8 +3847,15 @@ async fn run_inner(
                 .instrument(__zc_scope_span)
                 .instrument(__zc_attribution_span),
         ),
-    ))
-    .await
+    ));
+    match child_usage {
+        Some(usage) => {
+            super::cost::TOOL_LOOP_TURN_USAGE
+                .scope(Some(usage), run)
+                .await
+        }
+        None => run.await,
+    }
 }
 
 /// Process a single message through the full agent (with tools, peripherals, memory).
@@ -4293,6 +4320,7 @@ async fn process_message_inner(
                 live_config: live_config.clone(),
                 execution_capability: execution_capability.clone(),
                 acp_sessions: None,
+                session_prompts: false,
             })?,
             None => tools::supplied_registry_base()?,
         };

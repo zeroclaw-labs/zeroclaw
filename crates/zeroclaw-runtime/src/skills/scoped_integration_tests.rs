@@ -250,6 +250,7 @@ async fn assert_principal_binding_actual_captures(acp_delivery: bool) {
         None,
         None,
         None,
+        false,
     )
     .unwrap();
     let parent = Arc::clone(built.delegate_handle.as_ref().unwrap());

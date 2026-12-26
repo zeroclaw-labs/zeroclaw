@@ -170,6 +170,9 @@ pub struct ToolLoopCostTrackingContext {
     /// Alias of the agent driving this turn. Stamped onto persisted
     /// `CostRecord`s so `/api/cost?agent=<alias>` can attribute spend.
     pub agent_alias: Option<String>,
+    /// Explicit ledger payer for a session-started turn. The target's runtime
+    /// session key and per-turn usage remain independently scoped.
+    pub conversation_id_override: Option<String>,
 }
 
 impl ToolLoopCostTrackingContext {
@@ -182,6 +185,7 @@ impl ToolLoopCostTrackingContext {
             model_provider_pricing,
             turn_usage: Arc::new(Mutex::new(TurnUsage::default())),
             agent_alias: None,
+            conversation_id_override: None,
         }
     }
 
@@ -191,6 +195,7 @@ impl ToolLoopCostTrackingContext {
             model_provider_pricing: Arc::new(ModelProviderPricing::new()),
             turn_usage: Arc::new(Mutex::new(TurnUsage::default())),
             agent_alias: None,
+            conversation_id_override: None,
         }
     }
 
@@ -199,6 +204,14 @@ impl ToolLoopCostTrackingContext {
     #[must_use]
     pub fn with_agent_alias(mut self, agent_alias: impl Into<String>) -> Self {
         self.agent_alias = Some(agent_alias.into());
+        self
+    }
+
+    /// Charge ledger usage to an originating conversation while retaining
+    /// this turn's own accumulator and runtime identity.
+    #[must_use]
+    pub fn with_conversation_id(mut self, conversation_id: impl Into<String>) -> Self {
+        self.conversation_id_override = Some(conversation_id.into());
         self
     }
 
@@ -624,13 +637,17 @@ fn record_tool_loop_cost_usage_inner_with_live(
         }
     }
 
-    // External attribution retains the caller-visible conversation ID even
-    // when persistence namespaces its key. Other surfaces keep their scoped
-    // key; the tracker's own id is daemon-lifetime scoped.
-    let conversation_id = zeroclaw_api::TOOL_LOOP_SESSION_ID
-        .try_with(Clone::clone)
-        .ok()
-        .flatten()
+    // A prompted session charges its origin; otherwise keep master's
+    // caller-visible conversation ID, then the scoped session key.
+    let conversation_id = ctx
+        .conversation_id_override
+        .clone()
+        .or_else(|| {
+            zeroclaw_api::TOOL_LOOP_SESSION_ID
+                .try_with(Clone::clone)
+                .ok()
+                .flatten()
+        })
         .or_else(|| {
             zeroclaw_api::TOOL_LOOP_SESSION_KEY
                 .try_with(Clone::clone)
@@ -2040,6 +2057,68 @@ mod tests {
             ],
             "conversation attribution must preserve public IDs across storage namespacing"
         );
+    }
+
+    #[tokio::test]
+    async fn prompted_session_cost_is_recorded_once_for_origin_and_displayed_on_target() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let tracker = Arc::new(
+            CostTracker::new(
+                zeroclaw_config::schema::CostConfig {
+                    track_per_agent: true,
+                    ..Default::default()
+                },
+                workspace.path(),
+            )
+            .unwrap(),
+        );
+        let target_context = ToolLoopCostTrackingContext::new(
+            Arc::clone(&tracker),
+            Arc::new(HashMap::from([(
+                "deepseek".to_string(),
+                pricing_with_cache("deepseek-chat", 0.27, 0.027, 1.10),
+            )])),
+        )
+        .with_agent_alias("origin-agent")
+        .with_conversation_id("origin-session");
+        let target_usage = Arc::clone(&target_context.turn_usage);
+        let usage = zeroclaw_providers::traits::TokenUsage {
+            input_tokens: Some(5_000),
+            output_tokens: Some(200),
+            cached_input_tokens: Some(4_000),
+            cache_creation_input_tokens: None,
+            ..Default::default()
+        };
+        zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            .scope(
+                Some("target-session".to_string()),
+                TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(target_context), async {
+                    record_tool_loop_cost_usage("deepseek", "deepseek-chat", &usage).unwrap();
+                    assert_eq!(
+                        zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                            .with(Clone::clone)
+                            .as_deref(),
+                        Some("target-session")
+                    );
+                }),
+            )
+            .await;
+
+        let stored =
+            std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl")).unwrap();
+        let records: Vec<zeroclaw_config::cost::types::CostRecord> = stored
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].agent_alias.as_deref(), Some("origin-agent"));
+        assert_eq!(
+            records[0].conversation_id.as_deref(),
+            Some("origin-session")
+        );
+        let usage = *target_usage.lock();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (5_000, 200));
+        assert_eq!(usage.cost_usd, records[0].usage.cost_usd);
     }
 
     #[test]

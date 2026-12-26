@@ -294,6 +294,13 @@ impl Tool for SendMessageToPeerTool {
             .any(|alias| alias.to_ascii_lowercase() == target_norm);
 
         if target_is_agent {
+            // Agent delivery queues a detached turn that cannot share the
+            // injecting caller's cancellation, execution budget or payer.
+            if zeroclaw_tools::sessions_prompt::current_injected_from_session().is_some() {
+                return Ok(ToolResult::err(crate::i18n::get_required_cli_string(
+                    "peer-delivery-injected-agent-forbidden",
+                )));
+            }
             // The target's resolved alias may differ in case from the
             // raw input ("@Beta" -> "beta"). Look up the canonical
             // alias once so the agent loop's `agent_alias` field
@@ -2740,6 +2747,33 @@ mod tests {
             },
         );
         config
+    }
+
+    #[tokio::test]
+    async fn injected_session_prompt_refuses_agent_peer_before_inbox_admission() {
+        let workspace = tempfile::tempdir().unwrap();
+        let config = peer_policy_config(workspace.path());
+        let control_plane = ControlPlaneHandle::open(workspace.path()).unwrap();
+        let store = Arc::clone(&control_plane.store);
+        let tool = SendMessageToPeerTool::new(Arc::new(config), "sender")
+            .unwrap()
+            .with_control_plane(control_plane);
+        let result = zeroclaw_tools::sessions_prompt::scope_injected_from_session(
+            Some("origin".into()),
+            tool.execute(json!({
+                "channel": "telegram.prod", "target": "recipient", "message": "status?"
+            })),
+        )
+        .await
+        .unwrap();
+        assert!(!result.success, "{result:?}");
+        assert_eq!(
+            result.error,
+            Some(crate::i18n::get_required_cli_string(
+                "peer-delivery-injected-agent-forbidden"
+            ))
+        );
+        assert!(store.list_by_agent("recipient").await.unwrap().is_empty());
     }
 
     #[test]

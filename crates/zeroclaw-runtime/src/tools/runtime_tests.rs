@@ -658,7 +658,7 @@ async fn registered_sop_tools_persist_audit_trail() {
 /// on. The data and config directories, the knowledge database, the security
 /// playbook and report directories, the project report directory, the SOP
 /// directory, and the plugin directory all point under `tmp`.
-fn maximal_config(tmp: &TempDir) -> Config {
+fn maximal_config(tmp: &TempDir, prompt_granted: bool) -> Config {
     use zeroclaw_config::schema::{
         DiscordConfig, McpBundleConfig, McpServerConfig, McpTransport, Microsoft365Config,
         OpenAIModelProviderConfig, SkillsPromptInjectionMode,
@@ -668,7 +668,7 @@ fn maximal_config(tmp: &TempDir) -> Config {
     cfg.tools.optional = vec!["*".into()];
     std::fs::create_dir_all(&cfg.data_dir).unwrap();
     // Include the opt-in Chat attachment tools in inventory parity. This
-    // fixture does not execute them or admit a session-prompt capability.
+    // fixture does not execute the attachment tools.
     cfg.channels.session_persistence = true;
     cfg.channels.session_backend = "sqlite".into();
     cfg.channels.session_prompts_enabled = true;
@@ -767,6 +767,11 @@ fn maximal_config(tmp: &TempDir) -> Config {
             enabled: true,
             model_provider: "openai.inventory".into(),
             mcp_bundles: vec!["inventory".into()],
+            session_prompt_targets: if prompt_granted {
+                vec!["test-agent".into()]
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         },
     );
@@ -790,8 +795,39 @@ fn maximal_config(tmp: &TempDir) -> Config {
 /// construction only records endpoints and placeholder credentials, and the
 /// MCP registry is a test stub whose one server is never contacted.
 async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<String> {
+    maximal_registry_names_for(tmp, true, true).await
+}
+
+/// Both the RPC entry point and an explicit grant are necessary for offering the tool.
+#[tokio::test]
+async fn only_granted_rpc_session_registries_offer_sessions_prompt() {
+    let tmp = TempDir::new().unwrap();
+    assert!(
+        maximal_registry_names_for(&tmp, true, true)
+            .await
+            .contains("sessions_prompt")
+    );
+    let tmp = TempDir::new().unwrap();
+    let default_off = maximal_registry_names_for(&tmp, true, false).await;
+    assert!(!default_off.contains("sessions_prompt"), "{default_off:?}");
+    let tmp = TempDir::new().unwrap();
+    let other = maximal_registry_names_for(&tmp, false, true).await;
+    assert!(
+        other.contains("sessions_send"),
+        "positive control: {other:?}"
+    );
+    assert!(!other.contains("sessions_prompt"), "{other:?}");
+}
+
+/// The maximal registry for an RPC or non-RPC entry point, with or without
+/// an explicit per-agent session-prompt grant.
+async fn maximal_registry_names_for(
+    tmp: &TempDir,
+    session_prompts: bool,
+    prompt_granted: bool,
+) -> std::collections::BTreeSet<String> {
     crate::install_default_ports();
-    let cfg = maximal_config(tmp);
+    let cfg = maximal_config(tmp, prompt_granted);
     let workspace = tmp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let security = Arc::new(SecurityPolicy {
@@ -823,7 +859,7 @@ async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<Str
     let sop_engine = Arc::new(Mutex::new(SopEngine::new(cfg.sop.clone())));
     let sop_audit = Arc::new(crate::sop::SopAuditLogger::new(Arc::clone(&mem)));
 
-    let built = all_tools_with_runtime(
+    let built = all_tools_with_runtime_context(
         Arc::new(cfg.clone()),
         &security,
         &zeroclaw_config::schema::RiskProfileConfig::default(),
@@ -845,6 +881,9 @@ async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<Str
         Some(sop_engine.into()),
         Some(sop_audit.into()),
         None,
+        None,
+        None,
+        session_prompts,
     )
     .expect("tool registry builds");
 
@@ -1087,7 +1126,7 @@ async fn cli_reserved_names_match_the_names_refused_to_plugins() {
     );
 
     let maximal_tmp = TempDir::new().unwrap();
-    let maximal = maximal_config(&maximal_tmp);
+    let maximal = maximal_config(&maximal_tmp, true);
 
     let mut refused_under_some_config = std::collections::BTreeSet::new();
     for (label, tmp, config, agent_alias) in [

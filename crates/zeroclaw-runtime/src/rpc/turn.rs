@@ -176,6 +176,11 @@ where
     }
     let local_file_diffs = attribution.local_file_diffs;
 
+    // Task-locals do not cross the spawn below: carry the `sessions_prompt`
+    // runner and injected-turn origin into the turn task explicitly.
+    let session_prompt_scope = zeroclaw_tools::sessions_prompt::SessionPromptScope::capture();
+    let execution_tree_budget = crate::agent::execution_tree_budget::ExecutionTreeBudget::current();
+
     let turn_handle = zeroclaw_spawn::spawn!(async move {
         // Held inside the task body so the connection stays counted until this
         // task's future is actually dropped. An abort requested by the caller
@@ -247,7 +252,20 @@ where
                     .await
             }),
         );
-        SessionPromptTurn::scope(session_prompt_tools_allowed, context, turn).await
+        let execution = session_prompt_scope.scope(SessionPromptTurn::scope(
+            session_prompt_tools_allowed,
+            context,
+            turn,
+        ));
+        if let Some(budget) = execution_tree_budget {
+            crate::agent::execution_tree_budget::ExecutionTreeBudget::scope(
+                budget,
+                Box::pin(execution),
+            )
+            .await
+        } else {
+            execution.await
+        }
     });
 
     let mut turn_handle_guard = TurnHandleGuard(Some(turn_handle));

@@ -2074,6 +2074,7 @@ channel-approval-opt-allow-always = Always allow
 channel-approval-opt-reject = Reject
 channel-approval-opt-reject-with-edit = Reject with edit
 # ── Peer-agent delivery ──
+peer-delivery-injected-agent-forbidden = A turn started by sessions_prompt cannot start a detached peer agent turn.
 peer-delivery-control-plane-unavailable = in-process peer delivery requires an available durable task store: {$error}
 peer-delivery-registration-failed = peer delivery rejected: {$error}
 peer-delivery-route-required = target {$target} is an external peer on {$channel} with no route, so this send cannot be delivered: {$channel} identifies external peers by user, not by a place to post. Configure where messages to this peer are posted with a route in a peer group that lists this agent, [peer_groups.<name>.routes."<peer>"] destination = "<where to post>", or post where the peer can read it and mention the peer there
@@ -2109,6 +2110,8 @@ rpc-auth-pairing-revoked = Pairing token revoked: re-pair and re-initialize
 cron-agent-job-failed = The scheduled task could not be completed. Please try again or ask an administrator to check the logs.
 
 # Principal-owned delegation
+delegate-session-prompt-background-forbidden = A turn started by sessions_prompt cannot delegate work in the background.
+delegate-session-prompt-budget-unavailable = Cannot delegate because the originating session’s execution budget is unavailable.
 delegate-owned-background-unavailable = Background delegation and task management are unavailable in principal-owned sessions until task results enforce principal ownership. Use synchronous delegation instead.
 
 # Atomic RPC configuration batches
