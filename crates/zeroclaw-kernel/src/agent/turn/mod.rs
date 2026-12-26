@@ -7934,6 +7934,7 @@ mod active_route_context_tests {
                 ..Default::default()
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let specs = IterationToolSpecs {
             tool_specs: Vec::new(),
@@ -8163,6 +8164,7 @@ vision_model_provider = "custom.vision"
                         }],
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     })
                 } else {
                     Ok(ChatResponse {
@@ -8170,6 +8172,7 @@ vision_model_provider = "custom.vision"
                         tool_calls: Vec::new(),
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     })
                 }
             }
@@ -9057,6 +9060,7 @@ mod sop_step_reassembly_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -9122,6 +9126,7 @@ mod sop_step_reassembly_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -9834,6 +9839,7 @@ mod sop_step_reassembly_tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
 
@@ -9847,6 +9853,7 @@ mod sop_step_reassembly_tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -10355,6 +10362,7 @@ mod sop_step_reassembly_tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -10733,6 +10741,7 @@ mod tool_lifecycle_abandonment_tests {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         }
     }
 
@@ -11083,6 +11092,7 @@ mod tool_lifecycle_abandonment_tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         };
         let tools = registry_with(vec![Box::new(EchoTool {
@@ -11209,6 +11219,7 @@ mod tool_lifecycle_abandonment_tests {
             tool_calls,
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let provider = ScriptedProvider {
             calls: Mutex::new(0),
@@ -11857,6 +11868,7 @@ mod tool_lifecycle_abandonment_tests {
                 ],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
             calls: Mutex::new(0),
         };
@@ -11912,6 +11924,7 @@ mod tool_lifecycle_abandonment_tests {
                 )],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
             calls: Mutex::new(0),
         };
@@ -11960,6 +11973,7 @@ mod tool_lifecycle_abandonment_tests {
                 ],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
             calls: Mutex::new(0),
         };
@@ -12041,6 +12055,7 @@ mod tool_lifecycle_abandonment_tests {
             },
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let provider = ScriptedProvider {
             responses: Mutex::new(vec![response(false), response(false), response(true)]),
@@ -12282,6 +12297,7 @@ mod tool_lifecycle_abandonment_tests {
                 )],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
             calls: Mutex::new(0),
         };
@@ -12485,6 +12501,7 @@ mod tool_lifecycle_abandonment_tests {
                 )],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }

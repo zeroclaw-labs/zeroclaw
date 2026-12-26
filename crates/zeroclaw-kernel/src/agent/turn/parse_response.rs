@@ -699,6 +699,7 @@ mod argument_preservation_tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }
         } else {
             ChatResponse {
@@ -709,6 +710,7 @@ mod argument_preservation_tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }
         };
         interpret_chat_response(
@@ -825,6 +827,7 @@ mod argument_preservation_tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 &[],
                 &specs,
@@ -1269,6 +1272,7 @@ mod cost_usd_regression_tests {
                 ..Default::default()
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
 
         // Capture the `llm_response` broadcast record. Hold the public
@@ -1718,6 +1722,7 @@ mod cost_usd_regression_tests {
                 tool_calls: vec![],
                 usage: Some(usage.clone()),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
             &[],
             &specs,

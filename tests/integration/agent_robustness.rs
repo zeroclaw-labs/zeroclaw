@@ -178,6 +178,7 @@ async fn agent_handles_empty_provider_responses() {
             tool_calls: vec![],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let (provider, requests) = RecordingModelProvider::new(vec![blank]);
         let mut agent = build_agent(Box::new(provider), vec![Box::new(EchoTool)]);

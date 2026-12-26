@@ -229,6 +229,9 @@ impl ToolDispatcher for NativeToolDispatcher {
                 // marker syntax, and this typed shape carries no attachment
                 // declarations (a known, disclosed replay limitation).
                 content: result.output.clone(),
+
+                success: None,
+                attachments: Vec::new(),
             })
             .collect();
         ConversationMessage::ToolResults(messages)
@@ -298,6 +301,7 @@ mod tests {
             tool_calls: vec![],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let dispatcher = XmlToolDispatcher;
         let (_, calls) = dispatcher.parse_response(&response);
@@ -315,6 +319,7 @@ mod tests {
             tool_calls: vec![],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let dispatcher = XmlToolDispatcher;
         let (text, calls) = dispatcher.parse_response(&response);
@@ -333,6 +338,7 @@ mod tests {
             tool_calls: vec![],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let dispatcher = XmlToolDispatcher;
         let (_, calls) = dispatcher.parse_response(&response);
@@ -351,6 +357,7 @@ mod tests {
             }],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let dispatcher = NativeToolDispatcher;
         let (_, calls) = dispatcher.parse_response(&response);
@@ -626,6 +633,9 @@ mod tests {
             tool_call_id: "tc1".into(),
             content: format!("Saved image to {path}"),
             tool_name: String::new(),
+
+            success: None,
+            attachments: Vec::new(),
         }])];
         let messages = native.to_provider_messages(&history);
         assert_eq!(messages.len(), 1);

@@ -148,6 +148,7 @@ impl ModelProvider for ScriptedProvider {
             tool_calls,
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }

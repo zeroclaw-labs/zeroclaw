@@ -1289,6 +1289,7 @@ mod tests {
                         tool_calls: vec![],
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     });
                 }
                 Ok(guard.remove(0))
@@ -1348,12 +1349,14 @@ mod tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
             .chain(std::iter::once(ChatResponse {
                 text: Some("Recovered and read the notes.".into()),
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }))
             .collect();
         let (provider, requests) = RecordingModelProvider::new(responses);
@@ -1419,12 +1422,14 @@ mod tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
             ChatResponse {
                 text: Some("The file appears to be binary data.".into()),
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
         ]);
 

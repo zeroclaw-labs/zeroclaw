@@ -189,6 +189,9 @@ pub enum AskOutcome {
 pub struct AttributedApprovalResponse {
     pub response: ChannelApprovalResponse,
     pub decided_by: Option<String>,
+    /// Durable reply observed by the approval owner for this exact response.
+    /// The event reference is historical evidence, never a permission grant.
+    pub reply_event_id: Option<crate::session_events::EventId>,
     /// WHO produced this response — an operator, or the runtime failing closed.
     ///
     /// This cannot be inferred from the other two fields, which is why it is
@@ -250,6 +253,7 @@ impl AttributedApprovalResponse {
         Self {
             response,
             decided_by: None,
+            reply_event_id: None,
             source: ApprovalSource::Operator,
         }
     }
@@ -259,6 +263,7 @@ impl AttributedApprovalResponse {
         Self {
             response,
             decided_by: None,
+            reply_event_id: None,
             source,
         }
     }
@@ -281,6 +286,15 @@ impl AttributedApprovalResponse {
     #[must_use]
     pub fn with_decider_opt(mut self, decider: Option<String>) -> Self {
         self.decided_by = decider;
+        self
+    }
+
+    #[must_use]
+    pub fn with_reply_event_id(
+        mut self,
+        reply_event_id: Option<crate::session_events::EventId>,
+    ) -> Self {
+        self.reply_event_id = reply_event_id;
         self
     }
 }

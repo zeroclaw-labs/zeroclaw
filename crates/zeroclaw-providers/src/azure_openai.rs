@@ -1,7 +1,8 @@
 use crate::multimodal;
+use crate::output::chat_completions::Response as NativeChatResponse;
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
-    ModelProvider, ProviderCapabilities, TokenUsage, ToolCall as ProviderToolCall, ToolsPayload,
+    ModelProvider, ProviderCapabilities, ToolCall as ProviderToolCall, ToolsPayload,
 };
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
@@ -225,45 +226,6 @@ struct NativeToolCall {
 struct NativeFunctionCall {
     name: String,
     arguments: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct NativeChatResponse {
-    choices: Vec<NativeChoice>,
-    #[serde(default)]
-    usage: Option<UsageInfo>,
-}
-
-#[derive(Debug, Deserialize)]
-struct UsageInfo {
-    #[serde(default)]
-    prompt_tokens: Option<u64>,
-    #[serde(default)]
-    completion_tokens: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct NativeChoice {
-    message: NativeResponseMessage,
-}
-
-#[derive(Debug, Deserialize)]
-struct NativeResponseMessage {
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    reasoning_content: Option<String>,
-    #[serde(default)]
-    tool_calls: Option<Vec<NativeToolCall>>,
-}
-
-impl NativeResponseMessage {
-    fn effective_content(&self) -> Option<String> {
-        self.content
-            .as_ref()
-            .filter(|content| !content.is_empty())
-            .cloned()
-    }
 }
 
 /// Typed builder for [`AzureOpenAiModelProvider`].
@@ -492,7 +454,9 @@ impl AzureOpenAiModelProvider {
                 && super::rejects_tools_with_reasoning_effort(status, &body)
             {
                 previous_error = Some(match &self.auth {
-                    Auth::ApiKey(_) => super::api_error_from_parts("Azure OpenAI", status, &body),
+                    Auth::ApiKey(_) => {
+                        super::api_error_from_parts("Azure OpenAI", status, &body).into()
+                    }
                     Auth::Identity(_) => Self::identity_http_error(status, http_error, &body),
                 });
                 request.reasoning_effort = Some("none".to_string());
@@ -515,7 +479,9 @@ impl AzureOpenAiModelProvider {
             }
 
             return Err(match &self.auth {
-                Auth::ApiKey(_) => super::api_error_from_parts("Azure OpenAI", status, &body),
+                Auth::ApiKey(_) => {
+                    super::api_error_from_parts("Azure OpenAI", status, &body).into()
+                }
                 Auth::Identity(_) => Self::identity_http_error(status, http_error, &body),
             });
         }
@@ -615,27 +581,23 @@ impl AzureOpenAiModelProvider {
             .collect()
     }
 
-    fn parse_native_response(message: NativeResponseMessage) -> ProviderChatResponse {
-        let text = message.effective_content();
-        let reasoning_content = message.reasoning_content.clone();
-        let tool_calls = message
-            .tool_calls
-            .unwrap_or_default()
-            .into_iter()
-            .map(|tc| ProviderToolCall {
-                id: tc.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                name: tc.function.name,
-                arguments: tc.function.arguments,
-                extra_content: None,
-            })
-            .collect::<Vec<_>>();
+    #[cfg(test)]
+    pub(crate) fn with_test_endpoint(mut self, endpoint: &str) -> Self {
+        self.base_url = endpoint.trim_end_matches('/').into();
+        self
+    }
 
-        ProviderChatResponse {
-            text,
-            tool_calls,
-            usage: None,
-            reasoning_content,
+    async fn decode_native_response(
+        response: reqwest::Response,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        let value: serde_json::Value = response.json().await?;
+        if value.get("error").is_some_and(|error| !error.is_null()) {
+            return Err(crate::dispatch::ProviderProtocolFailure::new(value).into());
         }
+        let native: NativeChatResponse = serde_json::from_value(value)?;
+        let mut result = native.into_response("Azure OpenAI")?;
+        result.text = result.text.filter(|text| !text.is_empty());
+        Ok(result)
     }
 
     async fn auth_headers(&self) -> anyhow::Result<HeaderMap> {
@@ -754,31 +716,7 @@ impl AzureOpenAiModelProvider {
             .send_native_chat_request(headers, &mut native_request, budget)
             .await?;
 
-        let native_response: NativeChatResponse = response.json().await?;
-        let usage = native_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
-            ..Default::default()
-        });
-        let message = native_response
-            .choices
-            .into_iter()
-            .next()
-            .map(|c| c.message)
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "azure_openai: empty choices in response"
-                );
-                anyhow::Error::msg("No response from Azure OpenAI")
-            })?;
-        let mut result = Self::parse_native_response(message);
-        result.usage = usage;
-        Ok(result)
+        Self::decode_native_response(response).await
     }
 }
 
@@ -955,31 +893,7 @@ impl ModelProvider for AzureOpenAiModelProvider {
             .send_native_chat_request(headers, &mut native_request, None)
             .await?;
 
-        let native_response: NativeChatResponse = response.json().await?;
-        let usage = native_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
-            ..Default::default()
-        });
-        let message = native_response
-            .choices
-            .into_iter()
-            .next()
-            .map(|c| c.message)
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "azure_openai: empty choices in response"
-                );
-                anyhow::Error::msg("No response from Azure OpenAI")
-            })?;
-        let mut result = Self::parse_native_response(message);
-        result.usage = usage;
-        Ok(result)
+        Self::decode_native_response(response).await
     }
 
     async fn warmup(&self) -> anyhow::Result<()> {
@@ -1142,10 +1056,9 @@ auth_method = "managed_identity"
                 json!({"tool_calls": [{"id": "call_fixture", "name": "fixture", "arguments": "{}"}]})
                     .to_string(),
             ),
-            ChatMessage {
-                role: "tool".to_string(),
-                content: json!({"tool_call_id": "call_fixture", "content": tool_text}).to_string(),
-            },
+            ChatMessage::tool(
+                json!({"tool_call_id": "call_fixture", "content": tool_text}).to_string(),
+            ),
             ChatMessage::user(&prompt_tool),
         ];
         let tools = [ToolSpec::new(
@@ -2111,8 +2024,7 @@ auth_method = "managed_identity"
             }]
         }}],"usage":{"prompt_tokens":50,"completion_tokens":25}}"#;
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
-        let message = resp.choices.into_iter().next().unwrap().message;
-        let parsed = AzureOpenAiModelProvider::parse_native_response(message);
+        let parsed = resp.into_response("Azure OpenAI").unwrap();
         assert_eq!(parsed.text.as_deref(), Some("Let me check"));
         assert_eq!(parsed.tool_calls.len(), 1);
         assert_eq!(parsed.tool_calls[0].id, "call_abc123");
@@ -2129,8 +2041,7 @@ auth_method = "managed_identity"
             }]
         }}]}"#;
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
-        let message = resp.choices.into_iter().next().unwrap().message;
-        let parsed = AzureOpenAiModelProvider::parse_native_response(message);
+        let parsed = resp.into_response("Azure OpenAI").unwrap();
         assert_eq!(parsed.tool_calls.len(), 1);
         assert!(!parsed.tool_calls[0].id.is_empty());
     }
@@ -2142,8 +2053,7 @@ auth_method = "managed_identity"
             "reasoning_content":"internal reasoning"
         }}]}"#;
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
-        let message = resp.choices.into_iter().next().unwrap().message;
-        let parsed = AzureOpenAiModelProvider::parse_native_response(message);
+        let parsed = resp.into_response("Azure OpenAI").unwrap();
         assert_eq!(
             parsed.reasoning_content.as_deref(),
             Some("internal reasoning")
@@ -2322,11 +2232,9 @@ auth_method = "managed_identity"
         // covered in `compatible::tests::sanitize_tool_arguments_*`.
         use zeroclaw_api::model_provider::ChatMessage;
 
-        let messages = vec![ChatMessage {
-            role: "assistant".into(),
-            content: r#"{"content":"trying","tool_calls":[{"id":"call_bad","name":"shell","arguments":"{\"command\":\"rm -rf"}]}"#
-                .into(),
-        }];
+        let messages = vec![ChatMessage::assistant(
+            r#"{"content":"trying","tool_calls":[{"id":"call_bad","name":"shell","arguments":"{\"command\":\"rm -rf"}]}"#,
+        )];
 
         let native = AzureOpenAiModelProvider::convert_messages(&messages);
         let tool_calls = native[0].tool_calls.as_ref().unwrap();
@@ -2341,11 +2249,9 @@ auth_method = "managed_identity"
         // Companion regression: valid JSON must round-trip byte-for-byte.
         use zeroclaw_api::model_provider::ChatMessage;
 
-        let messages = vec![ChatMessage {
-            role: "assistant".into(),
-            content: r#"{"content":"using","tool_calls":[{"id":"call_ok","name":"shell","arguments":"{\"command\":\"pwd\"}"}]}"#
-                .into(),
-        }];
+        let messages = vec![ChatMessage::assistant(
+            r#"{"content":"using","tool_calls":[{"id":"call_ok","name":"shell","arguments":"{\"command\":\"pwd\"}"}]}"#,
+        )];
 
         let native = AzureOpenAiModelProvider::convert_messages(&messages);
         let tool_calls = native[0].tool_calls.as_ref().unwrap();

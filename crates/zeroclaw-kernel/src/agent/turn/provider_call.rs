@@ -355,6 +355,7 @@ pub(crate) async fn call_provider(
                                     tool_calls: streamed.tool_calls,
                                     usage: streamed.usage,
                                     reasoning_content,
+                                    output_blocks: Vec::new(),
                                 }),
                                 streamed.forwarded_live_deltas,
                                 streamed.suppressed_protocol,
@@ -1453,6 +1454,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -1829,6 +1831,7 @@ mod streaming_fallback_tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -1894,6 +1897,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -1912,10 +1916,12 @@ mod streaming_fallback_tests {
                 Ok(StreamEvent::PreExecutedToolCall {
                     name: "provider_tool".to_string(),
                     args: "{}".to_string(),
+                    provider_call_id: None,
                 }),
                 Ok(StreamEvent::PreExecutedToolResult {
                     name: "provider_tool".to_string(),
                     output: "completed".to_string(),
+                    provider_call_id: None,
                 }),
                 Ok(StreamEvent::Final),
             ]))
@@ -1952,6 +1958,7 @@ mod streaming_fallback_tests {
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             self.retry_started.notify_one();
@@ -1984,6 +1991,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -2047,6 +2055,7 @@ mod streaming_fallback_tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -2075,6 +2084,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -2123,6 +2133,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -3256,6 +3267,7 @@ mod streaming_fallback_tests {
                             ..Default::default()
                         }),
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     }),
                     Reply::Auth => Err(anyhow::Error::msg("401 Unauthorized")),
                     Reply::VisibleLimit => Err(AnthropicIncompleteError::new(
@@ -4465,6 +4477,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -4581,6 +4594,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -5403,6 +5417,7 @@ mod streaming_fallback_tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -5469,6 +5484,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 

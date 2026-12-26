@@ -292,6 +292,7 @@ impl ModelProvider for PromptProvider {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }
