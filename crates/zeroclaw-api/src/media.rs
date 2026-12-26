@@ -46,6 +46,24 @@ pub struct AttachmentReference {
     pub kind: AttachmentKind,
 }
 
+/// A native geographic pin supplied by a delivery tool, never inferred from
+/// message text.  It remains a structured channel/API field; it is unrelated
+/// to the provider-facing attachment marker compatibility removed by the
+/// session stack.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocationAttachment {
+    pub lat: f64,
+    pub lng: f64,
+    pub name: Option<String>,
+    pub address: Option<String>,
+}
+
+impl LocationAttachment {
+    pub fn is_valid(&self) -> bool {
+        (-90.0..=90.0).contains(&self.lat) && (-180.0..=180.0).contains(&self.lng)
+    }
+}
+
 /// The provider-facing kind of a structured attachment reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
