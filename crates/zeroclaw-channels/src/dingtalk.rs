@@ -605,7 +605,20 @@ impl Channel for DingTalkChannel {
                 .await
                 .map_err(reqwest::Error::without_url)?;
 
-            crate::util::ensure_success(resp, "webhook reply").await?;
+            let resp = crate::util::ensure_success(resp, "webhook reply").await?;
+
+            // DingTalk rejects a reply (expired session webhook, rate limit,
+            // oversized content) with HTTP 200 and a non-zero `errcode`;
+            // success is {"errcode":0,"errmsg":"ok"}.
+            let result: serde_json::Value = resp.json().await.unwrap_or_default();
+            let errcode = result.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
+            if errcode != 0 {
+                let errmsg = result
+                    .get("errmsg")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown error");
+                anyhow::bail!("DingTalk webhook reply error (errcode={errcode}): {errmsg}");
+            }
 
             Ok(())
         }
@@ -1212,6 +1225,63 @@ mod tests {
                 "transport error carries the session webhook URL: {rendered}"
             );
         }
+    }
+
+    /// DingTalk reports a rejected reply (expired session webhook, rate
+    /// limit, oversized content) as HTTP 200 with a non-zero `errcode`.
+    #[tokio::test]
+    async fn send_reports_a_nonzero_errcode_in_a_200_reply() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "errcode": 300001,
+                "errmsg": "session expired",
+            })))
+            .mount(&server)
+            .await;
+        let ch = DingTalkChannel::new(
+            "id".into(),
+            "secret".into(),
+            "dingtalk_test_alias",
+            Arc::new(Vec::new),
+        );
+        ch.session_webhooks.write().await.insert(
+            "chat-1".to_string(),
+            format!("{}/robot/sendBySession?session=s", server.uri()),
+        );
+
+        let err = ch
+            .send(&SendMessage::new("hello", "chat-1"))
+            .await
+            .expect_err("a non-zero errcode is a failed send");
+        let chain = format!("{err:#}");
+        assert!(chain.contains("errcode=300001"), "{chain}");
+        assert!(chain.contains("session expired"), "{chain}");
+    }
+
+    #[tokio::test]
+    async fn send_accepts_a_zero_errcode_reply() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "errcode": 0,
+                "errmsg": "ok",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let ch = DingTalkChannel::new(
+            "id".into(),
+            "secret".into(),
+            "dingtalk_test_alias",
+            Arc::new(Vec::new),
+        );
+        ch.session_webhooks.write().await.insert(
+            "chat-1".to_string(),
+            format!("{}/robot/sendBySession?session=s", server.uri()),
+        );
+
+        ch.send(&SendMessage::new("hello", "chat-1")).await.unwrap();
     }
 
     #[test]
