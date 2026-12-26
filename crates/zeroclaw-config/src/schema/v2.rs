@@ -3831,42 +3831,66 @@ pub fn migrate_postgres_memory_to_v3(
 
     client.batch_execute(&format!(
         "
-        DO $$
-        BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conname = 'memories_agent_id_notnull_chk'
-            ) THEN
-                ALTER TABLE {qualified_table}
-                    ADD CONSTRAINT memories_agent_id_notnull_chk
-                    CHECK (agent_id IS NOT NULL) NOT VALID;
-            END IF;
-        END$$;
-        ALTER TABLE {qualified_table} VALIDATE CONSTRAINT memories_agent_id_notnull_chk;
         ALTER TABLE {qualified_table} ALTER COLUMN agent_id SET NOT NULL;
+        -- Constraint and backing-index names are schema-scoped in PostgreSQL,
+        -- so multiple memory tables in one schema need hashed names. Existing
+        -- legacy names are still recognized on already-migrated tables.
         DO $$
+        DECLARE
+            target regclass := '{qualified_table}'::regclass;
+            existing_name text;
+            check_name text := left('zc_mem_' || md5('{qualified_table}') || '_check', 63);
+            fk_name text := left('zc_mem_' || md5('{qualified_table}') || '_fk', 63);
+            uniq_name text := left('zc_mem_' || md5('{qualified_table}') || '_uniq', 63);
         BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conname = 'memories_agent_id_fk'
-            ) THEN
-                ALTER TABLE {qualified_table}
-                    ADD CONSTRAINT memories_agent_id_fk
-                    FOREIGN KEY (agent_id) REFERENCES {qualified_agents}(id) NOT VALID;
+            SELECT conname INTO existing_name
+            FROM pg_constraint
+            WHERE conrelid = target
+              AND conname IN ('memories_agent_id_notnull_chk', check_name)
+            LIMIT 1;
+            IF existing_name IS NULL THEN
+                EXECUTE format(
+                    'ALTER TABLE %s ADD CONSTRAINT %I CHECK (agent_id IS NOT NULL) NOT VALID',
+                    target, check_name
+                );
+                existing_name := check_name;
             END IF;
-        END$$;
-        ALTER TABLE {qualified_table} VALIDATE CONSTRAINT memories_agent_id_fk;
-        -- Swap the legacy key-only uniqueness for composite (agent_id, key)
-        -- so two agents may hold rows under the same caller-chosen key.
-        ALTER TABLE {qualified_table} DROP CONSTRAINT IF EXISTS memories_key_key;
-        DO $$
-        BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conname = 'memories_agent_key_uniq'
-            ) THEN
-                ALTER TABLE {qualified_table}
-                    ADD CONSTRAINT memories_agent_key_uniq UNIQUE (agent_id, key);
+            EXECUTE format(
+                'ALTER TABLE %s VALIDATE CONSTRAINT %I',
+                target, existing_name
+            );
+
+            SELECT conname INTO existing_name
+            FROM pg_constraint
+            WHERE conrelid = target
+              AND conname IN ('memories_agent_id_fk', fk_name)
+            LIMIT 1;
+            IF existing_name IS NULL THEN
+                EXECUTE format(
+                    'ALTER TABLE %s ADD CONSTRAINT %I FOREIGN KEY (agent_id) REFERENCES {qualified_agents}(id) NOT VALID',
+                    target, fk_name
+                );
+                existing_name := fk_name;
+            END IF;
+            EXECUTE format(
+                'ALTER TABLE %s VALIDATE CONSTRAINT %I',
+                target, existing_name
+            );
+
+            -- Swap the legacy key-only uniqueness for composite (agent_id, key)
+            -- so two agents may hold rows under the same caller-chosen key.
+            EXECUTE format('ALTER TABLE %s DROP CONSTRAINT IF EXISTS memories_key_key', target);
+
+            SELECT conname INTO existing_name
+            FROM pg_constraint
+            WHERE conrelid = target
+              AND conname IN ('memories_agent_key_uniq', uniq_name)
+            LIMIT 1;
+            IF existing_name IS NULL THEN
+                EXECUTE format(
+                    'ALTER TABLE %s ADD CONSTRAINT %I UNIQUE (agent_id, key)',
+                    target, uniq_name
+                );
             END IF;
         END$$;
         "

@@ -111,7 +111,7 @@ Each tool is registered via factory and described to the model via Fluent-locali
 Conversation memory and retrieval. SQLite is the default backend; PostgreSQL is available behind `--features memory-postgres` for multi-instance deployments that need a shared, concurrent-write store. Optional:
 
 - Embedding backends (OpenAI, Ollama, local)
-- Vector retrieval over stored conversations (pgvector when on PostgreSQL)
+- Keyword-only recall by default; opt-in pgvector cosine and hybrid recall on PostgreSQL (`--features memory-postgres` and `storage.postgres.<alias>.vector_enabled = true`), see [PostgreSQL memory backend](./postgres-memory.md)
 - Memory consolidation (summaries, fact extraction)
 
 ### `zeroclaw-tool-call-parser`

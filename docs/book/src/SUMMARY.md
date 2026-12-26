@@ -41,6 +41,7 @@
   - [Response parsing](./architecture/response-parsing.md)
   - [Chat call inputs](./architecture/chat-call-inputs.md)
   - [Crates](./architecture/crates.md)
+  - [PostgreSQL memory backend](./architecture/postgres-memory.md)
   - [Architecture Decision Records](./architecture/decisions/index.md)
     - [ADR-001: Rust first](./architecture/decisions/ADR-001-rust-first.md)
     - [ADR-002: Trait-driven extensibility](./architecture/decisions/ADR-002-trait-driven-extensibility.md)

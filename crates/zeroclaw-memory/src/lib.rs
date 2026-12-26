@@ -92,25 +92,58 @@ use zeroclaw_config::schema::{
 #[cfg(feature = "memory-postgres")]
 fn build_postgres_memory(
     storage: &PostgresStorageConfig,
+    config: &MemoryConfig,
+    resolved_embedding: Option<&ResolvedEmbeddingConfig>,
 ) -> anyhow::Result<postgres::PostgresMemory> {
-    use postgres::PostgresMemory;
+    use postgres::{
+        PostgresMemory, PostgresRecallSettings, PostgresVectorOptions, static_recall_settings,
+    };
     let db_url = storage
         .db_url
         .as_deref()
         .context("memory backend 'postgres' requires [storage.postgres.<alias>].db_url")?;
-    PostgresMemory::new(
+    let embedder: Arc<dyn zeroclaw_api::embedding::EmbeddingProvider> = match resolved_embedding {
+        Some(resolved) => Arc::from(embeddings::create_embedding_provider(
+            &resolved.model_provider,
+            resolved.api_key.as_deref(),
+            &resolved.model,
+            resolved.dimensions,
+        )),
+        None => Arc::new(embeddings::NoopEmbedding),
+    };
+    let identity = if embedder.dimensions() > 0 {
+        resolved_embedding.map(|resolved| EmbeddingIdentity {
+            provider: resolved.model_provider.clone(),
+            model: resolved.model.clone(),
+            dimensions: embedder.dimensions(),
+        })
+    } else {
+        None
+    };
+    PostgresMemory::new_with_options(
         "postgres",
         db_url,
         &storage.schema,
         &storage.table,
         storage.connect_timeout_secs,
-        Some(storage.vector_enabled),
-        Some(storage.vector_dimensions),
+        PostgresVectorOptions {
+            enabled: storage.vector_enabled,
+            dimensions: storage.vector_dimensions,
+            recall_settings: static_recall_settings(PostgresRecallSettings::from_memory_config(
+                config,
+            )),
+            embedder,
+            identity,
+        },
     )
 }
 
 #[cfg(not(feature = "memory-postgres"))]
-fn build_postgres_memory(_storage: &PostgresStorageConfig) -> anyhow::Result<Box<dyn Memory>> {
+fn build_postgres_memory(
+    _storage: &PostgresStorageConfig,
+    _config: &MemoryConfig,
+    _resolved_embedding: Option<&ResolvedEmbeddingConfig>,
+) -> anyhow::Result<Box<dyn Memory>> {
     anyhow::bail!(
         "memory backend 'postgres' requested but this build was compiled without \
          `memory-postgres`; rebuild with `--features memory-postgres`"
@@ -808,7 +841,7 @@ fn build_memory_with_storage(
         #[cfg(feature = "memory-postgres")]
         {
             return wrap_scanned_and_audit(
-                build_postgres_memory(pg_cfg)?,
+                build_postgres_memory(pg_cfg, config, resolved_embedding)?,
                 &config.policy,
                 workspace_dir,
                 config.audit_enabled,
@@ -816,7 +849,7 @@ fn build_memory_with_storage(
         }
         #[cfg(not(feature = "memory-postgres"))]
         {
-            return build_postgres_memory(pg_cfg);
+            return build_postgres_memory(pg_cfg, config, resolved_embedding);
         }
     }
 

@@ -15124,6 +15124,64 @@ fn default_fts_early_return_score() -> f64 {
     0.85
 }
 
+fn effective_embedding_dimensions(
+    memory: &MemoryConfig,
+    embedding_routes: &[EmbeddingRouteConfig],
+) -> usize {
+    let Some(hint) = memory
+        .embedding_model
+        .strip_prefix("hint:")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return memory.embedding_dimensions;
+    };
+    let Some(route) = embedding_routes
+        .iter()
+        .find(|route| route.hint.trim() == hint)
+    else {
+        return memory.embedding_dimensions;
+    };
+    let dimensions = route.dimensions.unwrap_or(memory.embedding_dimensions);
+    if route.model_provider.trim().is_empty() || route.model.trim().is_empty() || dimensions == 0 {
+        return memory.embedding_dimensions;
+    }
+    dimensions
+}
+
+fn validate_postgres_vector_config(
+    memory: &MemoryConfig,
+    storage: &StorageConfig,
+    embedding_routes: &[EmbeddingRouteConfig],
+) -> Result<()> {
+    let effective_dimensions = effective_embedding_dimensions(memory, embedding_routes);
+    let mut aliases: Vec<_> = storage.postgres.iter().collect();
+    aliases.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    for (alias, pg) in aliases {
+        if !pg.vector_enabled {
+            continue;
+        }
+        if pg.vector_dimensions == 0 {
+            let path = format!("storage.postgres.{alias}.vector_dimensions");
+            validation_bail!(
+                InvalidNumericRange,
+                path,
+                "{path} must be greater than 0 when vector_enabled = true"
+            );
+        }
+        if pg.vector_dimensions != effective_dimensions {
+            let path = format!("storage.postgres.{alias}.vector_dimensions");
+            validation_bail!(
+                InvalidFormat,
+                path,
+                "storage.postgres.{alias}.vector_dimensions = {} does not match memory.embedding_dimensions / effective embedder dimensions = {effective_dimensions}; the embedder dimensions are canonical for pgvector, so set both to the same value",
+                pg.vector_dimensions
+            );
+        }
+    }
+    Ok(())
+}
+
 fn validate_memory_rerank_config(memory: &MemoryConfig, nat64_prefixes: &[String]) -> Result<()> {
     if !(1..=MAX_MEMORY_RERANK_CANDIDATE_MULTIPLIER).contains(&memory.candidate_multiplier) {
         anyhow::bail!(
@@ -27824,13 +27882,56 @@ impl Config {
         &self,
         warnings: &mut Vec<crate::validation_warnings::ValidationWarning>,
     ) {
-        if !Self::memory_backend_is_sqlite(&self.memory.backend) {
-            return;
-        }
         if !matches!(
             &self.memory.search_mode,
             SearchMode::Embedding | SearchMode::Hybrid
         ) {
+            return;
+        }
+
+        if Self::memory_backend_is_postgres(&self.memory.backend) {
+            let ActiveStorage::Postgres(pg) = self.resolve_active_storage() else {
+                return;
+            };
+            let search_mode = match &self.memory.search_mode {
+                SearchMode::Bm25 => "bm25",
+                SearchMode::Embedding => "embedding",
+                SearchMode::Hybrid => "hybrid",
+            };
+            let alias = self
+                .memory
+                .backend
+                .trim()
+                .split_once('.')
+                .map_or("default", |(_, alias)| alias.trim());
+            let message = if !pg.vector_enabled {
+                format!(
+                    "memory.search_mode is {search_mode:?} on postgres memory, but \
+                     storage.postgres.{alias}.vector_enabled is false; vector search is skipped \
+                     and recall falls back to keyword-only behavior. Set \
+                     storage.postgres.{alias}.vector_enabled = true and configure \
+                     memory.embedding_provider, or set memory.search_mode = \"bm25\"."
+                )
+            } else if !self.memory_has_effective_embedder() {
+                format!(
+                    "memory.search_mode is {search_mode:?} on postgres memory, but no effective \
+                     embedding provider is configured; vector search is skipped and \
+                     recall falls back to keyword-only behavior. Configure \
+                     memory.embedding_provider or a valid memory.embedding_model \
+                     hint route, or set memory.search_mode = \"bm25\"."
+                )
+            } else {
+                return;
+            };
+            warnings.push(crate::validation_warnings::ValidationWarning::new(
+                "memory_semantic_search_without_embedder",
+                message,
+                "memory.search_mode",
+            ));
+            return;
+        }
+
+        if !Self::memory_backend_is_sqlite(&self.memory.backend) {
             return;
         }
         if self.memory_has_effective_embedder() {
@@ -27862,6 +27963,15 @@ impl Config {
             .map_or(trimmed, |(family, _)| family)
             .trim();
         family.eq_ignore_ascii_case("sqlite")
+    }
+
+    fn memory_backend_is_postgres(backend: &str) -> bool {
+        let trimmed = backend.trim();
+        let family = trimmed
+            .split_once('.')
+            .map_or(trimmed, |(family, _)| family)
+            .trim();
+        family.eq_ignore_ascii_case("postgres")
     }
 
     fn memory_has_effective_embedder(&self) -> bool {
@@ -28417,6 +28527,7 @@ impl Config {
     /// obviously invalid values early instead of failing at arbitrary runtime points.
     pub fn validate(&self) -> Result<()> {
         validate_memory_rerank_config(&self.memory, &self.security.nat64_prefixes)?;
+        validate_postgres_vector_config(&self.memory, &self.storage, &self.embedding_routes)?;
         self.cost.rates.validate()?;
 
         if self.channels.session_prompts_enabled && self.channels.session_backend != "sqlite" {
@@ -65515,6 +65626,141 @@ group_policy = "all"
     async fn collect_warnings_silent_for_non_sqlite_without_embedder() {
         let mut config = Config::default();
         config.memory.backend = "markdown.default".to_string();
+
+        assert!(warnings_with_code(&config, SEMANTIC_MEMORY_WARNING).is_empty());
+    }
+
+    #[test]
+    async fn validate_rejects_postgres_vector_dimensions_mismatch() {
+        let mut config = Config::default();
+        config.memory.backend = "postgres.default".to_string();
+        config.memory.embedding_dimensions = 768;
+        config.storage.postgres.insert(
+            "default".to_string(),
+            PostgresStorageConfig {
+                vector_enabled: true,
+                vector_dimensions: 1536,
+                ..PostgresStorageConfig::default()
+            },
+        );
+
+        let error = config
+            .validate()
+            .expect_err("contradictory vector dimensions must fail validation");
+        let message = error.to_string();
+        assert!(message.contains("storage.postgres.default.vector_dimensions"));
+        assert!(message.contains("memory.embedding_dimensions"));
+    }
+
+    #[test]
+    async fn validate_postgres_vector_dimensions_follows_hint_route_override() {
+        let mut config = Config::default();
+        config.memory.backend = "postgres.default".to_string();
+        config.memory.embedding_provider = "openai".to_string();
+        config.memory.embedding_model = "hint:small".to_string();
+        config.providers.models.openai.insert(
+            "default".to_string(),
+            OpenAIModelProviderConfig {
+                base: ModelProviderConfig {
+                    api_key: Some("k".to_string()),
+                    model: Some("gpt-4o".to_string()),
+                    ..Default::default()
+                },
+            },
+        );
+        config.embedding_routes.push(EmbeddingRouteConfig {
+            hint: "small".to_string(),
+            model_provider: "openai.default".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: Some(768),
+            api_key: None,
+        });
+        config.storage.postgres.insert(
+            "default".to_string(),
+            PostgresStorageConfig {
+                vector_enabled: true,
+                vector_dimensions: 768,
+                ..PostgresStorageConfig::default()
+            },
+        );
+        config
+            .validate()
+            .expect("route override dimensions are the effective embedder dimensions");
+
+        config
+            .storage
+            .postgres
+            .get_mut("default")
+            .unwrap()
+            .vector_dimensions = 1536;
+        let error = config
+            .validate()
+            .expect_err("non-matching vector dimensions must still fail");
+        assert!(
+            error
+                .to_string()
+                .contains("storage.postgres.default.vector_dimensions")
+        );
+    }
+
+    #[test]
+    async fn collect_warnings_flags_postgres_hybrid_without_embedder() {
+        let mut config = Config::default();
+        config.memory.backend = "postgres.default".to_string();
+        config.storage.postgres.insert(
+            "default".to_string(),
+            PostgresStorageConfig {
+                vector_enabled: true,
+                vector_dimensions: 1536,
+                ..PostgresStorageConfig::default()
+            },
+        );
+
+        let warnings = warnings_with_code(&config, SEMANTIC_MEMORY_WARNING);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].message.contains("postgres"),
+            "warning should name postgres memory: {}",
+            warnings[0].message
+        );
+        assert!(warnings[0].message.contains("keyword-only"));
+    }
+
+    #[test]
+    async fn collect_warnings_flags_postgres_semantic_recall_when_vector_disabled() {
+        let mut config = Config::default();
+        config.memory.backend = "postgres.default".to_string();
+        config.memory.embedding_provider = "openai".to_string();
+        config.storage.postgres.insert(
+            "default".to_string(),
+            PostgresStorageConfig {
+                vector_enabled: false,
+                ..PostgresStorageConfig::default()
+            },
+        );
+
+        let warnings = warnings_with_code(&config, SEMANTIC_MEMORY_WARNING);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].message.contains("vector_enabled is false"));
+        assert!(warnings[0].message.contains("keyword-only"));
+    }
+
+    #[test]
+    async fn collect_warnings_silent_for_postgres_hybrid_with_embedder() {
+        let mut config = Config::default();
+        config.memory.backend = "postgres.default".to_string();
+        config.memory.embedding_provider = "openai".to_string();
+        config.storage.postgres.insert(
+            "default".to_string(),
+            PostgresStorageConfig {
+                vector_enabled: true,
+                vector_dimensions: 1536,
+                ..PostgresStorageConfig::default()
+            },
+        );
+        config
+            .validate()
+            .expect("matching postgres vector config validates");
 
         assert!(warnings_with_code(&config, SEMANTIC_MEMORY_WARNING).is_empty());
     }

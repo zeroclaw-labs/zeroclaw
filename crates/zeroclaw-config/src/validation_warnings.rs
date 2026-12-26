@@ -72,7 +72,9 @@ pub const KNOWLEDGE_BUNDLES_UNSUPPORTED: &str = "knowledge_bundles_unsupported";
 ///   workspace, feature, trust, or executable-integration boundaries. The
 ///   argument remains allowed.
 /// - `memory_semantic_search_without_embedder`: `memory.search_mode` requests
-///   vector search on sqlite memory, but no effective embedder is configured.
+///   vector search on sqlite or postgres memory, but no effective embedder is
+///   configured (or PostgreSQL vector search is disabled with
+///   `vector_enabled = false`).
 /// - `cron_job_contested_claim`: a cron job id is listed in the `cron_jobs` of
 ///   more than one enabled agent; without a stored owner the job is refused
 ///   rather than run under an arbitrary claimant.
