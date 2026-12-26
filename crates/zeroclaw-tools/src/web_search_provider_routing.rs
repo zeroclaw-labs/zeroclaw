@@ -273,6 +273,16 @@ mod tests {
     }
 
     #[test]
+    fn resolve_aliases_to_exa() {
+        for alias in ["exa", " Exa ", "exa-search", "exa_search"] {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::Exa);
+            assert_eq!(resolved.canonical_provider, "exa");
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
     fn resolve_aliases_to_gainflow() {
         let gainflow_aliases = [
             "gainflow",

@@ -166,7 +166,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, Perplexity, DeepSeek, Context.dev (no key required), Codex (opt-in subscription), or Gainflow |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, Perplexity, DeepSeek, Context.dev (no key required), Exa, Gainflow, or Codex (opt-in subscription) |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -354,6 +354,31 @@ to a third-party service under SpecStream's
 [Terms](https://specstream.ai/terms) and
 [Privacy Policy](https://specstream.ai/privacy). It does not change the default
 provider and is not used as an automatic fallback.
+
+### Exa provider
+
+[Exa](https://docs.exa.ai) is an explicit, opt-in backend for
+`web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "exa"
+exa_api_key = "..." # set via the CLI so it is stored encrypted
+# exa_search_type = "lite" # optional; default "auto"
+```
+
+The key can also come from `ZEROCLAW_web_search__exa_api_key`, and the
+search type from `ZEROCLAW_web_search__exa_search_type`, which wins over
+the file value when set. Search queries
+and the configured result limit are sent to `https://api.exa.ai/search`, with
+the key only in the `x-api-key` header, and redirects are not followed. Each
+result is a title, URL, and highlights snippet like the other providers.
+`exa_search_type` defaults to `"auto"` (live retrieval, full parameter set);
+`"lite"` is the cheaper cache-only tier, which never fetches a page live and
+rejects `contents.summary`, `outputSchema`, `subpages` and freshness
+parameters. Selecting this provider sends search queries to a third-party
+service. It does not change the default provider and is not used as an
+automatic fallback.
 
 ### Autom provider
 

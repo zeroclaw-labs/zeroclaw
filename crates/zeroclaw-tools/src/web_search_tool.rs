@@ -1,5 +1,6 @@
 mod autom;
 mod contextdev;
+mod exa;
 mod gainflow;
 mod parallel;
 mod perplexity;
@@ -263,13 +264,13 @@ impl SerplyConfigParseFailure {
 /// (keyless public endpoint; an optional API key lifts rate limits), Firecrawl
 /// (requires API key), SpecStream (requires API key), Autom (Google, Google News, Bing, Brave, DuckDuckGo
 /// or Yahoo results, requires API key), Sofya (requires API key), SearchApi
-/// (Google web results, requires API key), Perplexity, DeepSeek, and Gainflow (requires API key).
+/// (Google web results, requires API key), Perplexity, DeepSeek, Exa, and Gainflow (requires API key).
 ///
 /// API keys are resolved lazily at execution time: if the boot-time key
 /// is missing or still encrypted, the tool re-reads `config.toml`, decrypts the
 /// corresponding `[web_search]` field, and uses the result. This ensures that
 /// keys set or rotated after boot, and encrypted keys, are correctly picked up.
-/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, SpecStream, Autom, Sofya, SearchApi, Perplexity, DeepSeek and Gainflow keys have no boot-time snapshot at all: they
+/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, SpecStream, Autom, Sofya, SearchApi, Perplexity, DeepSeek, Exa and Gainflow keys have no boot-time snapshot at all: they
 /// are always resolved from `config.toml` at use time, so their canonical
 /// `[web_search]` fields stay the single source of truth and rotation/removal
 /// takes effect without a restart. The exception is a schema-mirror env
@@ -280,7 +281,7 @@ impl SerplyConfigParseFailure {
 /// `ZEROCLAW_web_search__autom_api_key`, `ZEROCLAW_web_search__sofya_api_key`,
 /// `ZEROCLAW_web_search__searchapi_api_key`,
 /// `ZEROCLAW_web_search__perplexity_api_key`, `ZEROCLAW_web_search__deepseek_api_key`,
-/// `ZEROCLAW_web_search__gainflow_api_key`):
+/// `ZEROCLAW_web_search__exa_api_key`, `ZEROCLAW_web_search__gainflow_api_key`):
 /// the loader applies it to the
 /// in-memory `Config` only, so the tool uses the effective override instead of
 /// the on-disk field for the lifetime of the process.
@@ -354,6 +355,17 @@ pub struct WebSearchTool {
     /// `ZEROCLAW_web_search__perplexity_api_key` is applied by the config
     /// loader, with the same states as `firecrawl_api_key_override`.
     perplexity_api_key_override: Option<Option<String>>,
+    /// Effective Exa credential when `ZEROCLAW_web_search__exa_api_key` is
+    /// applied by the config loader, with the same three states as
+    /// `firecrawl_api_key_override`.
+    exa_api_key_override: Option<Option<String>>,
+    /// Effective Exa search type when `ZEROCLAW_web_search__exa_search_type`
+    /// is applied by the config loader (`Some(None)` for a blank override,
+    /// which selects the default `"auto"`, as a blank Autom engine selects
+    /// Google), `None` when no override is active and
+    /// `[web_search] exa_search_type` is resolved from `config.toml` at use
+    /// time.
+    exa_search_type_override: Option<Option<String>>,
     /// Effective Gainflow credential when
     /// `ZEROCLAW_web_search__gainflow_api_key` is applied by the config
     /// loader, with the same states as `firecrawl_api_key_override`.
@@ -422,6 +434,8 @@ impl WebSearchTool {
         .with_sofya_api_key_override(Self::sofya_api_key_override(config))
         .with_searchapi_api_key_override(Self::searchapi_api_key_override(config))
         .with_perplexity_api_key_override(Self::perplexity_api_key_override(config))
+        .with_exa_api_key_override(Self::exa_api_key_override(config))
+        .with_exa_search_type_override(Self::exa_search_type_override(config))
         .with_gainflow_api_key_override(Self::gainflow_api_key_override(config));
 
         tool.deepseek_api_key_override = config
@@ -460,6 +474,8 @@ impl WebSearchTool {
             sofya_api_key_override: None,
             searchapi_api_key_override: None,
             perplexity_api_key_override: None,
+            exa_api_key_override: None,
+            exa_search_type_override: None,
             gainflow_api_key_override: None,
             deepseek_api_key_override: None,
         }
@@ -570,6 +586,8 @@ impl WebSearchTool {
             sofya_api_key_override: None,
             searchapi_api_key_override: None,
             perplexity_api_key_override: None,
+            exa_api_key_override: None,
+            exa_search_type_override: None,
             gainflow_api_key_override: None,
             deepseek_api_key_override: None,
         }
@@ -3433,6 +3451,7 @@ impl WebSearchTool {
             WebSearchProviderRoute::Keenable => self.search_keenable(query).await?,
             WebSearchProviderRoute::Firecrawl => self.search_firecrawl(query).await?,
             WebSearchProviderRoute::SpecStream => self.search_specstream(query).await?,
+            WebSearchProviderRoute::Exa => self.search_exa(query).await?,
             WebSearchProviderRoute::Autom => self.search_autom(query).await?,
             WebSearchProviderRoute::Sofya => self.search_sofya(query).await?,
             WebSearchProviderRoute::SearchApi => self.search_searchapi(query).await?,

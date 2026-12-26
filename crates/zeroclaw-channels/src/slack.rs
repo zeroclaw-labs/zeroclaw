@@ -1704,7 +1704,7 @@ impl SlackChannel {
     async fn fetch_sender_display_name(&self, user_id: &str) -> Option<String> {
         let resp = match self
             .http_client()
-            .get("https://slack.com/api/users.info")
+            .get(self.slack_api_url("users.info"))
             .bearer_auth(&self.bot_token)
             .query(&[("user", user_id)])
             .send()
@@ -10879,7 +10879,7 @@ mod tests {
 
     #[tokio::test]
     async fn polling_ingress_suppresses_rejected_approval_replies_and_delivers_authorized_one() {
-        use wiremock::matchers::{method, path};
+        use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
@@ -10889,6 +10889,16 @@ mod tests {
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({ "ok": true, "user_id": "U_BOT" })),
             )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/users.info"))
+            .and(query_param("user", "U_OPERATOR"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "user": { "profile": { "display_name": "Operator" } }
+            })))
+            .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
