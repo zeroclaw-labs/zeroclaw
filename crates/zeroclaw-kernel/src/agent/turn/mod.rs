@@ -1448,6 +1448,39 @@ fn record_tool_context_collapse(
     );
 }
 
+/// Model-facing feedback for a withheld reply. The rejected text never enters
+/// history, so this is the only place the model learns what happened. When the
+/// payload named known tools it says which ones and that none of them ran, so a
+/// refusal cannot be mistaken for a completed action; otherwise it keeps the
+/// generic parse wording. Models without native tool calling do issue calls as
+/// text, so the wording names the format, never text as such, as the reason.
+fn tool_call_rejection_feedback(tools: &[String]) -> String {
+    if tools.is_empty() {
+        return format!(
+            "{}\n\
+             Your previous response looked like an internal tool-call protocol payload, \
+             but ZeroClaw could not parse it into a valid tool call, so nothing was \
+             executed. Use the supported tool-call schema, or answer in natural language \
+             if no tool is needed.",
+            crate::agent::history_trim::TOOL_CALL_PARSE_ERROR_PREFIX
+        );
+    }
+    let names = tools
+        .iter()
+        .map(|tool| format!("`{tool}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{}\n\
+         Your previous response was withheld: it contained a call to {names} that was not \
+         in the supported tool-call format, so {names} did not run and nothing it would \
+         have produced exists. If you need the tool, issue the call again in the supported \
+         tool-call format with no surrounding prose; otherwise answer in natural language. \
+         Do not tell the user the action was done.",
+        crate::agent::history_trim::TOOL_CALL_NOT_EXECUTED_PREFIX
+    )
+}
+
 fn record_reported_budget_trim(
     reported_input_tokens: usize,
     projected_input_tokens: u64,
@@ -3679,6 +3712,7 @@ async fn run_tool_call_loop_scoped<'a>(
             assistant_history_content,
             native_tool_calls,
             parse_issue_detected,
+            parse_issue_tools,
             protocol_suppressed,
             response_streamed_live,
             reported_input_tokens,
@@ -3704,6 +3738,7 @@ async fn run_tool_call_loop_scoped<'a>(
                     interpreted.assistant_history_content,
                     interpreted.native_tool_calls,
                     interpreted.parse_issue_detected,
+                    interpreted.parse_issue_tools,
                     streamed_protocol_suppressed,
                     streamed_live_deltas,
                     interpreted.input_tokens,
@@ -3911,13 +3946,7 @@ async fn run_tool_call_loop_scoped<'a>(
             if malformed_tool_protocol_retries <= MAX_MALFORMED_TOOL_PROTOCOL_RETRIES {
                 // This is model feedback, not a tool result: malformed protocol
                 // output has no valid tool_call_id to attach a role=tool message to.
-                let msg = ChatMessage::user(format!(
-                    "{}\n\
-                     Your previous response looked like an internal tool-call protocol payload, \
-                     but ZeroClaw could not parse it into a valid tool call. Use the supported \
-                     tool-call schema, or answer in natural language if no tool is needed.",
-                    crate::agent::history_trim::RUNTIME_FEEDBACK_PREFIXES[0]
-                ));
+                let msg = ChatMessage::user(tool_call_rejection_feedback(&parse_issue_tools));
                 turn_state.push_dual(msg);
                 continue;
             }
@@ -13029,6 +13058,87 @@ mod tool_lifecycle_abandonment_tests {
                 .request_count,
             0
         );
+    }
+
+    #[tokio::test]
+    async fn warn_mode_leaves_goal_budget_authoritative_in_turn_loop() {
+        use zeroclaw_goal::accounting::{GoalBudgetExhausted, GoalOrdinarySpendRefusal};
+
+        for goal_budget_exhausted in [false, true] {
+            let directory = tempfile::TempDir::new().unwrap();
+            let tracker = Arc::new(
+                crate::cost::CostTracker::new(
+                    zeroclaw_config::schema::CostConfig {
+                        enabled: true,
+                        daily_limit_usd: -1.0,
+                        ..Default::default()
+                    },
+                    directory.path(),
+                )
+                .unwrap(),
+            );
+            let mut config = tracker.config();
+            config.enforcement.mode = "warn".into();
+            tracker.update_config(config);
+            let context = crate::agent::cost::ToolLoopCostTrackingContext::new(
+                Arc::clone(&tracker),
+                Arc::new(std::collections::HashMap::new()),
+            );
+            let accounting = Arc::new(GateAccounting {
+                refusal: goal_budget_exhausted.then_some(true),
+                ..Default::default()
+            });
+            let observer = GateObserver::default();
+            let (result, _) = crate::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT
+                .scope(
+                    Some(context),
+                    run_goal_gate_fixture(
+                        Some(accounting.clone()),
+                        Arc::clone(&accounting.sequence),
+                        None,
+                        false,
+                        &observer,
+                    ),
+                )
+                .await;
+            let sequence = accounting.sequence.lock().unwrap();
+            let settlements = accounting.settlements.lock().unwrap();
+            if goal_budget_exhausted {
+                let error = result.expect_err("the Goal's own budget must still refuse");
+                assert_eq!(
+                    zeroclaw_api::turn_stop::turn_stop(&error).unwrap().code,
+                    zeroclaw_api::turn_stop::TurnStopCode::BudgetExhausted
+                );
+                assert!(
+                    error
+                        .downcast_ref::<GoalOrdinarySpendRefusal>()
+                        .is_some_and(|refusal| refusal.clean_tool_phase())
+                );
+                assert!(error.chain().any(|cause| cause.is::<GoalBudgetExhausted>()));
+                assert_eq!(*sequence, ["admit"]);
+                assert!(settlements.is_empty());
+                assert!(!observer.0.lock().unwrap().iter().any(|event| matches!(
+                    event,
+                    crate::observability::ObserverEvent::LlmRequest { .. }
+                )));
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(*sequence, ["admit", "hook", "begin", "provider"]);
+                assert_eq!(settlements.len(), 1);
+                assert_eq!(
+                    settlements[0].accounting_state,
+                    zeroclaw_goal::GoalAccountingState::Complete
+                );
+            }
+            assert_eq!(
+                tracker
+                    .get_summary_in_bounds(None, None)
+                    .unwrap()
+                    .request_count,
+                0,
+                "Goal accounting must be the only writer"
+            );
+        }
     }
 
     #[tokio::test]

@@ -11876,10 +11876,10 @@ mod tests {
             "malformed alias payload should not execute as a tool call"
         );
         assert!(
-            history
-                .iter()
-                .any(|msg| msg.role == "user" && msg.content.contains("[Tool call parse error]")),
-            "history should include internal parser feedback for the model"
+            history.iter().any(|msg| msg.role == "user"
+                && msg.content.contains("[Tool call not executed]")
+                && msg.content.contains("`count_tool` did not run")),
+            "history should tell the model which call was withheld and that it did not run"
         );
         let mut feedback_events = 0;
         while let Ok(event) = log_rx.try_recv() {
@@ -11895,6 +11895,134 @@ mod tests {
             "DEBUG branch must be observed, not filtered out"
         );
         zeroclaw_log::clear_broadcast_hook();
+    }
+
+    #[tokio::test]
+    async fn run_tool_call_loop_tells_the_model_a_prose_leaked_call_did_not_run() {
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let provider = ScriptedModelProvider::from_text_responses(vec![
+            // A weak model narrates the call instead of issuing it, then
+            // assumes it happened. Nothing may run, and the feedback must say so.
+            "I'll save the agreement now.\n\
+             {\"tool_calls\":[{\"name\":\"file_write\",\"arguments\":{\"path\":\"agreement.md\",\"content\":\"draft\"}}]}\n\
+             The file is ready for download.",
+            "Recovered answer.",
+        ]);
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let tools_registry =
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+                CountingTool::new("file_write", Arc::clone(&invocations)),
+            )]);
+        let mut history = vec![
+            ChatMessage::system("test-system"),
+            ChatMessage::user("draft the consultancy agreement"),
+        ];
+        let observer = NoopObserver;
+
+        let result = run_tool_call_loop(ToolLoop {
+            parent_agent_alias: None,
+            served_route_sink: None,
+            sop_reassembly: None,
+            capability_binding: None,
+            exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
+                model_access: ResolvedModelAccess {
+                    model_provider: &provider,
+                    provider_name: "mock-provider",
+                    model: "mock-model",
+                    dispatch_model: "mock-model",
+                    temperature: Some(0.0),
+                },
+                tools_registry: &tools_registry,
+                observer: &observer,
+                silent: true,
+                approval: None,
+                multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                config: None,
+                max_tool_iterations: 4,
+                hooks: None,
+                excluded_tools: &[],
+                dedup_exempt_tools: &[],
+                activated_tools: None,
+                model_switch_callback: None,
+                pacing: &zeroclaw_config::schema::PacingConfig::default(),
+                strict_tool_parsing: false,
+                parallel_tools: false,
+                max_tool_result_chars: 0,
+                keep_tool_context_turns: 2,
+                context_limits: test_context_limits(0),
+                context_limits_resolver: None,
+                receipt_generator: None,
+                knobs: &LoopKnobs::default(),
+                security: None,
+            },
+            history: &mut history,
+            // Test transcripts start fresh: no prior trim, no crumb.
+            history_has_trim_breadcrumb: &mut false,
+            injected_memory_preamble: &mut None,
+            channel_name: "matrix",
+            channel_reply_target: None,
+            cancellation_token: None,
+            on_delta: None,
+            shared_budget: None,
+            channel: None,
+            collected_receipts: None,
+            event_tx: None,
+            steering: None,
+            new_messages_out: None,
+            image_cache: None,
+            // Phase 1: stamp Internal/Trusted until per-transport
+            // stamping lands.
+            memory: None,
+            ingress: IngressContext::sub_turn(),
+            agent_alias: None,
+            turn_id: &turn_id,
+        })
+        .await
+        .expect("malformed tool protocol should retry and recover");
+
+        assert_eq!(result, "Recovered answer.");
+        assert_eq!(
+            invocations.load(Ordering::SeqCst),
+            0,
+            "the withheld call must not run"
+        );
+        let feedback = history
+            .iter()
+            .filter(|msg| msg.role == "user" && msg.content.contains("[Tool call not executed]"))
+            .map(|msg| msg.content.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            feedback.len(),
+            1,
+            "exactly one feedback message: {history:?}"
+        );
+        assert!(
+            feedback[0].contains("a call to `file_write`"),
+            "{}",
+            feedback[0]
+        );
+        assert!(
+            feedback[0].contains("`file_write` did not run"),
+            "{}",
+            feedback[0]
+        );
+        assert!(
+            feedback[0].contains("issue the call again in the supported tool-call format"),
+            "the wording must also hold for models that issue calls as text: {}",
+            feedback[0]
+        );
+        assert!(
+            feedback[0].contains("Do not tell the user the action was done"),
+            "{}",
+            feedback[0]
+        );
+        assert!(
+            !history
+                .iter()
+                .any(|msg| msg.role == "assistant" && msg.content.contains("file_write")),
+            "the withheld reply must not enter history: {history:?}"
+        );
     }
 
     #[tokio::test]
@@ -11985,7 +12113,8 @@ mod tests {
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "business JSON must not trigger internal parser feedback"
         );
     }
@@ -12077,7 +12206,8 @@ mod tests {
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "business JSON must not trigger internal parser feedback"
         );
     }
@@ -12555,7 +12685,8 @@ mod tests {
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "toolcalls reference JSON must not trigger internal parser feedback"
         );
     }
@@ -12754,7 +12885,8 @@ mod tests {
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "toolcalls reference JSON must not trigger internal parser feedback"
         );
     }
@@ -12838,7 +12970,8 @@ mod tests {
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "plain schema JSON must not trigger internal parser feedback"
         );
     }
@@ -12923,7 +13056,8 @@ mod tests {
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "business tool_calls JSON must not trigger internal parser feedback"
         );
     }
@@ -13008,7 +13142,8 @@ mod tests {
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "reference function_call JSON must not trigger internal parser feedback"
         );
     }
@@ -13095,7 +13230,8 @@ This is an example, not an invocation."#;
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "tool_call tag examples must not trigger internal parser feedback"
         );
     }
@@ -13199,7 +13335,8 @@ This is an example, not an invocation."#;
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "tool-call examples must not trigger internal parser feedback"
         );
     }
@@ -13651,7 +13788,8 @@ This is an example, not an invocation."#;
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "tool_call fenced examples must not trigger internal parser feedback"
         );
     }
@@ -13797,7 +13935,8 @@ This is an example, not an invocation."#;
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "split tool_call fenced examples must not trigger internal parser feedback"
         );
     }
@@ -13894,7 +14033,8 @@ This is an example, not an invocation."#;
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "JSON-fenced tool protocol examples must not trigger internal parser feedback"
         );
     }
@@ -19446,8 +19586,16 @@ This is an example, not an invocation."#;
         );
     }
 
-    #[tokio::test]
-    async fn budget_rejection_emits_no_waiting_on_model_lifecycle() {
+    /// Run one turn whose cost scope is already past a $0.001 daily limit,
+    /// with `[cost.enforcement] mode` set to `mode`, or left at its default
+    /// when `None`. Returns the turn's result and the lifecycle events it
+    /// streamed.
+    async fn run_turn_past_the_daily_limit(
+        mode: Option<&str>,
+    ) -> (
+        anyhow::Result<String>,
+        Vec<zeroclaw_api::channel::ProgressEvent>,
+    ) {
         use super::{
             TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoop, ToolLoopCostTrackingContext,
             run_tool_call_loop,
@@ -19456,18 +19604,20 @@ This is an example, not an invocation."#;
         use crate::cost::CostTracker;
         use crate::observability::noop::NoopObserver;
         use std::collections::HashMap;
-        use zeroclaw_api::channel::ProgressEvent;
 
         let turn_id = uuid::Uuid::new_v4().to_string();
         let model_provider =
-            ScriptedModelProvider::from_text_responses(vec!["should not reach this"]);
+            ScriptedModelProvider::from_text_responses(vec!["the provider answered"]);
         let observer = NoopObserver;
         let workspace = tempfile::TempDir::new().unwrap();
-        let cost_config = zeroclaw_config::schema::CostConfig {
+        let mut cost_config = zeroclaw_config::schema::CostConfig {
             enabled: true,
             daily_limit_usd: 0.001, // very low limit
             ..zeroclaw_config::schema::CostConfig::default()
         };
+        if let Some(mode) = mode {
+            cost_config.enforcement.mode = mode.to_string();
+        }
         let tracker = Arc::new(CostTracker::new(cost_config.clone(), workspace.path()).unwrap());
         // Record a usage that already exceeds the limit
         tracker
@@ -19489,9 +19639,9 @@ This is an example, not an invocation."#;
         pricing.insert("mock-provider".to_string(), model_pricing);
         let ctx = ToolLoopCostTrackingContext::new(Arc::clone(&tracker), Arc::new(pricing));
         let mut history = vec![ChatMessage::system("test"), ChatMessage::user("hello")];
-        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel(16);
+        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel(64);
 
-        let err = TOOL_LOOP_COST_TRACKING_CONTEXT
+        let result = TOOL_LOOP_COST_TRACKING_CONTEXT
             .scope(
                 Some(ctx),
                 run_tool_call_loop(ToolLoop {
@@ -19555,22 +19705,45 @@ This is an example, not an invocation."#;
                     turn_id: &turn_id,
                 }),
             )
-            .await
-            .expect_err("should fail with budget exceeded");
+            .await;
 
-        assert!(
-            err.to_string().contains("Budget exceeded"),
-            "error should mention budget: {err}"
-        );
         let mut lifecycle = Vec::new();
         while let Ok(delta) = delta_rx.try_recv() {
             if let StreamDelta::Lifecycle(event) = delta {
                 lifecycle.push(event);
             }
         }
+        (result, lifecycle)
+    }
+
+    #[tokio::test]
+    async fn budget_rejection_emits_no_waiting_on_model_lifecycle() {
+        use zeroclaw_api::channel::ProgressEvent;
+
+        let (result, lifecycle) = run_turn_past_the_daily_limit(None).await;
+        let err = result.expect_err("should fail with budget exceeded");
+        assert!(
+            err.to_string().contains("Budget exceeded"),
+            "error should mention budget: {err}"
+        );
         assert!(
             !lifecycle.contains(&ProgressEvent::WaitingOnModel),
             "a budget-rejected turn never calls the provider, so it must not announce a model wait: {lifecycle:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn warn_mode_turn_past_the_daily_limit_still_reaches_the_provider() {
+        use zeroclaw_api::channel::ProgressEvent;
+
+        let (result, lifecycle) = run_turn_past_the_daily_limit(Some("warn")).await;
+        assert_eq!(
+            result.expect("warn must let the turn run"),
+            "the provider answered"
+        );
+        assert!(
+            lifecycle.contains(&ProgressEvent::WaitingOnModel),
+            "the turn called the provider: {lifecycle:?}"
         );
     }
 

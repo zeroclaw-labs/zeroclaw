@@ -876,6 +876,166 @@ mod run_model_query_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn warn_mode_leaves_goal_budget_authoritative_in_one_shot_query() {
+        use std::collections::HashMap;
+        use zeroclaw_api::turn_stop::{TurnStopCode, turn_stop};
+        use zeroclaw_goal::accounting::{
+            GOAL_OPERATION_ACCOUNTING, GoalBudgetExhausted, GoalOperationAccountingFactory,
+            GoalOrdinarySpendRefusal,
+        };
+        use zeroclaw_goal::{GoalTaskRegistry, GoalTransitionResult};
+
+        let (store, _, _, scope, directory) = crate::goal_accounting::tests::fixture().await;
+        let tracker = Arc::new(
+            crate::cost::CostTracker::new(
+                zeroclaw_config::schema::CostConfig {
+                    enabled: true,
+                    daily_limit_usd: -1.0,
+                    ..Default::default()
+                },
+                directory.path(),
+            )
+            .unwrap(),
+        );
+        let mut config = tracker.config();
+        config.enforcement.mode = "warn".into();
+        tracker.update_config(config);
+        let pricing = Arc::new(HashMap::from([(
+            "fallback".to_owned(),
+            HashMap::from([
+                ("model.input".to_owned(), 1.0),
+                ("model.output".to_owned(), 2.0),
+            ]),
+        )]));
+        let factory = crate::goal_accounting::RuntimeGoalOperationAccountingFactory::new(
+            store.clone() as Arc<dyn GoalTaskRegistry>,
+            Arc::clone(&tracker),
+            "main",
+            Arc::new(crate::goal_accounting::ModelProviderGoalUsagePricer::new(
+                Arc::clone(&pricing),
+            )),
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .update_session_goal_limits(
+                    scope.task_id(),
+                    scope.session_id(),
+                    scope.execution_epoch(),
+                    Some(3),
+                    None,
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = OneShotFenceProvider {
+            store: Arc::clone(&store),
+            scope: scope.clone(),
+            calls: Arc::clone(&calls),
+        };
+        let access = ResolvedModelAccess {
+            model_provider: &provider,
+            provider_name: "fallback",
+            model: "model",
+            dispatch_model: "model",
+            temperature: None,
+        };
+        let messages = [ChatMessage::user("hi")];
+        let query = || async {
+            let context =
+                ToolLoopCostTrackingContext::new(Arc::clone(&tracker), Arc::clone(&pricing));
+            let mut summaries = Vec::new();
+            GOAL_OPERATION_ACCOUNTING
+                .scope(
+                    Some(factory.for_scope(scope.clone())),
+                    TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                        Some(context),
+                        access.run_model_query(
+                            ChatRequest {
+                                messages: &messages,
+                                tools: None,
+                                thinking_level: None,
+                                thinking: None,
+                            },
+                            &mut summaries,
+                        ),
+                    ),
+                )
+                .await
+        };
+        let ledger = directory.path().join("state/costs.jsonl");
+        query()
+            .await
+            .expect("a shared warning must allow the first call");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let settled = std::fs::read_to_string(&ledger).unwrap();
+        assert_eq!(settled.lines().count(), 1);
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                .unwrap()
+                .0,
+            3
+        );
+
+        let error = query()
+            .await
+            .expect_err("the first call exhausted the Goal budget");
+        assert_eq!(
+            turn_stop(&error).unwrap().code,
+            TurnStopCode::BudgetExhausted
+        );
+        assert!(
+            error
+                .downcast_ref::<GoalOrdinarySpendRefusal>()
+                .unwrap()
+                .clean_tool_phase()
+        );
+        assert!(error.chain().any(|cause| cause.is::<GoalBudgetExhausted>()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read_to_string(&ledger).unwrap(), settled);
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert!(goal.pending_call_id.is_none());
+
+        assert_eq!(
+            store
+                .update_session_goal_limits(
+                    scope.task_id(),
+                    scope.session_id(),
+                    scope.execution_epoch(),
+                    Some(100),
+                    None,
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let mut config = tracker.config();
+        config.enforcement.mode = "block".into();
+        tracker.update_config(config);
+        let error = query()
+            .await
+            .expect_err("the live shared block mode must refuse");
+        assert_eq!(
+            turn_stop(&error).unwrap().code,
+            TurnStopCode::BudgetExhausted
+        );
+        assert!(
+            error
+                .downcast_ref::<GoalOrdinarySpendRefusal>()
+                .unwrap()
+                .clean_tool_phase()
+        );
+        assert!(!error.chain().any(|cause| cause.is::<GoalBudgetExhausted>()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read_to_string(&ledger).unwrap(), settled);
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert!(goal.pending_call_id.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn one_shot_goal_dispatch_orders_entry_against_fence() {
         use crate::goal_accounting::tests::{DispatchProbe, DispatchProbeMode};
         use zeroclaw_goal::accounting::GoalOperationAccountingFactory;

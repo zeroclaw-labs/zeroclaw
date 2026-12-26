@@ -223,16 +223,18 @@ The fix is to wait for new requests; there's no retroactive repricing.
 
 ## Budget enforcement
 
-`CostConfig::enforcement.mode` decides what happens when a projected
-cost would push `daily_total` or `monthly_total` past the configured
-limit:
+`[cost.enforcement] mode` decides what happens once the spend already
+recorded for the UTC day or month is past `daily_limit_usd` or
+`monthly_limit_usd`. The check runs before each model call and does not
+estimate the call's own cost, so the call that takes the total past a
+limit still runs:
 
-- `warn`: the default; record the event with a warn-level log and
-  let the request through.
-- `block`: refuse the request with a `BudgetExceeded` error.
-- `route_down`: substitute `route_down_model` (a cheaper
-  alternative) for the original model. The substitution happens before
-  the request is dispatched.
+- `block`: the default; refuse the request with a `BudgetExceeded` error.
+- `warn`: record the event with a warn-level log and let the request
+  through.
+- `route_down`: meant to substitute `route_down_model` (a cheaper
+  alternative), but no model substitution exists yet. It refuses the
+  request as `block` does and logs that it fell back to `block`.
 
 `allow_override = true` lets a request bypass `block` by passing an
 override token on the CLI (`zeroclaw --override`). Defaults to
@@ -245,11 +247,33 @@ assurance while the current month contains unpriced tokens. Configure the
 missing rate dimensions and generate a new request before relying on cap
 enforcement; existing ledger rows are never retroactively repriced.
 
-Goal execution also respects ordinary daily and monthly limits. A clean,
-fully accounted refusal by either those limits or the Goal budget pauses the
-Goal; after the limit is raised or resets, an operator can resume it. A lower
-Goal budget applies before dispatch; an already-dispatched call may finish and
-exceed it, with its usage settled. If a parent turn has requested
+The mode applies to the shared `daily_limit_usd` and `monthly_limit_usd`
+limits. It is read together with the limits at each check, so it follows the
+same reload rules. A delegated agent's per-hop ceiling
+(`max_cost_per_day_cents` on its runtime profile) refuses that agent's own
+model calls in every mode. It does not cover a sub-agent the delegated agent
+starts with `spawn_subagent`: that sub-agent runs on the process-wide tracker,
+so today only the shared limits check its calls. Under `warn`, each model call
+past a shared limit logs a warn-level `cost limit exceeded` event and nothing
+stops the spend. Values are case-sensitive: anything other than `warn`, `block`
+or `route_down` is enforced as `block`.
+
+**Upgrading a config first written before v0.8.0 (schema V3).** Those releases
+saved every default to `config.toml`, so the file may contain `mode = "warn"`
+even if you never chose it. The line had no effect while the mode was ignored,
+and an exceeded limit still stopped the request. It now lets requests through
+past `daily_limit_usd` and `monthly_limit_usd`. To keep the stop, delete the
+line or set `mode = "block"`.
+
+Goal execution uses the same ordinary daily and monthly limits and the same
+`[cost.enforcement] mode`, and it also has its own budget. By default, an
+exceeded shared limit refuses the Goal's next model call. Under `warn`, the
+shared limits do not stop Goal work, but the Goal budget is still checked
+before every call and refuses further calls once it is reached. A clean,
+fully accounted refusal by either a shared limit or the Goal budget pauses
+the Goal; after the limit is raised or resets, an operator can resume it.
+A lower Goal budget applies before dispatch; an already-dispatched call may
+finish and exceed it, with its usage settled. If a parent turn has requested
 tools, its host must verify their pairing and durably checkpoint its partial
 session history before that pause. Incomplete usage and an unverified tool
 phase still follow their own failure policies. A host that re-enters the tool
@@ -295,6 +319,12 @@ prevent the affected delegation. A host must also let the Goal engine finish
 its accounting and lifecycle transition after interruption, or provide an
 equivalent owner for recovery; dropping the engine can strand a Goal until
 restart or cancellation.
+
+Goal accounting records a synchronous delegated child's usage under the
+Goal's agent. With `cost.track_per_agent` enabled, that usage does not count
+toward the child's per-hop ceiling. Before enabling a Goal host, count that
+usage toward the child's ceiling or refuse the affected delegation.
+
 Receiving hosts must also reject recursive Goal-owned child work and durably
 cancel affected nonterminal Goals when Goal permission is revoked, so that
 re-enabling it cannot silently revive a revoked Goal.
