@@ -15,6 +15,7 @@ mkdir -p "$repo_root/crates/zeroclaw-channels" \
     "$repo_root/crates/zeroclaw-plugins" \
     "$repo_root/crates/zeroclaw-kernel" \
     "$repo_root/crates/zeroclaw-runtime" \
+    "$repo_root/crates/zeroclaw-skills" \
     "$repo_root/crates/zeroclaw-i18n" \
     "$repo_root/crates/zeroclaw-observability" \
     "$repo_root/crates/zeroclaw-security" \
@@ -34,6 +35,7 @@ cat > "$metadata_file" <<EOF
     {"id": "path+file://${repo_root}/crates/zeroclaw-plugins#zeroclaw-plugins 0.8.4", "name": "zeroclaw-plugins", "manifest_path": "crates/zeroclaw-plugins/Cargo.toml"},
     {"id": "path+file://${repo_root}/crates/zeroclaw-kernel#zeroclaw-kernel 0.8.4", "name": "zeroclaw-kernel", "manifest_path": "crates/zeroclaw-kernel/Cargo.toml"},
     {"id": "path+file://${repo_root}/crates/zeroclaw-runtime#zeroclaw-runtime 0.8.4", "name": "zeroclaw-runtime", "manifest_path": "crates/zeroclaw-runtime/Cargo.toml"},
+    {"id": "path+file://${repo_root}/crates/zeroclaw-skills#zeroclaw-skills 0.8.4", "name": "zeroclaw-skills", "manifest_path": "crates/zeroclaw-skills/Cargo.toml"},
     {"id": "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4", "name": "zeroclaw-i18n", "manifest_path": "crates/zeroclaw-i18n/Cargo.toml"},
     {"id": "path+file://${repo_root}/crates/zeroclaw-observability#zeroclaw-observability 0.8.4", "name": "zeroclaw-observability", "manifest_path": "crates/zeroclaw-observability/Cargo.toml"},
     {"id": "path+file://${repo_root}/crates/zeroclaw-security#zeroclaw-security 0.8.4", "name": "zeroclaw-security", "manifest_path": "crates/zeroclaw-security/Cargo.toml"},
@@ -51,6 +53,7 @@ cat > "$metadata_file" <<EOF
     "path+file://${repo_root}/crates/zeroclaw-plugins#zeroclaw-plugins 0.8.4",
     "path+file://${repo_root}/crates/zeroclaw-kernel#zeroclaw-kernel 0.8.4",
     "path+file://${repo_root}/crates/zeroclaw-runtime#zeroclaw-runtime 0.8.4",
+    "path+file://${repo_root}/crates/zeroclaw-skills#zeroclaw-skills 0.8.4",
     "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4",
     "path+file://${repo_root}/crates/zeroclaw-observability#zeroclaw-observability 0.8.4",
     "path+file://${repo_root}/crates/zeroclaw-security#zeroclaw-security 0.8.4",
@@ -68,7 +71,8 @@ cat > "$metadata_file" <<EOF
       {"id": "path+file://${repo_root}/crates/zeroclaw-config#zeroclaw-config 0.8.4", "deps": []},
       {"id": "path+file://${repo_root}/crates/zeroclaw-plugins#zeroclaw-plugins 0.8.4", "deps": [{"pkg": "path+file://${repo_root}/crates/zeroclaw-api#zeroclaw-api 0.8.4"}]},
       {"id": "path+file://${repo_root}/crates/zeroclaw-kernel#zeroclaw-kernel 0.8.4", "deps": [{"pkg": "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-observability#zeroclaw-observability 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-security#zeroclaw-security 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-service#zeroclaw-service 0.8.4"}]},
-      {"id": "path+file://${repo_root}/crates/zeroclaw-runtime#zeroclaw-runtime 0.8.4", "deps": [{"pkg": "path+file://${repo_root}/crates/zeroclaw-kernel#zeroclaw-kernel 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-observability#zeroclaw-observability 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-security#zeroclaw-security 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-service#zeroclaw-service 0.8.4"}]},
+      {"id": "path+file://${repo_root}/crates/zeroclaw-runtime#zeroclaw-runtime 0.8.4", "deps": [{"pkg": "path+file://${repo_root}/crates/zeroclaw-kernel#zeroclaw-kernel 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-skills#zeroclaw-skills 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-observability#zeroclaw-observability 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-security#zeroclaw-security 0.8.4"}, {"pkg": "path+file://${repo_root}/crates/zeroclaw-service#zeroclaw-service 0.8.4"}]},
+      {"id": "path+file://${repo_root}/crates/zeroclaw-skills#zeroclaw-skills 0.8.4", "deps": [{"pkg": "path+file://${repo_root}/crates/zeroclaw-kernel#zeroclaw-kernel 0.8.4"}]},
       {"id": "path+file://${repo_root}/crates/zeroclaw-observability#zeroclaw-observability 0.8.4", "deps": []},
       {"id": "path+file://${repo_root}/crates/zeroclaw-security#zeroclaw-security 0.8.4", "deps": [{"pkg": "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4"}]},
       {"id": "path+file://${repo_root}/crates/zeroclaw-service#zeroclaw-service 0.8.4", "deps": [{"pkg": "path+file://${repo_root}/crates/zeroclaw-i18n#zeroclaw-i18n 0.8.4"}]},
@@ -136,6 +140,9 @@ assert_selection "skip" skip '[]' 'No covered Rust compilation or test paths cha
 printf '%s\n' 'crates/zeroclaw-channels/src/lib.rs' > "$paths_file"
 assert_selection "one package and reverse dependent" scoped '["zeroclaw","zeroclaw-channels"]' '' "$paths_file"
 
+printf '%s\n' 'crates/zeroclaw-skills/src/suggestions.rs' > "$paths_file"
+assert_selection "skills package selects plugin host" scoped '["zeroclaw","zeroclaw-runtime","zeroclaw-skills"]' '' "$paths_file" true
+
 printf '%s\n' 'crates/zeroclaw-api/src/lib.rs' > "$paths_file"
 assert_selection "plugin host from reverse-dependent closure" scoped '["zeroclaw","zeroclaw-api","zeroclaw-plugins"]' '' "$paths_file" true
 
@@ -167,7 +174,7 @@ printf '%s\n' 'build.rs' > "$paths_file"
 assert_selection "root build script" full '[]' '' "$paths_file"
 
 printf '%s\n' 'crates/zeroclaw-i18n/locales/en/cli.ftl' > "$paths_file"
-assert_selection "i18n package locale resource" scoped '["zeroclaw","zeroclaw-i18n","zeroclaw-kernel","zeroclaw-runtime","zeroclaw-security","zeroclaw-service"]' '' "$paths_file" false
+assert_selection "i18n package locale resource" scoped '["zeroclaw","zeroclaw-i18n","zeroclaw-kernel","zeroclaw-runtime","zeroclaw-security","zeroclaw-service","zeroclaw-skills"]' '' "$paths_file" false
 
 printf '%s\n' 'locales/en/cli.ftl' > "$paths_file"
 assert_selection "root package locale resource" full '[]' '' "$paths_file"
@@ -190,6 +197,7 @@ assert_selection "dynamically consumed plugin fixture" full '[]' 'Dynamically co
 for plugin_path in \
     'crates/zeroclaw-plugins/src/lib.rs' \
     'crates/zeroclaw-runtime/src/lib.rs' \
+    'crates/zeroclaw-skills/src/lib.rs' \
     'crates/zeroclaw-config/src/lib.rs' \
     'tests/plugin_channel_runtime_e2e.rs' \
     'Cargo.toml' \

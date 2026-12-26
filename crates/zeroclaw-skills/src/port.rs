@@ -11,7 +11,7 @@ use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::schema::{Config, ExternalRegistry, SkillsPromptInjectionMode};
 use zeroclaw_infra::net_guard::Nat64Prefix;
 
-use crate::ports::skills::{
+use zeroclaw_kernel::ports::skills::{
     PreparedElevatedTool, PreparedSkillEntry, Skill, SkillCreationRequest, SkillReviewRequest,
     SkillRuntimePort, SkillTool,
 };
@@ -268,6 +268,6 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
     }
 }
 
-pub(crate) fn default_skill_runtime_port() -> Arc<dyn SkillRuntimePort> {
+pub fn default_skill_runtime_port() -> Arc<dyn SkillRuntimePort> {
     Arc::new(DefaultSkillRuntimePort)
 }

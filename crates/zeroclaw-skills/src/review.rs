@@ -7,8 +7,8 @@ use zeroclaw_api::tool::Tool;
 use zeroclaw_config::schema::{MultimodalConfig, PacingConfig, SkillImprovementConfig};
 use zeroclaw_providers::{ChatMessage, ModelProvider};
 
-use crate::observability::Observer;
 use crate::tools::skill_manage::{SkillManageTool, SkillViewTool, SkillsListTool};
+use zeroclaw_observability::observability::Observer;
 
 const REVIEW_PROMPT: &str = include_str!("review_prompt.md");
 
@@ -48,7 +48,7 @@ pub async fn maybe_run_skill_review(
     // loop reuses that turn's provider and history, so a provider change it
     // makes itself (the vision route for an image in the history) must ask
     // the same source.
-    capability_binding: Option<&crate::composition::BoundCapabilities>,
+    capability_binding: Option<&zeroclaw_kernel::composition::BoundCapabilities>,
 ) {
     if !config.enabled {
         return;
@@ -90,14 +90,14 @@ pub async fn maybe_run_skill_review(
     let review_config_ref = full_config.unwrap_or(&review_default_config);
     let review_alias = agent_alias.unwrap_or("default");
     let review_security = Arc::new(zeroclaw_config::policy::SecurityPolicy::default());
-    let assembled_review =
-        crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
+    let assembled_review = zeroclaw_kernel::tools::scoped::ScopedToolRegistry::assemble(
+        zeroclaw_kernel::tools::scoped::ScopedAssembly {
             config: review_config_ref,
             agent_alias: review_alias,
             security: &review_security,
-            built: crate::tools::AllToolsResult::from_prebuilt_tools(review_tools),
+            built: zeroclaw_kernel::tools::AllToolsResult::from_prebuilt_tools(review_tools),
             skills: &[],
-            runtime: Arc::new(crate::platform::NativeRuntime::new()),
+            runtime: Arc::new(zeroclaw_kernel::platform::NativeRuntime::new()),
             caller_allowed: None,
             connect_mcp: false,
             // Background post-turn review: never interactive.
@@ -108,8 +108,9 @@ pub async fn maybe_run_skill_review(
             list_deferred_mcp_specs: false,
             emit_assembly_logs: false,
             mcp_registry: None,
-        })
-        .await;
+        },
+    )
+    .await;
     let tools = assembled_review.registry;
     let review_input = build_review_input(&failed_slugs);
 
@@ -131,95 +132,97 @@ pub async fn maybe_run_skill_review(
 
     let result = SKILL_REVIEW_ACTIVE
         .scope((), async {
-            crate::agent::loop_::run_tool_call_loop(crate::agent::loop_::ToolLoop {
-                served_route_sink: None,
-                sop_reassembly: None,
-                capability_binding,
-                exec: crate::agent::loop_::ResolvedAgentExecution::resolve(
-                    crate::agent::loop_::ResolvedModelAccess {
-                        model_provider: provider,
-                        provider_name,
-                        model: model_name,
-                        dispatch_model: model_name,
-                        temperature,
-                    },
-                    crate::agent::loop_::ResolvedIo {
-                        tools_registry: &tools,
-                        observer,
-                        // low so the fork doesn't ramble
-                        silent: true,
-                        live_sop_interactive: false,
-                        approval: None,
-                        multimodal_config: multimodal,
-                        config: full_config,
-                        hooks: None,
-                        activated_tools: None,
-                        model_switch_callback: None,
-                        receipt_generator: None,
-                        // `None` on purpose: the review loop's latest user
-                        // message is the runtime-synthesized review prompt,
-                        // never a user-authored marker, so the gate takes no
-                        // branch here and any marker-shaped tool-result echo
-                        // fails closed to the placeholder degrade instead of
-                        // probing the filesystem.
-                        security: None,
-                    },
-                    crate::agent::loop_::ResolvedRuntimeKnobs {
-                        max_tool_iterations: config.max_review_iterations as usize,
-                        excluded_tools: &[],
-                        dedup_exempt_tools: &[],
-                        pacing,
-                        strict_tool_parsing: false,
-                        // lenient for the restricted fork
-                        parallel_tools: false,
-                        // sequential for the mutation-capable fork
-                        max_tool_result_chars,
-                        // The fork reviews the parent's tool usage, so the
-                        // parent's tool rows must reach the reviewing model.
-                        keep_tool_context_turns: usize::MAX,
-                        context_limits: full_config.zip(agent_alias).map_or_else(
-                            || {
-                                zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(
-                                    context_token_budget,
-                                )
-                            },
-                            |(config, alias)| {
-                                config.resolved_context_limits_for_route(
-                                    alias,
-                                    provider_name,
-                                    model_name,
-                                )
-                            },
-                        ),
-                        context_limits_resolver: None,
-                        knobs: &crate::agent::loop_::LoopKnobs::default(),
-                    },
-                ),
-                history: &mut review_history,
-                // The review fork owns a fresh transcript: no prior trim ran,
-                // so no crumb exists and none can outlive this scoped loop.
-                history_has_trim_breadcrumb: &mut fork_crumb_present,
-                injected_memory_preamble: &mut None,
-                // no human in the loop here
-                channel_name: "skill_review",
-                channel_reply_target: None,
-                cancellation_token: cancellation_token.cloned(),
-                on_delta: None,
-                shared_budget: None,
-                channel: None,
-                collected_receipts: Some(&receipts),
-                event_tx: None,
-                steering: None,
-                new_messages_out: Some(&mut fork_messages),
-                image_cache: None,
-                // Phase 1: stamp Internal/Trusted. Per-transport
-                // stamping lands in a later phase.
-                memory: None,
-                ingress: zeroclaw_api::ingress::IngressContext::sub_turn(),
-                agent_alias,
-                parent_agent_alias: None,
-                turn_id: &turn_id,
-            })
+            zeroclaw_kernel::agent::loop_::run_tool_call_loop(
+                zeroclaw_kernel::agent::loop_::ToolLoop {
+                    served_route_sink: None,
+                    sop_reassembly: None,
+                    capability_binding,
+                    exec: zeroclaw_kernel::agent::loop_::ResolvedAgentExecution::resolve(
+                        zeroclaw_kernel::agent::loop_::ResolvedModelAccess {
+                            model_provider: provider,
+                            provider_name,
+                            model: model_name,
+                            dispatch_model: model_name,
+                            temperature,
+                        },
+                        zeroclaw_kernel::agent::loop_::ResolvedIo {
+                            tools_registry: &tools,
+                            observer,
+                            // low so the fork doesn't ramble
+                            silent: true,
+                            live_sop_interactive: false,
+                            approval: None,
+                            multimodal_config: multimodal,
+                            config: full_config,
+                            hooks: None,
+                            activated_tools: None,
+                            model_switch_callback: None,
+                            receipt_generator: None,
+                            // `None` on purpose: the review loop's latest user
+                            // message is the runtime-synthesized review prompt,
+                            // never a user-authored marker, so the gate takes no
+                            // branch here and any marker-shaped tool-result echo
+                            // fails closed to the placeholder degrade instead of
+                            // probing the filesystem.
+                            security: None,
+                        },
+                        zeroclaw_kernel::agent::loop_::ResolvedRuntimeKnobs {
+                            max_tool_iterations: config.max_review_iterations as usize,
+                            excluded_tools: &[],
+                            dedup_exempt_tools: &[],
+                            pacing,
+                            strict_tool_parsing: false,
+                            // lenient for the restricted fork
+                            parallel_tools: false,
+                            // sequential for the mutation-capable fork
+                            max_tool_result_chars,
+                            // The fork reviews the parent's tool usage, so the
+                            // parent's tool rows must reach the reviewing model.
+                            keep_tool_context_turns: usize::MAX,
+                            context_limits: full_config.zip(agent_alias).map_or_else(
+                                || {
+                                    zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(
+                                        context_token_budget,
+                                    )
+                                },
+                                |(config, alias)| {
+                                    config.resolved_context_limits_for_route(
+                                        alias,
+                                        provider_name,
+                                        model_name,
+                                    )
+                                },
+                            ),
+                            context_limits_resolver: None,
+                            knobs: &zeroclaw_kernel::agent::loop_::LoopKnobs::default(),
+                        },
+                    ),
+                    history: &mut review_history,
+                    // The review fork owns a fresh transcript: no prior trim ran,
+                    // so no crumb exists and none can outlive this scoped loop.
+                    history_has_trim_breadcrumb: &mut fork_crumb_present,
+                    injected_memory_preamble: &mut None,
+                    // no human in the loop here
+                    channel_name: "skill_review",
+                    channel_reply_target: None,
+                    cancellation_token: cancellation_token.cloned(),
+                    on_delta: None,
+                    shared_budget: None,
+                    channel: None,
+                    collected_receipts: Some(&receipts),
+                    event_tx: None,
+                    steering: None,
+                    new_messages_out: Some(&mut fork_messages),
+                    image_cache: None,
+                    // Phase 1: stamp Internal/Trusted. Per-transport
+                    // stamping lands in a later phase.
+                    memory: None,
+                    ingress: zeroclaw_api::ingress::IngressContext::sub_turn(),
+                    agent_alias,
+                    parent_agent_alias: None,
+                    turn_id: &turn_id,
+                },
+            )
             .await
         })
         .await;
@@ -230,7 +233,7 @@ pub async fn maybe_run_skill_review(
             if !summary.is_empty() {
                 println!(
                     "{}",
-                    crate::i18n::get_required_cli_string_with_args(
+                    zeroclaw_i18n::get_required_cli_string_with_args(
                         "cli-skills-review-summary",
                         &[("summary", &summary)],
                     )
@@ -626,7 +629,7 @@ mod tests {
             "mock-provider",
             "mock-model",
             temperature,
-            &crate::observability::noop::NoopObserver,
+            &zeroclaw_observability::observability::noop::NoopObserver,
             &MultimodalConfig::default(),
             &PacingConfig::default(),
             0,

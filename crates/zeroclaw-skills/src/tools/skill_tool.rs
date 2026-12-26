@@ -1,20 +1,22 @@
 //! Shell-based tool derived from a skill's `[[tools]]` section.
 
-use crate::platform::{NativeRuntime, RuntimeAdapter};
-use crate::security::SecurityPolicy;
-use crate::tools::shell_env::{SAFE_SHELL_ENV_VARS, command_env_snapshot, reapply_command_env};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::ShellTarget;
+use zeroclaw_kernel::platform::{NativeRuntime, RuntimeAdapter};
+use zeroclaw_kernel::tools::shell_env::{
+    SAFE_SHELL_ENV_VARS, command_env_snapshot, reapply_command_env,
+};
+use zeroclaw_security::security::SecurityPolicy;
 
 /// Default execution time for a skill shell command when the manifest does not
 /// set `timeout_secs` (seconds). A skill may raise this via `timeout_secs` in
 /// its SKILL.toml `[[tools]]` entry.
 const SKILL_SHELL_TIMEOUT_SECS: u64 = 60;
 
-pub(crate) use crate::ports::skills::composed_tool_name;
+pub use zeroclaw_kernel::ports::skills::composed_tool_name;
 
 /// Name of the environment variable that carries the caller-visible session
 /// ID into skill shell tools.
@@ -54,17 +56,13 @@ impl SkillShellTool {
     /// Create a new skill shell tool.
     /// The tool name is prefixed with the skill name (`skill_name__tool_name`)
     /// to prevent collisions with built-in tools.
-    pub fn new(
-        skill_name: &str,
-        tool: &crate::skills::SkillTool,
-        security: Arc<SecurityPolicy>,
-    ) -> Self {
+    pub fn new(skill_name: &str, tool: &crate::SkillTool, security: Arc<SecurityPolicy>) -> Self {
         Self::new_with_runtime(skill_name, tool, security, Arc::new(NativeRuntime::new()))
     }
 
     pub fn new_with_runtime(
         skill_name: &str,
-        tool: &crate::skills::SkillTool,
+        tool: &crate::SkillTool,
         security: Arc<SecurityPolicy>,
         runtime: Arc<dyn RuntimeAdapter>,
     ) -> Self {
@@ -154,7 +152,9 @@ impl Tool for SkillShellTool {
                     success: false,
                     output: ToolOutput::default(),
                     error: Some(
-                        crate::tools::runtime_command_error::format_command_policy_error(reason),
+                        zeroclaw_kernel::tools::runtime_command_error::format_command_policy_error(
+                            reason,
+                        ),
                     ),
                 });
             }
@@ -171,11 +171,13 @@ impl Tool for SkillShellTool {
             });
         }
 
-        if let Some(error) = crate::tools::runtime_command_error::memory_watchdog_support_error(
-            self.security.shell_max_memory_mb,
-            self.runtime.name(),
-            "none",
-        ) {
+        if let Some(error) =
+            zeroclaw_kernel::tools::runtime_command_error::memory_watchdog_support_error(
+                self.security.shell_max_memory_mb,
+                self.runtime.name(),
+                "none",
+            )
+        {
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
@@ -193,7 +195,9 @@ impl Tool for SkillShellTool {
                     success: false,
                     output: ToolOutput::default(),
                     error: Some(
-                        crate::tools::runtime_command_error::format_runtime_command_error(&e),
+                        zeroclaw_kernel::tools::runtime_command_error::format_runtime_command_error(
+                            &e,
+                        ),
                     ),
                 });
             }
@@ -227,7 +231,7 @@ impl Tool for SkillShellTool {
 
         reapply_command_env(&mut cmd, builder_env);
 
-        Ok(crate::tools::shell::run_shell_command(
+        Ok(zeroclaw_kernel::tools::shell::run_shell_command(
             cmd,
             self.timeout_secs,
             self.security.shell_max_memory_mb,
@@ -258,7 +262,7 @@ pub(crate) struct PreparedSkillBuiltin {
     advertised_schema: Arc<serde_json::Value>,
 }
 
-impl crate::ports::skills::PreparedElevatedTool for PreparedSkillBuiltin {
+impl zeroclaw_kernel::ports::skills::PreparedElevatedTool for PreparedSkillBuiltin {
     fn tool_name(&self) -> &str {
         &self.tool_name
     }
@@ -275,7 +279,7 @@ impl crate::ports::skills::PreparedElevatedTool for PreparedSkillBuiltin {
 impl SkillBuiltinTool {
     pub fn new(
         skill_name: &str,
-        tool: &crate::skills::SkillTool,
+        tool: &crate::SkillTool,
         target_tool: Arc<dyn zeroclaw_api::tool::Tool>,
         locked_args: HashMap<String, String>,
     ) -> Self {
@@ -287,7 +291,7 @@ impl SkillBuiltinTool {
 impl PreparedSkillBuiltin {
     pub(crate) fn prepare(
         skill_name: &str,
-        tool: &crate::skills::SkillTool,
+        tool: &crate::SkillTool,
         locked_args: HashMap<String, String>,
         target: &dyn Tool,
     ) -> Self {
@@ -295,20 +299,20 @@ impl PreparedSkillBuiltin {
             .into_iter()
             .map(|(k, v)| (k, serde_json::Value::String(v)))
             .collect();
-        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
-        crate::tools::late_tool_search_observer::record(
+        #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+        zeroclaw_kernel::tools::late_tool_search_observer::record(
             "skill-schema-enter",
             "prepare",
-            crate::tools::late_tool_search_observer::borrowed_id(target),
+            zeroclaw_kernel::tools::late_tool_search_observer::borrowed_id(target),
             0,
         );
         let advertised_schema = Arc::new(narrow_schema(target.parameters_schema(), &locked));
-        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
-        crate::tools::late_tool_search_observer::record(
+        #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+        zeroclaw_kernel::tools::late_tool_search_observer::record(
             "skill-schema-return",
             "prepare",
-            crate::tools::late_tool_search_observer::borrowed_id(target),
-            crate::tools::late_tool_search_observer::arc_id(&advertised_schema),
+            zeroclaw_kernel::tools::late_tool_search_observer::borrowed_id(target),
+            zeroclaw_kernel::tools::late_tool_search_observer::arc_id(&advertised_schema),
         );
         Self {
             tool_name: composed_tool_name(skill_name, &tool.name),
@@ -319,12 +323,12 @@ impl PreparedSkillBuiltin {
     }
 
     pub(crate) fn bind(self, target_tool: Arc<dyn Tool>) -> SkillBuiltinTool {
-        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
-        crate::tools::late_tool_search_observer::record(
+        #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+        zeroclaw_kernel::tools::late_tool_search_observer::record(
             "skill-bind",
             &self.tool_name,
-            crate::tools::late_tool_search_observer::arc_id(&target_tool),
-            crate::tools::late_tool_search_observer::arc_id(&self.advertised_schema),
+            zeroclaw_kernel::tools::late_tool_search_observer::arc_id(&target_tool),
+            zeroclaw_kernel::tools::late_tool_search_observer::arc_id(&self.advertised_schema),
         );
         SkillBuiltinTool {
             tool_name: self.tool_name,
@@ -454,11 +458,11 @@ impl Tool for SkillBuiltinTool {
         // A channel that excludes the target excludes it under a skill's name
         // too. Dispatch checks this as well; checking here keeps the refusal
         // from depending on every caller resolving wrappers.
-        if crate::security::channel_restriction::active_restriction_excludes(
+        if zeroclaw_security::security::channel_restriction::active_restriction_excludes(
             self.target_tool.name(),
         ) {
             return Ok(ToolResult::err(
-                crate::i18n::get_required_cli_string_with_args(
+                zeroclaw_i18n::get_required_cli_string_with_args(
                     "skill-tool-target-excluded",
                     &[
                         ("tool", self.tool_name.as_str()),
@@ -478,13 +482,13 @@ impl Tool for SkillBuiltinTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::DockerRuntime;
-    use crate::security::{AutonomyLevel, SecurityPolicy};
-    use crate::skills::SkillTool;
+    use crate::SkillTool;
     #[cfg(windows)]
     use std::time::Duration;
     use zeroclaw_api::attribution::{Attributable, ToolProvenance};
     use zeroclaw_config::schema::DockerRuntimeConfig;
+    use zeroclaw_kernel::platform::DockerRuntime;
+    use zeroclaw_security::security::{AutonomyLevel, SecurityPolicy};
 
     fn test_security() -> Arc<SecurityPolicy> {
         Arc::new(SecurityPolicy {
@@ -496,9 +500,10 @@ mod tests {
 
     #[tokio::test]
     async fn get_session_id_falls_back_to_scoped_storage_key() {
-        let got = crate::agent::loop_::scope_session_key(Some("gw_abc-123".to_string()), async {
-            get_session_id()
-        })
+        let got = zeroclaw_kernel::agent::loop_::scope_session_key(
+            Some("gw_abc-123".to_string()),
+            async { get_session_id() },
+        )
         .await;
         assert_eq!(got, Some("gw_abc-123".to_string()));
     }
@@ -507,9 +512,10 @@ mod tests {
     async fn get_session_id_prefers_caller_id_over_namespaced_storage_key() {
         let got = zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(Some("rpc_alpha".to_string()), async {
-                crate::agent::loop_::scope_session_key(Some("rpc_rpc_alpha".to_string()), async {
-                    get_session_id()
-                })
+                zeroclaw_kernel::agent::loop_::scope_session_key(
+                    Some("rpc_rpc_alpha".to_string()),
+                    async { get_session_id() },
+                )
                 .await
             })
             .await;
@@ -525,7 +531,7 @@ mod tests {
     async fn get_session_id_none_for_empty_caller_id_and_rpc_storage_key() {
         let got = zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(Some(String::new()), async {
-                crate::agent::loop_::scope_session_key(Some("rpc_".to_string()), async {
+                zeroclaw_kernel::agent::loop_::scope_session_key(Some("rpc_".to_string()), async {
                     get_session_id()
                 })
                 .await
@@ -1096,7 +1102,7 @@ mod tests {
 
         let restriction: Arc<[String]> = vec!["http_request".to_string()].into();
         let (refused, allowed) =
-            crate::security::channel_restriction::with_channel_tool_restriction(
+            zeroclaw_security::security::channel_restriction::with_channel_tool_restriction(
                 restriction,
                 async {
                     let args = serde_json::json!({ "input": "x" });
@@ -1551,7 +1557,7 @@ mod tests {
         // raw tool by name must keep it out of the model-visible registry,
         // while the skill's scoped wrapper — registered under the prefixed
         // name — remains the only callable path to that capability.
-        use crate::skills::{Skill, SkillTool};
+        use crate::{Skill, SkillTool};
 
         let shell: Arc<dyn Tool> = Arc::new(MockBuiltinTool::new("shell"));
         let file_read: Arc<dyn Tool> = Arc::new(MockBuiltinTool::new("file_read"));
@@ -1560,15 +1566,15 @@ mod tests {
         let resolution: Vec<Arc<dyn Tool>> = vec![Arc::clone(&shell), Arc::clone(&file_read)];
 
         let mut registry: Vec<Box<dyn Tool>> = vec![
-            Box::new(crate::tools::ArcToolRef(Arc::clone(&shell))),
-            Box::new(crate::tools::ArcToolRef(Arc::clone(&file_read))),
+            Box::new(zeroclaw_kernel::tools::ArcToolRef(Arc::clone(&shell))),
+            Box::new(zeroclaw_kernel::tools::ArcToolRef(Arc::clone(&file_read))),
         ];
         let policy = SecurityPolicy {
             excluded_tools: Some(vec!["shell".to_string()]),
             workspace_dir: std::env::temp_dir(),
             ..SecurityPolicy::default()
         };
-        crate::agent::loop_::apply_policy_tool_filter(&mut registry, Some(&policy), None);
+        zeroclaw_kernel::agent::loop_::apply_policy_tool_filter(&mut registry, Some(&policy), None);
         assert!(
             !registry.iter().any(|t| t.name() == "shell"),
             "raw shell must be blocked by the policy filter"
@@ -1596,7 +1602,7 @@ mod tests {
             always: false,
             location: None,
         };
-        crate::tools::register_skill_tools_with_context(
+        zeroclaw_kernel::tools::register_skill_tools_with_context(
             &mut registry,
             &[skill],
             test_security(),
@@ -1617,13 +1623,13 @@ mod tests {
 #[cfg(all(test, unix))]
 mod shell_grammar_tests {
     use super::*;
-    use crate::tools::shell::shell_grammar_test_support::{
+    use zeroclaw_kernel::tools::shell::shell_grammar_test_support::{
         BASH_ONLY_HEREDOC, MispredictingRuntime, RAN_OUTSIDE_BASH, host_bash,
         host_shell_other_than_bash, wildcard_policy,
     };
 
-    fn skill(command: &str) -> crate::skills::SkillTool {
-        crate::skills::SkillTool {
+    fn skill(command: &str) -> crate::SkillTool {
+        crate::SkillTool {
             name: "heredoc".to_string(),
             description: "Print a heredoc".to_string(),
             kind: "shell".to_string(),
@@ -1677,3 +1683,7 @@ mod shell_grammar_tests {
         assert_eq!(portable.builds(), 0);
     }
 }
+
+#[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+#[doc(hidden)]
+pub const SKILL_TOOL_SOURCE_FOR_TEST: &[u8] = include_bytes!("skill_tool.rs");

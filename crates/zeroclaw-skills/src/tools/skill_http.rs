@@ -32,13 +32,9 @@ impl SkillHttpTool {
     /// Create a new skill HTTP tool with the runtime's parsed NAT64 snapshot.
     /// The tool name is prefixed with the skill name (`skill_name__tool_name`)
     /// to prevent collisions with built-in tools.
-    pub fn new(
-        skill_name: &str,
-        tool: &crate::skills::SkillTool,
-        nat64_prefixes: &[Nat64Prefix],
-    ) -> Self {
+    pub fn new(skill_name: &str, tool: &crate::SkillTool, nat64_prefixes: &[Nat64Prefix]) -> Self {
         Self {
-            tool_name: crate::ports::skills::composed_tool_name(skill_name, &tool.name),
+            tool_name: zeroclaw_kernel::ports::skills::composed_tool_name(skill_name, &tool.name),
             tool_description: tool.description.clone(),
             url_template: tool.command.clone(),
             args: tool.args.clone(),
@@ -182,7 +178,7 @@ impl SkillHttpTool {
         .unwrap_or_else(|_| ToolResult {
             success: false,
             output: ToolOutput::default(),
-            error: Some(crate::i18n::get_required_cli_string(
+            error: Some(zeroclaw_i18n::get_required_cli_string(
                 "skill-http-request-timeout",
             )),
         })
@@ -307,7 +303,7 @@ impl Tool for SkillHttpTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::skills::SkillTool;
+    use crate::SkillTool;
     use serde_json::json;
     use std::cell::Cell;
     use zeroclaw_api::attribution::{Attributable, ToolProvenance};
@@ -623,7 +619,7 @@ mod tests {
         assert!(result.output.is_empty());
         assert_eq!(
             result.error,
-            Some(crate::i18n::get_required_cli_string(
+            Some(zeroclaw_i18n::get_required_cli_string(
                 "skill-http-request-timeout"
             ))
         );
@@ -655,7 +651,7 @@ mod tests {
         assert!(result.output.is_empty());
         assert_eq!(
             result.error,
-            Some(crate::i18n::get_required_cli_string(
+            Some(zeroclaw_i18n::get_required_cli_string(
                 "skill-http-request-timeout"
             ))
         );

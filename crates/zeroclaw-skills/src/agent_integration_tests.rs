@@ -1,21 +1,21 @@
 //! Cross-subsystem tests exercising `Agent` together with the default
 //! `skills` runtime port.
 
-use crate::agent::agent::Agent;
-use crate::agent::dispatcher::NativeToolDispatcher;
-use crate::observability::Observer;
-use crate::ports::skills::{Skill, SkillTool};
-use crate::security::SecurityPolicy;
-use crate::tools::{self, Tool};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
 use zeroclaw_api::memory_traits::{MemoryCategory, PrincipalScope};
 use zeroclaw_config::schema::{AliasedAgentConfig, Config, MemoryConfig, ResolvedRuntime};
+use zeroclaw_kernel::agent::agent::Agent;
+use zeroclaw_kernel::agent::dispatcher::NativeToolDispatcher;
+use zeroclaw_kernel::ports::skills::{Skill, SkillTool};
+use zeroclaw_kernel::tools::{self, Tool};
 use zeroclaw_memory::Memory;
+use zeroclaw_observability::observability::Observer;
 use zeroclaw_providers::{
     ChatMessage, ChatRequest, ChatResponse, ConversationMessage, ModelProvider,
 };
+use zeroclaw_security::security::SecurityPolicy;
 
 zeroclaw_api::mock_tool_attribution!(NamedMockTool);
 
@@ -133,14 +133,14 @@ async fn native_memory_registry(
     memory: Arc<dyn Memory>,
     security: Arc<SecurityPolicy>,
     skills: &[Skill],
-) -> crate::tools::scoped::ScopedToolRegistry {
+) -> zeroclaw_kernel::tools::scoped::ScopedToolRegistry {
     let config = Config::default();
-    let built = crate::tools::all_tools_with_runtime_context(
+    let built = zeroclaw_kernel::tools::all_tools_with_runtime_context(
         Arc::new(config.clone()),
         &security,
         &zeroclaw_config::schema::RiskProfileConfig::default(),
         "default",
-        Arc::new(crate::platform::NativeRuntime::new()),
+        Arc::new(zeroclaw_kernel::platform::NativeRuntime::new()),
         memory,
         None,
         None,
@@ -161,23 +161,25 @@ async fn native_memory_registry(
         None,
     )
     .unwrap();
-    crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
-        interactive: false,
-        config: &config,
-        agent_alias: "default",
-        security: &security,
-        built,
-        skills,
-        runtime: Arc::new(crate::platform::NativeRuntime::new()),
-        caller_allowed: None,
-        connect_mcp: false,
-        connect_peripherals: false,
-        exclude_memory: false,
-        acp_delivery: false,
-        list_deferred_mcp_specs: false,
-        emit_assembly_logs: false,
-        mcp_registry: None,
-    })
+    zeroclaw_kernel::tools::scoped::ScopedToolRegistry::assemble(
+        zeroclaw_kernel::tools::scoped::ScopedAssembly {
+            interactive: false,
+            config: &config,
+            agent_alias: "default",
+            security: &security,
+            built,
+            skills,
+            runtime: Arc::new(zeroclaw_kernel::platform::NativeRuntime::new()),
+            caller_allowed: None,
+            connect_mcp: false,
+            connect_peripherals: false,
+            exclude_memory: false,
+            acp_delivery: false,
+            list_deferred_mcp_specs: false,
+            emit_assembly_logs: false,
+            mcp_registry: None,
+        },
+    )
     .await
     .registry
 }
@@ -200,7 +202,7 @@ async fn routing_rebinds_memory_skill_aliases_to_the_owners_private_plane() {
         .unwrap();
 
     let security = Arc::new(SecurityPolicy::default());
-    let delegate = Arc::new(crate::tools::DelegateTool::new(
+    let delegate = Arc::new(zeroclaw_kernel::tools::DelegateTool::new(
         HashMap::new(),
         None,
         Arc::clone(&security),
@@ -235,7 +237,8 @@ async fn routing_rebinds_memory_skill_aliases_to_the_owners_private_plane() {
         location: None,
     }];
     let tool_name = |name: &str| format!("notes__{name}");
-    let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
+    let observer: Arc<dyn Observer> =
+        Arc::from(zeroclaw_observability::observability::NoopObserver {});
     let mut agent = Agent::builder()
         .model_provider(Box::new(StubProvider {
             native_tools: false,
@@ -374,14 +377,17 @@ fn build_system_prompt_with_dispatcher_uses_assembled_skill_tool_names() {
         zeroclaw_memory::create_memory(&memory_cfg, workspace.path(), None)
             .expect("memory creation should succeed"),
     );
-    let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
+    let observer: Arc<dyn Observer> =
+        Arc::from(zeroclaw_observability::observability::NoopObserver {});
     let agent = Agent::builder()
         .model_provider(Box::new(StubProvider {
             native_tools: false,
         }))
-        .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
-            vec![Box::new(NamedMockTool::new("ops__shell"))],
-        ))
+        .tools(
+            zeroclaw_kernel::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+                NamedMockTool::new("ops__shell"),
+            )]),
+        )
         .skills(vec![make_skill("ops", &["fetch", "shell"])])
         .memory(mem)
         .observer(observer)
@@ -419,7 +425,8 @@ fn streamed_provider_switch_refreshes_active_loop_skills_prompt() {
         zeroclaw_memory::create_memory(&memory_cfg, workspace.path(), None)
             .expect("memory creation should succeed"),
     );
-    let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
+    let observer: Arc<dyn Observer> =
+        Arc::from(zeroclaw_observability::observability::NoopObserver {});
     let config = AliasedAgentConfig {
         resolved: ResolvedRuntime {
             strict_tool_parsing: true,
@@ -444,9 +451,11 @@ fn streamed_provider_switch_refreshes_active_loop_skills_prompt() {
         .model_provider(Box::new(StubProvider {
             native_tools: false,
         }))
-        .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
-            vec![Box::new(NamedMockTool::new("mock_tool"))],
-        ))
+        .tools(
+            zeroclaw_kernel::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+                NamedMockTool::new("mock_tool"),
+            )]),
+        )
         .memory(mem)
         .observer(observer)
         .tool_dispatcher(Box::new(NativeToolDispatcher))
@@ -606,7 +615,7 @@ fn from_config_policy_filter_blocks_raw_target_but_keeps_scoped_wrapper() {
         workspace_dir: std::env::temp_dir(),
         ..SecurityPolicy::default()
     };
-    crate::agent::loop_::apply_policy_tool_filter(&mut tools, Some(&policy), None);
+    zeroclaw_kernel::agent::loop_::apply_policy_tool_filter(&mut tools, Some(&policy), None);
     assert!(
         !tools.iter().any(|t| t.name() == "shell"),
         "raw shell must be removed by the allowlist on the from_config path"

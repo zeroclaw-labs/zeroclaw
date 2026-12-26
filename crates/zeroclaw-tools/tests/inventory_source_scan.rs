@@ -22,7 +22,7 @@ const SOURCE_TREES: [&str; 5] = [
     "crates/zeroclaw-tools/src",
     "crates/zeroclaw-kernel/src/tools",
     "crates/zeroclaw-runtime/src/cron/tools",
-    "crates/zeroclaw-runtime/src/skills/tools",
+    "crates/zeroclaw-skills/src/tools",
     "crates/zeroclaw-runtime/src/sop/tools",
 ];
 
@@ -221,7 +221,7 @@ fn scan_reads_both_source_trees_and_patterns() {
         ("delegate", "crates/zeroclaw-kernel/src/tools/"),
         ("cron_add", "crates/zeroclaw-runtime/src/cron/tools/"),
         ("schedule", "crates/zeroclaw-runtime/src/cron/tools/"),
-        ("read_skill", "crates/zeroclaw-runtime/src/skills/tools/"),
+        ("read_skill", "crates/zeroclaw-skills/src/tools/"),
         ("sop_list", "crates/zeroclaw-runtime/src/sop/tools/"),
     ] {
         assert!(

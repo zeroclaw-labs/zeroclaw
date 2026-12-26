@@ -3,7 +3,7 @@ name = "zeroclaw-runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Miscellaneous ZeroClaw subsystems: security, observability, gateway, cron, SOP, skills, hardware, TUI, and more."
+description = "Miscellaneous ZeroClaw subsystems: security, observability, gateway, cron, SOP, hardware, TUI, and more."
 repository.workspace = true
 homepage.workspace = true
 publish = true
@@ -28,6 +28,7 @@ zeroclaw-memory.workspace = true
 zeroclaw-tools.workspace = true
 zeroclaw-sop-graph.workspace = true
 zeroclaw-kernel.workspace = true
+zeroclaw-skills.workspace = true
 zeroclaw-plugins = { workspace = true, optional = true }
 zeroclaw-tool-call-parser.workspace = true
 anyhow = "1.0"
@@ -129,6 +130,7 @@ browser-native = ["zeroclaw-kernel/browser-native"]
 plugins-wasm = [
     "dep:zeroclaw-plugins",
     "zeroclaw-kernel/plugins-wasm",
+    "zeroclaw-skills/plugins-wasm",
     "zeroclaw-plugins/plugins-wasmtime",
 ]
 # Adds the Cranelift JIT to the plugin host so a `.wasm` component can be
@@ -140,6 +142,7 @@ plugins-wasm = [
 plugins-wasm-cranelift = [
     "plugins-wasm",
     "zeroclaw-kernel/plugins-wasm-cranelift",
+    "zeroclaw-skills/plugins-wasm-cranelift",
     "zeroclaw-plugins/plugins-wasm-cranelift",
 ]
 webauthn = ["zeroclaw-kernel/webauthn", "zeroclaw-security/webauthn"]
@@ -164,7 +167,7 @@ sandbox-bubblewrap = ["zeroclaw-kernel/sandbox-bubblewrap", "zeroclaw-security/s
 # zeroclaw-channels and zeroclaw-gateway). Off by default and never enabled by
 # any production dependency edge, so these helpers are absent from shipped
 # builds.
-test-util = ["zeroclaw-kernel/test-util"]
+test-util = ["zeroclaw-kernel/test-util", "zeroclaw-skills/test-util"]
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
@@ -197,6 +200,7 @@ zeroclaw-config = { workspace = true, features = ["test-helpers"] }
 zeroclaw-security = { workspace = true, features = ["test-util"] }
 # Test-only kernel helpers (e.g. late_tool_search_observer) for cross-subsystem tests.
 zeroclaw-kernel = { workspace = true, features = ["test-util"] }
+zeroclaw-skills = { workspace = true, features = ["test-util"] }
 
 # Channel features (forwarded to zeroclaw-channels)
 

@@ -377,7 +377,7 @@ impl SkillManageTool {
         // full audit below catches the broader issues (symlinks introduced into
         // the dir, oversized files, script files when scripts are disabled).
         if let Ok(written) = tokio::fs::read_to_string(md_path).await
-            && let Err(e) = crate::skills::improver::validate_skill_content(&written)
+            && let Err(e) = crate::improver::validate_skill_content(&written)
         {
             restore_snapshot(md_path, pre_snapshot.as_deref()).await;
             return Err(format!(
@@ -385,9 +385,9 @@ impl SkillManageTool {
             ));
         }
 
-        let report = match crate::skills::audit::audit_skill_directory_with_options(
+        let report = match crate::audit::audit_skill_directory_with_options(
             canonical_skill_dir,
-            crate::skills::audit::SkillAuditOptions {
+            crate::audit::SkillAuditOptions {
                 allow_scripts: self.allow_scripts,
             },
         ) {
@@ -470,10 +470,8 @@ impl SkillManageTool {
             });
         }
 
-        let mut improver = crate::skills::improver::SkillImprover::new(
-            self.workspace_dir.clone(),
-            self.config.clone(),
-        );
+        let mut improver =
+            crate::improver::SkillImprover::new(self.workspace_dir.clone(), self.config.clone());
         if !improver.should_improve_skill(slug) {
             return Ok(ToolResult {
                 success: false,
@@ -606,9 +604,9 @@ impl SkillManageTool {
         tokio::fs::write(&target, content.as_bytes()).await?;
 
         // Post-mutation install/load audit under the active script policy.
-        let report = match crate::skills::audit::audit_skill_directory_with_options(
+        let report = match crate::audit::audit_skill_directory_with_options(
             &canonical_skill_dir,
-            crate::skills::audit::SkillAuditOptions {
+            crate::audit::SkillAuditOptions {
                 allow_scripts: self.allow_scripts,
             },
         ) {

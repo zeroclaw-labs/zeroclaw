@@ -32,6 +32,7 @@ PLUGIN_HOST_PATH_PREFIXES = (
     "crates/zeroclaw-plugins/",
     "crates/zeroclaw-kernel/",
     "crates/zeroclaw-runtime/",
+    "crates/zeroclaw-skills/",
     "crates/zeroclaw-config/",
     "wit/",
 )
