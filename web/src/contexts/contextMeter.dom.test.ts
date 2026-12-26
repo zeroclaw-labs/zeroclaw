@@ -60,12 +60,17 @@ class MeterSocket implements SessionSocket {
   sendApprovalResponse(): void {}
 }
 
-async function mountMeter() {
+async function mountMeter(options: { conversationPerSocket?: boolean } = {}) {
   localStorage.clear();
   localStorage.setItem('zeroclaw_active_session.ops', 'meter-session');
-  const socket = new MeterSocket();
+  let socket = new MeterSocket();
+  const sockets: MeterSocket[] = [];
   const runtime: AgentSessionRuntime = {
-    createSocket: () => socket,
+    createSocket: () => {
+      socket = new MeterSocket();
+      sockets.push(socket);
+      return socket;
+    },
     getMessages: async (sessionId) => ({ session_id: sessionId, session_persistence: true, messages: [] }),
     getState: async (sessionId) => ({ session_id: sessionId, state: 'idle' }),
     delete: async () => ({ deleted: true }),
@@ -91,7 +96,9 @@ async function mountMeter() {
           } }, createElement(AgentChatInner, { agentAlias: 'ops' }))),
       })));
   });
-  assert.ok(socket.onMessage, 'the real AgentProvider installs the receiving callback');
+  if (!options.conversationPerSocket) {
+    assert.ok(socket.onMessage, 'the real AgentProvider installs the receiving callback');
+  }
   assert.ok(current?.hydrated, 'chat hydration completes before events are delivered');
   function button(label: string) {
     const el = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === label);
@@ -99,13 +106,18 @@ async function mountMeter() {
     return el;
   }
   return {
-    socket,
+    get socket() { return socket; },
+    sockets,
+    context: () => current,
     button,
     text: () => container.textContent ?? '',
     async click(label: string) {
       await act(async () => { button(label).click(); });
     },
     async refreshModels() { await act(async () => { current?.refreshModels(); }); },
+    async switchModel(model: string) { await act(async () => { await current?.switchModel(model); }); },
+    async clearAllMessages() { await act(async () => { current?.clearAllMessages(); }); },
+    async sendMessage(content: string) { await act(async () => { current?.sendMessage(content); }); },
     async receive(frame: WsMessage) {
       await act(async () => { socket.onMessage?.(frame); });
     },
@@ -285,7 +297,10 @@ test('Codex usage displays the server-selected route before the first message', 
       checks += 1;
       return { ...usageFrame(37), route: 'openai.fixture' };
     };
-    await chat.receive({ type: 'session_start', session_id: 'meter-session', message_count: 0 });
+    await chat.receive({
+      type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: true,
+    });
     await chat.click('Codex usage');
     assert.equal(checks, 0, 'opening the panel must not poll');
     await chat.click('Check Codex usage');
@@ -298,11 +313,147 @@ test('Codex usage displays the server-selected route before the first message', 
   }
 });
 
+test('Codex usage hides unless the active route supports native Codex checks', async () => {
+  const chat = await mountMeter();
+  try {
+    assert.doesNotMatch(chat.text(), /Codex usage/, 'hidden before session_start');
+    await chat.receive({
+      type: 'session_start', session_id: 'meter-session', message_count: 0,
+    });
+    assert.doesNotMatch(chat.text(), /Codex usage/, 'hidden when flag is absent');
+    await chat.receive({
+      type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: false,
+    });
+    assert.doesNotMatch(chat.text(), /Codex usage/, 'hidden on non-Codex route');
+    await chat.refreshModels();
+    assert.doesNotMatch(chat.text(), /Codex usage/, 'stays hidden after model refresh');
+
+    await chat.receive({
+      type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: true,
+    });
+    assert.match(chat.text(), /Codex usage/, 'shown on native Codex route');
+
+    await chat.receive({ ...done(), codex_usage_available: false });
+    assert.doesNotMatch(chat.text(), /Codex usage/, 'hides after in-turn switch off Codex');
+
+    await chat.receive({ ...done(), codex_usage_available: true });
+    assert.match(chat.text(), /Codex usage/, 'shows after in-turn switch onto Codex');
+
+    await chat.receive(done());
+    assert.match(chat.text(), /Codex usage/, 'done omitting flag preserves current state');
+
+    const staleClose = chat.socket.onClose;
+    await chat.switchSession();
+    assert.doesNotMatch(chat.text(), /Codex usage/, 'hides until the new session reports availability');
+
+    await chat.receive({
+      type: 'session_start', session_id: 'next-meter-session', message_count: 0,
+      codex_usage_available: true,
+    });
+    assert.match(chat.text(), /Codex usage/, 'shows after new session confirms Codex route');
+
+    await act(async () => { staleClose?.(new CloseEvent('close')); });
+    assert.match(chat.text(), /Codex usage/, 'stale socket close must not clobber active socket');
+
+    await act(async () => { chat.socket.onClose?.(new CloseEvent('close')); });
+    assert.doesNotMatch(chat.text(), /Codex usage/, 'active socket close resets availability');
+  } finally {
+    await chat.unmount();
+  }
+});
+
+test('Codex usage resets on direct socket replacement in switchModel and clearAllMessages', async () => {
+  const chat = await mountMeter();
+  try {
+    const initialSocket = chat.socket;
+    await chat.receive({
+      type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: true,
+    });
+    assert.match(chat.text(), /Codex usage/, 'shown on initial Codex socket');
+
+    await chat.switchModel('anthropic.other');
+    assert.notEqual(chat.socket, initialSocket, 'switchModel replaces the socket directly');
+    assert.doesNotMatch(chat.text(), /Codex usage/, 'switchModel hides stale availability immediately');
+    assert.equal(chat.context()?.codexUsageAvailable, false);
+
+    // Confirm on the replacement socket so the model-switch watchdog is cleared.
+    await chat.receive({
+      type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: true,
+    });
+    assert.match(chat.text(), /Codex usage/, 'shown again after replacement session_start');
+
+    const switchedSocket = chat.socket;
+    await chat.clearAllMessages();
+    assert.notEqual(chat.socket, switchedSocket, 'clearAllMessages replaces the socket directly');
+    assert.doesNotMatch(chat.text(), /Codex usage/, 'clearAllMessages hides stale availability immediately');
+    assert.equal(chat.context()?.codexUsageAvailable, false);
+  } finally {
+    await chat.unmount();
+  }
+});
+
+test('Codex usage follows aborted, error, and idle status frames', async () => {
+  const chat = await mountMeter();
+  try {
+    await chat.receive({
+      type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: false,
+    });
+    for (const type of ['aborted', 'error', 'codex_usage_status'] as const) {
+      await chat.receive({ type, codex_usage_available: true });
+      assert.match(chat.text(), /Codex usage/, `${type} shows the button`);
+      await chat.receive({ type });
+      assert.match(chat.text(), /Codex usage/, `${type} without the flag keeps state`);
+      await chat.receive({ type, codex_usage_available: false });
+      assert.doesNotMatch(chat.text(), /Codex usage/, `${type} hides the button`);
+    }
+  } finally {
+    await chat.unmount();
+  }
+});
+
+test('perSocket chat ignores codex_usage_available on done frames', async () => {
+  const { setOidcSession } = await import('../lib/auth.ts');
+  let chat: Awaited<ReturnType<typeof mountMeter>> | undefined;
+  try {
+    setOidcSession({
+      kind: 'oidc', provider: 'oidc.fixture', principal_id: 'core-admin', display_name: 'Core Admin',
+      admin: true, expires_at: 2_000_000_000, csrf_token: 'synthetic',
+      features: { chat: true, operator_pages: true, core_sessions: true },
+    });
+    chat = await mountMeter({ conversationPerSocket: true });
+    assert.equal(chat.context()?.conversationPerSocket, true);
+    await chat.sendMessage('start conversation');
+    assert.ok(chat.socket.onMessage, 'sending on perSocket creates and wires a socket');
+    await chat.receive({
+      type: 'session_start', session_id: 'ephemeral-session', message_count: 0,
+      codex_usage_available: true,
+    });
+    assert.equal(chat.context()?.codexUsageAvailable, false);
+    assert.doesNotMatch(chat.text(), /Codex usage/);
+
+    await chat.receive({ ...done(), codex_usage_available: true });
+    assert.equal(chat.context()?.codexUsageAvailable, false, 'perSocket ignores done flag');
+    assert.doesNotMatch(chat.text(), /Codex usage/);
+  } finally {
+    await chat?.unmount();
+    setOidcSession(null);
+  }
+});
+
 test('Codex usage displays only reported windows, without hiding real zero or unknown values', async () => {
   const chat = await mountMeter();
   try {
     const weekly = { used_percent: 2, resets_at: '2027-01-15T12:00:00Z' };
     chat.socket.usage = async () => ({ ...usageFrame(37), five_hour: null, weekly });
+    await chat.receive({
+      type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: true,
+    });
     await chat.click('Codex usage');
     await chat.click('Check Codex usage');
     assert.match(chat.text(), /Weekly window2% usedResets /);
@@ -324,6 +475,10 @@ test('Codex usage waits for a running turn without reporting a route error or au
   try {
     let checks = 0;
     chat.socket.usage = async () => { checks += 1; return usageFrame(12); };
+    await chat.receive({
+      type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: true,
+    });
     await chat.receive({ type: 'chunk', content: 'working' });
     await chat.click('Codex usage');
     assert.equal(chat.button('Check Codex usage').disabled, true);
@@ -347,6 +502,10 @@ test('Loading the model picker label does not clear usage for the same socket', 
   modelPickerProperty = new Promise((resolve) => { loaded = resolve; });
   const chat = await mountMeter();
   try {
+    await chat.receive({
+      type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: true,
+    });
     assert.doesNotMatch(chat.text(), /openai\.picker-label/);
     chat.socket.usage = async () => usageFrame(37);
     await chat.click('Codex usage');
@@ -365,6 +524,10 @@ test('Loading the model picker label does not clear usage for the same socket', 
 test('Codex usage clears on session change and an ambiguous model refresh; late replies stay hidden', async () => {
   const chat = await mountMeter();
   try {
+    await chat.receive({
+      type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: true,
+    });
     await chat.click('Codex usage');
     assert.doesNotMatch(chat.text(), /% used/);
     chat.socket.usage = async (sessionId) => {
@@ -386,11 +549,16 @@ test('Codex usage clears on session change and an ambiguous model refresh; late 
     await chat.switchSession();
     await act(async () => { deliver(usageFrame(87)); });
     assert.doesNotMatch(chat.text(), /87% used/);
+    await chat.receive({
+      type: 'session_start', session_id: 'next-meter-session', message_count: 0,
+      codex_usage_available: true,
+    });
 
     chat.socket.usage = async (sessionId) => {
       assert.equal(sessionId, 'next-meter-session');
       return usageFrame(3);
     };
+    await chat.click('Codex usage');
     await chat.click('Check Codex usage');
     assert.match(chat.text(), /3% used/);
   } finally {
@@ -402,6 +570,10 @@ test('Codex usage clears on same-tab credential changes and hides on loss of ope
   const { setToken, setOidcSession } = await import('../lib/auth.ts');
   const chat = await mountMeter();
   try {
+    await chat.receive({
+      type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: true,
+    });
     await act(async () => { setToken('synthetic-pairing-one'); });
     await chat.click('Codex usage');
     chat.socket.usage = async () => usageFrame(29);

@@ -2464,10 +2464,12 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("hopscotch", "Hopscotch", false),
             ("obscurify", "Obscurify.ai", false),
             ("inference_net", "Inference.net", false),
+            ("sidehop", "Sidehop", false),
             ("martllm", "MartLLM", false),
             ("atmorouter", "AtmoRouter", false),
             ("aigrow", "AIGROW", false),
             ("synap402", "Synap", false),
+            ("gmicloud", "GMI Cloud", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
             ("opencode", "OpenCode", false),
@@ -3156,6 +3158,36 @@ model = "{MODEL}"
         assert!(
             create_model_provider("aigrow", Some("provider-test-credential")).is_ok(),
             "AIGROW should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn gmicloud_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let gmicloud = providers
+            .iter()
+            .find(|provider| provider.name == "gmicloud")
+            .expect("GMI Cloud provider should be listed");
+        assert_eq!(gmicloud.display_name, "GMI Cloud");
+        assert_eq!(canonicalize_v2_model_provider_name("gmicloud"), "gmicloud");
+        assert!(
+            create_model_provider("gmicloud", Some("provider-test-credential")).is_ok(),
+            "GMI Cloud should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn sidehop_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let sidehop = providers
+            .iter()
+            .find(|provider| provider.name == "sidehop")
+            .expect("Sidehop provider should be listed");
+        assert_eq!(sidehop.display_name, "Sidehop");
+        assert_eq!(canonicalize_v2_model_provider_name("sidehop"), "sidehop");
+        assert!(
+            create_model_provider("sidehop", Some("provider-test-credential")).is_ok(),
+            "Sidehop should construct through the OpenAI-compatible family factory"
         );
     }
 
