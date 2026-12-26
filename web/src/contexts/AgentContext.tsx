@@ -7,6 +7,15 @@ import type {
   WsMessage,
 } from '@/types/api';
 import {
+  dropExpiredPendingAsks,
+  enqueuePendingAsk,
+  msUntilNextPendingAskExpiry,
+  pendingAskFromFrame,
+  removePendingAsk,
+  type AskReply,
+  type PendingAsk,
+} from '@/lib/askResponse.logic';
+import {
   WebSocketClient,
   WS_CLOSE_ACCESS_LOST,
   WS_CLOSE_CONVERSATION_CLOSED,
@@ -226,6 +235,14 @@ export interface AgentContextValue {
    */
   pendingApproval: PendingApproval | null;
   respondToApproval: (decision: ApprovalDecision) => void;
+  /**
+   * Oldest waiting `ask_user` / escalate question, or null. Later
+   * `ask_request` frames stay queued behind it. Cleared for a question once
+   * the user answers or dismisses it, its timeout elapses, or the socket
+   * that carried it closes.
+   */
+  pendingAsk: PendingAsk | null;
+  respondToAsk: (reply: AskReply) => void;
   // Context window tracking (from "done" WS frames).
   contextMaxTokens: number | null;
   contextModelWindow: number | null;
@@ -317,6 +334,7 @@ export interface SessionSocket {
   sendMessage(content: string): void;
   checkCodexUsage?(expectedSessionId: string): Promise<unknown>;
   sendApprovalResponse(requestId: string, decision: ApprovalDecision): void;
+  sendAskResponse(requestId: string, reply: AskReply): void;
   abortSession?(): Promise<void>;
   closeSession?(): Promise<void>;
 }
@@ -506,6 +524,10 @@ export function AgentProvider({
   // loads it again.
   const hydrationFailedRef = useRef<string | null>(null);
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
+  // Arrival order is the display order. The gateway can park more than one
+  // `ask_request` on the same socket when tools run together.
+  const [pendingAsks, setPendingAsks] = useState<PendingAsk[]>([]);
+  const pendingAsk = pendingAsks[0] ?? null;
   // Context window tracking (from "done" WS frames).
   const [contextLimits, setContextLimits] = useState(EMPTY_CONTEXT_LIMITS);
   // Count and provenance move together, including batched socket frames.
@@ -530,6 +552,9 @@ export function AgentProvider({
   // close may clear the banner; a stale close must not wipe an approval a
   // newer socket owns. See the onClose handler in attachSocketCallbacks.
   const approvalSocketVersionRef = useRef<number | null>(null);
+  // Socket generation that delivered the live `ask_request`, or null. Same
+  // ownership rule as approvals: only that socket's close may drop the prompt.
+  const askSocketVersionRef = useRef<number | null>(null);
   const localMessageMutationVersionRef = useRef(0);
   // Rebuild callbacks intentionally retain the dependency shape already on
   // master. These mirrors still make their async work use the latest session
@@ -863,6 +888,22 @@ export function AgentProvider({
     }, remainingMs);
     return () => clearTimeout(id);
   }, [pendingApproval]);
+
+  // Auto-clear waiting questions when their backend timeout elapses. A later
+  // question can expire while an earlier one is still on screen.
+  useEffect(() => {
+    if (pendingAsks.length === 0) return;
+    const remainingMs = msUntilNextPendingAskExpiry(pendingAsks, Date.now());
+    if (remainingMs === null) return;
+    if (remainingMs <= 0) {
+      setPendingAsks((queue) => dropExpiredPendingAsks(queue, Date.now()));
+      return;
+    }
+    const id = setTimeout(() => {
+      setPendingAsks((queue) => dropExpiredPendingAsks(queue, Date.now()));
+    }, remainingMs);
+    return () => clearTimeout(id);
+  }, [pendingAsks]);
 
   const foldTurnStream = useCallback((frame: TurnStreamFrame) => {
     const result = reduceTurnFrame(turnStreamStateRef.current, frame);
@@ -1203,6 +1244,31 @@ export function AgentProvider({
         break;
       }
 
+      case 'ask_request': {
+        // Free-form or choice question. Backend parks until `ask_response`.
+        const pending = pendingAskFromFrame(msg);
+        if (!pending) break;
+        setPendingAsks((queue) => enqueuePendingAsk(queue, pending));
+        break;
+      }
+
+      case 'channel_message': {
+        // Escalation (or other outbound notice) that needs no reply.
+        if (!msg.content) break;
+        localMessageMutationVersionRef.current += 1;
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: generateUUID(),
+            role: 'agent' as const,
+            content: msg.content ?? '',
+            timestamp: new Date(),
+            notice: true,
+          },
+        ]);
+        break;
+      }
+
       case 'session_title':
         // The title itself is read from the session list, its one source.
         setSessionListVersion((v) => v + 1);
@@ -1217,6 +1283,7 @@ export function AgentProvider({
         setStreamingThinking('');
         setTyping(false);
         setPendingApproval(null);
+        setPendingAsks([]);
         break;
       }
 
@@ -1228,6 +1295,8 @@ export function AgentProvider({
           ? t('agent.turn_result_lost')
           : msg.code === 'APPROVAL_ACTION_UNAVAILABLE'
             ? t('agent.approval_action_unavailable')
+          : msg.code === 'INVALID_ASK_RESPONSE'
+            ? t('agent.ask_invalid')
           : friendlyAgentError(msg.message);
         localMessageMutationVersionRef.current += 1;
         const failure: ChatMessage = {
@@ -1253,6 +1322,7 @@ export function AgentProvider({
         setStreamingContent('');
         setStreamingThinking('');
         setPendingApproval(null);
+        setPendingAsks([]);
         break;
       }
     }
@@ -1307,6 +1377,10 @@ export function AgentProvider({
       if (approvalSocketVersionRef.current === version) {
         approvalSocketVersionRef.current = null;
         setPendingApproval(null);
+      }
+      if (askSocketVersionRef.current === version) {
+        askSocketVersionRef.current = null;
+        setPendingAsks([]);
       }
       if (version !== wsVersionRef.current) return;
       setConnected(false);
@@ -1437,6 +1511,9 @@ export function AgentProvider({
       if (version !== wsVersionRef.current) return;
       if (msg.type === 'approval_request' && msg.request_id) {
         approvalSocketVersionRef.current = version;
+      }
+      if (msg.type === 'ask_request' && msg.request_id) {
+        askSocketVersionRef.current = version;
       }
       handleWsMessage(msg);
     };
@@ -1708,6 +1785,7 @@ export function AgentProvider({
       // after we tear it down. Clear here explicitly because we null out the
       // old socket's callbacks below, so its onClose will not fire to do it.
       setPendingApproval(null);
+      setPendingAsks([]);
 
       // Re-arm the watchdog with a fresh budget for the reconnect phase — the
       // one step no awaited promise covers. Bail first if the write phase
@@ -1783,6 +1861,7 @@ export function AgentProvider({
     setStreamingThinking('');
     setTyping(false);
     setPendingApproval(null);
+    setPendingAsks([]);
     // Context-window figures describe the transcript we just dropped; leaving
     // them would show the outgoing conversation's token usage against an empty
     // one until the next `done` frame refreshes them.
@@ -2039,6 +2118,19 @@ export function AgentProvider({
     });
   }, []);
 
+  const respondToAsk = useCallback((reply: AskReply) => {
+    setPendingAsks((queue) => {
+      const current = queue[0];
+      if (!current) return queue;
+      try {
+        wsRef.current?.sendAskResponse(current.requestId, reply);
+      } catch {
+        // Socket closed mid-question; the gateway fails the waiting tool.
+      }
+      return removePendingAsk(queue, current.requestId);
+    });
+  }, []);
+
   const takeUnsentMessage = useCallback(() => setUnsentMessage(null), []);
 
   const retryConnection = useCallback(() => {
@@ -2085,6 +2177,7 @@ export function AgentProvider({
       // backend on a late click anyway. Don't wait for the `aborted` frame
       // to round-trip; the user clicked Stop and expects the UI to follow.
       setPendingApproval(null);
+      setPendingAsks([]);
       const target = perSocket ? conversationIdRef.current : sessionId;
       if (!target) return;
       const watched = watchedTurnRef.current;
@@ -2111,6 +2204,8 @@ export function AgentProvider({
     },
     pendingApproval,
     respondToApproval,
+    pendingAsk,
+    respondToAsk,
     // Context window tracking (from "done" WS frames).
     contextMaxTokens: contextLimits.maxTokens,
     contextModelWindow: contextLimits.modelWindow,

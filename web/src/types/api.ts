@@ -259,6 +259,8 @@ export interface WsMessage {
     | "connected"
     | "cron_result"
     | "approval_request"
+    | "ask_request"
+    | "channel_message"
     | "history_trimmed"
     | "safeguard_fallback"
     | "session_title"
@@ -300,6 +302,9 @@ export interface WsMessage {
   approval_options?: ApprovalOption[];
   /** Daemon-owned permission to offer the persistent approval action. */
   allow_always?: boolean;
+  // Free-form / choice question (server → client), present on "ask_request".
+  question?: string;
+  choices?: string[];
   dropped_messages?: number;
   dropped_turns?: number;
   kept_turns?: number;

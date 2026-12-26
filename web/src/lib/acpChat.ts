@@ -429,6 +429,10 @@ export class AcpChatSocket {
     });
   }
 
+  // ACP `ask_user` choices arrive as `session/request_permission`, not
+  // `ask_request`. The dashboard ask banner never calls this on an ACP socket.
+  sendAskResponse(_requestId: string, _reply: { answer: string } | { dismissed: true }): void {}
+
   async abortSession(): Promise<void> {
     const client = this.client;
     if (!this.ready || !client?.connected) throw new Error('ACP session is not ready');

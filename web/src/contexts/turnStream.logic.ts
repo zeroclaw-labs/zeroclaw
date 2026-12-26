@@ -158,5 +158,6 @@ export function reduceTurnFrame(
 export function errorEndsTurn(code: string | undefined): boolean {
   return code !== 'CAPABILITY_MISSING' && code !== 'INVALID_JSON'
     && code !== 'APPROVAL_ACTION_UNAVAILABLE'
+    && code !== 'INVALID_ASK_RESPONSE'
     && code !== 'STEERING_QUEUE_FULL' && code !== 'STEERING_CLOSED';
 }
