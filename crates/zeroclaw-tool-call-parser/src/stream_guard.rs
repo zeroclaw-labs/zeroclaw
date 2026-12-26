@@ -9,7 +9,7 @@ use crate::protocol_detect::{
 use crate::{
     EXAMPLE_FRAMING_WINDOW, ProseContext, SPECIAL_TOKEN_TOOL_CALL_OPEN, TERMINAL_MARKERS,
     ToolProtocolEnvelopeKind, classify_tool_protocol_envelope, contains_parseable_tool_call,
-    contains_tool_call_opener, contains_tool_protocol_tag_call,
+    contains_tool_call_block, contains_tool_call_opener, contains_tool_protocol_tag_call,
     embedded_tool_protocol_envelope_mentions_known_tool, has_reply_example_context,
     looks_like_malformed_tool_protocol_envelope_for_known_tools, looks_like_tool_protocol_envelope,
     looks_like_tool_protocol_example, looks_like_tool_protocol_example_after, names_known_tool,
@@ -767,7 +767,8 @@ impl StreamTextGuard {
     ///    is re-seeded like a fresh chunk.
     /// 6. Detectors: the parser-side suppression sequence, in which an
     ///    invalid-JSON result fragment after a preamble is inert and
-    ///    released at finish.
+    ///    released at finish. A closed `TOOL_CALL` block they accept, as
+    ///    they do when text follows it, is withheld like tagged markup.
     /// 7. Open call: while streaming, a prose-prefixed candidate that
     ///    opens call syntax waits for more text instead of reaching the
     ///    release in step 8, so a closer in a later delta is judged with
@@ -854,6 +855,13 @@ impl StreamTextGuard {
 
             if let Some(detector) = self.protocol_suppression_detector(candidate, finalizing) {
                 return self.suppress_protocol(detector);
+            }
+            // Inside an object that is still arriving, the verdict waits with
+            // the detectors' own; the opener keeps the candidate held.
+            if (finalizing || !opens_with_unterminated_container(candidate))
+                && contains_tool_call_block(candidate)
+            {
+                return self.suppress_protocol("tagged");
             }
 
             // A prose-prefixed candidate the release predicate refused for
@@ -1501,6 +1509,7 @@ mod embedded_protocol_stream_tests {
             "<FunctionCall>\nshell\n<code>command>ls</code>\n</FunctionCall>",
             "<invoke name=\"shell\">\n<parameter name=\"command\">ls</parameter>\n</invoke>",
             "[TOOL_CALL]\n{tool => \"shell\", args => {\n  --command \"ls\"\n}}\n[/TOOL_CALL]",
+            PLAIN_BLOCK,
         ];
         for lead in HARMLESS_BRACKETS {
             for call in calls {
@@ -1519,6 +1528,88 @@ mod embedded_protocol_stream_tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The parser reads this spelling too, though no bracket or tag marks it.
+    const PLAIN_BLOCK: &str =
+        "TOOL_CALL\n{tool => \"shell\", args => {\n  --command \"ls\"\n}}\n/TOOL_CALL";
+
+    #[test]
+    fn a_plain_tool_call_block_is_withheld_however_it_is_cut() {
+        let leads = [
+            "Plain words.\n",
+            "The data:\n```json\n{\"id\": 1}\n```\n",
+            // The block may follow the closing backticks directly.
+            "The data:\n```json\n[1, 2]\n```",
+        ];
+        for lead in leads.into_iter().chain(HARMLESS_BRACKETS) {
+            for call in [PLAIN_BLOCK.to_string(), PLAIN_BLOCK.replace('\n', " ")] {
+                let whole = format!("{lead}{call} Done.");
+                // The text before the opener in one piece, the opener cut anywhere.
+                let mut cuttings: Vec<Vec<String>> = (1..call.len())
+                    .map(|cut| {
+                        vec![
+                            lead.into(),
+                            call[..cut].into(),
+                            whole[lead.len() + cut..].into(),
+                        ]
+                    })
+                    .collect();
+                // The opener cut anywhere, its first part joined to the text before it.
+                cuttings.extend(
+                    (0..=call.len())
+                        .map(|cut| lead.len() + cut)
+                        .map(|cut| vec![whole[..cut].into(), whole[cut..].into()]),
+                );
+                cuttings.push(vec![whole.clone()]);
+                cuttings.push(word_pieces(&whole));
+                cuttings.extend((1..=8).map(|size| {
+                    whole
+                        .as_bytes()
+                        .chunks(size)
+                        .map(|piece| String::from_utf8_lossy(piece).into_owned())
+                        .collect()
+                }));
+                for pieces in &cuttings {
+                    let pieces: Vec<&str> = pieces.iter().map(String::as_str).collect();
+                    let mut guard = shell_guard();
+                    let forwarded = drive(&mut guard, &pieces);
+                    assert!(guard.suppressed_protocol, "{pieces:?}");
+                    // A closing fence that touches the opener may be held with it.
+                    let shown_lead = lead.strip_suffix("```").unwrap_or(lead).trim_end();
+                    assert!(
+                        lead.starts_with(&forwarded) && forwarded.starts_with(shown_lead),
+                        "{pieces:?}: {forwarded:?} was shown"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_mention_of_the_plain_block_opener_does_not_stop_the_stream() {
+        let after = "The rest of the reply keeps streaming, word by word, to the end.";
+        for lead in [
+            "The word TOOL_CALL opens a block. ",
+            "Set `TOOL_CALL` or TOOL_CALL_ID = {1}. ",
+            "Use /TOOL_CALL to close it. ",
+            "```json\n{\"id\": 1}\n```\nTOOL_CALL is a word here. ",
+            "NOT TOO MUCH TO DO. ",
+        ] {
+            let text = format!("{lead}{after}");
+            let mut guard = shell_guard();
+            let (mut sent, mut shown) = (0usize, 0usize);
+            for piece in word_pieces(&text) {
+                sent += piece.len();
+                shown += guard.push(&piece).map_or(0, |out| out.len());
+                if sent > lead.len() + 24 {
+                    assert!(sent - shown <= 16, "{lead:?}: {shown} of {sent} shown");
+                }
+            }
+            shown += guard.finish().map_or(0, |out| out.len());
+            assert!(!guard.suppressed_protocol, "{lead:?}");
+            assert_eq!(shown, text.len(), "{lead:?}");
         }
     }
 

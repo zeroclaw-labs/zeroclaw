@@ -9,7 +9,13 @@ use crate::{
     looks_like_tool_protocol_example, tool_protocol_envelope_mentions_known_tool,
     unframed_embedded_protocol_mentions_known_tool,
 };
+use regex::Regex;
 use std::collections::HashSet;
+use std::sync::LazyLock;
+
+/// The opener of a `TOOL_CALL { ... }} /TOOL_CALL` block, which the parser
+/// reads with or without square brackets, in this case only.
+const PLAIN_BLOCK_OPENER: &str = "TOOL_CALL";
 
 pub fn longest_suffix_matching_prefix(text: &str, pattern: &str) -> usize {
     (1..pattern.len())
@@ -36,6 +42,15 @@ pub fn find_embedded_protocol_candidate_start(text: &str) -> Option<usize> {
         if let Some(idx) = lower.find(pattern) {
             earliest = Some(earliest.map_or(idx, |current| current.min(idx)));
         }
+    }
+
+    // Only the brace makes the plain word an opener; prose may mention it.
+    static PLAIN_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r"{PLAIN_BLOCK_OPENER}\s*\{{")).expect("PLAIN_BLOCK_RE must compile")
+    });
+    if let Some(found) = PLAIN_BLOCK_RE.find(text) {
+        let idx = found.start();
+        earliest = Some(earliest.map_or(idx, |current| current.min(idx)));
     }
 
     for key in [
@@ -77,6 +92,19 @@ pub fn find_incomplete_protocol_candidate_start(text: &str) -> Option<usize> {
     .max()
     .unwrap_or(0);
     let mut earliest = (partial > 0).then_some(text.len() - partial);
+
+    // The plain block opener waits, whole or cut short, until the text after
+    // it shows whether a brace follows.
+    let trimmed = text.trim_end();
+    let plain = if trimmed.ends_with(PLAIN_BLOCK_OPENER) {
+        Some(trimmed.len() - PLAIN_BLOCK_OPENER.len())
+    } else {
+        let len = longest_suffix_matching_prefix(text, PLAIN_BLOCK_OPENER);
+        (len > 0).then(|| text.len() - len)
+    };
+    if let Some(idx) = plain {
+        earliest = Some(earliest.map_or(idx, |current| current.min(idx)));
+    }
 
     for pattern in [
         "<tool",

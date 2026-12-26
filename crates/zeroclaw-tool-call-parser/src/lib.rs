@@ -1440,12 +1440,23 @@ pub fn contains_parseable_tool_call(text: &str) -> bool {
 /// `text` opens call syntax the parser reads, whether or not the call has
 /// closed yet: one of the tag markers the tagged check looks for, or a
 /// `TOOL_CALL` / `[TOOL_CALL]` block opener. `TOOL_CALL` is matched
-/// case-sensitively, as the parser's own malformed-call check matches it,
-/// so the `tool_call_id` key does not count. A span carrying an opener
-/// cannot be judged as a quotation on its own, because the closer the
-/// call needs may arrive after the span.
+/// case-sensitively, as the parser matches it, so the `tool_call_id` key
+/// does not count; nor does a mention followed by anything but the brace
+/// the parser needs next. A span carrying an opener cannot be judged as a
+/// quotation on its own, because the closer the call needs may arrive
+/// after the span.
 pub fn contains_tool_call_opener(text: &str) -> bool {
-    contains_tool_protocol_tag_marker(text) || text.contains("TOOL_CALL")
+    static BLOCK_OPENER_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"TOOL_CALL\]?\s*(?:\{|$)").expect("BLOCK_OPENER_RE regex must compile")
+    });
+    contains_tool_protocol_tag_marker(text) || BLOCK_OPENER_RE.is_match(text)
+}
+
+/// Whether `text` holds a closed `TOOL_CALL { ... }} /TOOL_CALL` block, with
+/// or without square brackets, that the parser reads as a call. The plain
+/// spelling carries no tag marker, so the tagged checks do not look for it.
+pub(crate) fn contains_tool_call_block(text: &str) -> bool {
+    text.contains("TOOL_CALL") && !parse_perl_style_tool_calls(text).is_empty()
 }
 
 fn classify_tagged_tool_protocol_envelope(text: &str) -> Option<ToolProtocolEnvelopeKind> {
@@ -8198,6 +8209,10 @@ Done."#;
         assert!(!contains_tool_call_opener(
             "{\"tool_call_id\": \"call_1\", \"content\": \"ok\"}"
         ));
+        for mention in ["TOOL_CALL is a word", "`TOOL_CALL`", "TOOL_CALL_ID = {1}"] {
+            assert!(!contains_tool_call_opener(mention), "{mention}");
+        }
+        assert!(contains_tool_call_opener("It ends in TOOL_CALL\n"));
     }
 
     #[test]
