@@ -309,6 +309,12 @@ pub enum SessionUpdate {
         /// ordinary approval semantics for session-prompt mutations.
         allow_always: bool,
     },
+    /// The daemon no longer waits on this approval (it timed out, or the
+    /// same decision was made in another session); take the prompt down.
+    ApprovalWithdrawn {
+        session_id: String,
+        request_id: String,
+    },
     /// Emitted once per LLM call with current context size and configured limit.
     /// `max_context_tokens` is the preemptive-trim budget the bar fills toward;
     /// `model_context_window` is the model's full capacity, used as the bar
@@ -391,6 +397,7 @@ impl SessionUpdate {
             | SessionUpdate::ToolResult { session_id, .. }
             | SessionUpdate::LocalFileDiff { session_id, .. }
             | SessionUpdate::ApprovalRequest { session_id, .. }
+            | SessionUpdate::ApprovalWithdrawn { session_id, .. }
             | SessionUpdate::ContextUsage { session_id, .. }
             | SessionUpdate::HistoryTrimmed { session_id, .. }
             | SessionUpdate::TurnComplete { session_id, .. }
@@ -462,6 +469,10 @@ pub fn parse_session_update(params: &serde_json::Value) -> Option<SessionUpdate>
                 .get("allow_always")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
+        }),
+        "approval_withdrawn" => Some(SessionUpdate::ApprovalWithdrawn {
+            session_id: sid,
+            request_id: params.get("request_id")?.as_str()?.to_string(),
         }),
         "context_usage" => Some(SessionUpdate::ContextUsage {
             session_id: sid,
@@ -7504,6 +7515,20 @@ mod notification_tests {
                 allow_always: false,
                 ..
             }
+        ));
+    }
+
+    #[tokio::test]
+    async fn parse_approval_withdrawn() {
+        let update = parse_session_update(&serde_json::json!({
+            "type": "approval_withdrawn",
+            "session_id": "s1",
+            "request_id": "r1",
+        }));
+        assert!(matches!(
+            update,
+            Some(SessionUpdate::ApprovalWithdrawn { ref session_id, ref request_id })
+                if session_id == "s1" && request_id == "r1"
         ));
     }
 

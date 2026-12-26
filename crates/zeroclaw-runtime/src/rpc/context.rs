@@ -7,7 +7,9 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use zeroclaw_api::channel::ChannelApprovalResponse;
+use zeroclaw_api::channel::{AttributedApprovalResponse, ChannelApprovalResponse};
+use zeroclaw_api::jsonrpc::RpcOutbound;
+use zeroclaw_config::cost::override_grant::OperatorBinding;
 use zeroclaw_config::cost::tracker::CostTracker;
 use zeroclaw_config::live::LiveConfigHandle;
 use zeroclaw_config::schema::Config;
@@ -44,7 +46,9 @@ pub(crate) enum ApprovalResolution {
 
 struct PendingApprovalEntry {
     session_id: String,
-    tx: oneshot::Sender<ChannelApprovalResponse>,
+    tx: oneshot::Sender<AttributedApprovalResponse>,
+    /// Created when the cost prompt is delivered, not supplied by the approver.
+    operator_binding: OperatorBinding<RpcOutbound>,
     strict_session_prompt_approval: bool,
 }
 
@@ -73,14 +77,16 @@ impl ApprovalPendingMap {
         self: &Arc<Self>,
         request_id: String,
         session_id: String,
-        tx: oneshot::Sender<ChannelApprovalResponse>,
+        tx: oneshot::Sender<AttributedApprovalResponse>,
         strict_session_prompt_approval: bool,
+        operator_surface: Option<Arc<RpcOutbound>>,
     ) -> PendingApproval {
         self.insert_with_policy(
             request_id.clone(),
             session_id,
             tx,
             strict_session_prompt_approval,
+            operator_surface,
         );
         PendingApproval {
             map: Arc::clone(self),
@@ -89,25 +95,24 @@ impl ApprovalPendingMap {
         }
     }
 
-    /// Test-only compatibility helper for ordinary approvals. Production
-    /// callers must use [`Self::register`] or [`Self::insert_with_policy`] so
-    /// strict session-prompt policy is always explicit at the insertion site.
+    /// Test-only compatibility helper for ordinary approvals.
     #[cfg(test)]
     pub fn insert(
         &self,
         request_id: String,
         session_id: String,
-        tx: oneshot::Sender<ChannelApprovalResponse>,
+        tx: oneshot::Sender<AttributedApprovalResponse>,
     ) {
-        self.insert_with_policy(request_id, session_id, tx, false);
+        self.insert_with_policy(request_id, session_id, tx, false, None);
     }
 
     pub fn insert_with_policy(
         &self,
         request_id: String,
         session_id: String,
-        tx: oneshot::Sender<ChannelApprovalResponse>,
+        tx: oneshot::Sender<AttributedApprovalResponse>,
         strict_session_prompt_approval: bool,
+        operator_surface: Option<Arc<RpcOutbound>>,
     ) {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
             request_id,
@@ -115,8 +120,19 @@ impl ApprovalPendingMap {
                 session_id,
                 tx,
                 strict_session_prompt_approval,
+                operator_binding: OperatorBinding::new(operator_surface),
             },
         );
+    }
+
+    pub fn is_cost_override(&self, request_id: &str, session_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(request_id)
+            .is_some_and(|entry| {
+                entry.session_id == session_id && entry.operator_binding.is_bound()
+            })
     }
 
     pub(crate) fn resolve_status(
@@ -125,39 +141,50 @@ impl ApprovalPendingMap {
         session_id: &str,
         response: ChannelApprovalResponse,
     ) -> ApprovalResolution {
+        self.resolve_attributed(request_id, session_id, response.into(), None)
+    }
+
+    pub(crate) fn resolve_from_operator(
+        &self,
+        request_id: &str,
+        session_id: &str,
+        response: AttributedApprovalResponse,
+        surface: &Arc<RpcOutbound>,
+    ) -> ApprovalResolution {
+        self.resolve_attributed(request_id, session_id, response, Some(surface))
+    }
+
+    fn resolve_attributed(
+        &self,
+        request_id: &str,
+        session_id: &str,
+        response: AttributedApprovalResponse,
+        surface: Option<&Arc<RpcOutbound>>,
+    ) -> ApprovalResolution {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard
-            .get(request_id)
-            .is_none_or(|entry| entry.session_id != session_id)
-        {
+        let Some(entry) = guard.get(request_id) else {
+            return ApprovalResolution::Unknown;
+        };
+        if entry.session_id != session_id || !entry.operator_binding.admits(surface) {
             return ApprovalResolution::Unknown;
         }
-        if guard.get(request_id).is_some_and(|entry| {
-            entry.strict_session_prompt_approval
-                && matches!(response, ChannelApprovalResponse::AlwaysApprove)
-        }) {
+        if entry.strict_session_prompt_approval
+            && matches!(response.response, ChannelApprovalResponse::AlwaysApprove)
+        {
             // A timed-out receiver can close before its registration guard
             // removes the entry. It cannot accept a later one-time answer.
-            if guard
-                .get(request_id)
-                .is_some_and(|entry| entry.tx.is_closed())
-            {
+            if entry.tx.is_closed() {
                 guard.remove(request_id);
                 return ApprovalResolution::Unknown;
             }
             return ApprovalResolution::Rejected;
         }
-        let entry = guard.remove(request_id);
+        let Some(entry) = guard.remove(request_id) else {
+            return ApprovalResolution::Unknown;
+        };
         drop(guard);
-        if let Some(entry) = entry {
-            let _ = entry.tx.send(response);
-            return ApprovalResolution::Resolved;
-        }
-        // The entry was observed while holding the same lock, so this branch
-        // is unreachable unless the implementation above changes. Keep the
-        // fallback explicit rather than turning an impossible state into an
-        // acknowledged approval.
-        ApprovalResolution::Unknown
+        let _ = entry.tx.send(response);
+        ApprovalResolution::Resolved
     }
 
     pub fn resolve(
@@ -855,7 +882,54 @@ impl RpcContext {
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
-    use zeroclaw_api::channel::ChannelApprovalResponse;
+    use zeroclaw_api::channel::{AttributedApprovalResponse, ChannelApprovalResponse};
+    use zeroclaw_api::jsonrpc::RpcOutbound;
+
+    #[tokio::test]
+    async fn cost_override_is_bound_to_the_operator_connection_that_received_it() {
+        let map = Arc::new(ApprovalPendingMap::default());
+        let (writer, _rx) = tokio::sync::mpsc::channel(4);
+        let intended = Arc::new(RpcOutbound::new(writer.clone()));
+        let other = Arc::new(RpcOutbound::new(writer));
+        let (tx, rx) = oneshot::channel();
+        let _guard = map.register(
+            "cost".into(),
+            "session".into(),
+            tx,
+            false,
+            Some(intended.clone()),
+        );
+        assert!(!map.resolve("cost", "session", ChannelApprovalResponse::Approve));
+        assert_eq!(
+            map.resolve_from_operator(
+                "cost",
+                "session",
+                ChannelApprovalResponse::Approve.into(),
+                &other
+            ),
+            ApprovalResolution::Unknown
+        );
+        assert_eq!(
+            map.resolve_from_operator(
+                "cost",
+                "foreign",
+                ChannelApprovalResponse::Approve.into(),
+                &intended
+            ),
+            ApprovalResolution::Unknown
+        );
+        assert!(map.contains("cost"));
+        let answer = AttributedApprovalResponse::operator(ChannelApprovalResponse::Approve)
+            .with_user(Some("operator-42".into()));
+        assert_eq!(
+            map.resolve_from_operator("cost", "session", answer, &intended),
+            ApprovalResolution::Resolved
+        );
+        assert_eq!(
+            rx.await.unwrap().decided_by_user.as_deref(),
+            Some("operator-42")
+        );
+    }
 
     #[test]
     fn context_for_authority_shares_the_publication_domain() {
@@ -901,17 +975,20 @@ mod tests {
     #[test]
     fn pending_map_insert_and_resolve() {
         let map = ApprovalPendingMap::default();
-        let (tx, mut rx) = oneshot::channel::<ChannelApprovalResponse>();
+        let (tx, mut rx) = oneshot::channel::<AttributedApprovalResponse>();
         map.insert("req-1".to_string(), "sess-1".to_string(), tx);
         assert!(map.resolve("req-1", "sess-1", ChannelApprovalResponse::Approve));
         assert!(!map.contains("req-1"));
-        assert_eq!(rx.try_recv().unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            rx.try_recv().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
     }
 
     #[test]
     fn pending_map_binds_approvals_to_their_session() {
         let map = ApprovalPendingMap::default();
-        let (tx, _rx) = oneshot::channel::<ChannelApprovalResponse>();
+        let (tx, _rx) = oneshot::channel::<AttributedApprovalResponse>();
         map.insert("req-9".to_string(), "sess-42".to_string(), tx);
         assert_eq!(map.session_for("req-9").as_deref(), Some("sess-42"));
         assert_eq!(map.session_for("other"), None);
@@ -937,7 +1014,7 @@ mod tests {
     fn closed_strict_approval_is_not_retryable() {
         let map = ApprovalPendingMap::default();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        map.insert_with_policy("expired".into(), "session".into(), tx, true);
+        map.insert_with_policy("expired".into(), "session".into(), tx, true, None);
         drop(rx);
         assert_eq!(
             map.resolve_status("expired", "session", ChannelApprovalResponse::AlwaysApprove),
@@ -949,12 +1026,13 @@ mod tests {
     #[test]
     fn strict_session_prompt_rejects_always_without_consuming_request() {
         let map = ApprovalPendingMap::default();
-        let (tx, mut rx) = oneshot::channel::<ChannelApprovalResponse>();
+        let (tx, mut rx) = oneshot::channel::<AttributedApprovalResponse>();
         map.insert_with_policy(
             "req-strict".to_string(),
             "test-session".to_string(),
             tx,
             true,
+            None,
         );
 
         // Session binding is checked before either strict-policy rejection
@@ -986,14 +1064,17 @@ mod tests {
             ),
             ApprovalResolution::Resolved
         );
-        assert_eq!(rx.try_recv().unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            rx.try_recv().unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
         assert!(!map.contains("req-strict"));
     }
 
     #[test]
     fn pending_map_insert_then_drop_is_safe() {
         let map = ApprovalPendingMap::default();
-        let (tx, _rx) = oneshot::channel::<ChannelApprovalResponse>();
+        let (tx, _rx) = oneshot::channel::<AttributedApprovalResponse>();
         map.insert("req-2".to_string(), "sess-2".to_string(), tx);
         // _rx is dropped — resolve sends to a closed channel; must not panic
         assert!(map.resolve("req-2", "sess-2", ChannelApprovalResponse::Approve));
@@ -1003,7 +1084,7 @@ mod tests {
     #[test]
     fn pending_map_remove_drops_stale_request() {
         let map = ApprovalPendingMap::default();
-        let (tx, _rx) = oneshot::channel::<ChannelApprovalResponse>();
+        let (tx, _rx) = oneshot::channel::<AttributedApprovalResponse>();
         map.insert("req-3".to_string(), "sess-3".to_string(), tx);
         assert!(map.contains("req-3"));
         assert!(map.remove("req-3"));
@@ -1014,8 +1095,8 @@ mod tests {
     #[test]
     fn pending_guard_drop_removes_registered_request() {
         let map = Arc::new(ApprovalPendingMap::default());
-        let (tx, _rx) = oneshot::channel::<ChannelApprovalResponse>();
-        let guard = map.register("req-4".to_string(), "sess-4".to_string(), tx, false);
+        let (tx, _rx) = oneshot::channel::<AttributedApprovalResponse>();
+        let guard = map.register("req-4".to_string(), "sess-4".to_string(), tx, false, None);
         assert!(map.contains("req-4"));
         drop(guard);
         assert!(!map.contains("req-4"));
@@ -1024,8 +1105,8 @@ mod tests {
     #[test]
     fn pending_guard_can_be_disarmed_after_resolution() {
         let map = Arc::new(ApprovalPendingMap::default());
-        let (tx, _rx) = oneshot::channel::<ChannelApprovalResponse>();
-        let mut guard = map.register("req-5".to_string(), "sess-5".to_string(), tx, false);
+        let (tx, _rx) = oneshot::channel::<AttributedApprovalResponse>();
+        let mut guard = map.register("req-5".to_string(), "sess-5".to_string(), tx, false, None);
         assert!(map.resolve("req-5", "sess-5", ChannelApprovalResponse::Approve));
         guard.disarm();
         drop(guard);
@@ -1035,13 +1116,16 @@ mod tests {
     #[test]
     fn pending_map_rejects_foreign_session_without_consuming_request() {
         let map = ApprovalPendingMap::default();
-        let (tx, mut rx) = oneshot::channel::<ChannelApprovalResponse>();
+        let (tx, mut rx) = oneshot::channel::<AttributedApprovalResponse>();
         map.insert("req-6".to_string(), "sess-owner".to_string(), tx);
 
         assert!(!map.resolve("req-6", "sess-foreign", ChannelApprovalResponse::Approve));
         assert!(map.contains("req-6"));
         assert!(rx.try_recv().is_err());
         assert!(map.resolve("req-6", "sess-owner", ChannelApprovalResponse::Deny));
-        assert_eq!(rx.try_recv().unwrap(), ChannelApprovalResponse::Deny);
+        assert_eq!(
+            rx.try_recv().unwrap().response,
+            ChannelApprovalResponse::Deny
+        );
     }
 }

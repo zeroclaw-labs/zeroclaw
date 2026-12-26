@@ -4208,10 +4208,11 @@ impl SlackChannel {
         if let Some((token, response, responder, channel)) =
             Self::try_parse_approval_block_action(envelope)
         {
-            crate::util::resolve_pending_approval(
+            crate::util::resolve_pending_approval_attributed_with_tool(
                 &self.pending_approvals,
                 &token,
-                response,
+                zeroclaw_api::channel::AttributedApprovalResponse::operator(response)
+                    .with_user(Some(responder.to_string())),
                 self.is_user_allowed(&responder),
                 &channel,
             )
@@ -4772,14 +4773,16 @@ impl SlackChannel {
                 if !sender_is_bot
                     && let Some((token, response)) =
                         crate::util::parse_approval_reply(&normalized_text)
-                    && crate::util::resolve_pending_approval(
+                    && crate::util::resolve_pending_approval_attributed_with_tool(
                         &self.pending_approvals,
                         &token,
-                        response,
+                        zeroclaw_api::channel::AttributedApprovalResponse::operator(response)
+                            .with_user(Some(user.to_string())),
                         self.is_user_allowed(user),
                         &channel_id,
                     )
                     .await
+                    .0
                     .suppresses_message()
                 {
                     continue;
@@ -6334,14 +6337,18 @@ impl Channel for SlackChannel {
                         if !sender_is_bot
                             && let Some((token, response)) =
                                 crate::util::parse_approval_reply(&normalized_text)
-                            && crate::util::resolve_pending_approval(
+                            && crate::util::resolve_pending_approval_attributed_with_tool(
                                 &self.pending_approvals,
                                 &token,
-                                response,
+                                zeroclaw_api::channel::AttributedApprovalResponse::operator(
+                                    response,
+                                )
+                                .with_user(Some(user.to_string())),
                                 self.is_user_allowed(user),
                                 &channel_id,
                             )
                             .await
+                            .0
                             .suppresses_message()
                         {
                             continue;
@@ -6453,14 +6460,16 @@ impl Channel for SlackChannel {
                     if !sender_is_bot
                         && let Some((token, response)) =
                             crate::util::parse_approval_reply(&normalized_text)
-                        && crate::util::resolve_pending_approval(
+                        && crate::util::resolve_pending_approval_attributed_with_tool(
                             &self.pending_approvals,
                             &token,
-                            response,
+                            zeroclaw_api::channel::AttributedApprovalResponse::operator(response)
+                                .with_user(Some(user.to_string())),
                             self.is_user_allowed(user),
                             &thread_channel_id,
                         )
                         .await
+                        .0
                         .suppresses_message()
                     {
                         continue;
@@ -6686,7 +6695,7 @@ impl Channel for SlackChannel {
             match tokio::time::timeout(Duration::from_secs(self.approval_timeout_secs), rx).await {
                 Ok(Ok(resp)) => {
                     guard.disarm();
-                    zeroclaw_api::channel::AttributedApprovalResponse::operator(resp)
+                    resp
                 }
                 Ok(Err(_)) => {
                     guard.remove().await;
@@ -7032,6 +7041,23 @@ mod tests {
             .filter(|request| request.url.path() == "/chat.update")
             .map(|request| String::from_utf8_lossy(&request.body).to_string())
             .collect()
+    }
+
+    #[test]
+    fn cost_override_socket_card_offers_always() {
+        let body = super::build_socket_mode_approval_body(
+            "chat",
+            "ab12cd",
+            zeroclaw_api::channel::COST_LIMIT_OVERRIDE_APPROVAL,
+            "limit reached",
+            None,
+            false,
+        );
+        let buttons = body["blocks"][1]["elements"].as_array().unwrap();
+        assert_eq!(buttons.len(), 3);
+        assert_eq!(buttons[0]["action_id"], "approval_ab12cd_approve");
+        assert_eq!(buttons[1]["action_id"], "approval_ab12cd_deny");
+        assert_eq!(buttons[2]["action_id"], "approval_ab12cd_always");
     }
 
     #[test]
@@ -10850,7 +10876,10 @@ mod tests {
             .await,
             crate::util::PendingApprovalResolution::Resolved,
         );
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::AlwaysApprove);
+        assert_eq!(
+            rx.await.unwrap().response,
+            ChannelApprovalResponse::AlwaysApprove
+        );
 
         let (approve_tx, approve_rx) = oneshot::channel();
         ch.pending_approvals.lock().await.insert(
@@ -10874,7 +10903,10 @@ mod tests {
             .await,
             crate::util::PendingApprovalResolution::Resolved,
         );
-        assert_eq!(approve_rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            approve_rx.await.unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
     }
 
     #[tokio::test]
@@ -10967,7 +10999,8 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(6), approved_rx)
                 .await
                 .expect("polling ingress should resolve the authorized approval")
-                .expect("approval manager sender should stay open"),
+                .expect("approval manager sender should stay open")
+                .response,
             ChannelApprovalResponse::Approve
         );
         assert!(
@@ -11422,7 +11455,10 @@ mod tests {
             );
         }
 
-        assert_eq!(approved_rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert_eq!(
+            approved_rx.await.unwrap().response,
+            ChannelApprovalResponse::Approve
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(50), inbound_rx.recv())
                 .await
