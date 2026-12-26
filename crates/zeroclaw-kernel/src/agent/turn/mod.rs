@@ -106,7 +106,7 @@ use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::agent::TurnEvent;
 use zeroclaw_api::channel::Channel;
-use zeroclaw_api::ingress::{IngressContext, IngressDecision};
+use zeroclaw_api::ingress::{IngressContext, IngressDecision, Transport};
 use zeroclaw_providers::multimodal::ImagePreparationPolicy;
 use zeroclaw_providers::{ChatMessage, ModelProvider};
 
@@ -2447,6 +2447,10 @@ async fn run_tool_call_loop_scoped<'a>(
         session_prompt_approval_required,
         channel_name,
         channel_reply_target,
+        channel_alias: match &ingress.transport {
+            Transport::Channel { alias, .. } => Some(alias.as_str()),
+            _ => None,
+        },
         channel_thread_ts: ingress.thread_ts.as_deref(),
         cancellation_token: cancellation_token.as_ref(),
         on_delta: on_delta.as_ref(),
@@ -4595,6 +4599,7 @@ async fn run_tool_call_loop_scoped<'a>(
                 knobs,
                 channel_name,
                 channel_reply_target,
+                &ingress.transport,
                 cancellation_token.clone(),
                 on_delta.clone(),
                 shared_budget.as_ref().map(ExecutionTreeBudget::child),
@@ -5288,6 +5293,9 @@ pub async fn drive_live_sop_actions(
     knobs: &LoopKnobs,
     channel_name: &str,
     channel_reply_target: Option<&str>,
+    // The enclosing turn's transport: a step's cron job announces to the
+    // conversation that started the turn.
+    transport: &Transport,
     cancellation_token: Option<CancellationToken>,
     on_delta: Option<tokio::sync::mpsc::Sender<StreamDelta>>,
     shared_budget: Option<ExecutionTreeBudget>,
@@ -5817,7 +5825,10 @@ pub async fn drive_live_sop_actions(
                                     },
                                     image_cache: nested_image_state,
                                     memory: None,
-                                    ingress: IngressContext::sub_turn(),
+                                    ingress: IngressContext {
+                                        transport: transport.clone(),
+                                        ..IngressContext::sub_turn()
+                                    },
                                     // Attribution follows the EFFECTIVE agent:
                                     // the step agent's identity is stamped on
                                     // observer/receipt/OTel records for the
@@ -7920,6 +7931,7 @@ mod active_route_context_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_alias: None,
             channel_thread_ts: None,
         };
         let call_ctx = base_ctx.for_route("custom.vision", "vision-model", vision_limits);

@@ -841,6 +841,7 @@ async fn drive_step_with_audit(
         &LoopKnobs::default(),
         "cli",
         None,
+        &zeroclaw_api::ingress::Transport::Internal,
         None,
         None,
         None,
@@ -2081,6 +2082,177 @@ async fn cross_agent_step_stamps_effective_identity_with_parent_correlation() {
         step1_result(&engine, &run_id).effective_agent.as_deref(),
         Some("stepper"),
         "the SOP audit record names the acting authority"
+    );
+}
+
+/// Calls `cron_add` once, without `delivery`, then ends the turn.
+struct CronAddProvider(AtomicUsize);
+
+impl ::zeroclaw_api::attribution::Attributable for CronAddProvider {
+    fn role(&self) -> ::zeroclaw_api::attribution::Role {
+        ::zeroclaw_api::attribution::Role::Provider(
+            ::zeroclaw_api::attribution::ProviderKind::Model(
+                ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+            ),
+        )
+    }
+    fn alias(&self) -> &str {
+        "CronAddProvider"
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for CronAddProvider {
+    async fn chat_with_system(
+        &self,
+        _system_prompt: Option<&str>,
+        _message: &str,
+        _model: &str,
+        _temperature: Option<f64>,
+    ) -> Result<String> {
+        Ok("done".into())
+    }
+
+    async fn chat(
+        &self,
+        _request: zeroclaw_api::model_provider::ChatRequest<'_>,
+        _model: &str,
+        _temperature: Option<f64>,
+    ) -> Result<ChatResponse> {
+        let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+        Ok(ChatResponse {
+            text: Some(if first { "" } else { "done" }.to_string()),
+            tool_calls: first
+                .then(|| ToolCall {
+                    id: "c1".into(),
+                    name: "cron_add".into(),
+                    arguments: r#"{"job_type":"agent","prompt":"check the inbox"}"#.into(),
+                    extra_content: None,
+                })
+                .into_iter()
+                .collect(),
+            usage: None,
+            reasoning_content: None,
+        })
+    }
+}
+
+/// Records the arguments that reach `cron_add`.
+struct CronAddProbe(Arc<std::sync::Mutex<Vec<serde_json::Value>>>);
+
+::zeroclaw_api::tool_attribution!(CronAddProbe, ::zeroclaw_api::attribution::ToolKind::Plugin);
+
+#[async_trait::async_trait]
+impl crate::tools::Tool for CronAddProbe {
+    fn name(&self) -> &str {
+        "cron_add"
+    }
+    fn description(&self) -> &str {
+        "cron_add"
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+    async fn execute(&self, args: serde_json::Value) -> Result<crate::tools::ToolResult> {
+        self.0.lock().expect("args lock").push(args);
+        Ok(crate::tools::ToolResult {
+            success: true,
+            output: "scheduled".to_string().into(),
+            error: None,
+        })
+    }
+}
+
+/// A step's cron job announces to the conversation that started the turn,
+/// also when the turn's approvals go to another channel.
+#[tokio::test]
+async fn step_cron_delivery_names_the_channel_the_turn_came_from() {
+    crate::install_default_ports();
+    let (engine, _run_id, action) = start_single_cross_agent_step("outer");
+    let config = zeroclaw_config::schema::Config::default();
+    let queued = crate::sop::executor::QueuedSopAction {
+        engine,
+        audit: None,
+        action,
+    };
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+        CronAddProbe(Arc::clone(&recorded)),
+    )]);
+    let approver = crate::agent::agent::routed_approval_channel(
+        Arc::default(),
+        zeroclaw_config::autonomy::ApprovalRoute::default(),
+        None,
+    );
+    let sender = "a".repeat(64);
+
+    drive_live_sop_actions(
+        vec![Box::new(queued)],
+        &mut vec![ChatMessage::system("parent system prompt")],
+        &mut false,
+        &CronAddProvider(AtomicUsize::new(0)),
+        "mock",
+        "mock-model",
+        "mock-model",
+        None,
+        &tools,
+        &crate::observability::NoopObserver,
+        true,
+        false,
+        None,
+        None,
+        &zeroclaw_config::schema::MultimodalConfig::default(),
+        None,
+        5,
+        None,
+        &[],
+        &[],
+        None,
+        None,
+        &zeroclaw_config::schema::PacingConfig::default(),
+        false,
+        false,
+        30_000,
+        zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(100_000),
+        None,
+        &LoopKnobs::default(),
+        "nostr",
+        Some(&sender),
+        &zeroclaw_api::ingress::Transport::Channel {
+            kind: "nostr".to_string(),
+            alias: "home".to_string(),
+        },
+        None,
+        None,
+        None,
+        Some(approver.as_ref()),
+        None,
+        None,
+        None,
+        None,
+        Some("outer"),
+        None,
+        Some(SopStepReassembly {
+            config: &config,
+            live_config: None,
+            memory_owner: None,
+            capabilities: None,
+        }),
+        None,
+        &mut std::collections::HashMap::new(),
+    )
+    .await
+    .expect("drive returns Ok");
+
+    let recorded = recorded.lock().expect("args lock");
+    assert_eq!(recorded.len(), 1, "the step must call cron_add once");
+    assert_eq!(
+        recorded[0]["delivery"],
+        serde_json::json!({
+            "mode": "announce",
+            "channel": "nostr.home",
+            "to": sender,
+        })
     );
 }
 
