@@ -381,7 +381,7 @@ pub struct ToolExecutionOutcome {
     /// Attachments the tool declared for this result (`ToolOutput::attachments`).
     /// They reach history through the carrier grammar and are never recovered
     /// by scanning `output`.
-    pub attachments: Vec<zeroclaw_api::media::RenderedMarker>,
+    pub attachments: Vec<zeroclaw_api::media::AttachmentReference>,
     /// Structured output when the tool declared one (`ToolOutput::data`).
     /// Feeds SOP step capture and data-flow surfaces; the LLM sees only
     /// `output`. Stored raw — consumers scrub at their own rendering boundary.
@@ -3475,11 +3475,11 @@ mod tests {
             "precondition: outcome.output must already be scrubbed"
         );
 
-        let tool_calls = [ParsedToolCall {
+        let tool_calls = [Some(ParsedToolCall {
             name: "configurable_failing_tool".to_string(),
             arguments: serde_json::json!({}),
             tool_call_id: Some("call-1".to_string()),
-        }];
+        })];
         let ordered = vec![Some((
             "configurable_failing_tool".to_string(),
             Some("call-1".to_string()),
@@ -3490,7 +3490,7 @@ mod tests {
         let ignore: HashSet<&str> = HashSet::new();
         let collected = collect_tool_results(
             &ordered,
-            &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
+            &tool_calls,
             &mut history,
             &mut detector,
             &ignore,
@@ -3538,10 +3538,12 @@ mod tests {
         );
 
         let prompt_results = vec![ToolRoundResult {
+            success: false,
+            tool_name: String::new(),
             tool_call_id: None,
             output: collected.individual_results[0].output.clone(),
             attachments: Vec::new(),
-            sensitive_session_prompt: collected.individual_results[0].sensitive_session_prompt,
+            sensitive_session_prompt: false,
         }];
         let mut prompt_history: Vec<ChatMessage> = Vec::new();
         append_tool_round_to_history(

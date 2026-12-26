@@ -1656,7 +1656,8 @@ impl Agent {
     }
 
     fn new_turn_id() -> String {
-        uuid::Uuid::new_v4().to_string()
+        zeroclaw_api::session_events::capture::current_engine_turn_id()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
     }
 
     fn observer_agent_alias(&self) -> Option<String> {
@@ -1909,32 +1910,6 @@ impl Agent {
         }
     }
 
-    /// Memory injection settings for the turn about to start.
-    ///
-    /// The external rerank endpoint and its guard (`allow_private_endpoint`,
-    /// `security.nat64_prefixes`) decide where recalled memory text is sent,
-    /// so they are security policy: they follow the live config the tools
-    /// read, even for direct ACP/WS agents whose model state stays on the
-    /// construction generation until reconnect. An agent with no live config
-    /// keeps the settings it was built with.
-    fn memory_inject_cfg_for_turn(&self) -> crate::agent::memory_inject::MemoryInjectConfig {
-        let live = self
-            .provider_switch_config
-            .as_ref()
-            .and_then(|cfg| cfg.live_config.as_ref().or(cfg.live.as_ref()));
-        match live {
-            Some(live) => {
-                let config = live.read();
-                crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
-                    &config.memory,
-                    config.effective_memory_recall_limit(&self.agent_alias),
-                    &config.security.nat64_prefixes,
-                )
-            }
-            None => self.memory_inject_cfg.clone(),
-        }
-    }
-
     /// Republish the agent's config generation from its acknowledged live model
     /// config source, when one exists.
     ///
@@ -1942,12 +1917,10 @@ impl Agent {
     /// rebuilding (`try_apply_model_switch`, via `provider_switch_config`) and
     /// limit resolution (`context_limits_for_route`, via `config_generation`)
     /// then read one identical `Arc<Config>`, so dispatch, route identity, and
-    /// reported limits cannot straddle a mid-session `config/set`. Within a
-    /// turn the generation is stable. Direct ACP/WS agents intentionally have
-    /// no live model source here: they remain wholly on their construction
+    /// reported limits cannot straddle a mid-session `config/set`. Within a turn
+    /// the generation is stable. Direct ACP/WS agents intentionally have no
+    /// live model source here: they remain wholly on their construction
     /// generation until reconnect instead of partially adopting a reload.
-    /// Memory injection settings are not part of the generation; see
-    /// `memory_inject_cfg_for_turn`, which reads them per turn.
     pub fn sync_config_generation(&mut self) {
         let Some(live) = self
             .provider_switch_config
@@ -2058,20 +2031,24 @@ impl Agent {
         self.history_trim_generation
     }
 
-    fn encode_response_cache_transcript(messages: &[ChatMessage]) -> String {
-        let mut transcript = String::new();
-        for message in messages {
-            transcript.push_str("role=");
-            transcript.push_str(&message.role.len().to_string());
-            transcript.push(':');
-            transcript.push_str(&message.role);
-            transcript.push_str(";content=");
-            transcript.push_str(&message.content.len().to_string());
-            transcript.push(':');
-            transcript.push_str(&message.content);
-            transcript.push('\n');
-        }
-        transcript
+    fn encode_response_cache_transcript(messages: &[ChatMessage]) -> serde_json::Result<String> {
+        // Borrow the semantic fields from canonical messages. Deliberately
+        // exclude timestamps: replaying the same request at another time must
+        // remain cacheable. New request-affecting fields belong in this view.
+        let transcript: Vec<_> = messages
+            .iter()
+            .map(|message| {
+                (
+                    &message.role,
+                    &message.content,
+                    &message.attachments,
+                    &message.tool_calls,
+                    &message.tool_result,
+                    &message.reasoning_content,
+                )
+            })
+            .collect();
+        serde_json::to_string(&transcript)
     }
 
     fn memory_injection_active(&self) -> bool {
@@ -2125,15 +2102,15 @@ impl Agent {
             return None;
         }
 
-        if messages
-            .iter()
-            .filter(|message| message.role != "system")
-            .any(|message| message.content.contains("[IMAGE:"))
-        {
+        if messages.iter().any(|message| {
+            !message.attachments.is_empty()
+                || (message.role != "system" && message.content.contains("[IMAGE:"))
+        }) {
             return None;
         }
 
-        let transcript = Self::encode_response_cache_transcript(messages);
+        // An unavailable cache key bypasses caching, never the model request.
+        let transcript = Self::encode_response_cache_transcript(messages).ok()?;
         let provider_model_identity = format!(
             "provider={}:{};alias={}:{};model={}:{}",
             provider_name.len(),
@@ -3967,7 +3944,7 @@ impl Agent {
                 crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                     &config.memory,
                     config.effective_memory_recall_limit(agent_alias),
-                    &config.security.nat64_prefixes,
+                    &[],
                 ),
             )
             .prompt_builder(SystemPromptBuilder::with_defaults())
@@ -4742,6 +4719,24 @@ impl Agent {
             }
         };
         for (index, msg) in loop_messages.iter().enumerate() {
+            if matches!(msg.role.as_str(), "assistant" | "tool")
+                && (!msg.tool_calls.is_empty()
+                    || msg.tool_result.is_some()
+                    || msg.reasoning_content.is_some())
+            {
+                if msg.role == "assistant" {
+                    for call in &msg.tool_calls {
+                        tool_names.insert(call.id.clone(), call.name.clone());
+                    }
+                }
+                match msg.clone().into_conversation() {
+                    ConversationMessage::ToolResults(results) => {
+                        push_tool_results(&mut replayed, results);
+                    }
+                    message => replayed.push(message),
+                }
+                continue;
+            }
             if msg.role == "assistant"
                 && let Ok(serde_json::Value::Object(obj)) =
                     serde_json::from_str::<serde_json::Value>(&msg.content)
@@ -4809,6 +4804,9 @@ impl Agent {
                                     .get(v.get("tool_call_id")?.as_str()?)
                                     .cloned()
                                     .unwrap_or_default(),
+
+                                success: None,
+                                attachments: Vec::new(),
                             })
                         })
                         .collect();
@@ -4839,6 +4837,9 @@ impl Agent {
                             .and_then(|id| tool_names.get(id))
                             .cloned()
                             .unwrap_or_default(),
+
+                        success: None,
+                        attachments: Vec::new(),
                     };
                     push_tool_results(&mut replayed, vec![result]);
                     continue;
@@ -5095,7 +5096,6 @@ impl Agent {
             &self.config.resolved.tool_receipts,
         );
         let agent_alias_for_loop = self.observer_agent_alias();
-        let turn_memory_inject_cfg = self.memory_inject_cfg_for_turn();
         let sop_memory_owner = self.sop_step_memory_owner();
         let execution_tree_budget =
             ExecutionTreeBudget::from_limit(self.config.resolved.max_execution_tree_iterations);
@@ -5185,7 +5185,7 @@ impl Agent {
                             query: user_message.to_string(),
                             sessions: vec![self.memory_session_id.clone()],
                             suppress: !memory_auto_recall,
-                            cfg: turn_memory_inject_cfg,
+                            cfg: self.memory_inject_cfg.clone(),
                         }),
                         ingress: zeroclaw_api::ingress::IngressContext::agent_direct(),
                         agent_alias: agent_alias_for_loop.as_deref(),
@@ -5819,8 +5819,6 @@ impl Agent {
 
         let cost_context = self.tool_loop_cost_tracking_context();
         let agent_alias_for_loop = self.observer_agent_alias();
-        // Resolved once for the turn; every steering round uses the same settings.
-        let turn_memory_inject_cfg = self.memory_inject_cfg_for_turn();
 
         // Built once per turn so the HMAC key is stable across steering rounds
         // and the same collector accumulates every round's receipts. `None`
@@ -5996,7 +5994,7 @@ impl Agent {
                                 query: user_message.to_string(),
                                 sessions: vec![self.memory_session_id.clone()],
                                 suppress: !memory_auto_recall,
-                                cfg: turn_memory_inject_cfg.clone(),
+                                cfg: self.memory_inject_cfg.clone(),
                             }),
                             ingress: ingress.clone(),
                             agent_alias: agent_alias_for_loop.as_deref(),
@@ -6295,17 +6293,21 @@ impl Agent {
                     // loop so the next provider call uses the switched
                     // provider/model. A failed rebuild (no switch config / build
                     // error) falls through to the normal error handling below.
-                    if let Some((new_model_provider, new_model)) =
+                    let switched = if let Some((provider, model)) =
                         crate::agent::loop_::is_model_switch_requested(&error)
-                        && let Some(new_effective_model) = self.try_apply_model_switch(
+                    {
+                        self.try_apply_model_switch(
                             &effective_model,
                             routed_provider
                                 .as_ref()
                                 .map(|_| selected_route.provider_name.as_str()),
-                            new_model_provider,
-                            new_model,
+                            provider,
+                            model,
                         )
-                    {
+                    } else {
+                        None
+                    };
+                    if let Some(new_effective_model) = switched {
                         // Rebuild the per-turn protocol prompts too: a capped
                         // native request is built from them, so keeping the
                         // turn-start pair would send the pre-switch model
@@ -6586,6 +6588,9 @@ pub async fn run(
     Ok(())
 }
 
+#[path = "session_adapter.rs"]
+mod session_adapter;
+
 // safety net (child module so fixtures can reach Agent internals the
 // same way `mod tests` does).
 #[cfg(test)]
@@ -6595,10 +6600,6 @@ mod safety_net;
 #[cfg(test)]
 #[path = "parity.rs"]
 mod parity;
-
-#[cfg(test)]
-#[path = "session_prompt_replay_tests.rs"]
-mod session_prompt_replay_tests;
 
 // Live-config plugin regression (child module so it can read the constructed
 // Agent's tool registry the same way `mod tests` does). Needs a WASM compiler
@@ -6680,6 +6681,51 @@ mod tests {
 
         assert_eq!(provider_ref, "openai.fast");
         assert_eq!(model, "gpt-4o-mini");
+    }
+
+    #[test]
+    fn native_history_replay_preserves_structured_metadata_and_literal_bodies() {
+        use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
+
+        let call = zeroclaw_providers::ToolCall {
+            id: "actual-call".into(),
+            name: "fixture".into(),
+            arguments: " { \"path\" : \"a.txt\" } ".into(),
+            extra_content: Some(serde_json::json!({"signature": "opaque-fixture"})),
+        };
+        let assistant = ChatMessage::assistant_tool_calls(
+            r#"{"content":"literal body","tool_calls":[{"id":"body-only","name":"fake"}]}"#,
+            vec![call],
+            Some("signed reasoning".into()),
+        );
+        let result = ChatMessage::tool_result(ToolResultMessage {
+            session_prompt_tool_result: false,
+            tool_call_id: "actual-call".into(),
+            tool_name: "fixture".into(),
+            success: Some(false),
+            content: r#"{"tool_call_id":"body-only","content":"literal [IMAGE:example.png]"}"#
+                .into(),
+            attachments: vec![AttachmentReference {
+                target: "declared.png".into(),
+                kind: AttachmentKind::Image,
+            }],
+        });
+        let mut dated = result.clone();
+        dated.timestamp = Some(42);
+        let messages = vec![assistant, result, dated];
+        let replayed = Agent::replay_loop_messages(&messages, None);
+        assert!(matches!(
+            replayed[0],
+            ConversationMessage::AssistantToolCalls { .. }
+        ));
+        assert!(matches!(replayed[1], ConversationMessage::ToolResults(_)));
+        assert!(matches!(replayed[2], ConversationMessage::Chat(_)));
+        let restored = NativeToolDispatcher.to_provider_messages(&replayed);
+        assert_eq!(
+            serde_json::to_value(restored).unwrap(),
+            serde_json::to_value(messages).unwrap(),
+            "history replay must preserve typed fields and never parse the literal body"
+        );
     }
 
     /// Regression: trim write-back must never persist the provider-only
@@ -6915,6 +6961,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             Ok(guard.remove(0))
@@ -6974,6 +7021,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -7700,6 +7748,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(native_memory_registry(Arc::clone(&memory), Arc::clone(&security), &[]).await)
@@ -9045,6 +9094,7 @@ mod tests {
                 anyhow::bail!("chat path must not be used for this probe");
             };
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(text.to_string()),
                 tool_calls: vec![],
                 usage: None,
@@ -9339,6 +9389,7 @@ mod tests {
                             tool_calls: vec![],
                             usage: None,
                             reasoning_content: None,
+                            output_blocks: Vec::new(),
                         }]),
                     }) as Box<dyn ModelProvider>,
                 ),
@@ -9428,6 +9479,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -9449,6 +9501,7 @@ mod tests {
                 _: Option<f64>,
             ) -> Result<zeroclaw_providers::ChatResponse> {
                 Ok(zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("tool request".into()),
                     tool_calls: vec![zeroclaw_providers::ToolCall {
                         id: "fallback-tool".into(),
@@ -9566,6 +9619,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             Ok(guard.remove(0))
@@ -9623,6 +9677,7 @@ mod tests {
                 ),
             });
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("done".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -9795,6 +9850,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             Ok(responses.remove(0))
@@ -9888,6 +9944,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -9980,6 +10037,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -10197,6 +10255,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -10265,6 +10324,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -10376,6 +10436,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -10451,6 +10512,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -10676,6 +10738,7 @@ mod tests {
                 ..Default::default()
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         }
     }
 
@@ -10903,14 +10966,12 @@ mod tests {
             for (index, id, output) in [(1, "call-one", "result-1"), (2, "call-two", "result-2")] {
                 let messages = &captured[index].1;
                 let result = messages.iter().rfind(|m| m.role == "tool").unwrap();
-                let result: serde_json::Value = serde_json::from_str(&result.content).unwrap();
-                assert_eq!(result["tool_call_id"], id);
-                assert_eq!(result["content"], output);
+                let metadata = result.tool_result.as_ref().unwrap();
+                assert_eq!(metadata.tool_call_id, id);
+                assert_eq!(result.content, output);
                 let assistant = messages.iter().rfind(|m| m.role == "assistant").unwrap();
-                let assistant: serde_json::Value =
-                    serde_json::from_str(&assistant.content).unwrap();
-                assert_eq!(assistant["tool_calls"].as_array().unwrap().len(), 1);
-                assert_eq!(assistant["tool_calls"][0]["id"], id);
+                assert_eq!(assistant.tool_calls.len(), 1);
+                assert_eq!(assistant.tool_calls[0].id, id);
             }
             let mut ordered = Vec::new();
             while let Ok(event) = rx.try_recv() {
@@ -11260,12 +11321,14 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 zeroclaw_providers::ChatResponse {
                     text: Some("final answer".into()),
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
             ]),
         });
@@ -11776,6 +11839,7 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             Err(anyhow::Error::msg("provider unavailable after tool"))
@@ -11935,12 +11999,14 @@ mod tests {
                 .collect(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let done = || zeroclaw_providers::ChatResponse {
             text: Some("done".into()),
             tool_calls: vec![],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let mut agent = Agent::builder()
             .model_provider(Box::new(PrincipalNativeProvider(MockModelProvider {
@@ -12199,7 +12265,7 @@ mod tests {
     #[tokio::test]
     async fn withholding_session_data_tools_removes_aliases_and_nested_executors() {
         let session_dir = tempfile::TempDir::new().unwrap();
-        let sessions: Arc<dyn zeroclaw_infra::session_backend::SessionBackend> =
+        let sessions: Arc<dyn zeroclaw_api::session_backend::SessionBackend> =
             Arc::new(zeroclaw_infra::session_store::SessionStore::new(session_dir.path()).unwrap());
         let history_calls = Arc::new(AtomicUsize::new(0));
         let history: Arc<dyn Tool> = Arc::new(SessionHistoryProbe {
@@ -12362,6 +12428,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         });
 
@@ -12395,6 +12462,7 @@ mod tests {
     async fn direct_agent_strict_tool_parsing_ignores_xml_dispatcher_calls() {
         let provider = Box::new(MockModelProvider {
             responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(
                     r#"<tool_call>{"name":"echo","arguments":{"value":"ignored"}}</tool_call>"#
                         .into(),
@@ -12630,6 +12698,7 @@ mod tests {
                         tool_calls: vec![],
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     });
                 }
                 Ok(guard.remove(0))
@@ -12796,6 +12865,7 @@ mod tests {
                     },
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }
             };
             let search_response = tool_response(
@@ -13969,12 +14039,14 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 zeroclaw_providers::ChatResponse {
                     text: Some("done".into()),
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
             ]),
         });
@@ -14026,6 +14098,7 @@ mod tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
             seen_models: seen_models.clone(),
         });
@@ -14268,16 +14341,20 @@ mod tests {
         let call = second_turn
             .iter()
             .filter(|message| message.role == "assistant")
-            .filter_map(|message| serde_json::from_str::<serde_json::Value>(&message.content).ok())
-            .find(|message| message["tool_calls"][0]["id"] == "local-call")
+            .flat_map(|message| &message.tool_calls)
+            .find(|call| call.id == "local-call")
             .expect("the next turn must retain the structured assistant tool call");
         let result = second_turn
             .iter()
             .find(|message| message.role == "tool")
             .expect("the next turn must retain the structured tool result");
-        let result: serde_json::Value = serde_json::from_str(&result.content).unwrap();
-        assert_eq!(result["tool_call_id"], call["tool_calls"][0]["id"]);
-        assert_eq!(result["content"], "tool-out");
+        let metadata = result
+            .tool_result
+            .as_ref()
+            .expect("typed tool result metadata");
+        assert_eq!(metadata.tool_call_id, call.id);
+        assert_eq!(metadata.tool_name, call.name);
+        assert_eq!(result.content, "tool-out");
     }
 
     #[tokio::test]
@@ -15072,6 +15149,9 @@ mod tests {
                 tool_call_id: "tc-1".into(),
                 content: "ok".into(),
                 tool_name: String::new(),
+
+                success: None,
+                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("done")),
         ];
@@ -15158,6 +15238,9 @@ mod tests {
                 tool_call_id: "seed-call".into(),
                 content: "result".into(),
                 tool_name: "echo".into(),
+
+                success: None,
+                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("new answer")),
         ]);
@@ -15186,6 +15269,251 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn native_context_restore_replaces_without_trimming_and_is_atomic_on_prompt_failure() {
+        use zeroclaw_api::session_events::capture::ContextSnapshot;
+        let observer = Arc::new(CapturingObserver::default());
+        let mut agent = trim_history_test_agent(1, observer.clone());
+        agent.history = vec![ConversationMessage::Chat(ChatMessage::user("stale"))];
+        let messages = vec![
+            ConversationMessage::Chat(ChatMessage::system("committed summary")),
+            ConversationMessage::Chat(ChatMessage::user(crate::i18n::get_required_cli_string(
+                "history-trim-breadcrumb",
+            ))),
+            ConversationMessage::Chat(ChatMessage::user("older request")),
+            ConversationMessage::AssistantToolCalls {
+                text: Some("checking".into()),
+                tool_calls: vec![zeroclaw_providers::ToolCall {
+                    id: "restore-call".into(),
+                    name: "echo".into(),
+                    arguments: "{ \"value\": 1 }".into(),
+                    extra_content: Some(serde_json::json!({"signature":"opaque"})),
+                }],
+                reasoning_content: Some("provider replay reasoning".into()),
+            },
+            ConversationMessage::ToolResults(vec![ToolResultMessage {
+                session_prompt_tool_result: false,
+                tool_call_id: "restore-call".into(),
+                tool_name: "echo".into(),
+                content: "original failure".into(),
+                success: Some(false),
+                attachments: Vec::new(),
+            }]),
+            ConversationMessage::Chat(ChatMessage::user("latest request")),
+        ];
+        let snapshot = ContextSnapshot {
+            messages: messages.clone(),
+            history_has_trim_breadcrumb: Some(true),
+        };
+        for _ in 0..2 {
+            agent.restore_session_context(snapshot.clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&agent.history[1..]).unwrap(),
+                serde_json::to_value(&messages).unwrap()
+            );
+            assert!(agent.history_has_trim_breadcrumb);
+            assert_eq!(agent.history_trim_generation, 0);
+        }
+        assert!(observer.events.lock().is_empty());
+
+        let before = serde_json::to_value(&agent.history).unwrap();
+        agent.prompt_builder =
+            SystemPromptBuilder::default().add_section(Box::new(FailingPromptSection));
+        assert!(
+            agent
+                .restore_session_context(ContextSnapshot {
+                    messages: Vec::new(),
+                    history_has_trim_breadcrumb: Some(false),
+                })
+                .is_err()
+        );
+        assert_eq!(serde_json::to_value(&agent.history).unwrap(), before);
+        assert!(agent.history_has_trim_breadcrumb);
+
+        agent.prompt_builder = SystemPromptBuilder::default();
+        agent
+            .restore_session_context(ContextSnapshot {
+                messages: vec![ConversationMessage::Chat(ChatMessage::user(
+                    crate::i18n::get_required_cli_string("history-trim-breadcrumb"),
+                ))],
+                history_has_trim_breadcrumb: None,
+            })
+            .unwrap();
+        assert!(!agent.history_has_trim_breadcrumb);
+    }
+
+    struct NativeSummaryFixture {
+        request: Vec<ConversationMessage>,
+        fail_commit: bool,
+    }
+
+    #[async_trait]
+    impl zeroclaw_api::session_events::capture::SessionContextPort for NativeSummaryFixture {
+        async fn summarize_context(
+            &self,
+            purpose: zeroclaw_api::session_events::ProviderPurpose,
+            summarize: zeroclaw_api::session_events::capture::ContextSummaryExecutor<'_>,
+        ) -> Result<zeroclaw_api::session_events::capture::ContextSnapshot> {
+            assert_eq!(
+                purpose,
+                zeroclaw_api::session_events::ProviderPurpose::Summary
+            );
+            let summary = summarize(self.request.clone()).await?;
+            if self.fail_commit {
+                anyhow::bail!("fixture_summary_commit_failed");
+            }
+            Ok(zeroclaw_api::session_events::capture::ContextSnapshot {
+                messages: vec![ConversationMessage::Chat(ChatMessage::system(summary))],
+                history_has_trim_breadcrumb: Some(false),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn native_summary_installs_only_committed_context_and_continues_from_it() {
+        for (fail_commit, fail_prompt) in [(false, false), (true, false), (false, true)] {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let mut agent = trim_history_test_agent(1, Arc::new(CapturingObserver::default()));
+            agent.history = vec![ConversationMessage::Chat(ChatMessage::user(
+                "stale local history",
+            ))];
+            agent.model_provider = Box::new(TranscriptCaptureModelProvider {
+                alias: "summary-fixture".into(),
+                responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                    text: Some("committed compressed context".into()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                    output_blocks: Vec::new(),
+                }]),
+                seen_messages: requests.clone(),
+            });
+            let native = Arc::new(NativeSummaryFixture {
+                request: vec![
+                    ConversationMessage::Chat(ChatMessage::user("frozen request")),
+                    ConversationMessage::AssistantToolCalls {
+                        text: Some("checking".into()),
+                        tool_calls: vec![zeroclaw_providers::ToolCall {
+                            id: "summary-call".into(),
+                            name: "echo".into(),
+                            arguments: "{ \"value\": 1 }".into(),
+                            extra_content: Some(serde_json::json!({"signature":"opaque"})),
+                        }],
+                        reasoning_content: Some("provider replay reasoning".into()),
+                    },
+                    ConversationMessage::ToolResults(vec![ToolResultMessage {
+                        session_prompt_tool_result: false,
+                        tool_call_id: "summary-call".into(),
+                        tool_name: "echo".into(),
+                        content: "original failure".into(),
+                        success: Some(false),
+                        attachments: Vec::new(),
+                    }]),
+                    ConversationMessage::Chat(ChatMessage::user("summarize the frozen context")),
+                ],
+                fail_commit,
+            });
+            let before = serde_json::to_value(&agent.history).unwrap();
+            if fail_prompt {
+                agent.prompt_builder =
+                    SystemPromptBuilder::default().add_section(Box::new(FailingPromptSection));
+            }
+            let native_port: Arc<dyn zeroclaw_api::session_events::capture::SessionContextPort> =
+                native.clone();
+            let result = agent.compact_native_context(native_port).await;
+            if fail_prompt {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("synthetic prompt rebuild failure")
+                );
+                assert!(requests.lock().is_empty());
+                assert_eq!(serde_json::to_value(&agent.history).unwrap(), before);
+                continue;
+            }
+            let sent = requests.lock()[0].clone();
+            let expected: Vec<_> = native
+                .request
+                .iter()
+                .flat_map(ConversationMessage::chat_messages)
+                .collect();
+            assert_eq!(
+                serde_json::to_value(sent).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+            if fail_commit {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("fixture_summary_commit_failed")
+                );
+                assert_eq!(serde_json::to_value(&agent.history).unwrap(), before);
+                assert!(!agent.history_has_trim_breadcrumb);
+                continue;
+            }
+            assert_eq!(result.unwrap(), 1);
+            assert_eq!(agent.history.len(), 2);
+            assert!(matches!(&agent.history[1], ConversationMessage::Chat(chat)
+                if chat.role == "system" && chat.content == "committed compressed context"));
+            assert!(!agent.history_has_trim_breadcrumb);
+
+            agent.turn("next request").await.unwrap();
+            let requests = requests.lock();
+            assert_eq!(requests.len(), 2);
+            let next = serde_json::to_string(&requests[1]).unwrap();
+            assert!(next.contains("committed compressed context"));
+            assert!(next.contains("next request"));
+            assert!(!next.contains("stale local history"));
+            assert!(!next.contains("frozen request"));
+        }
+    }
+
+    #[tokio::test]
+    async fn admitted_turn_identity_reaches_buffered_and_streamed_agent_lifecycle() {
+        use zeroclaw_api::session_events::capture::{
+            EngineInputPart, EngineTurnInput, scope_engine_input,
+        };
+        for streaming in [false, true] {
+            let observer = Arc::new(CapturingObserver::default());
+            let mut agent = trim_history_test_agent(32, observer.clone());
+            let turn_id = uuid::Uuid::new_v4().to_string();
+            let input = EngineTurnInput {
+                execution_workspace: None,
+                turn_id: turn_id.clone(),
+                agent_alias: None,
+                ingress: zeroclaw_api::ingress::IngressContext::agent_direct(),
+                reply_route: None,
+                parts: vec![EngineInputPart::Text("request".into())],
+                provider_ref: agent.model_provider_name.clone(),
+                model: agent.model_name.clone(),
+            };
+            scope_engine_input(input, async {
+                if streaming {
+                    let (tx, _rx) = tokio::sync::mpsc::channel(256);
+                    agent.turn_streamed("request", tx, None).await.unwrap();
+                } else {
+                    agent.turn("request").await.unwrap();
+                }
+            })
+            .await;
+            let events = observer.events.lock();
+            let observed: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    ObserverEvent::AgentStart { turn_id, .. }
+                    | ObserverEvent::AgentEnd { turn_id, .. } => Some(turn_id.as_deref()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                observed,
+                vec![Some(turn_id.as_str()), Some(turn_id.as_str())]
+            );
+        }
     }
 
     #[test]
@@ -15349,6 +15677,7 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 Ok(zeroclaw_providers::ChatResponse {
@@ -15356,6 +15685,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -15736,6 +16066,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -15906,6 +16237,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -15930,24 +16262,28 @@ mod tests {
                     zeroclaw_providers::traits::StreamEvent::PreExecutedToolCall {
                         name: "file_read".into(),
                         args: "{\"path\":\"a.txt\"}".into(),
+                        provider_call_id: None,
                     },
                 ),
                 Ok(
                     zeroclaw_providers::traits::StreamEvent::PreExecutedToolCall {
                         name: "shell".into(),
                         args: "{\"command\":\"pwd\"}".into(),
+                        provider_call_id: None,
                     },
                 ),
                 Ok(
                     zeroclaw_providers::traits::StreamEvent::PreExecutedToolResult {
                         name: "file_read".into(),
                         output: "a".into(),
+                        provider_call_id: None,
                     },
                 ),
                 Ok(
                     zeroclaw_providers::traits::StreamEvent::PreExecutedToolResult {
                         name: "shell".into(),
                         output: "b".into(),
+                        provider_call_id: None,
                     },
                 ),
                 Ok(zeroclaw_providers::traits::StreamEvent::TextDelta(
@@ -16263,6 +16599,9 @@ mod tests {
                 tool_call_id,
                 content: format!("result {index}"),
                 tool_name: "mock".into(),
+
+                success: None,
+                attachments: Vec::new(),
             }]));
     }
 
@@ -16868,6 +17207,7 @@ mod tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         });
 
@@ -16932,6 +17272,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -17079,6 +17420,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
             seen_messages: seen_a.clone(),
         });
@@ -17089,6 +17431,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
             seen_messages: seen_b.clone(),
         });
@@ -17171,6 +17514,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }]),
                 seen_messages: seed_seen,
             }))
@@ -17205,6 +17549,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }]),
                 seen_messages: guarded_seen.clone(),
             }))
@@ -17284,6 +17629,7 @@ mod tests {
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -17692,6 +18038,7 @@ mod tests {
                             tool_calls: vec![],
                             usage: None,
                             reasoning_content: None,
+                            output_blocks: Vec::new(),
                         }]),
                         seen_messages: seen,
                     }))
@@ -18208,6 +18555,7 @@ mod tests {
                         tool_calls: vec![],
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     }]),
                     seen_messages: seen,
                 }))
@@ -18287,6 +18635,7 @@ mod tests {
                             tool_calls: vec![],
                             usage: None,
                             reasoning_content: None,
+                            output_blocks: Vec::new(),
                         }]),
                         seen_messages: seen,
                     }),
@@ -18403,6 +18752,7 @@ mod tests {
         ) -> Result<zeroclaw_providers::ChatResponse> {
             self.record(request, false);
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("native context complete".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -18679,6 +19029,7 @@ mod tests {
                             tool_calls: vec![],
                             usage: None,
                             reasoning_content: None,
+                            output_blocks: Vec::new(),
                         }]),
                         seen_messages: seen,
                     }))
@@ -18758,6 +19109,7 @@ mod tests {
                             tool_calls: vec![],
                             usage: None,
                             reasoning_content: None,
+                            output_blocks: Vec::new(),
                         }]),
                         seen_messages: seen,
                     }))
@@ -18922,6 +19274,7 @@ mod tests {
                         tool_calls: vec![],
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     }]),
                     seen_messages: seen,
                 });
@@ -19020,7 +19373,7 @@ mod tests {
     }
 
     #[test]
-    fn response_cache_key_skips_multimodal_image_markers() {
+    fn response_cache_key_preserves_semantics_and_bypasses_unsafe_requests() {
         let tmp = tempfile::tempdir().expect("temp dir");
         let cache = Arc::new(
             zeroclaw_memory::response_cache::ResponseCache::new(tmp.path(), 60, 100)
@@ -19075,6 +19428,91 @@ mod tests {
             agent.response_cache_key_for_messages(&structurally_distinct_b, "test-model", None),
             "structurally distinct provider requests must not share a cache key"
         );
+
+        let structured = vec![
+            ChatMessage::user("fixture"),
+            ChatMessage::assistant_tool_calls(
+                "working",
+                vec![zeroclaw_providers::ToolCall {
+                    id: "call-1".into(),
+                    name: "fixture".into(),
+                    arguments: r#"{"query":"first"}"#.into(),
+                    extra_content: Some(serde_json::json!({"provider_token":"fixture"})),
+                }],
+                Some("signed reasoning".into()),
+            ),
+            ChatMessage::tool_result(ToolResultMessage {
+                session_prompt_tool_result: false,
+                tool_call_id: "call-1".into(),
+                tool_name: "fixture".into(),
+                content: r#"{"tool_call_id":"literal body"}"#.into(),
+                success: Some(true),
+                attachments: Vec::new(),
+            }),
+        ];
+        let structured_key = agent
+            .response_cache_key_for_messages(&structured, "test-model", None)
+            .expect("restored tool history is cacheable with tools disabled");
+        for (pointer, replacement) in [
+            (
+                "/1/tool_calls/0/arguments",
+                serde_json::json!(r#"{"query":"second"}"#),
+            ),
+            ("/1/tool_calls/0/id", serde_json::json!("other-call")),
+            ("/1/tool_calls/0/name", serde_json::json!("other-tool")),
+            (
+                "/1/tool_calls/0/extra_content",
+                serde_json::json!({"provider_token":"other"}),
+            ),
+            (
+                "/1/reasoning_content",
+                serde_json::json!("other signed reasoning"),
+            ),
+            (
+                "/2/tool_result/tool_call_id",
+                serde_json::json!("other-call"),
+            ),
+            ("/2/tool_result/tool_name", serde_json::json!("other-tool")),
+            ("/2/tool_result/success", serde_json::json!(false)),
+            ("/2/tool_result/success", serde_json::Value::Null),
+        ] {
+            let mut changed = serde_json::to_value(&structured).expect("fixture");
+            *changed.pointer_mut(pointer).expect("semantic field") = replacement;
+            let changed =
+                serde_json::from_value::<Vec<ChatMessage>>(changed).expect("typed history");
+            assert_ne!(
+                agent
+                    .response_cache_key_for_messages(&changed, "test-model", None)
+                    .expect("cache key"),
+                structured_key,
+                "changing {pointer} must not reuse a response for another request"
+            );
+        }
+        let dated: Vec<_> = structured
+            .iter()
+            .cloned()
+            .map(|message| message.with_timestamp(1_800_000_000_000))
+            .collect();
+        assert_eq!(
+            agent.response_cache_key_for_messages(&dated, "test-model", None),
+            Some(structured_key),
+            "timestamps alone must preserve cache hits"
+        );
+        for index in 0..structured.len() {
+            let mut with_attachment = structured.clone();
+            with_attachment[index]
+                .attachments
+                .push(zeroclaw_api::media::AttachmentReference {
+                    target: "fixture.png".into(),
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                });
+            assert!(
+                agent
+                    .response_cache_key_for_messages(&with_attachment, "test-model", None)
+                    .is_none(),
+                "explicit attachments bypass caching in every message role"
+            );
+        }
 
         let mut activated = crate::tools::ActivatedToolSet::new();
         activated.activate("echo".into(), Arc::new(MockTool));
@@ -19148,6 +19586,7 @@ mod tests {
         let mut responses = Vec::new();
         for (round, urls) in batches.iter().enumerate() {
             responses.push(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: urls
                     .iter()
@@ -19164,6 +19603,7 @@ mod tests {
             });
         }
         responses.push(zeroclaw_providers::ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("answer".into()),
             tool_calls: Vec::new(),
             usage: None,
@@ -19734,6 +20174,7 @@ mod tests {
                 responses: Mutex::new(
                     (0..2)
                         .map(|_| zeroclaw_providers::ChatResponse {
+                            output_blocks: Vec::new(),
                             text: Some("done".into()),
                             tool_calls: vec![],
                             usage: None,
@@ -19858,6 +20299,7 @@ mod tests {
             }],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let seen = Arc::new(Mutex::new(Vec::new()));
         let model_provider = Box::new(TranscriptCaptureModelProvider {
@@ -19872,6 +20314,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
             ]),
             seen_messages: seen.clone(),
@@ -20022,6 +20465,7 @@ mod tests {
             ) -> Result<zeroclaw_providers::ChatResponse> {
                 if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
                     return Ok(zeroclaw_providers::ChatResponse {
+                        output_blocks: Vec::new(),
                         text: Some("final".into()),
                         tool_calls: vec![],
                         usage: None,
@@ -20048,6 +20492,7 @@ mod tests {
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -21486,6 +21931,7 @@ mod tests {
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
@@ -21514,6 +21960,7 @@ mod tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
@@ -21574,6 +22021,7 @@ mod tests {
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
@@ -21680,6 +22128,7 @@ mod tests {
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
@@ -21783,6 +22232,7 @@ mod tests {
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }]),
             }))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
@@ -21895,6 +22345,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         });
         let capturing = Arc::new(CapturingObserver::default());
@@ -21943,6 +22394,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         });
         let capturing = Arc::new(CapturingObserver::default());
@@ -21999,6 +22451,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         });
         let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
@@ -22073,6 +22526,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: Some(zeroclaw_providers::traits::TokenUsage::default()),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         });
         let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
@@ -22139,12 +22593,14 @@ mod tests {
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 zeroclaw_providers::ChatResponse {
                     text: Some("final answer".into()),
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
             ]),
         });
@@ -22315,6 +22771,7 @@ vision_model_provider = "custom.vision"
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -22349,9 +22806,9 @@ vision_model_provider = "custom.vision"
                 // The producer declares its image; under the attachment
                 // contract nothing in the result text is promoted.
                 Ok(crate::tools::ToolResult::ok("here it is").with_attachment(
-                    zeroclaw_api::media::RenderedMarker {
+                    zeroclaw_api::media::AttachmentReference {
                         target: self.path.clone(),
-                        kind: zeroclaw_api::media::MarkerKind::Image,
+                        kind: zeroclaw_api::media::AttachmentKind::Image,
                     },
                 ))
             }
@@ -22641,6 +23098,7 @@ model_provider = "custom.primary"
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
             fn supports_streaming(&self) -> bool {
@@ -22856,6 +23314,7 @@ model_provider = "custom.only"
                         tool_calls: Vec::new(),
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     });
                 }
                 anyhow::bail!("large-model is down")
@@ -23322,91 +23781,6 @@ model_provider = "custom.only"
         );
     }
 
-    fn external_rerank_startup_config() -> zeroclaw_config::schema::Config {
-        let mut startup = generation_config(200_000, "large-v1");
-        startup.memory.rerank_enabled = true;
-        startup.memory.rerank_strategy = "external".into();
-        startup.memory.external_rerank.endpoint = "https://rerank.example.test/v1/rerank".into();
-        startup.memory.external_rerank.allow_private_endpoint = true;
-        startup
-    }
-
-    /// A `config/set` that removes the external rerank endpoint or revokes
-    /// `allow_private_endpoint` reaches the session's next turn, whether or
-    /// not the session follows model reloads: a direct ACP/WS session keeps
-    /// its model generation until reconnect, but not where memory text goes.
-    #[test]
-    fn a_rerank_reload_reaches_the_next_turn_of_every_live_session() {
-        for follows_model_reloads in [true, false] {
-            for revoke_private in [false, true] {
-                let case = format!(
-                    "follows_model_reloads={follows_model_reloads} revoke_private={revoke_private}"
-                );
-                let startup = external_rerank_startup_config();
-                let live = zeroclaw_config::live::LiveConfig::new(startup.clone());
-                let mut agent = build_test_agent(
-                    "custom.large",
-                    "large-v1",
-                    Some(ProviderSwitchConfig {
-                        config: Some(Arc::new(live.snapshot())),
-                        live_config: Some(live.handle()),
-                        live: follows_model_reloads.then(|| live.handle()),
-                    }),
-                );
-                let in_flight = agent.memory_inject_cfg_for_turn();
-                let settings = in_flight
-                    .external_rerank
-                    .clone()
-                    .expect("the startup config sets an endpoint");
-                assert!(settings.allow_private_endpoint, "{case}");
-
-                let mut reloaded = startup;
-                if revoke_private {
-                    reloaded.memory.external_rerank.allow_private_endpoint = false;
-                } else {
-                    reloaded.memory.external_rerank.endpoint = String::new();
-                }
-                live.publish(live.next_revision().unwrap(), reloaded)
-                    .unwrap();
-                agent.sync_config_generation();
-
-                assert!(
-                    in_flight.external_rerank.is_some(),
-                    "{case}: a turn already in flight keeps its settings"
-                );
-                let next = agent.memory_inject_cfg_for_turn().external_rerank;
-                if revoke_private {
-                    assert!(
-                        !next
-                            .expect("the endpoint is still configured")
-                            .allow_private_endpoint,
-                        "{case}: the next turn must not keep the revoked permission"
-                    );
-                } else {
-                    assert!(
-                        next.is_none(),
-                        "{case}: the next turn must not call the removed endpoint"
-                    );
-                }
-            }
-        }
-    }
-
-    /// An agent built without a live config keeps the memory settings it was
-    /// built with.
-    #[test]
-    fn an_agent_without_live_config_keeps_its_built_memory_settings() {
-        let startup = external_rerank_startup_config();
-        let mut agent = build_test_agent("custom.large", "large-v1", None);
-        agent.memory_inject_cfg =
-            crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
-                &startup.memory,
-                startup.effective_memory_recall_limit(""),
-                &startup.security.nat64_prefixes,
-            );
-        assert!(agent.memory_inject_cfg_for_turn().external_rerank.is_some());
-    }
-
     /// `auto_recall` follows the live config from the next turn boundary, like
     /// the rest of the agent's per-turn settings, instead of the copy taken
     /// when the agent was built.
@@ -23465,8 +23839,8 @@ model_provider = "custom.only"
     /// construction-time snapshot, so a `config/set` followed by an explicit
     /// model switch dispatched on the old profiles while reporting the new
     /// capacity.
-    #[test]
-    fn config_set_then_model_switch_dispatches_and_reports_one_generation() {
+    #[tokio::test]
+    async fn config_set_then_model_switch_dispatches_and_reports_one_generation() {
         let live = zeroclaw_config::live::LiveConfig::new(generation_config(200_000, "large-v1"));
         let generation: ConfigGeneration =
             Arc::new(parking_lot::RwLock::new(Arc::new(live.snapshot())));
@@ -23648,8 +24022,8 @@ model_provider = "custom.only"
         );
     }
 
-    #[test]
-    fn try_apply_model_switch_noop_when_identical_to_current() {
+    #[tokio::test]
+    async fn try_apply_model_switch_noop_when_identical_to_current() {
         let mut agent = build_test_agent("openai", "gpt-4o-mini", None);
         let result = agent.try_apply_model_switch(
             "gpt-4o-mini",
@@ -23660,8 +24034,8 @@ model_provider = "custom.only"
         assert_eq!(result, None, "same-provider/same-model is a no-op");
     }
 
-    #[test]
-    fn try_apply_model_switch_preserves_agent_without_switch_config() {
+    #[tokio::test]
+    async fn try_apply_model_switch_preserves_agent_without_switch_config() {
         // Agent has NO provider_switch_config — cannot rebuild provider.
         let mut agent = build_test_agent("openai", "gpt-4o-mini", None);
         let result = agent.try_apply_model_switch(
@@ -23805,8 +24179,8 @@ model_provider = "custom.only"
         );
     }
 
-    #[test]
-    fn try_apply_model_switch_succeeds_with_switch_config() {
+    #[tokio::test]
+    async fn try_apply_model_switch_succeeds_with_switch_config() {
         let config = Arc::new(Config::default());
         let switch_cfg = ProviderSwitchConfig {
             config: Some(Arc::clone(&config)),
@@ -23841,8 +24215,8 @@ model_provider = "custom.only"
 
     /// Regression: model_provider_context_window_opt follows the in-turn
     /// provider switch, not the static agent alias.
-    #[test]
-    fn model_context_window_follows_in_turn_model_switch() {
+    #[tokio::test]
+    async fn model_context_window_follows_in_turn_model_switch() {
         let mut cfg = Config::default();
         let provider_a = cfg
             .providers
@@ -23898,8 +24272,8 @@ model_provider = "custom.only"
         assert_eq!(window_after, Some(1_000_000));
     }
 
-    #[test]
-    fn try_apply_model_switch_succeeds_on_provider_only_change() {
+    #[tokio::test]
+    async fn try_apply_model_switch_succeeds_on_provider_only_change() {
         let switch_cfg = ProviderSwitchConfig {
             config: Some(std::sync::Arc::new(
                 zeroclaw_config::schema::Config::default(),
@@ -23953,8 +24327,8 @@ model_provider = "custom.only"
         );
     }
 
-    #[test]
-    fn model_switch_re_resolves_context_limits_for_new_route() {
+    #[tokio::test]
+    async fn model_switch_re_resolves_context_limits_for_new_route() {
         let switch_cfg = ProviderSwitchConfig {
             config: Some(std::sync::Arc::new(
                 zeroclaw_config::schema::Config::default(),
@@ -24010,8 +24384,8 @@ model_provider = "custom.only"
         );
     }
 
-    #[test]
-    fn try_apply_model_switch_prefers_route_api_key() {
+    #[tokio::test]
+    async fn try_apply_model_switch_prefers_route_api_key() {
         let route = zeroclaw_config::schema::ModelRouteConfig {
             model_provider: "ollama".to_string(),
             model: "tinyllama".to_string(),
@@ -24087,6 +24461,7 @@ model_provider = "custom.only"
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 // Should not be reached: after the switch, the next call goes
@@ -24096,6 +24471,7 @@ model_provider = "custom.only"
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use zeroclaw_api::model_provider::{ChatRequest, ChatResponse, SemanticEmptyTerminalCompletion};
 use zeroclaw_config::schema::{MultimodalConfig, PacingConfig, ResolvedContextLimits};
 use zeroclaw_providers::dispatch::{
-    AccountedAttempt, AccountedCallReport, AccountedChatScope, with_exact_dispatch_route,
+    AccountedAttempt, AccountedChatScope, with_exact_dispatch_route,
 };
 use zeroclaw_providers::{ModelProvider, ProviderDispatch, multimodal};
 
@@ -17,67 +17,6 @@ use crate::observability::Observer;
 use crate::security::SecurityPolicy;
 use crate::tools::ActivatedToolSet;
 use crate::tools::scoped::ScopedToolRegistry;
-
-/// Normal exits hand all attempts to the settlement owner. If an outer
-/// timeout drops this call, settle finished attempts and observed usage
-/// with the cost context captured before polling the provider.
-pub(crate) struct ProviderCallHandoff<'a> {
-    scope: &'a AccountedChatScope,
-    cost_context: Option<crate::agent::cost::ToolLoopCostTrackingContext>,
-    session_key: Option<String>,
-}
-
-impl<'a> ProviderCallHandoff<'a> {
-    pub(crate) fn new(scope: &'a AccountedChatScope) -> Self {
-        use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, TOOL_LOOP_TURN_USAGE};
-        let cost_context = TOOL_LOOP_COST_TRACKING_CONTEXT
-            .try_with(Clone::clone)
-            .ok()
-            .flatten()
-            .map(|mut context| {
-                if let Some(usage) = TOOL_LOOP_TURN_USAGE.try_with(Clone::clone).ok().flatten() {
-                    context.turn_usage = usage;
-                }
-                context
-            });
-        Self {
-            scope,
-            cost_context,
-            session_key: zeroclaw_api::TOOL_LOOP_SESSION_KEY
-                .try_with(Clone::clone)
-                .ok()
-                .flatten(),
-        }
-    }
-
-    pub(crate) fn take(mut self) -> AccountedCallReport {
-        self.cost_context = None;
-        self.scope.take()
-    }
-}
-
-impl Drop for ProviderCallHandoff<'_> {
-    fn drop(&mut self) {
-        use crate::agent::cost::{
-            TOOL_LOOP_COST_TRACKING_CONTEXT, TOOL_LOOP_TURN_USAGE, settle_provider_attempts,
-        };
-        let Some(context) = self.cost_context.take() else {
-            return;
-        };
-        let report = self.scope.take();
-        let attempts = report.attempts();
-        if attempts.is_empty() {
-            return;
-        }
-        TOOL_LOOP_COST_TRACKING_CONTEXT.sync_scope(Some(context), || {
-            TOOL_LOOP_TURN_USAGE.sync_scope(None, || {
-                zeroclaw_api::TOOL_LOOP_SESSION_KEY.sync_scope(self.session_key.take(), || {
-                    settle_provider_attempts(attempts, None);
-                });
-            });
-        });
-    }
-}
 
 /// The resolved model binding: which provider, model, and temperature a turn
 /// uses. The base layer any LLM call needs; [`ResolvedAgentExecution`] composes
@@ -459,6 +398,7 @@ mod run_model_query_tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -508,6 +448,7 @@ mod run_model_query_tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -553,13 +494,16 @@ mod run_model_query_tests {
                 text: None,
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reasoning_tokens: None,
+                    provider_total_tokens: None,
+                    provider_cost_usd: None,
                     input_tokens: Some(80),
                     output_tokens: Some(5),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
-                    ..TokenUsage::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -670,6 +614,7 @@ mod run_model_query_tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -966,6 +911,7 @@ mod run_model_query_tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
         };
         let messages = [ChatMessage::user("hi")];
@@ -1034,6 +980,7 @@ mod run_model_query_tests {
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
             };
             let ctx = ToolLoopCostTrackingContext::usage_only();
@@ -1086,6 +1033,7 @@ mod run_model_query_tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
         };
         let messages = [ChatMessage::user("hi")];

@@ -1258,6 +1258,7 @@ mod tests {
             _temperature: Option<f64>,
         ) -> anyhow::Result<ChatResponse> {
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
@@ -1315,6 +1316,7 @@ mod tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -1356,6 +1358,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }

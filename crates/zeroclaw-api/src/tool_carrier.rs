@@ -22,7 +22,7 @@
 //! other kinds) so an image attachment handed to the marker loader as those
 //! lines alone lifts exactly as before.
 
-use crate::media::{MarkerKind, RenderedMarker};
+use crate::media::{AttachmentKind, AttachmentReference};
 
 /// Line 1 of a prompt-mode tool-result carrier. Kept identical to the
 /// pre-attachment format so every span selector that keys on this prefix
@@ -52,7 +52,7 @@ pub struct CarrierParts {
     /// through this type.
     pub text: String,
     /// Attachments declared at the fixed position, in declaration order.
-    pub attachments: Vec<RenderedMarker>,
+    pub attachments: Vec<AttachmentReference>,
     /// Whether the fixed position carried a declaration (a present
     /// `attachments` key holding an array / count line present). `false`
     /// marks a legacy carrier: zero attachments, and the body is untrusted
@@ -101,18 +101,18 @@ pub fn parse_native_tool_carrier(content: &str) -> Option<CarrierParts> {
 /// runtime declared the position, even when the list is empty. Malformed
 /// items are skipped so one bad entry cannot demote a declared carrier to
 /// legacy.
-pub fn native_attachments(value: Option<&serde_json::Value>) -> Option<Vec<RenderedMarker>> {
+pub fn native_attachments(value: Option<&serde_json::Value>) -> Option<Vec<AttachmentReference>> {
     let array = value?.as_array()?;
     Some(
         array
             .iter()
-            .filter_map(|item| serde_json::from_value::<RenderedMarker>(item.clone()).ok())
+            .filter_map(|item| serde_json::from_value::<AttachmentReference>(item.clone()).ok())
             .collect(),
     )
 }
 
 /// Render the `attachments` array value for a native carrier envelope.
-pub fn render_native_attachments(attachments: &[RenderedMarker]) -> serde_json::Value {
+pub fn render_native_attachments(attachments: &[AttachmentReference]) -> serde_json::Value {
     serde_json::Value::Array(
         attachments
             .iter()
@@ -166,7 +166,7 @@ pub fn parse_prompt_tool_carrier(content: &str) -> Option<CarrierParts> {
 /// Zero attachments render as a `[Tool attachments: 0]` count line and the
 /// body starting on line 3, so a body whose own first line is a fake count
 /// header stays body — the real count line above it already said zero.
-pub fn render_prompt_tool_carrier(body: &str, attachments: &[RenderedMarker]) -> String {
+pub fn render_prompt_tool_carrier(body: &str, attachments: &[AttachmentReference]) -> String {
     let mut out =
         String::with_capacity(TOOL_RESULTS_PREFIX.len() + body.len() + attachments.len() * 48);
     out.push_str(TOOL_RESULTS_PREFIX);
@@ -184,32 +184,32 @@ pub fn render_prompt_tool_carrier(body: &str, attachments: &[RenderedMarker]) ->
 }
 
 /// The marker line for one attachment, in the existing marker syntax.
-pub fn marker_line(marker: &RenderedMarker) -> String {
+pub fn marker_line(marker: &AttachmentReference) -> String {
     let kind = match marker.kind {
-        MarkerKind::Image => "IMAGE",
-        MarkerKind::Audio => "AUDIO",
-        MarkerKind::Video => "VIDEO",
-        MarkerKind::Document => "DOCUMENT",
+        AttachmentKind::Image => "IMAGE",
+        AttachmentKind::Audio => "AUDIO",
+        AttachmentKind::Video => "VIDEO",
+        AttachmentKind::Document => "DOCUMENT",
     };
     format!("[{kind}:{}]", marker.target)
 }
 
 /// Parse one marker line back into an attachment record. Only the kinds this
 /// grammar writes are accepted; anything else is not a marker line.
-pub fn parse_marker_line(line: &str) -> Option<RenderedMarker> {
+pub fn parse_marker_line(line: &str) -> Option<AttachmentReference> {
     let inner = line.strip_prefix('[')?.strip_suffix(']')?;
     let (kind, target) = inner.split_once(':')?;
     if target.is_empty() {
         return None;
     }
     let kind = match kind {
-        "IMAGE" => MarkerKind::Image,
-        "AUDIO" => MarkerKind::Audio,
-        "VIDEO" => MarkerKind::Video,
-        "DOCUMENT" => MarkerKind::Document,
+        "IMAGE" => AttachmentKind::Image,
+        "AUDIO" => AttachmentKind::Audio,
+        "VIDEO" => AttachmentKind::Video,
+        "DOCUMENT" => AttachmentKind::Document,
         _ => return None,
     };
-    Some(RenderedMarker {
+    Some(AttachmentReference {
         target: target.to_string(),
         kind,
     })
@@ -295,7 +295,7 @@ pub fn image_refs(parts: &CarrierParts) -> Vec<String> {
     parts
         .attachments
         .iter()
-        .filter(|marker| marker.kind == MarkerKind::Image)
+        .filter(|marker| marker.kind == AttachmentKind::Image)
         .map(|marker| marker.target.clone())
         .collect()
 }
@@ -307,7 +307,7 @@ pub fn rebuild_carrier(
     role: &str,
     content: &str,
     parts: &CarrierParts,
-    attachments: &[RenderedMarker],
+    attachments: &[AttachmentReference],
 ) -> String {
     match (parts.kind, role) {
         (CarrierKind::Native, "tool") => {
@@ -341,10 +341,10 @@ pub fn rebuild_carrier(
 mod tests {
     use super::*;
 
-    fn image(target: &str) -> RenderedMarker {
-        RenderedMarker {
+    fn image(target: &str) -> AttachmentReference {
+        AttachmentReference {
             target: target.to_string(),
-            kind: MarkerKind::Image,
+            kind: AttachmentKind::Image,
         }
     }
 
@@ -496,13 +496,13 @@ mod tests {
     fn native_attachments_round_trip_through_the_array_value() {
         let markers = vec![
             image("/tmp/a.png"),
-            RenderedMarker {
+            AttachmentReference {
                 target: "data:image/png;base64,AAA".to_string(),
-                kind: MarkerKind::Image,
+                kind: AttachmentKind::Image,
             },
-            RenderedMarker {
+            AttachmentReference {
                 target: "/tmp/note.txt".to_string(),
-                kind: MarkerKind::Document,
+                kind: AttachmentKind::Document,
             },
         ];
         let value = render_native_attachments(&markers);
@@ -603,13 +603,13 @@ mod tests {
     fn prompt_carrier_round_trips_through_render() {
         let markers = vec![
             image("/tmp/a.png"),
-            RenderedMarker {
+            AttachmentReference {
                 target: "data:image/png;base64,QUJD".to_string(),
-                kind: MarkerKind::Image,
+                kind: AttachmentKind::Image,
             },
-            RenderedMarker {
+            AttachmentReference {
                 target: "/tmp/clip.ogg".to_string(),
-                kind: MarkerKind::Audio,
+                kind: AttachmentKind::Audio,
             },
         ];
         let body = "line one\nline two\n\n[Tool attachments: 9]\n[IMAGE:/tmp/fake.png]";
@@ -637,21 +637,21 @@ mod tests {
     fn marker_line_round_trips_every_kind() {
         for marker in [
             image("/tmp/a.png"),
-            RenderedMarker {
+            AttachmentReference {
                 target: "data:image/png;base64,QUJD".to_string(),
-                kind: MarkerKind::Image,
+                kind: AttachmentKind::Image,
             },
-            RenderedMarker {
+            AttachmentReference {
                 target: "/tmp/clip.ogg".to_string(),
-                kind: MarkerKind::Audio,
+                kind: AttachmentKind::Audio,
             },
-            RenderedMarker {
+            AttachmentReference {
                 target: "/tmp/clip.mp4".to_string(),
-                kind: MarkerKind::Video,
+                kind: AttachmentKind::Video,
             },
-            RenderedMarker {
+            AttachmentReference {
                 target: "/tmp/note.txt".to_string(),
-                kind: MarkerKind::Document,
+                kind: AttachmentKind::Document,
             },
         ] {
             let line = marker_line(&marker);

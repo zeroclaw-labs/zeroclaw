@@ -1334,6 +1334,7 @@ mod tests {
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -1520,6 +1521,7 @@ mod tests {
             session_context_seen: Arc::clone(&session_context_seen),
             responses: std::sync::Mutex::new(vec![
                 ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some(
                         r#"<tool_call>
 {"name":"session_prompt_set","arguments":{"id":"task","content":"persisted marker"}}
@@ -1531,6 +1533,7 @@ mod tests {
                     reasoning_content: None,
                 },
                 ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("done".into()),
                     tool_calls: Vec::new(),
                     usage: None,
@@ -1634,12 +1637,14 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 second: ChatResponse {
                     text: Some("done".into()),
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 done: std::sync::atomic::AtomicBool::new(false),
                 alias: "local-diff-test",
@@ -1772,6 +1777,7 @@ mod tests {
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -1968,12 +1974,14 @@ mod tests {
                 }],
                 usage: Some(token_usage(10, 5)),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             };
             let second = ChatResponse {
                 text: Some("matrix done".into()),
                 tool_calls: vec![],
                 usage: Some(token_usage(20, 8)),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             };
 
             let provider = TwoCallToolProvider {
@@ -2239,12 +2247,14 @@ mod tests {
             }],
             usage: Some(token_usage(100, 50)),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let second = ChatResponse {
             text: Some("w1 done".into()),
             tool_calls: vec![],
             usage: Some(token_usage(200, 80)),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
 
         let provider = TwoCallToolProvider {

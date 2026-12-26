@@ -8323,6 +8323,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             Ok(ChatResponse {
@@ -8335,6 +8336,7 @@ mod tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -8357,6 +8359,10 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for OneToolThenFinalModelProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -8380,6 +8386,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 Ok(ChatResponse {
@@ -8392,6 +8399,7 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -8427,6 +8435,10 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for EchoToolResultThenFinalModelProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -8450,6 +8462,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 Ok(ChatResponse {
@@ -8462,6 +8475,7 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -8507,6 +8521,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -8553,6 +8568,7 @@ mod tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -8865,6 +8881,7 @@ mod tests {
                     .collect(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -10377,6 +10394,10 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for MemoryStoreRecallThenFinalModelProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -10418,6 +10439,7 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }),
                 1 => Ok(ChatResponse {
                     text: None,
@@ -10433,6 +10455,7 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }),
                 _ => {
                     if let Some(observed) = &self.observed_recall {
@@ -10448,6 +10471,7 @@ mod tests {
                         tool_calls: Vec::new(),
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     })
                 }
             }
@@ -10993,6 +11017,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -11997,6 +12022,10 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for DuplicateEchoCallsModelProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -12026,6 +12055,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             let call = |id: &str| ToolCall {
@@ -12039,6 +12069,7 @@ mod tests {
                 tool_calls: vec![call("call_echo_1"), call("call_echo_2")],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -15578,6 +15609,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 Ok(ChatResponse {
@@ -15590,6 +15622,7 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -15636,6 +15669,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -15675,6 +15709,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: Some("reasoning only".to_string()),
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -15724,6 +15759,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: Some("reasoning only".to_string()),
+                    output_blocks: Vec::new(),
                 });
             }
 
@@ -15737,6 +15773,7 @@ mod tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -15790,6 +15827,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -15868,6 +15906,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -19661,6 +19700,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             Ok(ChatResponse {
@@ -19678,6 +19718,7 @@ mod tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -19859,6 +19900,10 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for DelegateCallThenFinalModelProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -19882,6 +19927,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             let arguments = match self.transport {
@@ -19916,6 +19962,7 @@ mod tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -22417,6 +22464,7 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             self.tool_messages.lock().unwrap().extend(tool_messages);
@@ -22425,6 +22473,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -24145,6 +24194,7 @@ command = "rm independent-delegate-marker"
                             tool_calls: Vec::new(),
                             usage: None,
                             reasoning_content: None,
+                            output_blocks: Vec::new(),
                         });
                     }
                 }
@@ -24154,6 +24204,7 @@ command = "rm independent-delegate-marker"
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
         fn supports_native_tools(&self) -> bool {
@@ -26604,6 +26655,10 @@ command = "rm independent-delegate-marker"
 
     #[async_trait]
     impl ModelProvider for ToolCallThenFinalModelProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -26627,6 +26682,7 @@ command = "rm independent-delegate-marker"
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             Ok(ChatResponse {
@@ -26645,6 +26701,7 @@ command = "rm independent-delegate-marker"
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -26724,6 +26781,10 @@ command = "rm independent-delegate-marker"
 
     #[async_trait]
     impl ModelProvider for ToolCallsThenFinalModelProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -26747,6 +26808,7 @@ command = "rm independent-delegate-marker"
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             Ok(ChatResponse {
@@ -26765,6 +26827,7 @@ command = "rm independent-delegate-marker"
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }

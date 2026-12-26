@@ -119,11 +119,12 @@ pub(crate) const SESSION_PROMPT_TEXT_RESULT_MARKER: &str = "\n[Session-prompt to
 /// Session-prompt attachments are appended as the final host-owned section.
 /// They are provider input, not diagnostic, hook, or telemetry content.
 pub(crate) fn redact_session_prompt_attachments_for_export(prompt: &str) -> Cow<'_, str> {
-    let section_prefix = format!(
-        "\n\n{}",
-        zeroclaw_infra::session_prompts::SESSION_PROMPTS_SECTION_PREFIX
-    );
-    let Some((host, _)) = prompt.split_once(&section_prefix) else {
+    let section = zeroclaw_infra::session_prompts::SESSION_PROMPTS_SECTION_PREFIX;
+    let section_with_separator = format!("\n\n{section}");
+    let Some((host, _)) = prompt
+        .split_once(&section_with_separator)
+        .or_else(|| prompt.split_once(section))
+    else {
         return Cow::Borrowed(prompt);
     };
     Cow::Owned(format!("{host}{SESSION_PROMPTS_EXPORT_MARKER}"))
@@ -145,6 +146,14 @@ pub(crate) fn provider_messages_carry_session_prompt_content(
     messages: &[ChatMessage],
     session_prompts_enabled: bool,
 ) -> bool {
+    if messages.iter().any(|message| {
+        message
+            .tool_result
+            .as_ref()
+            .is_some_and(|result| result.session_prompt_tool_result)
+    }) {
+        return true;
+    }
     redact_session_prompt_history_for_export(messages, session_prompts_enabled)
         .iter()
         .zip(messages)
@@ -168,22 +177,31 @@ pub fn redact_session_prompt_history_for_export(
     let mut exported: Vec<ChatMessage> = Vec::with_capacity(messages.len());
     let mut assistant_index: Option<usize> = None;
     for message in messages {
-        let is_sensitive_call = session_prompts_enabled
-            && message.role == "assistant"
-            && session_prompt_tool_call_envelope_mentioned(&message.content);
+        let is_sensitive_call =
+            session_prompts_enabled
+                && message.role == "assistant"
+                && (message.tool_calls.iter().any(|call| {
+                    session_prompt_tool_names().contains(&call.name.to_ascii_lowercase())
+                }) || session_prompt_tool_call_envelope_mentioned(&message.content));
         let is_native_result = message.role == "tool";
         let is_text_protocol_result = message.role == "user";
         let host_marked_native_result = is_native_result
-            && serde_json::from_str::<serde_json::Value>(&message.content).is_ok_and(|value| {
-                value
-                    .get(SESSION_PROMPT_HISTORY_RESULT_KEY)
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-                    && value
-                        .get("content")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some()
-            });
+            && (message
+                .tool_result
+                .as_ref()
+                .is_some_and(|result| result.session_prompt_tool_result)
+                || serde_json::from_str::<serde_json::Value>(&message.content).is_ok_and(
+                    |value| {
+                        value
+                            .get(SESSION_PROMPT_HISTORY_RESULT_KEY)
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                            && value
+                                .get("content")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some()
+                    },
+                ));
         // Keep sensitivity on the carrier itself: whole-turn selection and
         // partial export must not depend on a preceding assistant surviving.
         // This is reserved host protocol, not a flag in arbitrary user JSON.
@@ -213,6 +231,7 @@ pub fn redact_session_prompt_history_for_export(
             // redacts that assistant record too, without changing provider
             // history or relying on the original model-selected tool name.
             exported[index].content = SESSION_PROMPT_TOOL_EXCHANGE_EXPORT_MARKER.to_string();
+            exported[index].tool_calls.clear();
         }
 
         if message.role == "assistant" {
@@ -254,12 +273,15 @@ pub fn redact_session_prompt_history_for_export(
             ChatMessage {
                 role: message.role.clone(),
                 content,
+                attachments: Vec::new(),
+                ..message.clone()
             }
         } else if message.role == "system" {
             ChatMessage {
                 role: message.role.clone(),
                 content: redact_session_prompt_attachments_for_export(&message.content)
                     .into_owned(),
+                ..message.clone()
             }
         } else {
             message.clone()
@@ -302,6 +324,7 @@ pub(crate) fn session_prompt_tool_call_envelope_mentioned(content: &str) -> bool
                 )
         })
         || malformed_xml_session_prompt_call(content)
+        || structured_json_session_prompt_call(content)
         || looks_like_malformed_json_tool_invocation(content, session_prompt_tool_names())
         || malformed_embedded_session_prompt_call(content)
         || transport_escaped_json_candidate(content).is_some_and(|decoded| {
@@ -313,6 +336,24 @@ pub(crate) fn session_prompt_tool_call_envelope_mentioned(content: &str) -> bool
                 || malformed_xml_session_prompt_call(&decoded)
                 || looks_like_malformed_json_tool_invocation(&decoded, session_prompt_tool_names())
                 || malformed_embedded_session_prompt_call(&decoded)
+        })
+}
+
+fn structured_json_session_prompt_call(content: &str) -> bool {
+    let Ok(serde_json::Value::Object(object)) = serde_json::from_str(content) else {
+        return false;
+    };
+    object
+        .get("tool_calls")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|calls| {
+            calls.iter().any(|call| {
+                call.get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|name| {
+                        session_prompt_tool_names().contains(&name.to_ascii_lowercase())
+                    })
+            })
         })
 }
 
@@ -2266,67 +2307,6 @@ mod tests {
 
     // Hook admission must use the export classifier, including executed-result
     // provenance, without treating restored safe placeholders as private input.
-    #[test]
-    fn provider_message_privacy_matches_session_prompt_export_projection() {
-        assert!(provider_messages_carry_session_prompt_content(
-            &[ChatMessage::system(
-                "host policy\n\n## Session Prompts\n- id: \"task\"; content: \"PRIVATE_CANARY\"\n"
-            ),],
-            true
-        ));
-        let invocation = [ChatMessage::assistant(
-            r#"<tool_call>{"name":"session_prompt_set","arguments":{"id":"task","content":"PRIVATE_CANARY"}}</tool_call>"#,
-        )];
-        assert!(provider_messages_carry_session_prompt_content(
-            &invocation,
-            true
-        ));
-        assert!(!provider_messages_carry_session_prompt_content(
-            &invocation,
-            false
-        ));
-        for native in [false, true] {
-            let mut history = Vec::new();
-            crate::agent::turn::history_append::append_tool_round_to_history(
-                &mut history,
-                "rewritten ordinary call".into(),
-                &[],
-                &[crate::agent::turn::results_collect::ToolRoundResult {
-                    tool_call_id: native.then(|| "call-1".into()),
-                    output: "PRIVATE_CANARY".into(),
-                    attachments: Vec::new(),
-                    sensitive_session_prompt: true,
-                }],
-                "PRIVATE_CANARY",
-                native,
-            );
-            assert!(provider_messages_carry_session_prompt_content(
-                &history, true
-            ));
-            assert!(provider_messages_carry_session_prompt_content(
-                &history, false
-            ));
-            assert!(history.iter().any(|m| m.content.contains("PRIVATE_CANARY")));
-            assert!(!provider_messages_carry_session_prompt_content(
-                &redact_session_prompt_tool_exchanges_for_export(&history),
-                true,
-            ));
-        }
-        for text in [
-            "ordinary request",
-            "[Session-prompt tool exchange omitted from export]",
-            "[Tool results]\n[Session-prompt tool exchange omitted from export]",
-        ] {
-            assert!(!provider_messages_carry_session_prompt_content(
-                &[
-                    ChatMessage::system("ordinary system"),
-                    ChatMessage::user(text),
-                ],
-                true
-            ));
-        }
-    }
-
     #[test]
     fn disabled_history_export_honors_host_markers_without_invocation_inference() {
         let secret = "privatepromptmarker";

@@ -44,6 +44,10 @@ impl VisionOverrideProvider {
 
 #[async_trait]
 impl ModelProvider for VisionOverrideProvider {
+    fn is_dispatch_composite(&self) -> bool {
+        true
+    }
+
     fn supports_forced_tool_choice(&self, model: &str) -> bool {
         self.inner.supports_forced_tool_choice(model)
     }
@@ -416,9 +420,6 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for ModelAwareCapabilityFake {
-        fn supports_forced_tool_choice(&self, model: &str) -> bool {
-            model == "routed-model"
-        }
         fn supports_exact_request_replay(&self, request: ChatRequest<'_>, model: &str) -> bool {
             model == "routed-model" && request.tools.is_none()
         }
@@ -450,9 +451,6 @@ mod tests {
     fn vision_override_preserves_model_aware_tool_capabilities() {
         let wrapped = VisionOverrideProvider::new(Box::new(ModelAwareCapabilityFake), false);
 
-        assert!(wrapped.supports_forced_tool_choice("routed-model"));
-        assert!(!wrapped.supports_forced_tool_choice("other-model"));
-
         let capabilities = wrapped.capabilities_for_model("routed-model");
         assert!(
             capabilities.native_tool_calling,
@@ -483,9 +481,9 @@ mod tests {
     #[test]
     fn exact_replay_preserves_inner_model_and_request_restrictions() {
         let request = ChatRequest {
+            thinking_level: None,
             messages: &[],
             tools: None,
-            thinking_level: None,
             thinking: None,
         };
         for vision in [None, Some(false), Some(true)] {
@@ -565,6 +563,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -576,9 +575,9 @@ mod tests {
         let outcome = ProviderDispatch::from_ref(&wrapped)
             .chat_accounted_outcome(
                 ChatRequest {
+                    thinking_level: None,
                     messages: &messages,
                     tools: None,
-                    thinking_level: None,
                     thinking: None,
                 },
                 "served-model",

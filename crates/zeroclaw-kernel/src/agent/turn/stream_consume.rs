@@ -109,6 +109,11 @@ impl StreamProviderFailure {
         matches!(
             self.source,
             zeroclaw_api::model_provider::StreamError::Terminal(_)
+        ) || matches!(
+            self.source,
+            zeroclaw_api::model_provider::StreamError::AnthropicIncomplete(ref error)
+                if error.reason
+                    == zeroclaw_api::model_provider::AnthropicIncompleteReason::OutputLimit
         )
     }
 }
@@ -396,7 +401,7 @@ async fn consume_provider_streaming_response_inner(
                     let partial_text = if delivered.trim().is_empty() {
                         String::new()
                     } else {
-                        super::redact::scrub_credentials(&crate::security::scrub(delivered))
+                        delivered.to_owned()
                     };
                     let message = err.to_string();
                     let cause = zeroclaw_providers::ReliableProviderTerminalFailure::from_error(
@@ -420,8 +425,17 @@ async fn consume_provider_streaming_response_inner(
                     let trailing = marker_stripper.push(&think_stripper.finish());
                     !trailing.trim().is_empty() || !marker_stripper.finish().trim().is_empty()
                 };
-                let replay_safe =
-                    recovery_eligible && !replay_blocking_activity && !delivered_draft && !had_text;
+                let output_limit = matches!(
+                    &err,
+                    StreamError::AnthropicIncomplete(incomplete)
+                        if incomplete.reason
+                            == zeroclaw_api::model_provider::AnthropicIncompleteReason::OutputLimit
+                );
+                let replay_safe = recovery_eligible
+                    && !output_limit
+                    && !replay_blocking_activity
+                    && !delivered_draft
+                    && !had_text;
                 let preview = (!delivered_draft && released_text)
                     .then(|| {
                         safe_incomplete_text(&outcome.response_text, guard_tools, known_tool_names)
@@ -499,6 +513,12 @@ async fn consume_provider_streaming_response_inner(
         };
         match event {
             StreamEvent::Final => break,
+            // Structured evidence belongs to the provider capture boundary.
+            // This projection consumes only the visible/tool events; ordered
+            // blocks and protocol metadata are retained by the capture layer.
+            StreamEvent::ContentPosition(_)
+            | StreamEvent::OutputBlock(_)
+            | StreamEvent::ProtocolMetadata(_) => {}
             StreamEvent::Usage(usage) => {
                 outcome.usage = Some(usage);
             }
@@ -536,7 +556,7 @@ async fn consume_provider_streaming_response_inner(
             // Pre-executed tool events are for observability only: they are
             // relayed as TurnEvents but do not affect the agent's tool
             // dispatch loop.
-            StreamEvent::PreExecutedToolCall { name, args } => {
+            StreamEvent::PreExecutedToolCall { name, args, .. } => {
                 replay_blocking_activity = true;
                 outcome.saw_pre_executed_tool_activity = true;
                 let id = Uuid::new_v4().to_string();
@@ -555,7 +575,7 @@ async fn consume_provider_streaming_response_inner(
                         .await;
                 }
             }
-            StreamEvent::PreExecutedToolResult { name, output } => {
+            StreamEvent::PreExecutedToolResult { name, output, .. } => {
                 replay_blocking_activity = true;
                 outcome.saw_pre_executed_tool_activity = true;
                 let id = pre_executed_ids

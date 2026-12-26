@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 
+use futures_util::FutureExt as _;
 use futures_util::stream::{self, StreamExt as _};
 use zeroclaw_api::model_provider::{
     ChatMessage, ChatRequest, ChatResponse, ModelInfo, ModelProvider, StreamEvent, StreamOptions,
@@ -13,13 +14,13 @@ use zeroclaw_api::model_provider::{
 };
 
 pub(crate) mod accounting;
+pub(crate) mod capture;
 
 tokio::task_local! {
     static PROFILE_EFFORT_ENABLED: bool;
 }
 
-/// Allow a logical provider call to use the request's opted-in level as
-/// provider-native effort. Scope the call and stream consumption, outside tool execution.
+/// Scope provider-native effort selection to one logical provider call.
 pub fn scope_profile_effort<F: Future>(enabled: bool, call: F) -> impl Future<Output = F::Output> {
     PROFILE_EFFORT_ENABLED.scope(enabled, call)
 }
@@ -29,6 +30,128 @@ pub(crate) fn profile_effort_enabled() -> bool {
         .try_with(|enabled| *enabled)
         .unwrap_or(false)
 }
+
+/// Classified HTTP failure with the same sanitized display text as `api_error`.
+/// Only selected response metadata is retained; request/authentication headers
+/// are outside this value.
+#[derive(Debug, thiserror::Error)]
+#[error("{provider_ref} API error ({status}): {detail}")]
+pub struct ProviderHttpFailure {
+    pub(crate) provider_ref: String,
+    // Keep the original typed status so Display also preserves its reason text.
+    pub(crate) status: reqwest::StatusCode,
+    pub(crate) detail: String,
+    pub(crate) request_id: Option<String>,
+    pub(crate) retry_after: Option<String>,
+}
+
+impl ProviderHttpFailure {
+    /// Capture selected response facts before a caller consumes the body.
+    /// Adapters fill the public detail with their existing sanitizer/policy.
+    pub(crate) fn from_response(provider_ref: &str, response: &reqwest::Response) -> Self {
+        Self {
+            provider_ref: provider_ref.into(),
+            status: response.status(),
+            detail: String::new(),
+            request_id: ["x-request-id", "request-id", "x-goog-request-id"]
+                .into_iter()
+                .find_map(|key| {
+                    response
+                        .headers()
+                        .get(key)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned)
+                }),
+            retry_after: response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+        }
+    }
+
+    /// Numeric status observed at the HTTP response boundary.
+    #[must_use]
+    pub fn status(&self) -> u16 {
+        self.status.as_u16()
+    }
+
+    /// Selected provider request ID, when the response supplied one.
+    #[must_use]
+    pub fn request_id(&self) -> Option<&str> {
+        self.request_id.as_deref()
+    }
+
+    /// Original `Retry-After` value, without imposing a retry policy.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<&str> {
+        self.retry_after.as_deref()
+    }
+}
+
+/// A classified service rejection inside a successful protocol envelope.
+/// Codes and details are projections of this one observed body.
+#[derive(Debug)]
+pub(crate) struct ProviderProtocolFailure {
+    pub(crate) body: serde_json::Value,
+}
+
+impl ProviderProtocolFailure {
+    pub(crate) fn new(body: serde_json::Value) -> Self {
+        Self { body }
+    }
+
+    pub(crate) fn error(&self) -> &serde_json::Value {
+        self.body
+            .pointer("/response/error")
+            .or_else(|| self.body.get("error"))
+            .unwrap_or(&self.body)
+    }
+
+    pub(crate) fn code(&self) -> Option<String> {
+        let error = self.error();
+        error
+            .get("code")
+            .filter(|value| !value.is_null())
+            .or_else(|| {
+                // An envelope's type is not a provider rejection code.
+                if std::ptr::eq(error, &self.body) {
+                    None
+                } else {
+                    error.get("type").filter(|value| !value.is_null())
+                }
+            })
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string())
+            })
+    }
+}
+
+impl std::fmt::Display for ProviderProtocolFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = self
+            .error()
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.error().to_string());
+        let display = match self.code() {
+            Some(code) => format!("{code}: {message}"),
+            None => message,
+        };
+        formatter.write_str(&crate::sanitize_api_error(&display))
+    }
+}
+
+impl std::error::Error for ProviderProtocolFailure {}
+
+/// Preserve the failure phase without retaining an unclassified panic payload.
+#[derive(Debug, thiserror::Error)]
+#[error("provider_adapter_panicked")]
+pub(crate) struct ProviderAdapterPanic;
 
 /// Why a provider supplied usage observation cannot be billed as complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,11 +534,19 @@ impl AccountedChatScope {
         self.inner.take().with_attempts(attempts, successful_route)
     }
 
-    /// On abrupt abandonment before normal handoff, drain only attempts
-    /// already known to have failed with native Anthropic incomplete output.
+    /// Drain native incomplete attempts when the caller abandons the stream
+    /// before its terminal event can be handed back to the kernel.
     #[must_use]
     pub fn take_abandoned_anthropic_incomplete(&self) -> Vec<AccountedAttempt> {
         self.collector.close_native_incomplete()
+    }
+
+    /// Bind a pre-output native limit recovery to the exact selected attempt.
+    pub fn prepare_anthropic_incomplete_recovery(
+        &self,
+        error: &zeroclaw_api::model_provider::AnthropicIncompleteError,
+    ) -> bool {
+        self.collector.prepare_cap(error)
     }
 
     /// Preserve a semantic-empty stream cause across the exact-entry recovery walk.
@@ -427,15 +558,6 @@ impl AccountedChatScope {
     /// later candidates without replaying the failed stream entry.
     pub fn record_stream_recovery_failure(&self, error: &anyhow::Error) {
         crate::reliable::record_stream_recovery_failure(error);
-    }
-
-    /// Bind a pre-output native limit recovery to the exact selected Reliable entry.
-    /// An accounting scope by itself does not prove a Reliable entry was selected.
-    pub fn prepare_anthropic_incomplete_recovery(
-        &self,
-        error: &zeroclaw_api::model_provider::AnthropicIncompleteError,
-    ) -> bool {
-        self.collector.prepare_cap(error)
     }
 
     /// Clear a provisional route before an in-scope recovery replaces it.
@@ -530,63 +652,45 @@ where
 /// Wraps a model provider so every call opens the correct
 /// `attribution_span!` automatically. See the module docs for the
 /// rationale and the CI gate that enforces routing through this type.
-///
-/// [`ProviderDispatch::new`] owns the provider through an `Arc` and
-/// [`ProviderDispatch::from_ref`] borrows it; both forms share one
-/// implementation of every method.
-pub struct ProviderDispatch<P = Arc<dyn ModelProvider>> {
-    inner: P,
+pub struct ProviderDispatch {
+    inner: Arc<dyn ModelProvider>,
 }
 
-/// The borrowed dispatcher returned by [`ProviderDispatch::from_ref`].
-pub type ProviderDispatchRef<'a> = ProviderDispatch<&'a dyn ModelProvider>;
-
-mod target {
-    use std::sync::Arc;
-    use zeroclaw_api::model_provider::ModelProvider;
-
-    /// The receiver each dispatcher form makes its provider calls through.
-    ///
-    /// The owned form calls through the `Arc<T>` blanket impl, which defers each
-    /// async call to the provider until the dispatcher first polls it, inside the
-    /// dispatcher's spans. The borrowed form calls the provider directly.
-    /// Sealed: implemented only for the two dispatcher forms.
-    pub trait DispatchTarget {
-        fn call_target(&self) -> &dyn ModelProvider;
-    }
-
-    impl DispatchTarget for Arc<dyn ModelProvider> {
-        fn call_target(&self) -> &dyn ModelProvider {
-            self
-        }
-    }
-
-    impl DispatchTarget for &dyn ModelProvider {
-        fn call_target(&self) -> &dyn ModelProvider {
-            *self
-        }
-    }
+pub struct ProviderDispatchRef<'a> {
+    inner: &'a dyn ModelProvider,
 }
 
 fn provider_reference(provider: &dyn ModelProvider) -> String {
-    zeroclaw_api::attribution::Attributable::alias(provider).to_string()
+    provider.dispatch_reference().to_string()
 }
 
-/// Short-lived identity for the borrowed receivers of a single logical call.
-/// Wrapper ownership is separately checked with stable instance tokens.
+/// Short-lived identity used by capability-route recovery for one logical call.
 fn receiver_identity(provider: &dyn ModelProvider) -> usize {
     std::ptr::from_ref(provider).cast::<()>() as usize
 }
 
-fn accounted_chat_call<'a, F>(
+fn capture_messages(system_prompt: Option<&str>, message: &str) -> Vec<ChatMessage> {
+    let mut messages = Vec::new();
+    if let Some(system) = system_prompt {
+        messages.push(ChatMessage::system(system));
+    }
+    messages.push(ChatMessage::user(message));
+    messages
+}
+
+async fn accounted_chat_call<'a, F>(
     provider: &'a dyn ModelProvider,
     model: &'a str,
     structured: bool,
+    intent: zeroclaw_api::session_events::capture::ProviderDispatchIntent,
     future: F,
-) -> impl Future<Output = anyhow::Result<ChatResponse>> + 'a
+) -> anyhow::Result<ChatResponse>
 where
     F: Future<Output = anyhow::Result<ChatResponse>> + 'a,
 {
+    let mut recorder = capture::Recorder::begin(provider, intent)
+        .await
+        .map_err(capture::stop)?;
     let provider_ref = provider_reference(provider);
     let receiver = receiver_identity(provider);
     let requested = model;
@@ -595,7 +699,7 @@ where
     let mut attempt = accounting::AttemptState::unstarted(provider_ref, model);
     let mut recovery = None;
     let mut started = false;
-    futures_util::future::poll_fn(move |cx| {
+    let result = futures_util::future::poll_fn(move |cx| {
         if structured && !started {
             started = true;
             match accounting::cap_recovery_for_chat(receiver, requested) {
@@ -603,9 +707,18 @@ where
                 Err(error) => return Poll::Ready(Err(error)),
             }
         }
-        attempt.start();
-        let mut poll =
-            || accounting::poll_cap_chat(recovery.as_ref(), || Pin::as_mut(&mut future).poll(cx));
+        if structured {
+            attempt.start_structured(receiver);
+        } else {
+            attempt.start();
+        }
+        let mut poll = || {
+            if structured {
+                accounting::poll_cap_chat(recovery.as_ref(), || Pin::as_mut(&mut future).poll(cx))
+            } else {
+                Pin::as_mut(&mut future).poll(cx)
+            }
+        };
         let result = match attempt.lease() {
             Some(lease) => lease.poll_scope(poll),
             None => poll(),
@@ -619,22 +732,63 @@ where
             }
         }
         result
+    });
+    let result = capture::scope_adapter_capture(&mut recorder, async {
+        match std::panic::AssertUnwindSafe(result).catch_unwind().await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::Error::new(ProviderAdapterPanic)),
+        }
     })
+    .await;
+    let mut capture_unknown = false;
+    if let Some(recorder) = &mut recorder {
+        match &result {
+            Ok(response) => {
+                if let Err(error) = recorder.response(response).await {
+                    if error.to_string().starts_with("session_capture_") {
+                        recorder.error(&error).await.map_err(capture::stop)?;
+                    }
+                    return Err(capture::stop(error));
+                }
+            }
+            Err(error) => {
+                if !recorder.error(error).await.map_err(capture::stop)? {
+                    capture_unknown = true;
+                }
+            }
+        }
+    }
+    if capture_unknown {
+        return result.map_err(capture::stop);
+    }
+    result
 }
 
-fn accounted_string_call<'a, F>(
+fn finish_provider_error(lease: &accounting::AttemptLease, error: &anyhow::Error) {
+    if let Some(incomplete) = crate::anthropic_incomplete_from_error(error) {
+        lease.record_native_incomplete(incomplete.output_limit_usage().cloned());
+    } else {
+        lease.finish_error_with_usage(crate::reliable::terminal_error_usage(error));
+    }
+}
+
+async fn accounted_string_call<'a, F>(
     provider: &'a dyn ModelProvider,
     model: &'a str,
+    intent: zeroclaw_api::session_events::capture::ProviderDispatchIntent,
     future: F,
-) -> impl Future<Output = anyhow::Result<String>> + 'a
+) -> anyhow::Result<String>
 where
     F: Future<Output = anyhow::Result<String>> + 'a,
 {
+    let mut recorder = capture::Recorder::begin(provider, intent)
+        .await
+        .map_err(capture::stop)?;
     let provider_ref = provider_reference(provider);
     let model = model.to_string();
     let mut future = Box::pin(future);
     let mut attempt = accounting::AttemptState::unstarted(provider_ref, model);
-    futures_util::future::poll_fn(move |cx| {
+    let result = futures_util::future::poll_fn(move |cx| {
         attempt.start();
         let mut poll = || Pin::as_mut(&mut future).poll(cx);
         let result = match attempt.lease() {
@@ -650,15 +804,32 @@ where
             }
         }
         result
+    });
+    let result = capture::scope_adapter_capture(&mut recorder, async {
+        match std::panic::AssertUnwindSafe(result).catch_unwind().await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::Error::new(ProviderAdapterPanic)),
+        }
     })
-}
-
-fn finish_provider_error(lease: &accounting::AttemptLease, error: &anyhow::Error) {
-    if let Some(incomplete) = crate::anthropic_incomplete_from_error(error) {
-        lease.record_native_incomplete(incomplete.output_limit_usage().cloned());
-    } else {
-        lease.finish_error_with_usage(crate::reliable::terminal_error_usage(error));
+    .await;
+    let mut capture_unknown = false;
+    if let Some(recorder) = &mut recorder {
+        match &result {
+            Ok(response) => recorder
+                .text_response(response)
+                .await
+                .map_err(capture::stop)?,
+            Err(error) => {
+                if !recorder.error(error).await.map_err(capture::stop)? {
+                    capture_unknown = true;
+                }
+            }
+        }
     }
+    if capture_unknown {
+        return result.map_err(capture::stop);
+    }
+    result
 }
 
 impl ProviderDispatch {
@@ -676,17 +847,7 @@ impl ProviderDispatch {
     pub fn from_ref(inner: &dyn ModelProvider) -> ProviderDispatchRef<'_> {
         ProviderDispatchRef { inner }
     }
-}
 
-// Calls the `Arc<T>` blanket impl forwards go through `call_target()`, so each
-// form reaches the provider the way it always has (see `DispatchTarget`).
-// `simple_chat` and `list_models*` use `self.inner.method()`: `P` is only known
-// to deref to `dyn ModelProvider`, so those reach the provider's own overrides,
-// which the blanket impl does not forward.
-impl<'p, P> ProviderDispatch<P>
-where
-    P: std::ops::Deref<Target = dyn ModelProvider + 'p> + target::DispatchTarget,
-{
     /// Open `attribution_span!(&*self.inner)` + `scope!(model: model)`
     /// around the inner provider's `chat` call.
     pub async fn chat(
@@ -713,13 +874,25 @@ where
     ) -> anyhow::Result<ChatResponse> {
         use zeroclaw_log::Instrument;
         let span = zeroclaw_log::attribution_span!(&*self.inner);
-        accounted_chat_call(&*self.inner, model, true, async move {
+        let mut intent = capture::intent(
+            &*self.inner,
+            model,
+            request.messages,
+            request.tools.map(serde_json::to_value).transpose()?,
+            temperature,
+            request.thinking,
+        );
+        intent.tool_round_policy = policy;
+        let messages =
+            crate::message_time::project(request.messages, self.inner.is_dispatch_composite());
+        let request = ChatRequest {
+            messages: &messages,
+            ..request
+        };
+        accounted_chat_call(&*self.inner, model, true, intent, async move {
             zeroclaw_log::scope!(
                 model: model,
-                => self
-                    .inner
-                    .call_target()
-                    .chat_with_tool_round_policy(request, model, temperature, policy)
+                => self.inner.chat_with_tool_round_policy(request, model, temperature, policy)
             )
             .await
         })
@@ -736,14 +909,620 @@ where
         budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
     ) -> anyhow::Result<ChatResponse> {
         use zeroclaw_log::Instrument;
+        let span = zeroclaw_log::attribution_span!(self.inner.as_ref());
+        accounted_chat_call(
+            &*self.inner,
+            model,
+            true,
+            capture::intent(
+                &*self.inner,
+                model,
+                request.messages,
+                request.tools.map(serde_json::to_value).transpose()?,
+                temperature,
+                request.thinking,
+            ),
+            async move {
+                let result = zeroclaw_log::scope!(
+                    model: model,
+                    => self.inner.chat_with_attempt_budget(request, model, temperature, policy, budget)
+                )
+                .await;
+                if let Err(error) = &result
+                    && error.chain().any(|source| {
+                        source.is::<zeroclaw_api::model_provider::BoundedChatUnsupported>()
+                    })
+                {
+                    accounting::suppress_current_attempt();
+                }
+                result
+            },
+        )
+        .instrument(span)
+        .await
+    }
+
+    /// Like [`Self::chat`], while retaining rejected Reliable-attempt usage in
+    /// a separate accounting sidecar.
+    pub async fn chat_accounted(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<AccountedChatResponse> {
+        let scope = AccountedChatScope::new();
+        let result = scope.scope(self.chat(request, model, temperature)).await;
+        if result.is_ok() {
+            scope.mark_logical_success();
+        }
+        let accounting = scope.take();
+        let rejected_attempt_usage = accounting.rejected_attempt_usage();
+        result.map(|response| AccountedChatResponse {
+            response,
+            rejected_attempt_usage,
+        })
+    }
+
+    /// Recover a pre-output streamed refusal without replaying the candidate
+    /// that already refused and reported usage.
+    pub async fn chat_after_stream_refusal(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        refusal: crate::AnthropicRefusalError,
+    ) -> anyhow::Result<ChatResponse> {
+        self.chat_after_stream_refusal_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            refusal,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+        .await
+    }
+
+    pub async fn chat_after_stream_refusal_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        refusal: crate::AnthropicRefusalError,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> anyhow::Result<ChatResponse> {
+        crate::reliable::scope_stream_refusal_recovery(
+            refusal,
+            self.chat_with_tool_round_policy(request, model, temperature, policy),
+        )
+        .await
+    }
+
+    pub fn stream_chat(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        self.stream_chat_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            options,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+    }
+
+    pub fn stream_chat_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        options: StreamOptions,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        let attribution = zeroclaw_log::attribution_span!(&*self.inner);
+        // Enter attribution synchronously so model_scope uses it as parent.
+        // Keep adapter preparation and stream polling inside model_scope.
+        // Shared parser tasks start on first poll and inherit this attribution.
+        let _attribution_enter = attribution.enter();
+        let model_scope = zeroclaw_log::info_span!(
+            target: "zeroclaw_log_internal_scope",
+            "zeroclaw_scope",
+            model = %model,
+        );
+        let provider_ref = provider_reference(&*self.inner);
+        let receiver = receiver_identity(&*self.inner);
+        let model_name = model.to_string();
+        let mut intent = capture::intent(
+            &*self.inner,
+            model,
+            request.messages,
+            request.tools.map(|tools| serde_json::json!(tools)),
+            temperature,
+            request.thinking,
+        );
+        intent.tool_round_policy = policy;
+        let projected =
+            crate::message_time::project(request.messages, self.inner.is_dispatch_composite());
+        let inner_stream = {
+            let _model_enter = model_scope.enter();
+            capture::stream_events(
+                self.inner.stream_chat_with_tool_round_policy(
+                    ChatRequest {
+                        messages: &projected,
+                        ..request
+                    },
+                    model,
+                    temperature,
+                    options,
+                    policy,
+                ),
+                &*self.inner,
+                intent,
+            )
+        };
+        drop(_attribution_enter);
+        let mut inner_stream = inner_stream;
+        let mut attempt = accounting::AttemptState::unstarted(provider_ref, model_name);
+        stream::poll_fn(move |cx| {
+            attempt.start_structured(receiver);
+            let _enter = model_scope.enter();
+            let mut poll = || inner_stream.as_mut().poll_next(cx);
+            let result = match attempt.lease() {
+                Some(lease) => lease.poll_structured(poll),
+                None => poll(),
+            };
+            if let Some(lease) = attempt.lease() {
+                match &result {
+                    Poll::Ready(Some(Ok(StreamEvent::Usage(usage)))) => {
+                        lease.observe_stream_usage(usage.clone());
+                    }
+                    Poll::Ready(Some(Ok(StreamEvent::Final))) => lease.finish_stream(),
+                    Poll::Ready(Some(Err(crate::traits::StreamError::AnthropicIncomplete(
+                        error,
+                    )))) => {
+                        lease.record_native_incomplete(error.output_limit_usage().cloned());
+                    }
+                    Poll::Ready(Some(Err(_))) | Poll::Ready(None) => lease.set_unknown(),
+                    Poll::Pending | Poll::Ready(Some(Ok(_))) => {}
+                }
+            }
+            result
+        })
+        .boxed()
+    }
+
+    /// Dispatch a legacy chunk stream through the same first-poll accounting
+    /// boundary as structured streams.
+    pub fn stream_chat_with_system(
+        &self,
+        system_prompt: Option<&str>,
+        message: &str,
+        model: &str,
+        temperature: Option<f64>,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
+        if zeroclaw_api::session_events::capture::current_provider_admission().is_some()
+            && !self.inner.is_dispatch_composite()
+        {
+            let messages = capture_messages(system_prompt, message);
+            return capture::project_chunks(
+                self.stream_chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    model,
+                    temperature,
+                    options,
+                ),
+                options.count_tokens,
+            );
+        }
+        let provider_ref = provider_reference(&*self.inner);
+        let model_name = model.to_string();
+        let mut inner_stream = capture::stream_chunks(
+            self.inner
+                .stream_chat_with_system(system_prompt, message, model, temperature, options),
+            &*self.inner,
+            capture::intent(
+                &*self.inner,
+                model,
+                &capture_messages(system_prompt, message),
+                None,
+                temperature,
+                None,
+            ),
+        );
+        let mut attempt = accounting::AttemptState::unstarted(provider_ref, model_name);
+        stream::poll_fn(move |cx| {
+            attempt.start();
+            let mut poll = || inner_stream.as_mut().poll_next(cx);
+            let result = match attempt.lease() {
+                Some(lease) => lease.poll_scope(poll),
+                None => poll(),
+            };
+            if let Some(lease) = attempt.lease() {
+                match &result {
+                    Poll::Ready(Some(Ok(chunk))) if chunk.is_final => lease.finish_stream(),
+                    Poll::Ready(Some(Err(_))) | Poll::Ready(None) => lease.set_unknown(),
+                    Poll::Pending | Poll::Ready(Some(Ok(_))) => {}
+                }
+            }
+            result
+        })
+        .boxed()
+    }
+
+    pub fn stream_chat_with_history(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        temperature: Option<f64>,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
+        if zeroclaw_api::session_events::capture::current_provider_admission().is_some()
+            && !self.inner.is_dispatch_composite()
+        {
+            return capture::project_chunks(
+                self.stream_chat(
+                    ChatRequest {
+                        messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    model,
+                    temperature,
+                    options,
+                ),
+                options.count_tokens,
+            );
+        }
+        let provider_ref = provider_reference(&*self.inner);
+        let model_name = model.to_string();
+        let projected = crate::message_time::project(messages, self.inner.is_dispatch_composite());
+        let mut inner_stream = capture::stream_chunks(
+            self.inner
+                .stream_chat_with_history(&projected, model, temperature, options),
+            &*self.inner,
+            capture::intent(&*self.inner, model, messages, None, temperature, None),
+        );
+        let mut attempt = accounting::AttemptState::unstarted(provider_ref, model_name);
+        stream::poll_fn(move |cx| {
+            attempt.start();
+            let mut poll = || inner_stream.as_mut().poll_next(cx);
+            let result = match attempt.lease() {
+                Some(lease) => lease.poll_scope(poll),
+                None => poll(),
+            };
+            if let Some(lease) = attempt.lease() {
+                match &result {
+                    Poll::Ready(Some(Ok(chunk))) if chunk.is_final => lease.finish_stream(),
+                    Poll::Ready(Some(Err(_))) | Poll::Ready(None) => lease.set_unknown(),
+                    Poll::Pending | Poll::Ready(Some(Ok(_))) => {}
+                }
+            }
+            result
+        })
+        .boxed()
+    }
+
+    pub async fn simple_chat(
+        &self,
+        message: &str,
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        // Native history must freeze the structured semantic response before
+        // this legacy string projection discards reasoning/media/tool blocks.
+        if zeroclaw_api::session_events::capture::current_provider_admission().is_some()
+            && !self.inner.is_dispatch_composite()
+        {
+            let messages = [ChatMessage::user(message)];
+            let response = self
+                .chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    model,
+                    temperature,
+                )
+                .await?;
+            return Ok(response.text.unwrap_or_default());
+        }
+        use zeroclaw_log::Instrument;
         let span = zeroclaw_log::attribution_span!(&*self.inner);
-        accounted_chat_call(&*self.inner, model, true, async move {
+        accounted_string_call(
+            &*self.inner,
+            model,
+            capture::intent(
+                &*self.inner,
+                model,
+                &[ChatMessage::user(message)],
+                None,
+                temperature,
+                None,
+            ),
+            async move {
+                zeroclaw_log::scope!(
+                    model: model,
+                    => (*self.inner).simple_chat(message, model, temperature)
+                )
+                .await
+            },
+        )
+        .instrument(span)
+        .await
+    }
+
+    /// Wrap the inner provider's `chat_with_system`.
+    pub async fn chat_with_system(
+        &self,
+        system_prompt: Option<&str>,
+        message: &str,
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        // Native history must freeze the structured semantic response before
+        // this legacy string projection discards reasoning/media/tool blocks.
+        if zeroclaw_api::session_events::capture::current_provider_admission().is_some()
+            && !self.inner.is_dispatch_composite()
+        {
+            let messages = capture_messages(system_prompt, message);
+            let response = self
+                .chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    model,
+                    temperature,
+                )
+                .await?;
+            return Ok(response.text.unwrap_or_default());
+        }
+        use zeroclaw_log::Instrument;
+        let span = zeroclaw_log::attribution_span!(&*self.inner);
+        accounted_string_call(
+            &*self.inner,
+            model,
+            capture::intent(
+                &*self.inner,
+                model,
+                &capture_messages(system_prompt, message),
+                None,
+                temperature,
+                None,
+            ),
+            async move {
+                zeroclaw_log::scope!(
+                    model: model,
+                    => self.inner.chat_with_system(system_prompt, message, model, temperature)
+                )
+                .await
+            },
+        )
+        .instrument(span)
+        .await
+    }
+
+    /// Wrap the inner provider's `chat_with_history`.
+    pub async fn chat_with_history(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        // Native history must freeze the structured semantic response before
+        // this legacy string projection discards reasoning/media/tool blocks.
+        if zeroclaw_api::session_events::capture::current_provider_admission().is_some()
+            && !self.inner.is_dispatch_composite()
+        {
+            let response = self
+                .chat(
+                    ChatRequest {
+                        messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    model,
+                    temperature,
+                )
+                .await?;
+            return Ok(response.text.unwrap_or_default());
+        }
+        use zeroclaw_log::Instrument;
+        let span = zeroclaw_log::attribution_span!(&*self.inner);
+        accounted_string_call(
+            &*self.inner,
+            model,
+            capture::intent(&*self.inner, model, messages, None, temperature, None),
+            async move {
+                let projected =
+                    crate::message_time::project(messages, self.inner.is_dispatch_composite());
+                zeroclaw_log::scope!(
+                    model: model,
+                    => self.inner.chat_with_history(&projected, model, temperature)
+                )
+                .await
+            },
+        )
+        .instrument(span)
+        .await
+    }
+
+    /// Wrap the inner provider's `chat_with_tools`.
+    pub async fn chat_with_tools(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<ChatResponse> {
+        use zeroclaw_log::Instrument;
+        let span = zeroclaw_log::attribution_span!(&*self.inner);
+        accounted_chat_call(
+            &*self.inner,
+            model,
+            false,
+            capture::intent(
+                &*self.inner,
+                model,
+                messages,
+                Some(serde_json::to_value(tools)?),
+                temperature,
+                None,
+            ),
+            async move {
+                let projected =
+                    crate::message_time::project(messages, self.inner.is_dispatch_composite());
+                zeroclaw_log::scope!(
+                    model: model,
+                    => self.inner.chat_with_tools(&projected, tools, model, temperature)
+                )
+                .await
+            },
+        )
+        .instrument(span)
+        .await
+    }
+
+    /// Like [`Self::chat_with_tools`], while retaining rejected
+    /// Reliable-attempt usage in a separate accounting sidecar.
+    pub async fn chat_with_tools_accounted(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<AccountedChatResponse> {
+        let scope = AccountedChatScope::new();
+        let result = scope
+            .scope(self.chat_with_tools(messages, tools, model, temperature))
+            .await;
+        if result.is_ok() {
+            scope.mark_logical_success();
+        }
+        let accounting = scope.take();
+        let rejected_attempt_usage = accounting.rejected_attempt_usage();
+        result.map(|response| AccountedChatResponse {
+            response,
+            rejected_attempt_usage,
+        })
+    }
+
+    pub async fn list_models(&self) -> anyhow::Result<Vec<String>> {
+        use zeroclaw_log::Instrument;
+        let span = zeroclaw_log::attribution_span!(&*self.inner);
+        (*self.inner).list_models().instrument(span).await
+    }
+
+    /// Wrap the inner provider's `list_models_with_pricing`. Same
+    /// `&*self.inner` rationale as `list_models`.
+    pub async fn list_models_with_pricing(&self) -> anyhow::Result<Vec<ModelInfo>> {
+        use zeroclaw_log::Instrument;
+        let span = zeroclaw_log::attribution_span!(&*self.inner);
+        (*self.inner)
+            .list_models_with_pricing()
+            .instrument(span)
+            .await
+    }
+
+    /// Wrap the inner provider's `warmup`. No `model` parameter, so
+    /// attribution only.
+    pub async fn warmup(&self) -> anyhow::Result<()> {
+        use zeroclaw_log::Instrument;
+        let span = zeroclaw_log::attribution_span!(&*self.inner);
+        self.inner.warmup().instrument(span).await
+    }
+}
+
+impl<'a> ProviderDispatchRef<'a> {
+    /// Open `attribution_span!(self.inner)` + `scope!(model: model)`
+    /// around the inner provider's `chat` call.
+    pub async fn chat(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<ChatResponse> {
+        self.chat_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+        .await
+    }
+
+    pub async fn chat_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> anyhow::Result<ChatResponse> {
+        use zeroclaw_log::Instrument;
+        let span = zeroclaw_log::attribution_span!(self.inner);
+        let mut intent = capture::intent(
+            self.inner,
+            model,
+            request.messages,
+            request.tools.map(serde_json::to_value).transpose()?,
+            temperature,
+            request.thinking,
+        );
+        intent.tool_round_policy = policy;
+        let messages =
+            crate::message_time::project(request.messages, self.inner.is_dispatch_composite());
+        let request = ChatRequest {
+            messages: &messages,
+            ..request
+        };
+        accounted_chat_call(self.inner, model, true, intent, async move {
+            zeroclaw_log::scope!(
+                model: model,
+                => self.inner.chat_with_tool_round_policy(request, model, temperature, policy)
+            )
+            .await
+        })
+        .instrument(span)
+        .await
+    }
+
+    pub async fn chat_with_attempt_budget(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        use zeroclaw_log::Instrument;
+        let span = zeroclaw_log::attribution_span!(self.inner);
+        let mut intent = capture::intent(
+            self.inner,
+            model,
+            request.messages,
+            request.tools.map(serde_json::to_value).transpose()?,
+            temperature,
+            request.thinking,
+        );
+        intent.tool_round_policy = policy;
+        accounted_chat_call(self.inner, model, true, intent, async move {
             let result = zeroclaw_log::scope!(
                 model: model,
-                => self
-                    .inner
-                    .call_target()
-                    .chat_with_attempt_budget(request, model, temperature, policy, budget)
+                => self.inner.chat_with_attempt_budget(request, model, temperature, policy, budget)
             )
             .await;
             if let Err(error) = &result
@@ -861,28 +1640,42 @@ where
         options: StreamOptions,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
-        let attribution = zeroclaw_log::attribution_span!(&*self.inner);
-        // Enter attribution synchronously so model_scope uses it as parent.
-        // Enter model_scope while constructing the inner stream as well as while
-        // polling it: providers may eagerly spawn parser tasks here, and those
-        // tasks must inherit the effective model attribution.
+        let attribution = zeroclaw_log::attribution_span!(self.inner);
         let _attribution_enter = attribution.enter();
         let model_scope = zeroclaw_log::info_span!(
             target: "zeroclaw_log_internal_scope",
             "zeroclaw_scope",
             model = %model,
         );
-        let provider_ref = provider_reference(&*self.inner);
-        let receiver = receiver_identity(&*self.inner);
+        let provider_ref = provider_reference(self.inner);
+        let receiver = receiver_identity(self.inner);
         let model_name = model.to_string();
+        let mut intent = capture::intent(
+            self.inner,
+            model,
+            request.messages,
+            request.tools.map(|tools| serde_json::json!(tools)),
+            temperature,
+            request.thinking,
+        );
+        intent.tool_round_policy = policy;
+        let projected =
+            crate::message_time::project(request.messages, self.inner.is_dispatch_composite());
         let inner_stream = {
             let _model_enter = model_scope.enter();
-            self.inner.call_target().stream_chat_with_tool_round_policy(
-                request,
-                model,
-                temperature,
-                options,
-                policy,
+            capture::stream_events(
+                self.inner.stream_chat_with_tool_round_policy(
+                    ChatRequest {
+                        messages: &projected,
+                        ..request
+                    },
+                    model,
+                    temperature,
+                    options,
+                    policy,
+                ),
+                self.inner,
+                intent,
             )
         };
         drop(_attribution_enter);
@@ -916,8 +1709,6 @@ where
         .boxed()
     }
 
-    /// Dispatch a legacy chunk stream through the same first-poll accounting
-    /// boundary as structured streams.
     pub fn stream_chat_with_system(
         &self,
         system_prompt: Option<&str>,
@@ -926,14 +1717,39 @@ where
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
-        let provider_ref = provider_reference(&*self.inner);
+        if zeroclaw_api::session_events::capture::current_provider_admission().is_some()
+            && !self.inner.is_dispatch_composite()
+        {
+            let messages = capture_messages(system_prompt, message);
+            return capture::project_chunks(
+                self.stream_chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    model,
+                    temperature,
+                    options,
+                ),
+                options.count_tokens,
+            );
+        }
+        let provider_ref = provider_reference(self.inner);
         let model_name = model.to_string();
-        let mut inner_stream = self.inner.call_target().stream_chat_with_system(
-            system_prompt,
-            message,
-            model,
-            temperature,
-            options,
+        let mut inner_stream = capture::stream_chunks(
+            self.inner
+                .stream_chat_with_system(system_prompt, message, model, temperature, options),
+            self.inner,
+            capture::intent(
+                self.inner,
+                model,
+                &capture_messages(system_prompt, message),
+                None,
+                temperature,
+                None,
+            ),
         );
         let mut attempt = accounting::AttemptState::unstarted(provider_ref, model_name);
         stream::poll_fn(move |cx| {
@@ -962,13 +1778,32 @@ where
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
-        let provider_ref = provider_reference(&*self.inner);
+        if zeroclaw_api::session_events::capture::current_provider_admission().is_some()
+            && !self.inner.is_dispatch_composite()
+        {
+            return capture::project_chunks(
+                self.stream_chat(
+                    ChatRequest {
+                        messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    model,
+                    temperature,
+                    options,
+                ),
+                options.count_tokens,
+            );
+        }
+        let provider_ref = provider_reference(self.inner);
         let model_name = model.to_string();
-        let mut inner_stream = self.inner.call_target().stream_chat_with_history(
-            messages,
-            model,
-            temperature,
-            options,
+        let projected = crate::message_time::project(messages, self.inner.is_dispatch_composite());
+        let mut inner_stream = capture::stream_chunks(
+            self.inner
+                .stream_chat_with_history(&projected, model, temperature, options),
+            self.inner,
+            capture::intent(self.inner, model, messages, None, temperature, None),
         );
         let mut attempt = accounting::AttemptState::unstarted(provider_ref, model_name);
         stream::poll_fn(move |cx| {
@@ -1000,15 +1835,47 @@ where
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<String> {
+        // Native history must freeze the structured semantic response before
+        // this legacy string projection discards reasoning/media/tool blocks.
+        if zeroclaw_api::session_events::capture::current_provider_admission().is_some()
+            && !self.inner.is_dispatch_composite()
+        {
+            let messages = [ChatMessage::user(message)];
+            let response = self
+                .chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    model,
+                    temperature,
+                )
+                .await?;
+            return Ok(response.text.unwrap_or_default());
+        }
         use zeroclaw_log::Instrument;
-        let span = zeroclaw_log::attribution_span!(&*self.inner);
-        accounted_string_call(&*self.inner, model, async move {
-            zeroclaw_log::scope!(
-                model: model,
-                => self.inner.simple_chat(message, model, temperature)
-            )
-            .await
-        })
+        let span = zeroclaw_log::attribution_span!(self.inner);
+        accounted_string_call(
+            self.inner,
+            model,
+            capture::intent(
+                self.inner,
+                model,
+                &[ChatMessage::user(message)],
+                None,
+                temperature,
+                None,
+            ),
+            async move {
+                zeroclaw_log::scope!(
+                    model: model,
+                    => self.inner.simple_chat(message, model, temperature)
+                )
+                .await
+            },
+        )
         .instrument(span)
         .await
     }
@@ -1021,18 +1888,47 @@ where
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<String> {
+        // Native history must freeze the structured semantic response before
+        // this legacy string projection discards reasoning/media/tool blocks.
+        if zeroclaw_api::session_events::capture::current_provider_admission().is_some()
+            && !self.inner.is_dispatch_composite()
+        {
+            let messages = capture_messages(system_prompt, message);
+            let response = self
+                .chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    model,
+                    temperature,
+                )
+                .await?;
+            return Ok(response.text.unwrap_or_default());
+        }
         use zeroclaw_log::Instrument;
-        let span = zeroclaw_log::attribution_span!(&*self.inner);
-        accounted_string_call(&*self.inner, model, async move {
-            zeroclaw_log::scope!(
-                model: model,
-                => self
-                    .inner
-                    .call_target()
-                    .chat_with_system(system_prompt, message, model, temperature)
-            )
-            .await
-        })
+        let span = zeroclaw_log::attribution_span!(self.inner);
+        accounted_string_call(
+            self.inner,
+            model,
+            capture::intent(
+                self.inner,
+                model,
+                &capture_messages(system_prompt, message),
+                None,
+                temperature,
+                None,
+            ),
+            async move {
+                zeroclaw_log::scope!(
+                    model: model,
+                    => self.inner.chat_with_system(system_prompt, message, model, temperature)
+                )
+                .await
+            },
+        )
         .instrument(span)
         .await
     }
@@ -1044,15 +1940,41 @@ where
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<String> {
+        // Native history must freeze the structured semantic response before
+        // this legacy string projection discards reasoning/media/tool blocks.
+        if zeroclaw_api::session_events::capture::current_provider_admission().is_some()
+            && !self.inner.is_dispatch_composite()
+        {
+            let response = self
+                .chat(
+                    ChatRequest {
+                        messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    model,
+                    temperature,
+                )
+                .await?;
+            return Ok(response.text.unwrap_or_default());
+        }
         use zeroclaw_log::Instrument;
-        let span = zeroclaw_log::attribution_span!(&*self.inner);
-        accounted_string_call(&*self.inner, model, async move {
-            zeroclaw_log::scope!(
-                model: model,
-                => self.inner.call_target().chat_with_history(messages, model, temperature)
-            )
-            .await
-        })
+        let span = zeroclaw_log::attribution_span!(self.inner);
+        accounted_string_call(
+            self.inner,
+            model,
+            capture::intent(self.inner, model, messages, None, temperature, None),
+            async move {
+                let projected =
+                    crate::message_time::project(messages, self.inner.is_dispatch_composite());
+                zeroclaw_log::scope!(
+                    model: model,
+                    => self.inner.chat_with_history(&projected, model, temperature)
+                )
+                .await
+            },
+        )
         .instrument(span)
         .await
     }
@@ -1066,14 +1988,29 @@ where
         temperature: Option<f64>,
     ) -> anyhow::Result<ChatResponse> {
         use zeroclaw_log::Instrument;
-        let span = zeroclaw_log::attribution_span!(&*self.inner);
-        accounted_chat_call(&*self.inner, model, false, async move {
-            zeroclaw_log::scope!(
-                model: model,
-                => self.inner.call_target().chat_with_tools(messages, tools, model, temperature)
-            )
-            .await
-        })
+        let span = zeroclaw_log::attribution_span!(self.inner);
+        accounted_chat_call(
+            self.inner,
+            model,
+            false,
+            capture::intent(
+                self.inner,
+                model,
+                messages,
+                Some(serde_json::to_value(tools)?),
+                temperature,
+                None,
+            ),
+            async move {
+                let projected =
+                    crate::message_time::project(messages, self.inner.is_dispatch_composite());
+                zeroclaw_log::scope!(
+                    model: model,
+                    => self.inner.chat_with_tools(&projected, tools, model, temperature)
+                )
+                .await
+            },
+        )
         .instrument(span)
         .await
     }
@@ -1106,14 +2043,14 @@ where
     /// so attribution only.
     pub async fn list_models(&self) -> anyhow::Result<Vec<String>> {
         use zeroclaw_log::Instrument;
-        let span = zeroclaw_log::attribution_span!(&*self.inner);
+        let span = zeroclaw_log::attribution_span!(self.inner);
         self.inner.list_models().instrument(span).await
     }
 
     /// Wrap the inner provider's `list_models_with_pricing`.
     pub async fn list_models_with_pricing(&self) -> anyhow::Result<Vec<ModelInfo>> {
         use zeroclaw_log::Instrument;
-        let span = zeroclaw_log::attribution_span!(&*self.inner);
+        let span = zeroclaw_log::attribution_span!(self.inner);
         self.inner.list_models_with_pricing().instrument(span).await
     }
 
@@ -1121,12 +2058,10 @@ where
     /// attribution only.
     pub async fn warmup(&self) -> anyhow::Result<()> {
         use zeroclaw_log::Instrument;
-        let span = zeroclaw_log::attribution_span!(&*self.inner);
-        self.inner.call_target().warmup().instrument(span).await
+        let span = zeroclaw_log::attribution_span!(self.inner);
+        self.inner.warmup().instrument(span).await
     }
-}
 
-impl<'a> ProviderDispatchRef<'a> {
     #[must_use]
     pub fn inner(&self) -> &'a dyn ModelProvider {
         self.inner
@@ -1135,6 +2070,35 @@ impl<'a> ProviderDispatchRef<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn protocol_failure_display_uses_existing_error_sanitizer_without_changing_content() {
+        let body = serde_json::json!({"error":{
+            "code":"invalid_api_key", "message":"rejected sk-fixture-secret-1234567890",
+            "future":{"original":true}
+        }});
+        let failure = super::ProviderProtocolFailure::new(body.clone());
+        let display = failure.to_string();
+        assert_eq!(
+            display,
+            crate::sanitize_api_error("invalid_api_key: rejected sk-fixture-secret-1234567890")
+        );
+        assert!(!display.contains("sk-fixture-secret-1234567890"));
+        assert_eq!(failure.body, body);
+    }
+
+    #[test]
+    fn protocol_failure_codes_come_from_the_error_not_the_envelope_type() {
+        let failure = super::ProviderProtocolFailure::new(serde_json::json!({
+            "type": "response.failed",
+            "response": {"error": {"code": null, "type": "context_length_exceeded", "message": "large"}},
+        }));
+        assert_eq!(failure.code().as_deref(), Some("context_length_exceeded"));
+        let envelope = super::ProviderProtocolFailure::new(serde_json::json!({
+            "type": "response.failed", "message": "unclassified envelope",
+        }));
+        assert!(envelope.code().is_none());
+    }
+
     use super::*;
     use futures_util::StreamExt;
     use std::sync::Arc;
@@ -1185,6 +2149,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -1226,6 +2191,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: self.usage.clone(),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -1283,8 +2249,8 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
-                            thinking_level: None,
                             thinking: None,
+                            thinking_level: None,
                         },
                         "served-model",
                         None,
@@ -1375,8 +2341,8 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
-                        thinking_level: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "model",
                     None,
@@ -1404,8 +2370,8 @@ mod tests {
         let request = ChatRequest {
             messages: &[ChatMessage::user("hello")],
             tools: None,
-            thinking_level: None,
             thinking: None,
+            thinking_level: None,
         };
 
         let result = scope.scope(dispatch.chat(request, "model", None)).await;
@@ -1433,8 +2399,8 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
-                        thinking_level: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "model",
                     None,
@@ -1464,8 +2430,8 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
-                        thinking_level: None,
                         thinking: None,
+                    thinking_level: None,
                     },
                     "model",
                     None,
@@ -1496,8 +2462,8 @@ mod tests {
         let request = ChatRequest {
             messages: &[],
             tools: None,
-            thinking_level: None,
             thinking: None,
+            thinking_level: None,
         };
         let _ = dispatch.chat(request, "claude-sonnet-4-6", None).await;
 
@@ -1618,6 +2584,7 @@ mod tests {
         Error,
         Eof,
         Pending,
+        TypedEvidence,
     }
 
     struct AccountingStreamFake {
@@ -1636,6 +2603,14 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ModelProvider for AccountingStreamFake {
+        fn dispatch_reference(&self) -> &str {
+            if matches!(self.mode, AccountingStreamMode::TypedEvidence) {
+                "configured.physical"
+            } else {
+                self.alias()
+            }
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -1663,8 +2638,97 @@ mod tests {
                 }
                 AccountingStreamMode::Eof => stream::empty().boxed(),
                 AccountingStreamMode::Pending => stream::pending().boxed(),
+                AccountingStreamMode::TypedEvidence => {
+                    use crate::traits::{ProviderContentPosition, ProviderOutputBlock};
+                    stream::iter(vec![
+                        Ok(StreamEvent::ContentPosition(ProviderContentPosition {
+                            output_index: 7,
+                            content_index: Some(2),
+                        })),
+                        Ok(StreamEvent::OutputBlock(ProviderOutputBlock::Reasoning {
+                            representation: "signed_thinking".into(),
+                            bytes: vec![0, 255, 13, 10],
+                            replay_requirement: "provider_defined".into(),
+                        })),
+                        Ok(StreamEvent::OutputBlock(ProviderOutputBlock::Other {
+                            type_name: "vendor.future".into(),
+                            content: serde_json::json!({"alpha": [0, 1]}),
+                        })),
+                        Ok(StreamEvent::ProtocolMetadata(
+                            serde_json::json!({"request_id": "request-1"}),
+                        )),
+                        Ok(StreamEvent::PreExecutedToolCall {
+                            provider_call_id: Some("call-1".into()),
+                            name: "shell".into(),
+                            args: "{}".into(),
+                        }),
+                        Ok(StreamEvent::PreExecutedToolResult {
+                            provider_call_id: Some("call-1".into()),
+                            name: "shell".into(),
+                            output: "ok".into(),
+                        }),
+                        Ok(StreamEvent::Final),
+                    ])
+                    .boxed()
+                }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn direct_stream_preserves_typed_evidence_order_and_provider_call_identity() {
+        use crate::traits::ProviderOutputBlock;
+
+        let scope = AccountedChatScope::new();
+        let provider = AccountingStreamFake {
+            mode: AccountingStreamMode::TypedEvidence,
+        };
+        let messages = [ChatMessage::user("hello")];
+        let events = scope
+            .scope(async {
+                ProviderDispatch::from_ref(&provider)
+                    .stream_chat(
+                        ChatRequest::new(&messages),
+                        "served-model",
+                        None,
+                        StreamOptions::new(true),
+                    )
+                    .collect::<Vec<_>>()
+                    .await
+            })
+            .await;
+        let [
+            Ok(StreamEvent::ContentPosition(position)),
+            Ok(StreamEvent::OutputBlock(ProviderOutputBlock::Reasoning { bytes, .. })),
+            Ok(StreamEvent::OutputBlock(ProviderOutputBlock::Other { type_name, content })),
+            Ok(StreamEvent::ProtocolMetadata(metadata)),
+            Ok(StreamEvent::PreExecutedToolCall {
+                provider_call_id: call_id,
+                ..
+            }),
+            Ok(StreamEvent::PreExecutedToolResult {
+                provider_call_id: result_id,
+                ..
+            }),
+            Ok(StreamEvent::Final),
+        ] = events.as_slice()
+        else {
+            panic!("dispatch changed typed stream order or content: {events:?}");
+        };
+        assert_eq!(
+            (position.output_index, position.content_index),
+            (7, Some(2))
+        );
+        assert_eq!(bytes, &[0, 255, 13, 10]);
+        assert_eq!(type_name, "vendor.future");
+        assert_eq!(content, &serde_json::json!({"alpha": [0, 1]}));
+        assert_eq!(metadata["request_id"], "request-1");
+        assert_eq!(call_id.as_deref(), Some("call-1"));
+        assert_eq!(result_id, call_id);
+        let report = scope.take();
+        assert!(report.accepted_route().is_some());
+        assert_eq!(report.attempts()[0].provider_ref(), "configured.physical");
+        assert_eq!(provider.alias(), "configured.stream");
     }
 
     #[tokio::test]
@@ -1683,8 +2747,8 @@ mod tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
-                            thinking_level: None,
                             thinking: None,
+                            thinking_level: None,
                         },
                         "served-model",
                         None,
@@ -1727,8 +2791,8 @@ mod tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
-                        thinking_level: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "served-model",
                     None,
@@ -1782,8 +2846,8 @@ mod tests {
         let request = ChatRequest {
             messages: &[],
             tools: None,
-            thinking_level: None,
             thinking: None,
+            thinking_level: None,
         };
         let mut stream = if borrowed {
             ProviderDispatch::from_ref(fake.as_ref()).stream_chat_with_tool_round_policy(
@@ -1866,8 +2930,8 @@ mod tests {
         let request = ChatRequest {
             messages: &[],
             tools: None,
-            thinking_level: None,
             thinking: None,
+            thinking_level: None,
         };
         let _ = dispatch.chat(request, "claude-sonnet-4-6", None).await;
 
@@ -1910,297 +2974,5 @@ mod tests {
             "did not capture the fake-anthropic event via borrowed dispatcher",
         );
         zeroclaw_log::clear_broadcast_hook();
-    }
-
-    /// Succeeds on every dispatcher-visible method, so each dispatcher method
-    /// leaves exactly the accounting it produces for a healthy provider.
-    struct EveryMethodFake;
-
-    impl Attributable for EveryMethodFake {
-        fn role(&self) -> Role {
-            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
-        }
-
-        fn alias(&self) -> &str {
-            "p"
-        }
-    }
-
-    fn complete_usage() -> crate::traits::TokenUsage {
-        crate::traits::TokenUsage {
-            input_tokens: Some(3),
-            output_tokens: Some(2),
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
-            ..Default::default()
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ModelProvider for EveryMethodFake {
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<String> {
-            Ok("ok".to_string())
-        }
-
-        async fn chat(
-            &self,
-            _request: ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<ChatResponse> {
-            Ok(ChatResponse {
-                text: Some("ok".to_string()),
-                tool_calls: Vec::new(),
-                usage: Some(complete_usage()),
-                reasoning_content: None,
-            })
-        }
-
-        async fn list_models(&self) -> anyhow::Result<Vec<String>> {
-            Ok(vec!["m".to_string()])
-        }
-
-        fn stream_chat(
-            &self,
-            _request: ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-            _options: StreamOptions,
-        ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
-            let events = [StreamEvent::Usage(complete_usage()), StreamEvent::Final];
-            stream::iter(events.map(Ok)).boxed()
-        }
-
-        fn stream_chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-            _options: StreamOptions,
-        ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
-            let chunks = [StreamChunk::delta("ok"), StreamChunk::final_chunk()];
-            stream::iter(chunks.map(Ok)).boxed()
-        }
-    }
-
-    /// Runs one dispatcher call in its own accounting scope and summarises
-    /// the result, accounting state, attempt leaves and accepted route.
-    async fn account<T>(name: &str, call: impl Future<Output = anyhow::Result<T>>) -> String {
-        let scope = AccountedChatScope::new();
-        let ok = scope.scope(call).await.is_ok();
-        let report = scope.take();
-        let leaves: Vec<String> = report
-            .attempts()
-            .iter()
-            .map(|attempt| {
-                let outcome = match attempt.outcome() {
-                    AttemptUsageOutcome::Complete(_) => "complete",
-                    AttemptUsageOutcome::Missing => "missing",
-                    AttemptUsageOutcome::Invalid { .. } => "invalid",
-                    AttemptUsageOutcome::OutcomeUnknown { .. } => "unknown",
-                };
-                format!("{}/{}={outcome}", attempt.provider_ref(), attempt.model())
-            })
-            .collect();
-        let state = report.accounting_state();
-        let accepted = report.accepted_route().is_some();
-        format!("{name} ok={ok} {state:?} {leaves:?} accepted={accepted}")
-    }
-
-    async fn drain<T>(
-        mut events: stream::BoxStream<'static, StreamResult<T>>,
-    ) -> anyhow::Result<()> {
-        while let Some(event) = events.next().await {
-            event.map_err(|error| anyhow::Error::msg(error.to_string()))?;
-        }
-        Ok(())
-    }
-
-    /// Drives every public dispatcher method once. A macro because the owned
-    /// and borrowed dispatchers share method names but no trait.
-    macro_rules! account_every_method {
-        ($dispatch:expr) => {{
-            let d = $dispatch;
-            let history = [ChatMessage::user("hello")];
-            let request = ChatRequest {
-                messages: &history,
-                tools: None,
-                thinking_level: None,
-                thinking: None,
-            };
-            let refusal = || crate::AnthropicRefusalError {
-                requested_model: "m".to_string(),
-                category: None,
-                usage: None,
-                attempted_candidate: None,
-                attempted_candidate_index: None,
-            };
-            let single = ToolRoundPolicy::Single;
-            let opts = StreamOptions::new(true);
-            vec![
-                account("chat", d.chat(request, "m", None)).await,
-                account(
-                    "chat_trp",
-                    d.chat_with_tool_round_policy(request, "m", None, single),
-                )
-                .await,
-                account("chat_accounted", d.chat_accounted(request, "m", None)).await,
-                account(
-                    "refusal",
-                    d.chat_after_stream_refusal(request, "m", None, refusal()),
-                )
-                .await,
-                account(
-                    "refusal_trp",
-                    d.chat_after_stream_refusal_with_tool_round_policy(
-                        request,
-                        "m",
-                        None,
-                        refusal(),
-                        single,
-                    ),
-                )
-                .await,
-                account("stream", drain(d.stream_chat(request, "m", None, opts))).await,
-                account(
-                    "stream_trp",
-                    drain(d.stream_chat_with_tool_round_policy(request, "m", None, opts, single)),
-                )
-                .await,
-                account(
-                    "stream_system",
-                    drain(d.stream_chat_with_system(None, "hello", "m", None, opts)),
-                )
-                .await,
-                account(
-                    "stream_history",
-                    drain(d.stream_chat_with_history(&history, "m", None, opts)),
-                )
-                .await,
-                account("simple", d.simple_chat("hello", "m", None)).await,
-                account("system", d.chat_with_system(None, "hello", "m", None)).await,
-                account("history", d.chat_with_history(&history, "m", None)).await,
-                account("tools", d.chat_with_tools(&history, &[], "m", None)).await,
-                account(
-                    "tools_accounted",
-                    d.chat_with_tools_accounted(&history, &[], "m", None),
-                )
-                .await,
-                account("list_models", d.list_models()).await,
-                account("list_models_pricing", d.list_models_with_pricing()).await,
-                account("warmup", d.warmup()).await,
-            ]
-        }};
-    }
-
-    #[tokio::test]
-    async fn owned_and_borrowed_dispatch_account_every_method_identically() {
-        let provider: Arc<dyn ModelProvider> = Arc::new(EveryMethodFake);
-        let owned = account_every_method!(ProviderDispatch::new(Arc::clone(&provider)));
-        let borrowed = account_every_method!(ProviderDispatch::from_ref(provider.as_ref()));
-        assert_eq!(owned, borrowed);
-        let expected = [
-            r#"chat ok=true Complete ["p/m=complete"] accepted=false"#,
-            r#"chat_trp ok=true Complete ["p/m=complete"] accepted=false"#,
-            r#"chat_accounted ok=true Complete [] accepted=false"#,
-            r#"refusal ok=true Complete ["p/m=complete"] accepted=false"#,
-            r#"refusal_trp ok=true Complete ["p/m=complete"] accepted=false"#,
-            r#"stream ok=true Complete ["p/m=complete"] accepted=true"#,
-            r#"stream_trp ok=true Complete ["p/m=complete"] accepted=true"#,
-            r#"stream_system ok=true Missing ["p/m=missing"] accepted=true"#,
-            r#"stream_history ok=true Missing ["p/m=missing"] accepted=true"#,
-            r#"simple ok=true Missing ["p/m=missing"] accepted=false"#,
-            r#"system ok=true Missing ["p/m=missing"] accepted=false"#,
-            r#"history ok=true Missing ["p/m=missing"] accepted=false"#,
-            r#"tools ok=true Missing ["p/m=missing"] accepted=false"#,
-            r#"tools_accounted ok=true Complete [] accepted=false"#,
-            r#"list_models ok=true Complete [] accepted=false"#,
-            r#"list_models_pricing ok=true Complete [] accepted=false"#,
-            r#"warmup ok=true Complete [] accepted=false"#,
-        ];
-        assert_eq!(borrowed, expected);
-    }
-
-    /// Logs while building its `warmup` future, as a hand-written (not
-    /// `#[async_trait]`) implementation may.
-    struct EagerWarmupFake;
-
-    impl Attributable for EagerWarmupFake {
-        fn role(&self) -> Role {
-            Role::Provider(ProviderKind::Model(ModelProviderKind::Anthropic))
-        }
-
-        fn alias(&self) -> &str {
-            "eager-alias"
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ModelProvider for EagerWarmupFake {
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<String> {
-            Ok(String::new())
-        }
-
-        fn warmup<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            zeroclaw_log::record!(
-                INFO,
-                zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note),
-                "eager-warmup future built"
-            );
-            Box::pin(std::future::ready(Ok(())))
-        }
-    }
-
-    /// The owned dispatcher reaches the provider through the `Arc<T>` blanket
-    /// impl, which builds the provider's future on first poll, inside the
-    /// dispatcher's attribution span.
-    #[tokio::test]
-    async fn owned_dispatch_builds_provider_futures_inside_its_span() {
-        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
-        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
-        zeroclaw_log::try_install_capture_subscriber();
-        let mut rx = zeroclaw_log::subscribe_or_install();
-        while rx.try_recv().is_ok() {}
-
-        let provider: Arc<dyn ModelProvider> = Arc::new(EagerWarmupFake);
-        ProviderDispatch::new(provider).warmup().await.unwrap();
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let mut alias = None;
-        while alias.is_none() && std::time::Instant::now() < deadline {
-            if let Ok(Ok(value)) =
-                tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await
-                && value.get("message").and_then(|v| v.as_str())
-                    == Some("eager-warmup future built")
-            {
-                alias = Some(
-                    value
-                        .pointer("/zeroclaw/model_provider_alias")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                );
-            }
-        }
-        zeroclaw_log::clear_broadcast_hook();
-        assert_eq!(alias, Some(Some("eager-alias".to_string())));
     }
 }

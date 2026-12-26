@@ -2867,6 +2867,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn kilocli_factory_forwards_timeout_secs() {
+        use crate::traits::StreamError;
         use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, Instant};
 
@@ -2899,7 +2900,13 @@ mod tests {
             .await
             .expect_err("a 1s timeout_secs should stop a 5s kilo run");
         assert!(
-            error.to_string().contains("timed out after 1s"),
+            error.chain().any(|cause| {
+                matches!(
+                    cause.downcast_ref::<StreamError>(),
+                    Some(StreamError::ResponseTimeout(message))
+                        if message.contains("timed out after 1s")
+                )
+            }),
             "unexpected error: {error:#}"
         );
         assert!(

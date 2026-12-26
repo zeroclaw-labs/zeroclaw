@@ -866,6 +866,51 @@ fn single_tool_round_error() -> anyhow::Error {
     anyhow::Error::new(stream_consume::SingleToolRoundViolation::default())
 }
 
+/// Render the canonical typed transcript only at a text-protocol provider
+/// boundary. The channel path owns a flat `ChatMessage` buffer, so it cannot
+/// call the Agent dispatcher directly; converting here keeps tool calls,
+/// results, and reasoning structured in storage while still sending the
+/// provider's expected carrier format. `source_rows` keeps trim accounting
+/// tied to the original canonical rows when adjacent tool results are grouped
+/// into one prompt carrier.
+fn project_typed_history_for_provider(
+    messages: &[ChatMessage],
+    source_rows: &[usize],
+    use_native_tools: bool,
+) -> (Vec<ChatMessage>, Vec<usize>) {
+    if use_native_tools {
+        return (messages.to_vec(), source_rows.to_vec());
+    }
+
+    use crate::agent::dispatcher::{ToolDispatcher, XmlToolDispatcher};
+    use zeroclaw_api::model_provider::ConversationMessage;
+
+    let mut conversation = Vec::<(ConversationMessage, usize)>::new();
+    for (message, source_row) in messages.iter().zip(source_rows.iter().copied()) {
+        let converted = message.clone().into_conversation();
+        if let ConversationMessage::ToolResults(results) = converted {
+            if let Some((ConversationMessage::ToolResults(previous), _)) = conversation.last_mut() {
+                previous.extend(results);
+                continue;
+            }
+            conversation.push((ConversationMessage::ToolResults(results), source_row));
+        } else {
+            conversation.push((converted, source_row));
+        }
+    }
+
+    let (messages, rows): (Vec<_>, Vec<_>) = conversation
+        .iter()
+        .flat_map(|(message, source_row)| {
+            XmlToolDispatcher
+                .to_provider_messages(std::slice::from_ref(message))
+                .into_iter()
+                .map(move |message| (message, *source_row))
+        })
+        .unzip();
+    (messages, rows)
+}
+
 fn check_required_request_prompt_budget(messages: &[ChatMessage], max_chars: usize) -> Result<()> {
     if !attachment_protocol_scope_active() {
         return Ok(());
@@ -1959,7 +2004,7 @@ impl<'a> TurnState<'a> {
     /// the cursor.  Wraps `append_tool_round_to_history` + canonical sync.
     fn append_tool_round(
         &mut self,
-        assistant_history_content: String,
+        assistant_history: impl history_append::AssistantHistoryInput,
         native_tool_calls: &[zeroclaw_providers::ToolCall],
         individual_results: &[results_collect::ToolRoundResult],
         tool_results: &str,
@@ -1968,7 +2013,7 @@ impl<'a> TurnState<'a> {
         let from = self.history.len();
         crate::agent::turn::history_append::append_tool_round_to_history(
             self.history,
-            assistant_history_content,
+            assistant_history,
             native_tool_calls,
             individual_results,
             tool_results,
@@ -2757,6 +2802,11 @@ async fn run_tool_call_loop_scoped<'a>(
             excluded_tools,
             activated_tools,
         )?;
+        // The initial request projection below needs the provider's actual
+        // protocol mode. `build_iteration_tool_specs` is intentionally lazy
+        // about model-specific native support, so resolve the active route
+        // before converting typed history to a text carrier.
+        iteration_tool_specs.refresh_native_tool_mode(active_model_provider, active_model);
 
         // The request is built from a population in which turns older than
         // the newest `keep_tool_context_turns + 1` have lost their tool rows.
@@ -2771,9 +2821,14 @@ async fn run_tool_call_loop_scoped<'a>(
         if iteration == 0 && collapsed.dropped_messages > 0 {
             record_tool_context_collapse(&collapsed, keep_tool_context_turns, turn_id);
         }
+        let (provider_history, provider_history_source_rows) = project_typed_history_for_provider(
+            &collapsed.messages,
+            &collapsed.source_rows,
+            iteration_tool_specs.use_native_tools,
+        );
         let (prepared_messages, prepared_source_rows) =
             vision_route::prepare_messages_with_source_rows(
-                &collapsed.messages,
+                &provider_history,
                 ImagePreparationPolicy::for_turn(multimodal_config, config),
                 degrade_strip_images,
                 image_cache.as_mut().map(|state| &mut *state.cache),
@@ -2782,19 +2837,28 @@ async fn run_tool_call_loop_scoped<'a>(
         // Source rows must index the working history, not the collapsed copy.
         let mut prepared_source_rows: Vec<usize> = prepared_source_rows
             .iter()
-            .map(|&row| collapsed.source_rows[row])
+            .map(|&row| provider_history_source_rows[row])
             .collect();
         let mut provider_request_messages = prepared_messages.messages;
         let newest_user_image_ids = prepared_messages.newest_user_image_ids;
         let pre_hook_messages = provider_request_messages.clone();
         let mut hook_selected_model = None;
 
-        if let Some(hooks) = modifying_llm_hooks_for_request(
-            base_ctx.hooks,
-            &provider_request_messages,
-            turn_id,
+        let private_history = crate::agent::prompt::provider_messages_carry_session_prompt_content(
+            &collapsed.messages,
             config.is_none_or(|c| c.channels.session_prompts_enabled),
-        ) {
+        );
+        if let Some(hooks) = (!private_history)
+            .then(|| {
+                modifying_llm_hooks_for_request(
+                    base_ctx.hooks,
+                    &provider_request_messages,
+                    turn_id,
+                    config.is_none_or(|c| c.channels.session_prompts_enabled),
+                )
+            })
+            .flatten()
+        {
             let mut candidate_model = active_model.to_string();
             match hooks
                 .run_before_llm_call(&mut provider_request_messages, &mut candidate_model)
@@ -3581,7 +3645,7 @@ async fn run_tool_call_loop_scoped<'a>(
             response_text,
             parsed_text,
             tool_calls,
-            assistant_history_content,
+            assistant_history,
             native_tool_calls,
             parse_issue_detected,
             protocol_suppressed,
@@ -3606,7 +3670,7 @@ async fn run_tool_call_loop_scoped<'a>(
                     interpreted.response_text,
                     interpreted.parsed_text,
                     interpreted.tool_calls,
-                    interpreted.assistant_history_content,
+                    interpreted.assistant_history,
                     interpreted.native_tool_calls,
                     interpreted.parse_issue_detected,
                     streamed_protocol_suppressed,
@@ -3637,7 +3701,10 @@ async fn run_tool_call_loop_scoped<'a>(
                     &mut turn_state.crumb_present,
                 )
                 .await;
-                if recovered.recovered() {
+                if recovered
+                    .as_ref()
+                    .is_ok_and(|recovery| recovery.recovered())
+                {
                     continue;
                 }
                 // A stream that died after caller-visible output: persist the
@@ -3651,9 +3718,10 @@ async fn run_tool_call_loop_scoped<'a>(
                     // for recovery advice without changing provider exposure.
                     interrupted.check_tool_effects |= !iteration_tool_specs.tool_specs.is_empty();
                     if !interrupted.partial_text.is_empty() {
+                        let partial_text = scrub_credentials(&interrupted.partial_text);
                         let msg = ChatMessage::assistant(format!(
                             "{}\n\n{}",
-                            interrupted.partial_text,
+                            partial_text,
                             crate::i18n::get_required_cli_string("turn-stream-interrupted")
                         ));
                         turn_state.push_dual(msg);
@@ -3672,17 +3740,22 @@ async fn run_tool_call_loop_scoped<'a>(
                     ));
                     turn_state.push_dual(msg);
                 }
-                return Err(if recovered == ContextRecovery::Unrecoverable {
-                    zeroclaw_api::turn_stop::tag(
-                        e,
-                        zeroclaw_api::turn_stop::TurnStop::fatal(
-                            zeroclaw_api::turn_stop::TurnStopCode::ContextOverflow,
-                            "context window exceeded and history cannot be trimmed further",
-                        ),
-                    )
-                } else {
-                    e
-                });
+                return Err(
+                    if recovered
+                        .as_ref()
+                        .is_ok_and(|recovery| *recovery == ContextRecovery::Unrecoverable)
+                    {
+                        zeroclaw_api::turn_stop::tag(
+                            e,
+                            zeroclaw_api::turn_stop::TurnStop::fatal(
+                                zeroclaw_api::turn_stop::TurnStopCode::ContextOverflow,
+                                "context window exceeded and history cannot be trimmed further",
+                            ),
+                        )
+                    } else {
+                        e
+                    },
+                );
             }
         };
 
@@ -3952,7 +4025,13 @@ async fn run_tool_call_loop_scoped<'a>(
                     .await?;
             }
 
-            let msg = ChatMessage::assistant(response_text.clone());
+            let msg = if assistant_history.tool_calls.is_empty()
+                && assistant_history.reasoning_content.is_some()
+            {
+                assistant_history
+            } else {
+                ChatMessage::assistant(response_text.to_string())
+            };
             turn_state.push_dual(msg);
             // Compaction runs whether or not the provider reported usage: its
             // own estimate decides the trigger when the measurement is absent.
@@ -4461,7 +4540,7 @@ async fn run_tool_call_loop_scoped<'a>(
 
         if let Ok(collected) = &collected {
             turn_state.append_tool_round(
-                assistant_history_content,
+                assistant_history,
                 &native_tool_calls,
                 &collected.individual_results,
                 &collected.tool_results,
@@ -7924,6 +8003,7 @@ mod active_route_context_tests {
         };
         let call_ctx = base_ctx.for_route("custom.vision", "vision-model", vision_limits);
         let response = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("done".to_string()),
             tool_calls: Vec::new(),
             usage: Some(TokenUsage {
@@ -8154,6 +8234,7 @@ vision_model_provider = "custom.vision"
                 let n = self.calls.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
                     Ok(ChatResponse {
+                        output_blocks: Vec::new(),
                         text: None,
                         tool_calls: vec![ToolCall {
                             id: "c1".into(),
@@ -8166,6 +8247,7 @@ vision_model_provider = "custom.vision"
                     })
                 } else {
                     Ok(ChatResponse {
+                        output_blocks: Vec::new(),
                         text: Some("text follow-up".into()),
                         tool_calls: Vec::new(),
                         usage: None,
@@ -8207,9 +8289,9 @@ vision_model_provider = "custom.vision"
                 // The producer declares its image; under the attachment
                 // contract nothing in the result text is promoted.
                 Ok(ToolResult::ok("here it is").with_attachment(
-                    zeroclaw_api::media::RenderedMarker {
+                    zeroclaw_api::media::AttachmentReference {
                         target: self.path.clone(),
-                        kind: zeroclaw_api::media::MarkerKind::Image,
+                        kind: zeroclaw_api::media::AttachmentKind::Image,
                     },
                 ))
             }
@@ -9053,6 +9135,7 @@ mod sop_step_reassembly_tests {
             _temperature: Option<f64>,
         ) -> Result<ChatResponse> {
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("done".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -9118,6 +9201,7 @@ mod sop_step_reassembly_tests {
                 temperature,
             ));
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("child-done".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -9830,6 +9914,7 @@ mod sop_step_reassembly_tests {
         ) -> Result<ChatResponse> {
             if request.tools.is_none_or(<[_]>::is_empty) {
                 return Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("local-cap-summary".into()),
                     tool_calls: Vec::new(),
                     usage: None,
@@ -9838,6 +9923,7 @@ mod sop_step_reassembly_tests {
             }
 
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(String::new()),
                 tool_calls: vec![ToolCall {
                     id: "budget-call".into(),
@@ -10005,19 +10091,30 @@ mod sop_step_reassembly_tests {
     // section in the current system prompt; provider working history stays raw.
     #[tokio::test]
     async fn prompt_tool_exchange_history_skips_modifying_llm_hook() {
-        let mut history = vec![ChatMessage::system("ordinary system")];
+        let mut history = vec![
+            ChatMessage::system("ordinary system"),
+            ChatMessage::user("initial request"),
+        ];
+        let calls = vec![zeroclaw_providers::ToolCall {
+            id: "private-call".into(),
+            name: "session_prompt_list".into(),
+            arguments: "{}".into(),
+            extra_content: None,
+        }];
         history_append::append_tool_round_to_history(
             &mut history,
-            "listing complete".into(),
-            &[],
+            ChatMessage::assistant_tool_calls("listing complete", calls.clone(), None),
+            &calls,
             &[results_collect::ToolRoundResult {
-                tool_call_id: None,
+                success: false,
+                tool_name: String::new(),
+                tool_call_id: Some("private-call".into()),
                 output: "LIST_CANARY".into(),
                 attachments: Vec::new(),
                 sensitive_session_prompt: true,
             }],
             "LIST_CANARY",
-            false,
+            true,
         );
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider = CaptureProvider {
@@ -10069,6 +10166,8 @@ mod sop_step_reassembly_tests {
             .to_string(),
             &[],
             &[results_collect::ToolRoundResult {
+                success: false,
+                tool_name: String::new(),
                 tool_call_id: Some("old-list".into()),
                 output: "RETENTION_LIST_CANARY".into(),
                 attachments: Vec::new(),
@@ -10351,6 +10450,7 @@ mod sop_step_reassembly_tests {
                 );
                 assert!(request.messages.iter().any(|m| m.content == "hook-rewrite"));
                 Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("prepared summary".into()),
                     tool_calls: vec![],
                     usage: None,
@@ -10729,6 +10829,7 @@ mod tool_lifecycle_abandonment_tests {
 
     fn text_response() -> ChatResponse {
         ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("done".to_string()),
             tool_calls: Vec::new(),
             usage: None,
@@ -11072,6 +11173,7 @@ mod tool_lifecycle_abandonment_tests {
         let provider = ScriptedProvider {
             calls: Mutex::new(0),
             responses: Mutex::new(vec![ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: (0..4)
                     .map(|i| {
@@ -11205,6 +11307,7 @@ mod tool_lifecycle_abandonment_tests {
     async fn preflight_refusal_survives_hook_cancelled_result_before_it() {
         let repeated = |id: &str| tool_call(id, "repeat", serde_json::json!({"n":1}));
         let response = |tool_calls| ChatResponse {
+            output_blocks: Vec::new(),
             text: None,
             tool_calls,
             usage: None,
@@ -11850,6 +11953,7 @@ mod tool_lifecycle_abandonment_tests {
         let runner = lifecycle_runner(Arc::clone(&events), Vec::new());
         let provider = ScriptedProvider {
             responses: Mutex::new(vec![ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: vec![
                     tool_call("call-a", "echo_first", serde_json::json!({"n": 1})),
@@ -11904,6 +12008,7 @@ mod tool_lifecycle_abandonment_tests {
         let runner = lifecycle_runner(Arc::clone(&events), Vec::new());
         let provider = ScriptedProvider {
             responses: Mutex::new(vec![ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: vec![tool_call(
                     "call-1",
@@ -11953,6 +12058,7 @@ mod tool_lifecycle_abandonment_tests {
         let token = CancellationToken::new();
         let provider = ScriptedProvider {
             responses: Mutex::new(vec![ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: vec![
                     tool_call("call-a", "interrupt_tool", serde_json::json!({"n": 1})),
@@ -12018,6 +12124,7 @@ mod tool_lifecycle_abandonment_tests {
         let runner = lifecycle_runner(Arc::clone(&events), Vec::new());
         let token = CancellationToken::new();
         let response = |last: bool| ChatResponse {
+            output_blocks: Vec::new(),
             text: None,
             tool_calls: {
                 let mut calls = vec![tool_call(
@@ -12274,6 +12381,7 @@ mod tool_lifecycle_abandonment_tests {
         let token = CancellationToken::new();
         let provider = ScriptedProvider {
             responses: Mutex::new(vec![ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: vec![tool_call(
                     "call-a",
@@ -12442,18 +12550,13 @@ mod tool_lifecycle_abandonment_tests {
                 *calls += 1;
                 *calls
             };
-            let carrier = request.messages.iter().find_map(|message| {
-                zeroclaw_api::tool_carrier::parse_native_tool_carrier(&message.content)
-                    .filter(|parts| parts.declared && !parts.attachments.is_empty())
+            let attachment = request.messages.iter().find_map(|message| {
+                message.attachments.iter().find(|attachment| {
+                    attachment.kind == zeroclaw_api::media::AttachmentKind::Image
+                        && attachment.target.starts_with("data:")
+                })
             });
-            if let Some(carrier) = carrier {
-                let attachment = carrier
-                    .attachments
-                    .iter()
-                    .find(|marker| marker.kind == zeroclaw_api::media::MarkerKind::Image)
-                    .ok_or_else(|| {
-                        anyhow::Error::msg("provider request omitted its image attachment")
-                    })?;
+            if let Some(attachment) = attachment {
                 let (mime, encoded) = attachment
                     .target
                     .strip_prefix("data:")
@@ -12477,6 +12580,7 @@ mod tool_lifecycle_abandonment_tests {
 
             anyhow::ensure!(call_number == 1, "provider call omitted the declared image");
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: vec![tool_call(
                     "read-tiff",
@@ -12490,7 +12594,7 @@ mod tool_lifecycle_abandonment_tests {
     }
 
     #[tokio::test]
-    async fn run_tool_call_loop_delivers_turn_scoped_tiff_without_disk_or_history_bytes() {
+    async fn run_tool_call_loop_delivers_typed_tiff_attachment_without_disk_bytes() {
         let workspace = tempfile::TempDir::new().expect("temporary workspace");
         let source_path = workspace.path().join("scan.tiff");
         std::fs::write(&source_path, one_pixel_tiff()).expect("write TIFF fixture");
@@ -12544,14 +12648,10 @@ mod tool_lifecycle_abandonment_tests {
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(!workspace.path().join(".zeroclaw").exists());
         assert!(history.iter().any(|message| {
-            zeroclaw_api::tool_carrier::parse_native_tool_carrier(&message.content).is_some_and(
-                |carrier| {
-                    carrier
-                        .attachments
-                        .iter()
-                        .any(|attachment| attachment.target.starts_with("zeroclaw-ephemeral-png:"))
-                },
-            )
+            message
+                .attachments
+                .iter()
+                .any(|attachment| attachment.target.starts_with("data:image/png;base64,"))
         }));
         assert!(
             history
@@ -12603,14 +12703,14 @@ mod tool_lifecycle_abandonment_tests {
             let reference = history
                 .iter()
                 .find_map(|message| {
-                    zeroclaw_api::tool_carrier::parse_native_tool_carrier(&message.content)
-                        .and_then(|carrier| {
-                            carrier.attachments.into_iter().find(|attachment| {
-                                attachment.kind == zeroclaw_api::media::MarkerKind::Image
-                                    && attachment.target.starts_with("zeroclaw-ephemeral-png:")
-                            })
+                    message
+                        .attachments
+                        .iter()
+                        .find(|attachment| {
+                            attachment.kind == zeroclaw_api::media::AttachmentKind::Image
+                                && attachment.target.starts_with("data:image/png;base64,")
                         })
-                        .map(|attachment| attachment.target)
+                        .map(|attachment| attachment.target.clone())
                 })
                 .ok_or_else(|| anyhow::Error::msg("turn history omitted the TIFF attachment"))?;
 
@@ -12639,7 +12739,7 @@ mod tool_lifecycle_abandonment_tests {
         .await
         .expect("both loop invocations share the outer attachment scope");
 
-        assert!(reference.starts_with("zeroclaw-ephemeral-png:"));
+        assert!(reference.starts_with("data:image/png;base64,"));
         assert!(
             source_path.exists(),
             "the source TIFF is user-owned and remains"
@@ -12654,7 +12754,7 @@ mod tool_lifecycle_abandonment_tests {
                 .is_some_and(|png| png.starts_with(b"\x89PNG\r\n\x1a\n"))
         );
 
-        let expired_result = run_scripted_loop_with_budget(
+        let reentered_result = run_scripted_loop_with_budget(
             &provider,
             &registry,
             &observer,
@@ -12668,15 +12768,14 @@ mod tool_lifecycle_abandonment_tests {
             None,
         )
         .await;
-        let error = expired_result.expect_err("the attachment must expire with its outer scope");
-        assert!(
-            format!("{error:#}").contains("provider call omitted the declared image"),
-            "the expired attachment should be stripped before dispatch: {error:#}"
+        assert_eq!(
+            reentered_result.expect("typed attachment remains reusable"),
+            "done"
         );
         assert_eq!(
             *provider.calls.lock().expect("provider call counter lock"),
             4,
-            "the provider received the request without the expired image"
+            "the provider received the typed attachment on every re-entry"
         );
     }
 }

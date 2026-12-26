@@ -4913,6 +4913,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -4976,6 +4977,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -6642,20 +6644,16 @@ mod tests {
                             }],
                             usage: None,
                             reasoning_content: None,
+                            output_blocks: Vec::new(),
                         })
                     }
                     1 => {
                         let correlated_result = request.messages.iter().find(|message| {
-                            if message.role != "tool" {
-                                return false;
-                            }
-                            let Ok(value) = serde_json::from_str::<Value>(&message.content) else {
-                                return false;
-                            };
-                            value["tool_call_id"] == "tc-deliver"
-                                && value["content"].as_str().is_some_and(|content| {
-                                    content.contains("Delivered out.pdf")
-                                        && content.contains("attachment://deliver/")
+                            message.role == "tool"
+                                && message.tool_result.as_ref().is_some_and(|result| {
+                                    result.tool_call_id == "tc-deliver"
+                                        && message.content.contains("Delivered out.pdf")
+                                        && message.content.contains("attachment://deliver/")
                                 })
                         });
                         anyhow::ensure!(
@@ -6674,6 +6672,7 @@ mod tests {
                             tool_calls: Vec::new(),
                             usage: None,
                             reasoning_content: None,
+                            output_blocks: Vec::new(),
                         })
                     }
                     _ => anyhow::bail!("unexpected extra provider request"),
@@ -7403,6 +7402,8 @@ mod tests {
             content: " M acp_server.rs".into(),
             tool_name: "shell".into(),
             session_prompt_tool_result: false,
+            success: None,
+            attachments: Vec::new(),
         }]);
         let result_notes = history_notifications_for_message("sid", &result, &mut titles);
         assert_eq!(
@@ -8517,6 +8518,9 @@ mod tests {
                 tool_call_id: "toolu_read_1".to_string(),
                 content: "port = 8080".to_string(),
                 tool_name: "read_file".to_string(),
+
+                success: None,
+                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("The configured port is")),
         ];
@@ -8621,6 +8625,9 @@ mod tests {
                 tool_call_id: "toolu_ok".to_string(),
                 content: "done".to_string(),
                 tool_name: "shell".to_string(),
+
+                success: None,
+                attachments: Vec::new(),
             }])),
         ];
         assert_eq!(AcpServer::repair_incomplete_tool_calls(&mut paired), 0);
@@ -8639,6 +8646,9 @@ mod tests {
                 tool_call_id: "toolu_ok".to_string(),
                 content: "done".to_string(),
                 tool_name: "shell".to_string(),
+
+                success: None,
+                attachments: Vec::new(),
             },
         ])));
         assert_eq!(AcpServer::repair_incomplete_tool_calls(&mut partial), 1);
@@ -9381,6 +9391,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -9998,6 +10009,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -10282,6 +10294,7 @@ mod tests {
                         tool_calls: Vec::new(),
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     }),
                     1 => anyhow::bail!("400 Bad Request: provider rejected the request"),
                     _ => Ok(zeroclaw_api::model_provider::ChatResponse {
@@ -10289,6 +10302,7 @@ mod tests {
                         tool_calls: Vec::new(),
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     }),
                 }
             }
@@ -10352,19 +10366,18 @@ mod tests {
             .await
             .expect_err("the provider rejection must fail the turn");
 
-        // Precondition: the failed turn really produced the carrier shape, and
-        // the durable transcript still carries the attachment for the client.
+        // Precondition: the failed turn really preserved the typed tool result,
+        // and the durable transcript still carries the attachment for the client.
         let stored = live_store
             .load_session(&live_session)
             .unwrap()
             .expect("session record exists");
         assert!(
-            stored
-                .messages
-                .iter()
-                .any(|m| matches!(m, ConversationMessage::Chat(chat)
-                    if chat.role == "user" && chat.content.starts_with("[Tool results]"))),
-            "precondition: the failed turn must contain a prompt-mode tool-result carrier: {:?}",
+            stored.messages.iter().any(|m| matches!(m,
+                ConversationMessage::ToolResults(results)
+                    if results.iter().any(|result| result.content.contains("Binary image file detected"))
+            )),
+            "precondition: the failed turn must contain a typed tool result: {:?}",
             stored.messages
         );
         assert!(
@@ -10975,6 +10988,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -11116,6 +11130,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }

@@ -219,11 +219,17 @@ pub(crate) async fn finish_after_max_iterations(
             )
             .await?
             .messages;
+            let modifying_hooks = super::modifying_llm_hooks_for_request(
+                hooks,
+                &messages,
+                turn_id,
+                config.is_none_or(|c| c.channels.session_prompts_enabled),
+            );
             let prepared_message_count = messages.len();
             messages.push(summary_prompt_mirror.clone());
             let pre_hook_messages = messages.clone();
             let mut selected_model = model.to_string();
-            if let Some(hooks) = hooks.filter(|hooks| !hooks.is_empty())
+            if let Some(hooks) = modifying_hooks
                 && let crate::hooks::HookResult::Cancel(reason) = hooks
                     .run_before_llm_call(&mut messages, &mut selected_model)
                     .await
@@ -643,6 +649,7 @@ mod graceful_summary_metering_tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -683,6 +690,7 @@ mod graceful_summary_metering_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -851,6 +859,7 @@ mod graceful_summary_metering_tests {
                     .unwrap()
             );
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("wrap-up summary".into()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -1065,6 +1074,7 @@ mod graceful_summary_metering_tests {
                     ..Default::default()
                 }),
                 reasoning_content: Some("internal reasoning".to_string()),
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -1162,6 +1172,7 @@ mod graceful_summary_metering_tests {
                 .join("\n");
             self.seen.lock().unwrap().push(joined);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("wrap-up summary".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -1638,9 +1649,9 @@ mod graceful_summary_metering_tests {
             vision: false,
             ..Default::default()
         };
-        let attachments = vec![zeroclaw_api::media::RenderedMarker {
+        let attachments = vec![zeroclaw_api::media::AttachmentReference {
             target: "/tmp/clip.wav".to_string(),
-            kind: zeroclaw_api::media::MarkerKind::Audio,
+            kind: zeroclaw_api::media::AttachmentKind::Audio,
         }];
         let tool_content = serde_json::json!({
             "content": "recorded 3:00 PM",
@@ -1712,9 +1723,9 @@ mod graceful_summary_metering_tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let bogus_image = temp.path().join("shot.txt");
         std::fs::write(&bogus_image, b"not an image").expect("write text bytes");
-        let attachments = vec![zeroclaw_api::media::RenderedMarker {
+        let attachments = vec![zeroclaw_api::media::AttachmentReference {
             target: bogus_image.display().to_string(),
-            kind: zeroclaw_api::media::MarkerKind::Image,
+            kind: zeroclaw_api::media::AttachmentKind::Image,
         }];
 
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1811,13 +1822,13 @@ mod graceful_summary_metering_tests {
         .expect("write PNG fixture");
         let inline_uri = format!("data:image/png;base64,{PNG_B64}");
         let attachments = vec![
-            zeroclaw_api::media::RenderedMarker {
+            zeroclaw_api::media::AttachmentReference {
                 target: png_path.display().to_string(),
-                kind: zeroclaw_api::media::MarkerKind::Image,
+                kind: zeroclaw_api::media::AttachmentKind::Image,
             },
-            zeroclaw_api::media::RenderedMarker {
+            zeroclaw_api::media::AttachmentReference {
                 target: inline_uri.to_string(),
-                kind: zeroclaw_api::media::MarkerKind::Image,
+                kind: zeroclaw_api::media::AttachmentKind::Image,
             },
         ];
 
@@ -2391,6 +2402,7 @@ mod graceful_summary_metering_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }

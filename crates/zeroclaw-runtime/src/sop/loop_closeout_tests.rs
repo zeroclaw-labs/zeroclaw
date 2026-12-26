@@ -20,6 +20,7 @@ fn text_response() -> ChatResponse {
         tool_calls: Vec::new(),
         usage: None,
         reasoning_content: None,
+        output_blocks: Vec::new(),
     }
 }
 
@@ -244,6 +245,7 @@ async fn loop_closeout_settles_sop_queued_by_a_completed_sibling_tool() {
             tool_calls: calls,
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         }]),
     };
     let tools = registry_with(vec![

@@ -14381,6 +14381,7 @@ version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
  "futures-util",
  "getrandom 0.4.3",
  "hex",
@@ -14655,6 +14656,21 @@ dependencies = [
  "zeroclaw-config",
  "zeroclaw-memory",
  "zeroclaw-runtime",
+]
+
+[[package]]
+name = "zeroclaw-session-host"
+version = "0.9.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zeroclaw-api",
+ "zeroclaw-config",
+ "zeroclaw-infra",
+ "zeroclaw-kernel",
 ]
 
 [[package]]

@@ -38,7 +38,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use zeroclaw_api::model_provider::{BASELINE_TIMEOUT_SECS, NativeThinkingParams, ThinkingDisplay};
+use zeroclaw_api::model_provider::{
+    BASELINE_TIMEOUT_SECS, NativeThinkingParams, ProviderOutputBlock, ThinkingDisplay,
+};
 use zeroclaw_api::schema::{CleaningStrategy, SchemaCleanCache};
 use zeroclaw_api::tool::ToolSpec;
 use zeroclaw_config::schema::{GeminiApiMode, GeminiOAuthMode};
@@ -351,6 +353,8 @@ struct GenerateContentResponse {
 struct GeminiUsageMetadata {
     #[serde(default, rename = "promptTokenCount")]
     prompt_token_count: Option<u64>,
+    #[serde(default, rename = "toolUsePromptTokenCount")]
+    tool_use_prompt_token_count: Option<u64>,
     #[serde(default, rename = "candidatesTokenCount")]
     candidates_token_count: Option<u64>,
     #[serde(default, rename = "cachedContentTokenCount")]
@@ -2072,14 +2076,20 @@ impl GeminiModelProvider {
             (None, Some(t)) => Some(t),
             (None, None) => None,
         };
-        if usage.prompt_token_count.is_none()
+        let input_tokens = match (usage.prompt_token_count, usage.tool_use_prompt_token_count) {
+            (Some(prompt), Some(tool)) => prompt.checked_add(tool),
+            (Some(prompt), None) => Some(prompt),
+            (None, Some(tool)) => Some(tool),
+            (None, None) => None,
+        };
+        if input_tokens.is_none()
             && output_tokens.is_none()
             && usage.cached_content_token_count.is_none()
         {
             return None;
         }
         Some(TokenUsage {
-            input_tokens: usage.prompt_token_count,
+            input_tokens,
             output_tokens,
             cached_input_tokens: usage.cached_content_token_count,
             cache_creation_input_tokens: None,
@@ -2634,44 +2644,7 @@ impl GeminiModelProvider {
             Err(GenerateContentHttpError::Other(err)) => return Err(err),
         };
 
-        let result: GenerateContentResponse = response.json().await?;
-        if let Some(err) = &result.error {
-            anyhow::bail!("Gemini API error: {}", err.message);
-        }
-        let result = result.into_effective_response();
-        if let Some(err) = result.error {
-            anyhow::bail!("Gemini API error: {}", err.message);
-        }
-
-        let usage = result
-            .usage_metadata
-            .and_then(Self::token_usage_from_metadata);
-
-        let parsed = result
-            .candidates
-            .and_then(|c| c.into_iter().next())
-            .and_then(|c| c.content)
-            .map(CandidateContent::into_parsed_output);
-
-        match parsed {
-            Some(out) if out.text.is_some() || !out.tool_calls.is_empty() => {
-                Ok(ProviderChatResponse {
-                    text: out.text,
-                    tool_calls: out.tool_calls,
-                    usage,
-                    reasoning_content: out.reasoning_content,
-                })
-            }
-            _ => {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "gemini: empty response text"
-                );
-                Err(anyhow::Error::msg("No response from Gemini"))
-            }
-        }
+        decode_generate_content_response(response).await
     }
 
     /// Snapshot an immutable copy of provider configuration for background SSE
@@ -3058,6 +3031,98 @@ fn classify_reqwest_stream_error(err: anyhow::Error) -> StreamError {
     StreamError::Http(err.to_string())
 }
 
+pub(crate) async fn decode_generate_content_response(
+    response: reqwest::Response,
+) -> anyhow::Result<ProviderChatResponse> {
+    let wire: Value = response.json().await?;
+    let output_blocks = generate_content_output_blocks(&wire);
+    let failure = if wire.get("error").is_some_and(|e| !e.is_null()) {
+        Some(&wire)
+    } else {
+        wire.get("response")
+            .filter(|body| body.get("error").is_some_and(|e| !e.is_null()))
+    };
+    if let Some(body) = failure {
+        return Err(crate::dispatch::ProviderProtocolFailure::new(body.clone()).into());
+    }
+    let result = serde_json::from_value::<GenerateContentResponse>(wire)?.into_effective_response();
+
+    let usage = result
+        .usage_metadata
+        .and_then(GeminiModelProvider::token_usage_from_metadata);
+
+    let parsed = result
+        .candidates
+        .and_then(|c| c.into_iter().next())
+        .and_then(|c| c.content)
+        .map(CandidateContent::into_parsed_output);
+
+    match parsed {
+        Some(out) => {
+            let mut response = ProviderChatResponse {
+                text: out.text,
+                tool_calls: out.tool_calls,
+                usage,
+                reasoning_content: out.reasoning_content,
+                output_blocks,
+            };
+            // Thinking-only replies can display thinking, but the received
+            // content is recorded as reasoning before that projection.
+            let display_text = (!response
+                .output_blocks
+                .iter()
+                .any(|block| matches!(block, ProviderOutputBlock::Text { .. })))
+            .then(|| response.text.take());
+            crate::dispatch::capture::observe_adapter_response(&response, false).await?;
+            if let Some(text) = display_text {
+                response.text = text;
+            }
+            if response.is_semantically_empty_terminal() && response.reasoning_content.is_none() {
+                anyhow::bail!("No response from Gemini");
+            }
+            Ok(response)
+        }
+        _ => {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                "gemini: empty response text"
+            );
+            Err(anyhow::Error::msg("No response from Gemini"))
+        }
+    }
+}
+
+fn generate_content_output_blocks(wire: &Value) -> Vec<ProviderOutputBlock> {
+    let body = wire
+        .get("response")
+        .filter(|body| body.is_object())
+        .unwrap_or(wire);
+    let candidate = body.pointer("/candidates/0");
+    let mut blocks: Vec<_> = candidate
+        .and_then(|candidate| candidate.pointer("/content/parts"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(crate::output::gemini_blocks)
+        .collect();
+    if let Some(model) = body
+        .get("modelVersion")
+        .or_else(|| wire.get("modelVersion"))
+    {
+        blocks.push(ProviderOutputBlock::ProtocolMetadata {
+            metadata: json!({"kind":"served_attribution","protocol":"gemini","model":model}),
+        });
+    }
+    if let Some(reason) = candidate.and_then(|c| c.get("finishReason")) {
+        blocks.push(ProviderOutputBlock::ProtocolMetadata {
+            metadata: json!({"kind":"finish","protocol":"gemini","finish_reason":reason}),
+        });
+    }
+    blocks
+}
+
 #[derive(Default)]
 struct GenerateContentStreamState {
     last_usage: Option<TokenUsage>,
@@ -3424,7 +3489,10 @@ impl ModelProvider for GeminiModelProvider {
                         | StreamEvent::ToolCall(_)
                         | StreamEvent::PreExecutedToolCall { .. }
                         | StreamEvent::PreExecutedToolResult { .. }
-                        | StreamEvent::Usage(_),
+                        | StreamEvent::Usage(_)
+                        | StreamEvent::ContentPosition(_)
+                        | StreamEvent::OutputBlock(_)
+                        | StreamEvent::ProtocolMetadata(_),
                     ) => None,
                     Err(err) => Some(Err(err)),
                 }
@@ -4486,6 +4554,7 @@ pub(crate) mod tests {
     fn response_usage_metadata_maps_to_token_usage() {
         let usage = GeminiUsageMetadata {
             prompt_token_count: Some(120),
+            tool_use_prompt_token_count: None,
             candidates_token_count: Some(40),
             cached_content_token_count: None,
             thoughts_token_count: None,
@@ -4503,6 +4572,7 @@ pub(crate) mod tests {
     fn empty_usage_metadata_maps_to_none() {
         let usage = GeminiUsageMetadata {
             prompt_token_count: None,
+            tool_use_prompt_token_count: None,
             candidates_token_count: None,
             cached_content_token_count: None,
             thoughts_token_count: None,
@@ -4873,6 +4943,7 @@ pub(crate) mod tests {
     fn usage_metadata_maps_cached_and_thought_tokens() {
         let usage = GeminiUsageMetadata {
             prompt_token_count: Some(500),
+            tool_use_prompt_token_count: None,
             candidates_token_count: Some(80),
             cached_content_token_count: Some(300),
             thoughts_token_count: Some(45),
@@ -5838,10 +5909,10 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 events.last(),
-                Some(Err(StreamError::Http(msg)))
-                    if msg.contains("truncated") && msg.contains("finishReason")
+                Some(Err(StreamError::MissingFinal(signal)))
+                    if signal == "finishReason"
             ),
-            "expected truncation StreamError::Http, got: {events:?}"
+            "expected truncation StreamError::MissingFinal, got: {events:?}"
         );
     }
 
@@ -6245,7 +6316,7 @@ pub(crate) mod tests {
             match item {
                 Ok(StreamEvent::TextDelta(c)) if c.delta == "Half" => saw_text = true,
                 Ok(StreamEvent::Final) => saw_final = true,
-                Err(StreamError::Http(msg)) if msg.contains("truncated") => {
+                Err(StreamError::MissingFinal(signal)) if signal == "interaction.completed" => {
                     saw_truncation_err = true;
                 }
                 _ => {}
