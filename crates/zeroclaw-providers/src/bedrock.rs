@@ -1215,7 +1215,10 @@ impl BedrockModelProvider {
             )
         );
 
-        while let Some((text_before, after)) = remaining.split_once("[IMAGE:") {
+        // Leave an incomplete marker and its prefix together for the trailing text block.
+        while let Some((text_before, after)) = remaining.split_once("[IMAGE:")
+            && let Some((src, after_marker)) = after.split_once(']')
+        {
             // Add any text before the marker
             if !text_before.trim().is_empty() {
                 blocks.push(ContentBlock::Text(TextBlock {
@@ -1223,36 +1226,28 @@ impl BedrockModelProvider {
                 }));
             }
 
-            if let Some((src, after_marker)) = after.split_once(']') {
-                remaining = after_marker;
+            remaining = after_marker;
 
-                // Only handle data URIs (base64 encoded images)
-                if let Some(rest) = src.strip_prefix("data:")
-                    && let Some((mime, after_semi)) = rest.split_once(';')
-                    && let Some(b64) = after_semi.strip_prefix("base64,")
-                {
-                    let format = Self::image_format_for_mime(mime);
-                    blocks.push(ContentBlock::Image(ImageWrapper {
-                        image: ImageBlock {
-                            format: format.to_string(),
-                            source: ImageSource {
-                                bytes: b64.to_string(),
-                            },
+            // Only handle data URIs (base64 encoded images)
+            if let Some(rest) = src.strip_prefix("data:")
+                && let Some((mime, after_semi)) = rest.split_once(';')
+                && let Some(b64) = after_semi.strip_prefix("base64,")
+            {
+                let format = Self::image_format_for_mime(mime);
+                blocks.push(ContentBlock::Image(ImageWrapper {
+                    image: ImageBlock {
+                        format: format.to_string(),
+                        source: ImageSource {
+                            bytes: b64.to_string(),
                         },
-                    }));
-                    continue;
-                }
-                // Non-data-uri image: just include as text reference
-                blocks.push(ContentBlock::Text(TextBlock {
-                    text: format!("[image: {}]", src),
+                    },
                 }));
-            } else {
-                // No closing bracket, treat rest as text
-                blocks.push(ContentBlock::Text(TextBlock {
-                    text: remaining.to_string(),
-                }));
-                break;
+                continue;
             }
+            // Non-data-uri image: just include as text reference
+            blocks.push(ContentBlock::Text(TextBlock {
+                text: format!("[image: {}]", src),
+            }));
         }
 
         // Add any remaining text
@@ -2391,6 +2386,31 @@ mod tests {
         assert_eq!(images.len(), 1, "the user-text marker still lifts");
         assert_eq!(images[0].source.bytes, "iVBORw0KGgo=");
         assert_eq!(images[0].format, "png");
+    }
+
+    #[test]
+    fn convert_messages_keeps_unclosed_image_marker_as_literal_text_once() {
+        for text in [
+            "[IMAGE:",
+            "Keep this literal: [IMAGE:https://example.org/plot.png",
+        ] {
+            let (_, msgs) = BedrockModelProvider::convert_messages(&[ChatMessage::user(text)]);
+            assert_eq!(
+                serde_json::to_value(&msgs[0].content).unwrap(),
+                serde_json::json!([{ "text": text }])
+            );
+        }
+    }
+
+    #[test]
+    fn convert_messages_keeps_unclosed_suffix_after_an_image() {
+        let tail = " caption [IMAGE:unfinished";
+        let content = format!("[IMAGE:data:image/png;base64,iVBORw0KGgo=]{tail}");
+        let (_, msgs) = BedrockModelProvider::convert_messages(&[ChatMessage::user(content)]);
+        assert!(matches!(
+            msgs[0].content.as_slice(),
+            [ContentBlock::Image(_), ContentBlock::Text(block)] if block.text == tail
+        ));
     }
 
     #[test]
