@@ -75,6 +75,24 @@ impl SopCapabilityRegistry {
         step: &SopStep,
         piped_input: Value,
     ) -> Result<CapabilityResult> {
+        self.execute_step_admitted(ctx, step, piped_input, || Ok(()))
+    }
+
+    /// Like [`Self::execute_step`], with `on_admitted` run once the step is
+    /// admitted and immediately before the capability does anything: after the
+    /// input is validated and after the emergency stop has been asked, with no
+    /// other check in between. A caller that must record an attempt (the
+    /// public-send ledger of `forge.comment`) records it there, so a step the
+    /// input check or the stop refuses leaves no record of an attempt, and a
+    /// step that was admitted always does. An error from `on_admitted` stops
+    /// the step before the capability runs.
+    pub fn execute_step_admitted(
+        &self,
+        ctx: CapabilityContext,
+        step: &SopStep,
+        piped_input: Value,
+        on_admitted: impl FnOnce() -> Result<()>,
+    ) -> Result<CapabilityResult> {
         let id = step
             .capability_id()
             .context("capability step missing capability id")?;
@@ -101,6 +119,8 @@ impl SopCapabilityRegistry {
                 .with_context(|| format!("capability '{id}' input schema validation failed"))?;
         }
 
+        zeroclaw_api::dispatch_gate::check_work(&format!("SOP capability '{id}'"))?;
+        on_admitted()?;
         let result = capability.execute(ctx, input)?;
         if result.success
             && let Some(schema) = info.output_schema.as_ref()
@@ -133,5 +153,86 @@ impl std::fmt::Debug for SopCapabilityRegistry {
         f.debug_struct("SopCapabilityRegistry")
             .field("capabilities", &self.ids())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sop::capability::types::CapabilityInfo;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counting(Arc<AtomicUsize>);
+
+    impl SopCapability for Counting {
+        fn id(&self) -> &'static str {
+            "test.count"
+        }
+
+        fn describe(&self) -> CapabilityInfo {
+            CapabilityInfo {
+                id: "test.count",
+                description: "counts executions",
+                deterministic: true,
+                idempotent: true,
+                reversible: true,
+                supports_retry: true,
+                required_permissions: Vec::new(),
+                input_schema: None,
+                output_schema: None,
+            }
+        }
+
+        fn execute(&self, _ctx: CapabilityContext, _input: Value) -> Result<CapabilityResult> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(CapabilityResult::success(serde_json::json!({})))
+        }
+    }
+
+    fn step() -> SopStep {
+        SopStep {
+            number: 1,
+            title: "count".into(),
+            kind: SopStepKind::Capability,
+            capability: Some("test.count".into()),
+            ..SopStep::default()
+        }
+    }
+
+    fn ctx() -> CapabilityContext {
+        CapabilityContext {
+            run_id: "run".to_string(),
+            sop_name: "sop".to_string(),
+            step_number: 1,
+            sop_location: None,
+        }
+    }
+
+    /// An error from the admission callback stops the step before the
+    /// capability does anything; a callback that succeeds runs it exactly once.
+    #[test]
+    fn a_refused_admission_callback_stops_the_capability_before_it_runs() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut registry = SopCapabilityRegistry::default();
+        registry.register(Counting(Arc::clone(&runs)));
+
+        let refused = registry.execute_step_admitted(ctx(), &step(), Value::Null, || {
+            Err(anyhow::Error::msg("the attempt could not be recorded"))
+        });
+        assert!(refused.is_err());
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            0,
+            "the capability must not run"
+        );
+
+        let called = AtomicUsize::new(0);
+        let admitted = registry.execute_step_admitted(ctx(), &step(), Value::Null, || {
+            called.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(admitted.is_ok());
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 }

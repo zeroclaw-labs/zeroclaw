@@ -523,6 +523,20 @@ impl AcpServer {
         }
     }
 
+    /// The text for an agent that could not be built. The emergency stop's reason
+    /// sits under the context of its error, so a refusal is shown whole; any other
+    /// failure keeps the outermost message it always had.
+    fn agent_init_error_text(error: &anyhow::Error) -> String {
+        if error
+            .downcast_ref::<zeroclaw_api::dispatch_gate::DispatchDenied>()
+            .is_some()
+        {
+            format!("{error:#}")
+        } else {
+            error.to_string()
+        }
+    }
+
     async fn build_agent(
         &self,
         config: &Config,
@@ -545,6 +559,13 @@ impl AcpServer {
         } else {
             None
         };
+        // An ACP session keeps its agent, and its MCP connections, across turns.
+        // The emergency stop refuses to start a stdio server, so building it now
+        // would leave it without those tools after `resume`. Scoped principals
+        // do not assemble MCP, so they skip this check.
+        if self.principal_id.is_none() && policy.resolved_enable_mcp(config, agent_alias) {
+            zeroclaw_runtime::tools::scoped::refuse_mcp_assembly_during_stop(config, agent_alias)?;
+        }
         let capabilities = RuntimeCapabilities::config_backed(config);
         let memory = capabilities
             .memory
@@ -1355,7 +1376,7 @@ impl AcpServer {
                     .and_then(|mp| mp.model.clone())
                     .unwrap_or_default();
                 let error = zeroclaw_runtime::security::scrub(
-                    &zeroclaw_providers::sanitize_api_error(&e.to_string()),
+                    &zeroclaw_providers::sanitize_api_error(&Self::agent_init_error_text(&e)),
                 );
                 ::zeroclaw_log::scope!(
                     session_key: session_id.as_str(),
@@ -1775,7 +1796,10 @@ impl AcpServer {
             .await
             .map_err(|e| RpcError {
                 code: INTERNAL_ERROR,
-                message: format!("Failed to create agent: {e}"),
+                message: format!(
+                    "Failed to create agent: {}",
+                    Self::agent_init_error_text(&e)
+                ),
                 data: None,
             });
 
@@ -2111,7 +2135,10 @@ impl AcpServer {
             .await
             .map_err(|e| RpcError {
                 code: INTERNAL_ERROR,
-                message: format!("Failed to create agent: {e}"),
+                message: format!(
+                    "Failed to create agent: {}",
+                    Self::agent_init_error_text(&e)
+                ),
                 data: None,
             });
 
@@ -6160,6 +6187,76 @@ mod tests {
              got {} request(s)",
             requests.len()
         );
+    }
+
+    /// An ACP session keeps its agent, and its MCP connections, across turns, and
+    /// the emergency stop refuses to start a stdio server, so `session/new` is
+    /// refused while the stop refuses work, with the stop's reason in the message.
+    /// A grant that starts no process is not refused.
+    #[tokio::test]
+    async fn session_new_with_stdio_mcp_is_refused_while_the_stop_refuses_work() {
+        use zeroclaw_api::dispatch_gate::{DispatchDenied, DispatchGate};
+        use zeroclaw_config::schema::McpTransport;
+
+        /// A stop that refuses all work and no tool.
+        struct RefusesWork;
+        impl DispatchGate for RefusesWork {
+            fn check_tool(&self, _tool_name: &str) -> Result<(), DispatchDenied> {
+                Ok(())
+            }
+            fn check_work(&self, what: &str) -> Result<(), DispatchDenied> {
+                Err(DispatchDenied::new(format!("{what} refused by test gate")))
+            }
+        }
+
+        let cwd = tempfile::tempdir().unwrap();
+        let server = start_mock_mcp_http_server("records.list").await;
+        let mut http_config = make_mcp_granting_test_config(cwd.path(), server.uri());
+        http_config
+            .agents
+            .get_mut("test-agent")
+            .expect("test-agent must exist")
+            .acp_enable_mcp = true;
+        let mut stdio_config = http_config.clone();
+        for entry in &mut stdio_config.mcp.servers {
+            entry.transport = McpTransport::Stdio;
+            entry.url = None;
+            entry.command = "true".into();
+        }
+        let params = serde_json::json!({
+            "cwd": cwd.path().to_string_lossy(),
+            "agentAlias": "test-agent"
+        });
+
+        let acp = AcpServer::new(stdio_config, AcpServerConfig::default());
+        let refused = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            Arc::new(RefusesWork),
+            acp.handle_session_new(&params),
+        )
+        .await
+        .expect_err("a stdio grant is refused while the stop refuses work");
+        let named = zeroclaw_i18n::get_required_cli_string_with_args(
+            "cli-estop-session-refused",
+            &[("agent", "test-agent")],
+        );
+        assert!(
+            refused.message.contains(&named),
+            "the refusal is named, in the language in use: {}",
+            refused.message
+        );
+        assert!(
+            refused.message.contains("refused by test gate"),
+            "the stop's reason survives: {}",
+            refused.message
+        );
+
+        let acp = AcpServer::new(http_config, AcpServerConfig::default());
+        zeroclaw_api::dispatch_gate::with_scoped_gate(
+            Arc::new(RefusesWork),
+            acp.handle_session_new(&params),
+        )
+        .await
+        .expect("an HTTP-only grant starts no process");
     }
 
     #[tokio::test]

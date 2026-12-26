@@ -74,6 +74,9 @@ pub mod tools;
 pub use zeroclaw_tools::verifiable_intent;
 pub use zeroclaw_tunnel as tunnel;
 
+#[cfg(test)]
+pub(crate) use zeroclaw_kernel::test_gates;
+
 pub use zeroclaw_kernel::config_application;
 pub use zeroclaw_kernel::{AgentExecutionCapability, LiveConfigAuthority};
 

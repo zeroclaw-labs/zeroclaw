@@ -35,6 +35,8 @@ pub mod plugin_runtime;
 pub(crate) mod plugin_state;
 pub mod ports;
 pub mod subagent;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_gates;
 pub mod tools;
 
 pub use live_config_authority::{AgentExecutionCapability, LiveConfigAuthority};

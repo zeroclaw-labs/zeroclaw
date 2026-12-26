@@ -1133,6 +1133,17 @@ async fn send_codex_usage(
     }
 }
 
+/// The error frame sent when the agent for a connection is not built because the
+/// emergency stop refuses the MCP servers it would keep. It carries the stop's
+/// reason, which the context chain holds.
+fn agent_init_refusal_frame(error: &anyhow::Error) -> serde_json::Value {
+    serde_json::json!({
+        "type": "error",
+        "message": format!("Failed to initialise agent: {error:#}"),
+        "code": "AGENT_INIT_FAILED"
+    })
+}
+
 /// How often a cold operator socket looks for a config change that moved its
 /// configured route onto or off native Codex.
 const CODEX_USAGE_REFRESH: Duration = Duration::from_secs(2);
@@ -1616,6 +1627,32 @@ async fn handle_socket(
         state.config.clone(),
         state.agent_lifecycle.clone(),
     );
+    // The connection keeps this agent, and its MCP connections, for every turn it
+    // carries. The emergency stop refuses to start a stdio server, so a connection
+    // opened now would stay without those tools after `resume`: refuse it, and the
+    // client can reconnect once the stop is lifted.
+    // This reads the snapshot taken above, the generation the agent is about to
+    // read. A config change that lands between this check and the build is not seen.
+    if let Err(e) =
+        zeroclaw_runtime::tools::scoped::refuse_mcp_assembly_during_stop(&config, &agent_alias)
+    {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"error": format!("{e:#}")})),
+            "WebSocket agent not built while the emergency stop is engaged"
+        );
+        let err = agent_init_refusal_frame(&e);
+        let _ = sender.send(Message::Text(err.to_string().into())).await;
+        let _ = sender
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: 1011,
+                reason: axum::extract::ws::Utf8Bytes::from_static("Agent initialization failed"),
+            })))
+            .await;
+        return;
+    }
     let mut agent =
         match zeroclaw_runtime::agent::Agent::from_live_config_with_session_cwd_and_mcp_backchannel_with_capability(
             state.config.clone(),
@@ -3926,6 +3963,24 @@ mod tests {
         assert_eq!(event["zeroclaw"]["channel_type"], WS_CHANNEL_KEY);
         assert!(event["attributes"].get("session_key").is_none());
         assert_eq!(event["attributes"]["error"], "synthetic storage failure");
+    }
+
+    /// The frame for a connection refused by the emergency stop keeps the stop's
+    /// reason, which sits under the context, and the code a client already knows.
+    /// The wiring in `handle_socket` is not exercised: the gate of a test is scoped
+    /// to its own task, and the socket handler runs in the server's.
+    #[test]
+    fn the_refusal_frame_for_a_stopped_connection_carries_the_stops_reason() {
+        let refusal = anyhow::Error::new(zeroclaw_api::dispatch_gate::DispatchDenied::new(
+            "MCP session assembly refused by test gate",
+        ))
+        .context("not building a session for agent `web`");
+        let frame = agent_init_refusal_frame(&refusal);
+        assert_eq!(frame["type"], "error");
+        assert_eq!(frame["code"], "AGENT_INIT_FAILED");
+        let message = frame["message"].as_str().expect("message text");
+        assert!(message.contains("not building a session"), "{message}");
+        assert!(message.contains("refused by test gate"), "{message}");
     }
 
     use super::*;
