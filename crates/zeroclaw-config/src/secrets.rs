@@ -149,6 +149,7 @@ pub struct SecretStore {
     key_source: Arc<dyn KeySource>,
     /// Whether encryption is enabled
     enabled: bool,
+    resolve_external: bool,
 }
 
 impl SecretStore {
@@ -158,6 +159,16 @@ impl SecretStore {
         Self {
             key_source: Arc::new(FileKeySource::new(zeroclaw_dir.join(".secret_key"))),
             enabled,
+            resolve_external: true,
+        }
+    }
+
+    /// Compare persisted references literally. Only local ciphertext needs
+    /// decryption when checking a config snapshot against the current file.
+    pub(crate) fn for_local_comparison(dir: &Path, enabled: bool) -> Self {
+        Self {
+            resolve_external: false,
+            ..Self::new(dir, enabled)
         }
     }
 
@@ -167,6 +178,7 @@ impl SecretStore {
         Self {
             key_source,
             enabled,
+            resolve_external: true,
         }
     }
 
@@ -253,6 +265,28 @@ impl SecretStore {
             return Ok(plaintext.to_string());
         }
 
+        self.encrypt_keyed(plaintext)
+    }
+
+    /// Encrypt a value that has to stay sealed whatever this store's setting
+    /// is. A credential whose owner refused plaintext keeps that promise even
+    /// when an unrelated writer runs with `secrets.encrypt = false`, and only
+    /// the key this value was sealed with can keep it: an unavailable key is an
+    /// error here, never a silent demotion to plaintext. Storage prefixes are
+    /// deliberately not consulted: the caller handed over plaintext, and an
+    /// attacker-chosen shape must not exempt itself - `enc2:` garbage would
+    /// break every later read of the shared store, and an `op://` reference
+    /// would be resolved into a local secret and handed to the value's
+    /// consumer. Only the empty value stays as it is, matching `encrypt`.
+    pub fn encrypt_required(&self, plaintext: &str) -> Result<String> {
+        if plaintext.is_empty() {
+            return Ok(plaintext.to_string());
+        }
+
+        self.encrypt_keyed(plaintext)
+    }
+
+    fn encrypt_keyed(&self, plaintext: &str) -> Result<String> {
         self.get_key(|key| {
             let cipher = ChaCha20Poly1305::new_from_slice(key)
                 .context("Invalid secret encryption key length")?;
@@ -291,7 +325,7 @@ impl SecretStore {
             self.decrypt_chacha20(hex_str)
         } else if let Some(hex_str) = value.strip_prefix("enc:") {
             self.decrypt_legacy_xor(hex_str)
-        } else if is_onepassword_ref(value) {
+        } else if self.resolve_external && is_onepassword_ref(value) {
             resolve_onepassword_ref(value)
         } else {
             Ok(value.to_string())
@@ -322,7 +356,7 @@ impl SecretStore {
             let plaintext = self.decrypt_legacy_xor(hex_str)?;
             let migrated = self.encrypt(&plaintext)?;
             Ok((plaintext, Some(migrated)))
-        } else if is_onepassword_ref(value) {
+        } else if self.resolve_external && is_onepassword_ref(value) {
             let plaintext = resolve_onepassword_ref(value)?;
             Ok((plaintext, None))
         } else {
@@ -1206,6 +1240,29 @@ mod tests {
         let store = SecretStore::new(tmp.path(), false);
         let result = store.encrypt("sk-secret").unwrap();
         assert_eq!(result, "sk-secret", "Disabled store should not encrypt");
+    }
+
+    #[test]
+    fn required_seal_seals_values_that_mimic_storage_instructions() {
+        // A required seal must not read the value's own shape as "already
+        // protected": `enc2:` garbage would break every later read of the
+        // shared store, and an `op://` reference would be resolved into a
+        // local secret and handed to the value's consumer.
+        for enabled in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let store = SecretStore::new(tmp.path(), enabled);
+            for shape in ["enc2:not-hex", "enc:aabbcc", "op://vault/item/field"] {
+                let sealed = store.encrypt_required(shape).unwrap();
+                assert!(sealed.starts_with("enc2:"), "{shape} must be sealed");
+                assert_ne!(sealed, shape, "{shape} must not pass itself through");
+                assert_eq!(
+                    store.decrypt(&sealed).unwrap(),
+                    shape,
+                    "the literal value must survive the roundtrip"
+                );
+            }
+            assert_eq!(store.encrypt_required("").unwrap(), "");
+        }
     }
 
     #[test]

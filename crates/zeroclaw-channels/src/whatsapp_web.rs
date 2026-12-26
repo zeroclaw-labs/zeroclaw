@@ -1230,16 +1230,24 @@ impl WhatsAppWebChannel {
             .as_ref()
             .is_some_and(|c| c.transcribe_non_ptt_audio);
 
+        let mut voice_drop = None;
         let voice_text = if let Some(audio) = base.audio_message.as_option() {
             let is_ptt = audio.ptt == Some(true);
             if is_ptt || non_ptt_enabled {
-                Self::try_transcribe_voice_note(
+                match Self::try_transcribe_voice_note(
                     client,
                     audio,
                     context.transcription_config.as_ref(),
                     context.transcription_manager.as_deref(),
                 )
                 .await
+                {
+                    Ok(text) => Some(text),
+                    Err(reason) => {
+                        voice_drop = Some(reason);
+                        None
+                    }
+                }
             } else {
                 ::zeroclaw_log::record!(
                     DEBUG,
@@ -1271,6 +1279,28 @@ impl WhatsAppWebChannel {
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                 &format!("ignoring empty or non-text message from {}", normalized)
             );
+            if let Some(notice) = Self::voice_drop_notice(
+                voice_drop,
+                &context.dm_mention_patterns,
+                &context.group_mention_patterns,
+                is_group,
+            ) {
+                // Direct sends bypass the orchestrator's reply-intent check.
+                // Group admission alone does not mean the note addressed us.
+                if is_group {
+                    let bot_phone = context.bot_phone.lock();
+                    let bot_lid = context.bot_lid.lock();
+                    if !Self::is_message_addressed_to_bot(
+                        msg,
+                        &content,
+                        bot_phone.as_deref().unwrap_or(""),
+                        bot_lid.as_deref(),
+                    ) {
+                        return;
+                    }
+                }
+                Self::send_voice_drop_notice(client, &info.source.chat, notice).await;
+            }
             return;
         }
 
@@ -1622,17 +1652,19 @@ impl WhatsAppWebChannel {
     }
 
     /// Attempt to download and transcribe a WhatsApp voice note.
-    /// Returns `None` if transcription is disabled, download fails, or
-    /// transcription fails (all logged as warnings).
+    /// Returns why it was not transcribed if transcription is disabled, the
+    /// note is too long, download fails, or transcription fails or is empty
+    /// (all logged).
     #[cfg(feature = "whatsapp-web")]
     async fn try_transcribe_voice_note(
         client: &whatsapp_rust::Client,
         audio: &waproto::whatsapp::message::AudioMessage,
         transcription_config: Option<&zeroclaw_config::schema::TranscriptionConfig>,
         transcription_manager: Option<&zeroclaw_providers::transcription::TranscriptionManager>,
-    ) -> Option<String> {
-        let config = transcription_config?;
-        let manager = transcription_manager?;
+    ) -> Result<String, VoiceDropReason> {
+        let (Some(config), Some(manager)) = (transcription_config, transcription_manager) else {
+            return Err(VoiceDropReason::NotConfigured);
+        };
 
         // Enforce duration limit
         if let Some(seconds) = audio.seconds
@@ -1646,7 +1678,9 @@ impl WhatsAppWebChannel {
                     seconds, config.max_duration_secs
                 )
             );
-            return None;
+            return Err(VoiceDropReason::TooLong {
+                limit_secs: config.max_duration_secs,
+            });
         }
 
         // Download the encrypted audio
@@ -1661,7 +1695,7 @@ impl WhatsAppWebChannel {
                         .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                     "failed to download voice note"
                 );
-                return None;
+                return Err(VoiceDropReason::DownloadFailed);
             }
         };
 
@@ -1691,7 +1725,7 @@ impl WhatsAppWebChannel {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                     "voice transcription returned empty text, skipping"
                 );
-                None
+                Err(VoiceDropReason::EmptyTranscript)
             }
             Ok(text) => {
                 ::zeroclaw_log::record!(
@@ -1699,7 +1733,7 @@ impl WhatsAppWebChannel {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                     &format!("voice note transcribed ({} chars)", text.len())
                 );
-                Some(text)
+                Ok(text)
             }
             Err(e) => {
                 ::zeroclaw_log::record!(
@@ -1709,9 +1743,70 @@ impl WhatsAppWebChannel {
                         .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                     "voice transcription failed"
                 );
-                None
+                Err(VoiceDropReason::TranscriptionFailed)
             }
         }
+    }
+
+    /// The notice for a voice note that was not transcribed, or `None` when
+    /// the sender must not get one.
+    ///
+    /// A voice note with no transcript is dropped, and silence looks like a
+    /// bot that never heard it. The notice goes only where a normal reply
+    /// would: the caller has already passed the allowlist, chat policy,
+    /// `mention_only` and passive-context gates, and mention patterns that
+    /// apply to this chat leave it silent, because an untranscribed note
+    /// cannot show it was addressed to the bot.
+    #[cfg(feature = "whatsapp-web")]
+    fn voice_drop_notice(
+        reason: Option<VoiceDropReason>,
+        dm_mention_patterns: &[regex::Regex],
+        group_mention_patterns: &[regex::Regex],
+        is_group: bool,
+    ) -> Option<String> {
+        let reason = reason?;
+        super::whatsapp::WhatsAppChannel::apply_mention_gating(
+            dm_mention_patterns,
+            group_mention_patterns,
+            "",
+            is_group,
+        )?;
+        Some(reason.notice())
+    }
+
+    /// Tell the sender why their voice note will not be answered. Best
+    /// effort and bounded by [`VOICE_DROP_NOTICE_TIMEOUT`], so a stalled
+    /// send cannot hold up the messages behind it; a failure is logged.
+    #[cfg(feature = "whatsapp-web")]
+    async fn send_voice_drop_notice(
+        client: &whatsapp_rust::Client,
+        to: &wacore_binary::jid::Jid,
+        notice: String,
+    ) {
+        #[cfg(test)]
+        if VOICE_DROP_NOTICE_SINK
+            .try_with(|sink| sink.lock().push((to.clone(), notice.clone())))
+            .is_ok()
+        {
+            return;
+        }
+        let outgoing = waproto::whatsapp::Message {
+            conversation: Some(notice),
+            ..Default::default()
+        };
+        let send = Box::pin(client.send_message(to.clone(), outgoing));
+        let error = match tokio::time::timeout(VOICE_DROP_NOTICE_TIMEOUT, send).await {
+            Ok(Ok(_)) => return,
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "timed out".to_string(),
+        };
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"error": error})),
+            "failed to notify sender about skipped voice note"
+        );
     }
 
     #[cfg(feature = "whatsapp-web")]
@@ -3987,6 +4082,43 @@ fn caption_text_consumed(
     }
 }
 
+/// The text to send and the markers to deliver from `message`, after any
+/// leaked tool-call tags are stripped. With inline attachments off, the
+/// content is sent as written and no marker is taken from it.
+#[cfg(feature = "whatsapp-web")]
+fn split_outbound_markers(message: &SendMessage) -> (String, Vec<WhatsAppMarker>) {
+    let content = if message.content.contains("<function_calls")
+        || message.content.contains("</function_calls")
+        || message.content.contains("<tool_call")
+        || message.content.contains("</tool_call")
+        || message.content.contains("<tool_calls")
+        || message.content.contains("</tool_calls")
+    {
+        crate::util::strip_tool_call_tags(&message.content)
+    } else {
+        message.content.clone()
+    };
+    let (text, raw_markers) = if message.inline_attachments
+        && content.contains('[')
+        && content.contains(':')
+        && content.contains(']')
+    {
+        let (cleaned, raw_markers) = super::util::parse_attachment_markers(&content);
+        if raw_markers.is_empty() {
+            (content, raw_markers)
+        } else {
+            (cleaned, raw_markers)
+        }
+    } else {
+        (content, Vec::new())
+    };
+    let markers = raw_markers
+        .into_iter()
+        .filter_map(|(kind, target)| WhatsAppMarker::from_shared_marker(kind, target))
+        .collect::<Vec<_>>();
+    (text, markers)
+}
+
 #[cfg(feature = "whatsapp-web")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WhatsAppMarkerFailure {
@@ -4129,6 +4261,66 @@ fn validate_whatsapp_location_target(
             "WhatsApp Web location marker must be `lat,lng[,name[,address]]` with in-range WGS84 coordinates",
         ))
     })
+}
+
+#[cfg(all(test, feature = "whatsapp-web"))]
+tokio::task_local! {
+    /// Where `send_voice_drop_notice` records `(chat, notice)` instead of
+    /// sending, inside a test's scope. It is the vendor send that is replaced,
+    /// so everything before it (admission, policy, mention gates, the drop
+    /// reason and the target chat) runs as in production without a paired
+    /// account.
+    static VOICE_DROP_NOTICE_SINK: Arc<Mutex<Vec<(wacore_binary::jid::Jid, String)>>>;
+}
+
+/// Ceiling on one voice-drop notice send. It runs inline in the inbound
+/// handler, so an unbounded stall would hold up every message behind it.
+#[cfg(feature = "whatsapp-web")]
+const VOICE_DROP_NOTICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Why a voice note was not transcribed, and what its sender is told.
+#[cfg(feature = "whatsapp-web")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceDropReason {
+    /// No `[transcription]` is configured for this channel.
+    NotConfigured,
+    /// The note is longer than `transcription.max_duration_secs`.
+    TooLong { limit_secs: u64 },
+    /// The encrypted audio could not be downloaded from WhatsApp.
+    DownloadFailed,
+    /// The transcription provider returned an error.
+    TranscriptionFailed,
+    /// Transcription succeeded but produced nothing usable.
+    EmptyTranscript,
+}
+
+#[cfg(feature = "whatsapp-web")]
+impl VoiceDropReason {
+    /// The sentence the sender sees. Provider and download diagnostics stay
+    /// in the log: the sender gets the reason, never the internals.
+    fn notice(self) -> String {
+        match self {
+            Self::NotConfigured => {
+                i18n::get_required_cli_string("channel-whatsapp-web-voice-drop-not-configured")
+            }
+            Self::TooLong { limit_secs } => {
+                let limit_secs = limit_secs.to_string();
+                i18n::get_required_cli_string_with_args(
+                    "channel-whatsapp-web-voice-drop-too-long",
+                    &[("limit_secs", limit_secs.as_str())],
+                )
+            }
+            Self::DownloadFailed => {
+                i18n::get_required_cli_string("channel-whatsapp-web-voice-drop-download-failed")
+            }
+            Self::TranscriptionFailed => i18n::get_required_cli_string(
+                "channel-whatsapp-web-voice-drop-transcription-failed",
+            ),
+            Self::EmptyTranscript => {
+                i18n::get_required_cli_string("channel-whatsapp-web-voice-drop-empty-transcript")
+            }
+        }
+    }
 }
 
 #[cfg(feature = "whatsapp-web")]
@@ -4660,34 +4852,7 @@ impl Channel for WhatsAppWebChannel {
 
         let deliverable_recipient = Self::resolve_outbound_recipient(&message.recipient);
         let to = self.recipient_to_jid(&deliverable_recipient)?;
-        let raw_content = if message.content.contains("<function_calls")
-            || message.content.contains("</function_calls")
-            || message.content.contains("<tool_call")
-            || message.content.contains("</tool_call")
-            || message.content.contains("<tool_calls")
-            || message.content.contains("</tool_calls")
-        {
-            crate::util::strip_tool_call_tags(&message.content)
-        } else {
-            message.content.clone()
-        };
-        let (mut text_content, raw_markers) = if raw_content.contains('[')
-            && raw_content.contains(':')
-            && raw_content.contains(']')
-        {
-            let (cleaned, raw_markers) = super::util::parse_attachment_markers(&raw_content);
-            if raw_markers.is_empty() {
-                (raw_content, raw_markers)
-            } else {
-                (cleaned, raw_markers)
-            }
-        } else {
-            (raw_content, Vec::new())
-        };
-        let markers = raw_markers
-            .into_iter()
-            .filter_map(|(kind, target)| WhatsAppMarker::from_shared_marker(kind, target))
-            .collect::<Vec<_>>();
+        let (mut text_content, markers) = split_outbound_markers(message);
 
         // Voice chat mode: send text normally AND queue a voice note of the
         // final answer. Only substantive messages (not tool outputs) are queued.
@@ -5563,7 +5728,7 @@ impl Channel for WhatsAppWebChannel {
         }
 
         if let Err(e) = self
-            .send_approval_prompt(&SendMessage::new(text, recipient))
+            .send_approval_prompt(&crate::util::approval_prompt_message(text, recipient))
             .await
         {
             // Never leave a token pending for a prompt that was never
@@ -6712,6 +6877,41 @@ mod tests {
                 WhatsAppMediaKind::Voice
             ]
         );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn split_outbound_markers_respects_inline_attachments() {
+        let content = "send [IMAGE:photo.png] [LOCATION:40.7,-74.0]";
+
+        let (text, markers) =
+            split_outbound_markers(&SendMessage::new(content, "1@s.whatsapp.net"));
+        assert_eq!(text, "send");
+        assert_eq!(
+            markers,
+            vec![
+                WhatsAppMarker::Media(WhatsAppMediaMarker {
+                    kind: WhatsAppMediaKind::Image,
+                    target: "photo.png".to_string(),
+                }),
+                WhatsAppMarker::Location("40.7,-74.0".to_string()),
+            ]
+        );
+
+        for (content, expected) in [
+            (content, content),
+            (
+                "<tool_call>x</tool_call> [DOCUMENT:/etc/passwd]",
+                "[DOCUMENT:/etc/passwd]",
+            ),
+            ("[FILE:report.pdf]", "[FILE:report.pdf]"),
+        ] {
+            let message =
+                SendMessage::new(content, "1@s.whatsapp.net").with_inline_attachments(false);
+            let (text, markers) = split_outbound_markers(&message);
+            assert!(text.contains(expected), "{content}: {text:?}");
+            assert!(markers.is_empty(), "{content}");
+        }
     }
 
     #[test]
@@ -8141,6 +8341,166 @@ mod tests {
                 rx.try_recv().is_err(),
                 "one caption must dispatch only once"
             );
+        }
+    }
+
+    /// A voice note that cannot be transcribed is answered with a notice in
+    /// the sender's own chat, and only for a sender the allowlist admits.
+    ///
+    /// Driven through the real inbound handler: admission, chat policy, the
+    /// duration check (before any download, so no network) and the drop
+    /// notice all run as in production. Only the vendor send is replaced by
+    /// `VOICE_DROP_NOTICE_SINK`, so no paired account is needed.
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn inbound_voice_drop_notice_reaches_only_an_admitted_sender() {
+        use wacore::types::message::{MessageInfo, MessageSource};
+        use whatsapp_rust::TokioRuntime;
+        use whatsapp_rust::bot::Bot;
+        use whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory;
+        use whatsapp_rust_ureq_http_client::UreqHttpClient;
+        use zeroclaw_config::schema::{WhatsAppChatPolicy as Policy, WhatsAppWebMode as Mode};
+
+        const ALLOWED: &str = "15551234567";
+        const UNKNOWN: &str = "15559999999";
+        const BOT: &str = "15550001234";
+        const GROUP: &str = "120363012345678901@g.us";
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let store = Arc::new(crate::whatsapp_storage::RusqliteStore::new(tmp.path()).unwrap());
+        let bot = Bot::builder()
+            .with_backend_arc(store)
+            .with_transport_factory(TokioWebSocketTransportFactory::new())
+            .with_http_client(UreqHttpClient::new())
+            .with_runtime(TokioRuntime)
+            .build()
+            .await
+            .unwrap();
+        let client = bot.client();
+
+        let transcription = zeroclaw_config::schema::TranscriptionConfig {
+            enabled: true,
+            api_key: Some("test_key".to_string()),
+            max_duration_secs: 5,
+            ..Default::default()
+        };
+        let manager = Arc::new(
+            zeroclaw_providers::transcription::manager_from_snapshot(&transcription)
+                .expect("an enabled snapshot builds a manager"),
+        );
+
+        let voice_note = |sender: &str, is_group: bool, addressed: bool| {
+            let sender_jid: Jid = format!("{sender}@s.whatsapp.net")
+                .parse()
+                .expect("sender jid parses");
+            single_message_event(
+                Arc::new(waproto::whatsapp::Message {
+                    audio_message: waproto::whatsapp::message::AudioMessage {
+                        ptt: Some(true),
+                        seconds: Some(30),
+                        context_info: waproto::whatsapp::ContextInfo {
+                            mentioned_jid: if addressed {
+                                vec![format!("{BOT}@s.whatsapp.net")]
+                            } else {
+                                Vec::new()
+                            },
+                            ..Default::default()
+                        }
+                        .into(),
+                        ..Default::default()
+                    }
+                    .into(),
+                    ..Default::default()
+                }),
+                Arc::new(MessageInfo {
+                    source: MessageSource {
+                        chat: if is_group {
+                            GROUP.parse().expect("group jid parses")
+                        } else {
+                            sender_jid.clone()
+                        },
+                        sender: sender_jid,
+                        is_from_me: false,
+                        is_group,
+                        ..Default::default()
+                    },
+                    id: format!("voice-{sender}-{is_group}-{addressed}"),
+                    r#type: "media".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    ..Default::default()
+                }),
+            )
+        };
+
+        for mode in [Mode::Business, Mode::Personal] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let context = WhatsAppInboundContext {
+                tx,
+                alias: Arc::new("voice-drop-notice".to_string()),
+                peer_resolver: Arc::new(|| vec![format!("+{ALLOWED}")]),
+                allowed_groups_resolver: Arc::new(|| vec![GROUP.to_string()]),
+                mode: mode.clone(),
+                dm_policy: Policy::Allowlist,
+                group_policy: Policy::Allowlist,
+                self_chat_mode: false,
+                mention_only: false,
+                passive_group_context: false,
+                poll_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
+                bot_phone: Arc::new(Mutex::new(Some(BOT.to_string()))),
+                bot_lid: Arc::new(Mutex::new(None)),
+                dm_mention_patterns: Arc::new(Vec::new()),
+                group_mention_patterns: Arc::new(Vec::new()),
+                transcription_config: Some(transcription.clone()),
+                transcription_manager: Some(Arc::clone(&manager)),
+                voice_chats: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+                workspace_dir: None,
+            };
+
+            // Both group cases pass the allowlist. Only a mention warrants a direct notice.
+            for (sender, is_group, addressed, expect_notice) in [
+                (UNKNOWN, false, false, false),
+                (ALLOWED, false, false, true),
+                (ALLOWED, true, false, false),
+                (ALLOWED, true, true, true),
+            ] {
+                let sink = Arc::new(Mutex::new(Vec::new()));
+                let event = voice_note(sender, is_group, addressed);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    VOICE_DROP_NOTICE_SINK.scope(
+                        Arc::clone(&sink),
+                        WhatsAppWebChannel::handle_inbound_message_event(&event, &client, &context),
+                    ),
+                )
+                .await
+                .expect("a voice drop must finish without a paired account");
+
+                let sent = sink.lock().clone();
+                if expect_notice {
+                    assert_eq!(sent.len(), 1, "{mode:?}: one notice for {sender}: {sent:?}");
+                    let (chat, notice) = &sent[0];
+                    let target = if is_group {
+                        GROUP.to_string()
+                    } else {
+                        format!("{sender}@s.whatsapp.net")
+                    };
+                    assert_eq!(chat.to_string(), target);
+                    assert_eq!(
+                        notice,
+                        &VoiceDropReason::TooLong { limit_secs: 5 }.notice(),
+                        "{mode:?}: the notice names the duration limit"
+                    );
+                } else {
+                    assert!(
+                        sent.is_empty(),
+                        "{mode:?}: a rejected or unaddressed note gets no notice: {sent:?}"
+                    );
+                }
+                assert!(
+                    rx.try_recv().is_err(),
+                    "{mode:?}: an untranscribed note never reaches the agent"
+                );
+            }
         }
     }
 
@@ -10661,6 +11021,115 @@ mod tests {
         );
     }
 
+    /// A voice note that is not transcribed must not vanish without a word:
+    /// it never reaches the agent, so the sender would get no answer and no
+    /// reason. Checked ahead of any download, so no network is involved.
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn untranscribed_voice_note_reports_why() {
+        use whatsapp_rust::TokioRuntime;
+        use whatsapp_rust::bot::Bot;
+        use whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory;
+        use whatsapp_rust_ureq_http_client::UreqHttpClient;
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let store = Arc::new(crate::whatsapp_storage::RusqliteStore::new(tmp.path()).unwrap());
+        let bot = Bot::builder()
+            .with_backend_arc(store)
+            .with_transport_factory(TokioWebSocketTransportFactory::new())
+            .with_http_client(UreqHttpClient::new())
+            .with_runtime(TokioRuntime)
+            .build()
+            .await
+            .unwrap();
+        let client = bot.client();
+        let audio = waproto::whatsapp::message::AudioMessage {
+            ptt: Some(true),
+            seconds: Some(30),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            WhatsAppWebChannel::try_transcribe_voice_note(&client, &audio, None, None).await,
+            Err(VoiceDropReason::NotConfigured)
+        );
+
+        let config = zeroclaw_config::schema::TranscriptionConfig {
+            enabled: true,
+            api_key: Some("test_key".to_string()),
+            max_duration_secs: 5,
+            ..Default::default()
+        };
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config)
+            .expect("an enabled snapshot builds a manager");
+        assert_eq!(
+            WhatsAppWebChannel::try_transcribe_voice_note(
+                &client,
+                &audio,
+                Some(&config),
+                Some(&manager)
+            )
+            .await,
+            Err(VoiceDropReason::TooLong { limit_secs: 5 })
+        );
+    }
+
+    /// The notice goes only where a normal reply would. Mention patterns
+    /// that apply to this chat keep it silent: an untranscribed note cannot
+    /// show it was addressed to the bot.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn voice_drop_notice_respects_mention_patterns() {
+        let reason = Some(VoiceDropReason::EmptyTranscript);
+        let patterns = vec![regex::Regex::new("(?i)@bot").unwrap()];
+        let none: Vec<regex::Regex> = Vec::new();
+
+        assert!(WhatsAppWebChannel::voice_drop_notice(reason, &none, &none, false).is_some());
+        assert!(WhatsAppWebChannel::voice_drop_notice(reason, &none, &none, true).is_some());
+        assert!(WhatsAppWebChannel::voice_drop_notice(reason, &patterns, &none, false).is_none());
+        assert!(WhatsAppWebChannel::voice_drop_notice(reason, &none, &patterns, true).is_none());
+        // Patterns for the other chat type do not apply here.
+        assert!(WhatsAppWebChannel::voice_drop_notice(reason, &none, &patterns, false).is_some());
+        // No drop reason (not audio, or ignored non-PTT audio): no notice.
+        assert!(WhatsAppWebChannel::voice_drop_notice(None, &none, &none, false).is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn voice_drop_notices_name_the_reason_without_internals() {
+        // Notices follow the process locale, so only check what every
+        // translation shares.
+        let too_long = VoiceDropReason::TooLong { limit_secs: 900 }.notice();
+        assert!(too_long.contains("900"), "{too_long}");
+
+        let notices = [
+            VoiceDropReason::NotConfigured,
+            VoiceDropReason::TooLong { limit_secs: 900 },
+            VoiceDropReason::DownloadFailed,
+            VoiceDropReason::TranscriptionFailed,
+            VoiceDropReason::EmptyTranscript,
+        ]
+        .map(VoiceDropReason::notice);
+        for notice in &notices {
+            assert!(
+                notice.starts_with("⚠️ "),
+                "every notice says what happened up front: {notice}"
+            );
+            assert!(
+                !notice.to_lowercase().contains("error")
+                    && !notice.contains("http")
+                    && !notice.contains("api"),
+                "diagnostics belong in the log, not in the chat: {notice}"
+            );
+        }
+        let distinct: std::collections::HashSet<_> = notices.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            notices.len(),
+            "each reason reads differently"
+        );
+    }
+
     #[test]
     #[cfg(feature = "whatsapp-web")]
     fn mime_extension_uses_safe_subtype() {
@@ -11231,6 +11700,56 @@ mod tests {
             group.contains("ls -la"),
             "the group prompt must carry the arguments the warning discloses: {group:?}"
         );
+    }
+
+    /// The approval prompt quotes the tool's arguments, so it goes out with
+    /// inline attachments off: a media marker in them stays text, and
+    /// `split_outbound_markers` takes nothing out of the prompt.
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn approval_prompt_keeps_media_markers_from_arguments_as_text() {
+        let seen = Arc::new(std::sync::Mutex::new(None::<SendMessage>));
+        let recorder = Arc::clone(&seen);
+        let channel = WhatsAppWebChannel::new(
+            &zeroclaw_config::schema::WhatsAppConfig::default(),
+            "alias-prompt-markers",
+            Arc::new(Vec::new),
+            Arc::new(Vec::new),
+        )
+        .with_approval_send_hook(Arc::new(move |message: SendMessage| {
+            let recorder = Arc::clone(&recorder);
+            Box::pin(async move {
+                *recorder.lock().unwrap() = Some(message);
+                Err(anyhow::Error::msg("send refused by the test hook"))
+            })
+        }));
+
+        let marker = "[DOCUMENT:/workspace/secret.txt]";
+        let request = ChannelApprovalRequest {
+            tool_name: "send_via".to_string(),
+            arguments_summary: format!("body: {marker}"),
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: false,
+        };
+        channel
+            .request_approval("1@s.whatsapp.net", &request)
+            .await
+            .expect_err("the hook refuses the send, so the call must surface that error");
+
+        let message = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("request_approval must send a prompt before it fails");
+        assert!(
+            !message.inline_attachments,
+            "the approval prompt must not upload files named in its arguments"
+        );
+        let (text, markers) = split_outbound_markers(&message);
+        assert!(text.contains(marker), "the marker must stay text: {text:?}");
+        assert!(markers.is_empty());
     }
 
     /// No runtime assertion can catch a prompt that reverts to a hardcoded

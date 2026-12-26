@@ -341,6 +341,13 @@ async fn handle_clear(
     ) {
         bail!(unsupported_clear_backend_message(&backend));
     }
+    if key.is_some() && category.is_some() {
+        bail!(mt(
+            "cli-memory-clear-conflicting-filters",
+            "--key and --category cannot be combined. Use only one filter.",
+        ));
+    }
+
     let mem = create_cli_memory(config)?;
 
     // Single-key deletion (exact or prefix match).
@@ -729,6 +736,35 @@ mod tests {
     #[test]
     fn truncate_content_empty_string() {
         assert_eq!(truncate_content("", 10), "");
+    }
+
+    #[cfg(feature = "agent-runtime")]
+    async fn assert_conflicting_clear_is_rejected(key: &str) -> Result<()> {
+        let tmp = TempDir::new()?;
+        let db = zeroclaw_memory::SqliteMemory::new("sqlite", tmp.path())?;
+        db.store("plan", "daily note", MemoryCategory::Daily, None)
+            .await?;
+        let mut config = Box::<Config>::default();
+        config.data_dir = tmp.path().to_path_buf();
+        config.memory.backend = "sqlite".into();
+
+        let result = handle_clear(&config, Some(key.into()), Some("core".into()), true).await;
+        assert!(db.get("plan").await?.is_some());
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("--key") && message.contains("--category"));
+        Ok(())
+    }
+
+    #[cfg(feature = "agent-runtime")]
+    #[tokio::test]
+    async fn clear_rejects_key_and_category_for_exact_match() -> Result<()> {
+        assert_conflicting_clear_is_rejected("plan").await
+    }
+
+    #[cfg(feature = "agent-runtime")]
+    #[tokio::test]
+    async fn clear_rejects_key_and_category_for_prefix_match() -> Result<()> {
+        assert_conflicting_clear_is_rejected("pla").await
     }
 
     #[tokio::test]
