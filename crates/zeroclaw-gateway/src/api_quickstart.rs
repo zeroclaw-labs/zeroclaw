@@ -344,9 +344,14 @@ fn signal_daemon_reload(state: &AppState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use std::sync::Arc;
+    use tower::ServiceExt as _;
     use zeroclaw_config::presets::{
-        AgentIdentity, MemoryChoice, ModelProviderChoice, SelectorChoice,
+        AgentIdentity, ChannelQuickStart, MemoryChoice, ModelProviderChoice, SelectorChoice,
     };
+    use zeroclaw_config::secrets::SecretStore;
 
     #[tokio::test]
     async fn quickstart_creation_waits_for_destructive_cleanup() {
@@ -413,5 +418,130 @@ mod tests {
         let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(result["kind"], "applied", "{result}");
         assert!(state.config.read().agents.contains_key("recreated"));
+    }
+
+    /// The HTTP adapter is a first-run surface of its own: a POST to
+    /// `/api/quickstart/apply` must persist the same provider, webhook, and
+    /// agent bindings the shared apply core writes.
+    #[tokio::test]
+    async fn first_run_http_apply_persists_provider_webhook_and_agent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Default::default()
+        };
+        config.gateway.require_pairing = false;
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        config.save().await.unwrap();
+
+        let state = crate::api::tests::test_state(config.clone());
+        let auth = Arc::new(
+            crate::principal_gate::GatewayInboundAuth::from_config(
+                &config,
+                Arc::clone(&state.pairing),
+            )
+            .unwrap(),
+        );
+        let router = crate::config_admin_router(crate::principal_gate::ConfigRouteAuth::new(
+            &auth,
+            &state.config,
+        ))
+        .with_state(state);
+
+        let submission = BuilderSubmission {
+            model_provider: SelectorChoice::Fresh(ModelProviderChoice {
+                provider_type: "anthropic".into(),
+                alias: "anthropic".into(),
+                model: "claude-sonnet-4-5".into(),
+                fields: std::collections::HashMap::from([(
+                    "api_key".into(),
+                    "placeholder-api-key".into(),
+                )]),
+            }),
+            risk_profile: SelectorChoice::Fresh("balanced".into()),
+            runtime_profile: SelectorChoice::Fresh("balanced".into()),
+            memory: SelectorChoice::Fresh(MemoryChoice::Sqlite),
+            channels: vec![SelectorChoice::Fresh(ChannelQuickStart {
+                channel_type: "webhook".into(),
+                alias: "hooks".into(),
+                fields: std::collections::HashMap::from([
+                    ("port".into(), "9137".into()),
+                    ("secret".into(), "placeholder-webhook-secret".into()),
+                ]),
+            })],
+            peer_groups: vec![],
+            agent: AgentIdentity {
+                name: "bot".into(),
+                system_prompt: "You are helpful.".into(),
+                personality_file: None,
+                personality_files: vec![],
+            },
+        };
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/quickstart/apply")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&submission).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["kind"], "applied", "{result}");
+
+        let raw_text = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+        let raw: toml::Value = toml::from_str(&raw_text).unwrap();
+        let reloaded = zeroclaw_config::migration::migrate_to_current(&raw_text).unwrap();
+        reloaded
+            .validate()
+            .expect("HTTP first-run config must validate");
+
+        let agent = reloaded.agents.get("bot").expect("agent persisted");
+        assert_eq!(
+            agent
+                .channels
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["webhook.hooks".to_string()],
+        );
+        assert_eq!(agent.model_provider.as_str(), "anthropic.anthropic");
+
+        let webhook = reloaded
+            .channels
+            .webhook
+            .get("hooks")
+            .expect("webhook block persisted");
+        assert_eq!(webhook.port, 9137);
+        assert!(webhook.enabled);
+        let store = SecretStore::new(tmp.path(), true);
+        assert_eq!(
+            store
+                .decrypt(webhook.secret.as_deref().expect("secret persisted"))
+                .unwrap(),
+            "placeholder-webhook-secret"
+        );
+        assert_eq!(
+            raw["providers"]["models"]["anthropic"]["anthropic"]["model"].as_str(),
+            Some("claude-sonnet-4-5")
+        );
+        assert_eq!(
+            store
+                .decrypt(
+                    raw["providers"]["models"]["anthropic"]["anthropic"]["api_key"]
+                        .as_str()
+                        .expect("api_key persisted")
+                )
+                .unwrap(),
+            "placeholder-api-key"
+        );
     }
 }

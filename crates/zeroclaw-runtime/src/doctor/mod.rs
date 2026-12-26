@@ -91,18 +91,32 @@ impl DiagItem {
 
 // ── Public entry points ──────────────────────────────────────────
 
-/// Run diagnostics and return structured results (for API/web dashboard).
-pub fn diagnose(config: &Config) -> Vec<DiagResult> {
+/// Config-only diagnostics: degraded sections and config semantics.
+///
+/// Unlike [`diagnose`], this never probes host PATH, workspace tools, or the
+/// daemon process table. Kept crate-private so first-run coverage can stay on
+/// the existing public [`diagnose`] surface.
+fn diagnose_config(config: &Config) -> Vec<DiagResult> {
     let mut items: Vec<DiagItem> = Vec::new();
 
     check_degraded_sections(config, &mut items);
     check_config_semantics(config, &mut items);
+
+    items.into_iter().map(DiagItem::into_result).collect()
+}
+
+/// Run diagnostics and return structured results (for API/web dashboard).
+pub fn diagnose(config: &Config) -> Vec<DiagResult> {
+    let mut results = diagnose_config(config);
+    let mut items: Vec<DiagItem> = Vec::new();
+
     check_workspace(config, &mut items);
     check_daemon_state(config, &mut items);
     check_environment(&mut items);
     check_cli_tools(&mut items);
 
-    items.into_iter().map(DiagItem::into_result).collect()
+    results.extend(items.into_iter().map(DiagItem::into_result));
+    results
 }
 
 /// Outcome of probing one configured provider entry's live catalog.
@@ -2518,6 +2532,27 @@ mod tests {
         let ch_item = items.iter().find(|i| i.message.contains("channel"));
         assert!(ch_item.is_some());
         assert_eq!(ch_item.unwrap().severity, Severity::Warn);
+    }
+
+    #[test]
+    fn diagnose_config_reports_only_config_category() {
+        let tmp = TempDir::new().unwrap();
+        let config = config_with_install_root(&tmp);
+        let results = diagnose_config(&config);
+        assert!(
+            !results.is_empty(),
+            "config-only doctor must still inspect an empty first-run config"
+        );
+        assert!(
+            results.iter().all(|item| item.category == "config"),
+            "diagnose_config must not include host, workspace, or daemon probes; got {results:?}"
+        );
+        assert!(
+            results
+                .iter()
+                .any(|item| item.message.contains("no channels configured")),
+            "config-only doctor must still see that no channel is configured; got {results:?}"
+        );
     }
 
     /// The Codex argument warning is raised where the tool is compiled in. In
