@@ -109,6 +109,17 @@ pub trait SopRunStore: Send + Sync {
         run_id: &str,
         sop_name: &str,
     ) -> Result<ClaimToken, StoreError>;
+    /// Reserve an abandoned pause for settlement only if the same revision
+    /// is current and its lease has expired or disappeared. A store without
+    /// durable leases cannot infer a driver loss from another engine loading.
+    fn try_claim_abandoned_pause(
+        &self,
+        _run_id: &str,
+        _sop_name: &str,
+        _revision: u64,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
     /// Mark an existing live claim as intentionally retained while a failed
     /// terminal checkpoint decision is retried. No-op if the claim is already
     /// gone; the caller is already failing closed on the original transition.

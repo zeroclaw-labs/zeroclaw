@@ -23,10 +23,28 @@ use super::types::{
 };
 use crate::calendar::{CALENDAR_NO_SHOW_TOPIC, CalendarNoShowEvent};
 use crate::live_config_authority::AgentExecutionCapability;
+use crate::ports::sop::LiveActionTurn;
 use crate::security::{ContentSafety, new_marker_id};
 use crate::sop::external_content::SopContentSafetyExt;
 use serde_json::Value;
 use zeroclaw_config::schema::SopConfig;
+
+/// Only handing out an executable action or taking the task lease establishes
+/// local ownership. Restoring a Running row does neither.
+enum LocalDriver {
+    // Standalone synchronous callers have no enclosing agent turn.
+    Inline(Option<LiveActionTurn>),
+    Headless,
+}
+
+impl LocalDriver {
+    fn is_live(&self) -> bool {
+        match self {
+            Self::Inline(Some(turn)) => turn.is_live(),
+            Self::Inline(None) | Self::Headless => true,
+        }
+    }
+}
 
 /// Central SOP orchestrator: loads SOPs, matches triggers, manages run lifecycle.
 pub struct SopEngine {
@@ -51,7 +69,7 @@ pub struct SopEngine {
     run_notifier: Option<tokio::sync::broadcast::Sender<SopRunSummary>>,
     /// Deterministic capability registry for `kind = "capability"` SOP steps.
     capabilities: Arc<SopCapabilityRegistry>,
-    /// Run IDs parked (`WaitingApproval`/`PausedCheckpoint`) whose exec claim was
+    /// Parked run IDs whose exec claim was
     /// deliberately KEPT because the parked snapshot could not be durably
     /// persisted (`persist_parked_snapshot_then_release_claim`'s fail-closed
     /// branch). `retry_pending_park_persists` retries these each maintenance
@@ -111,12 +129,12 @@ pub struct SopEngine {
     /// Authority capability used to capture target admissions on executable
     /// actions. Unmanaged standalone engines leave this unset.
     execution_capability: Option<AgentExecutionCapability>,
-    /// Run IDs currently owned by a headless driver task. A resumed action can
-    /// be scheduled from several surfaces (HTTP approve, WS, channel, RPC), and
-    /// two drivers over one run execute the same step twice and hand the engine
-    /// two results for it. The lease is process-local like the driver itself;
-    /// the durable run state is unaffected by it.
-    headless_drivers: std::collections::HashSet<String>,
+    /// An inline action can be handed off to one exclusive headless task.
+    /// Neither kind of driver ownership survives a restart.
+    local_drivers: HashMap<String, LocalDriver>,
+    /// Restoring or requesting a pause does not make us its driver. Observe
+    /// the existing lease without renewing it until the driver parks or expires.
+    observed_pauses: std::collections::HashSet<String>,
     /// Process-local retry ownership for runs no driver will ever advance
     /// whose first terminal write failed. Without it a transient store error
     /// leaves the run `Running` and claimed with nobody to write the terminal
@@ -198,6 +216,9 @@ pub enum OrphanedRunSettlement {
     /// A reload aborted the run's driver mid-drive. Settled `Failed`: the step
     /// was underway and did not finish.
     DriverAborted,
+    /// Recovery reserved an expired operator request. Its authority is
+    /// limited to this store revision, including after a queue handoff.
+    AbandonedPause { revision: u64 },
     /// Execution authority rejected the next step before its target ran.
     /// Settled `Cancelled`: the driver stopped without executing that step.
     ExecutionRejected,
@@ -238,7 +259,7 @@ struct StaleRunCopy {
     stored_status: SopRunStatus,
     stored_step: u32,
     /// First locally recorded result beyond the durable history when the
-    /// intervening write requested cancellation of this exact step attempt.
+    /// intervening write requested a pause or cancellation of this exact attempt.
     /// Only the driver or its maintenance retry may commit it.
     finished_step: Option<SopStepResult>,
 }
@@ -270,6 +291,14 @@ impl std::fmt::Display for StaleRunCopy {
 }
 
 impl std::error::Error for StaleRunCopy {}
+
+impl StaleRunCopy {
+    fn is_pause_of_current_attempt(&self) -> bool {
+        self.stored_status == SopRunStatus::PauseRequested
+            && self.local_step == Some(self.stored_step)
+            && self.seen_revision.and_then(|r| r.checked_add(1)) == Some(self.stored_revision)
+    }
+}
 
 /// Whether a transition was refused because the engine's copy of the run was
 /// stale. The engine has already adopted the stored record, so a retry works
@@ -497,7 +526,8 @@ impl SopEngine {
             cancellation_finalization_ready: std::collections::HashSet::new(),
             step_budget_finalization_ready: std::collections::HashSet::new(),
             execution_capability: None,
-            headless_drivers: std::collections::HashSet::new(),
+            local_drivers: HashMap::new(),
+            observed_pauses: std::collections::HashSet::new(),
             pending_orphan_settlements: OrphanedRunSettlementQueue::default(),
             decision_models: HashMap::new(),
             run_revisions: parking_lot::Mutex::new(HashMap::new()),
@@ -729,10 +759,7 @@ impl SopEngine {
                     // store claim). On a renew error the run is left out of
                     // `active_runs` rather than cached orphaned, and the failure is
                     // logged loudly.
-                    let parked = matches!(
-                        pr.run.status,
-                        SopRunStatus::WaitingApproval | SopRunStatus::PausedCheckpoint
-                    );
+                    let parked = !holds_exec_claim(pr.run.status);
                     if parked {
                         let retained = match self
                             .store
@@ -803,9 +830,10 @@ impl SopEngine {
                             // genuinely claim-less and does not block admission.
                             self.release_claim_best_effort(&Self::claim_handle_for_run(&pr.run));
                         }
-                    } else if let Err(e) = self
-                        .store
-                        .renew_claim_for_restore(&pr.run.run_id, &pr.run.sop_name)
+                    } else if pr.run.status != SopRunStatus::PauseRequested
+                        && let Err(e) = self
+                            .store
+                            .renew_claim_for_restore(&pr.run.run_id, &pr.run.sop_name)
                     {
                         let span = ::zeroclaw_log::attribution_span!(&pr.run);
                         let _guard = span.enter();
@@ -826,18 +854,24 @@ impl SopEngine {
                         continue;
                     }
                     let run_id = pr.run.run_id.clone();
-                    let cancel_requested = pr.run.status == SopRunStatus::CancelRequested;
+                    let status = pr.run.status;
                     let revision = pr.revision;
                     if self.active_runs.insert(run_id.clone(), pr.run).is_none() {
                         self.note_run_revision(&run_id, revision);
                         restored += 1;
-                        if parked {
-                            replay_parked_requests.push(run_id);
-                        } else if cancel_requested {
-                            finalize_cancel_requests.push(run_id);
+                        match status {
+                            SopRunStatus::WaitingApproval | SopRunStatus::PausedCheckpoint => {
+                                replay_parked_requests.push(run_id)
+                            }
+                            SopRunStatus::CancelRequested => finalize_cancel_requests.push(run_id),
+                            SopRunStatus::PauseRequested => {
+                                self.observed_pauses.insert(run_id);
+                            }
+                            _ => {}
                         }
                     }
                 }
+                self.check_restored_pauses();
                 // A restored cancellation request has no process-local work
                 // left in flight, so startup itself is a safe execution
                 // boundary. Finalize before any restored work can resume.
@@ -990,7 +1024,8 @@ impl SopEngine {
             .insert(run_id.to_string(), revision);
     }
 
-    fn forget_run_revision(&self, run_id: &str) {
+    fn forget_run_revision(&mut self, run_id: &str) {
+        self.clear_inline_driver(run_id);
         self.run_revisions.lock().remove(run_id);
     }
 
@@ -1047,13 +1082,30 @@ impl SopEngine {
             ),
             "SOP engine: this engine's copy of the run is out of date; adopting the stored record"
         );
-        // Only the immediately following cancellation write can be tied to
-        // this attempt: after another revision the same step number may be a
-        // retry or a loop visit. Keep the stored history as the prefix, and
-        // carry only the result for the step it was executing.
-        let finished_step = if stored.run.status == SopRunStatus::CancelRequested
-            && seen.is_some_and(|revision| revision.checked_add(1) == Some(stored.revision))
-        {
+        // A second revision is safe only when cancellation atomically
+        // recorded that it superseded the intervening pause. A retry or
+        // loop can revisit the same step number in two writes as well.
+        let control_only = seen.is_some_and(|revision| {
+            revision.checked_add(1) == Some(stored.revision)
+                || (stored.run.status == SopRunStatus::CancelRequested
+                    && revision.checked_add(2) == Some(stored.revision)
+                    && self.store.list_events(run_id).is_ok_and(|events| {
+                        events
+                            .iter()
+                            .rev()
+                            .find(|e| e.kind == "run_cancel_requested")
+                            .is_some_and(|e| {
+                                e.payload["superseded_pause_revision"].as_u64()
+                                    == revision.checked_add(1)
+                            })
+                    }))
+        });
+        let same_control = control_only
+            && matches!(
+                stored.run.status,
+                SopRunStatus::CancelRequested | SopRunStatus::PauseRequested
+            );
+        let finished_step = if same_control {
             self.active_runs.get_mut(run_id).and_then(|local| {
                 let index = stored.run.step_results.len();
                 let candidate = local.step_results.get(index)?;
@@ -1079,6 +1131,11 @@ impl SopEngine {
             self.claims_retained_after_terminal_rollback.remove(run_id);
             self.cancellation_finalization_ready.remove(run_id);
             self.step_budget_finalization_ready.remove(run_id);
+            // A control write for this attempt does not replace its driver.
+            // A different attempt (including a loop revisit) must not inherit it.
+            if !same_control || local_step != Some(stored.run.current_step) {
+                self.clear_inline_driver(run_id);
+            }
             self.note_run_revision(run_id, stored.revision);
             self.active_runs.insert(run_id.to_string(), stored.run);
         }
@@ -1145,11 +1202,11 @@ impl SopEngine {
     /// refused because another writer moved the run on in between. A refused
     /// dispatch or park write has adopted the stored record already; a refused
     /// terminal write has not, so adopt it here. As at the stale check, a
-    /// cancellation requested through another engine is then finished at this
-    /// boundary, so the run is not left claimed with nobody to finish it.
+    /// control request through another engine is consumed at this boundary
+    /// so the run is not left claimed with nobody to finish it.
     /// Anything else stays refused, and an error that is not a refused write,
     /// or a reload that fails, is returned unchanged.
-    fn finish_cancel_after_refused_write(
+    fn finish_control_after_refused_write(
         &mut self,
         run_id: &str,
         advanced: Result<SopRunAction>,
@@ -1166,6 +1223,14 @@ impl SopEngine {
             Err(e) if err_is_stale_run_copy(&e) => (e, true),
             advanced => return advanced,
         };
+        // A pause can win the store revision after the driver's stale check.
+        // Route the result already produced, never execute that step again.
+        if let Some(copy) = stale.downcast_mut::<StaleRunCopy>()
+            && copy.stored_status == SopRunStatus::PauseRequested
+            && let Some(result) = copy.finished_step.take()
+        {
+            return self.advance_current_step(run_id, result);
+        }
         self.restore_finished_step_for_cancel(run_id, &mut stale);
         if let Some(cancelled) = self.finish_requested_cancellation(run_id)? {
             return Ok(cancelled);
@@ -1245,6 +1310,7 @@ impl SopEngine {
         ) {
             return Err(self.drop_and_refuse(run_id));
         }
+        self.note_step_dispatch(run_id);
         Ok(())
     }
 
@@ -1281,6 +1347,12 @@ impl SopEngine {
         // same-revision divergent write, so advance past what is stored.
         let pr = self.persisted_run(run);
         let saved = match max_pending {
+            None if run.status == SopRunStatus::PausedByOperator => {
+                let event = Self::operator_event(run, "run_paused_by_operator", None);
+                self.store
+                    .save_run_with_event(&pr, &event)
+                    .map(|_| ActivePersistOutcome::Saved)
+            }
             Some(max_pending) => self
                 .store
                 .save_run_with_pending_capacity(&pr, max_pending)
@@ -1310,7 +1382,12 @@ impl SopEngine {
         if matches!(outcome, ActivePersistOutcome::Saved) {
             self.note_run_revision(run_id, pr.revision);
         }
-        if !matches!(outcome, ActivePersistOutcome::CapacityFull) {
+        // Do not advertise a resumable operator pause until the snapshot
+        // and event commit. Maintenance publishes the eventual success.
+        if !matches!(outcome, ActivePersistOutcome::CapacityFull)
+            && (run.status != SopRunStatus::PausedByOperator
+                || matches!(outcome, ActivePersistOutcome::Saved))
+        {
             self.notify_run(run, true);
         }
         outcome
@@ -1328,6 +1405,9 @@ impl SopEngine {
 
     fn pending_capacity_limit_for_run(&self, run_id: &str) -> Option<usize> {
         let run = self.active_runs.get(run_id)?;
+        if run.status == SopRunStatus::PausedByOperator {
+            return None;
+        }
         let sop = self.sops.iter().find(|sop| sop.name == run.sop_name)?;
         (sop.max_pending_approvals > 0).then_some(sop.max_pending_approvals as usize)
     }
@@ -1370,7 +1450,10 @@ impl SopEngine {
             .get(run_id)
             .cloned()
             .ok_or_else(|| anyhow::Error::msg(format!("Active run not found: {run_id}")))?;
-        self.heartbeat_claim_for_run(&run);
+        // A control write by an observer is not evidence of driver liveness.
+        if !self.observed_pauses.contains(run_id) {
+            self.heartbeat_claim_for_run(&run);
+        }
         let persisted = self.persisted_run(&run);
         Ok((persisted, run))
     }
@@ -1410,6 +1493,7 @@ impl SopEngine {
     /// the "freed" slot). The slot is held until a later persist succeeds,
     /// trading a little concurrency for no lost park.
     fn persist_parked_snapshot_then_release_claim(&mut self, run_id: &str) -> ParkPersistOutcome {
+        self.clear_inline_driver(run_id);
         let max_pending = self.pending_capacity_limit_for_run(run_id);
         match self.persist_active_checked_with_capacity(run_id, max_pending) {
             ActivePersistOutcome::Saved => {
@@ -1480,7 +1564,17 @@ impl SopEngine {
                 ActivePersistOutcome::CapacityFull | ActivePersistOutcome::Failed => {}
                 ActivePersistOutcome::Stale => {
                     self.claims_pending_persist.remove(&run_id);
-                    let _ = self.drop_and_refuse(&run_id);
+                    let mut stale = self.drop_and_refuse(&run_id);
+                    if status == SopRunStatus::PausedByOperator {
+                        self.restore_finished_step_for_cancel(&run_id, &mut stale);
+                        if self
+                            .active_runs
+                            .get(&run_id)
+                            .is_some_and(|run| run.status == SopRunStatus::CancelRequested)
+                        {
+                            self.cancellation_finalization_ready.insert(run_id);
+                        }
+                    }
                 }
             }
         }
@@ -1646,6 +1740,65 @@ impl SopEngine {
         }
     }
 
+    fn check_restored_pauses(&mut self) {
+        // A turn may disappear after accepting a pause, or before seeing
+        // another engine's request. Check the durable revision before renewal.
+        for (id, driver) in &self.local_drivers {
+            if !driver.is_live() {
+                self.observed_pauses.insert(id.clone());
+            }
+        }
+        for id in std::mem::take(&mut self.observed_pauses) {
+            if let Err(error) = self.check_restored_pause(&id) {
+                if !self.has_pending_orphan_settlement(&id) {
+                    self.observed_pauses.insert(id.clone());
+                }
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_attrs(serde_json::json!({"run_id": id, "error": error.to_string()})),
+                    "SOP engine: could not check restored pause lease"
+                );
+            }
+        }
+    }
+
+    fn check_restored_pause(&mut self, id: &str) -> Result<()> {
+        let _ = self.adopt_if_stale(id)?;
+        let Some(run) = self.active_runs.get(id) else {
+            return Ok(());
+        };
+        if !matches!(
+            run.status,
+            SopRunStatus::PauseRequested | SopRunStatus::CancelRequested
+        ) {
+            return Ok(());
+        }
+        // From now on the observer or the fenced settlement retry owns
+        // recovery. Do not register the dead turn again on a failed write.
+        if self.local_drivers.get(id).is_some_and(LocalDriver::is_live) {
+            return Ok(());
+        }
+        self.local_drivers.remove(id);
+        let revision = self
+            .run_revisions
+            .lock()
+            .get(id)
+            .copied()
+            .ok_or_else(|| anyhow::Error::msg("missing restored revision"))?;
+        if !self
+            .store
+            .try_claim_abandoned_pause(id, &run.sop_name, revision)?
+        {
+            self.observed_pauses.insert(id.to_owned());
+        } else {
+            // Only an expired or missing lease at this exact revision permits
+            // recovery. The ordinary orphan queue owns terminal-write retries.
+            self.settle_orphaned_run(id, OrphanedRunSettlement::AbandonedPause { revision })?;
+        }
+        Ok(())
+    }
+
     fn heartbeat_active_claims(&self) {
         // Only EXECUTING runs hold a claim; a parked run released its claim on park,
         // so heartbeating it would (on a durable store carrying a stale row from the
@@ -1655,7 +1808,7 @@ impl SopEngine {
         // called just before this each tick - so its kept claim's lease never goes
         // un-renewed even while parked.
         for run in self.active_runs.values() {
-            if holds_exec_claim(run.status) {
+            if holds_exec_claim(run.status) && !self.observed_pauses.contains(&run.run_id) {
                 self.heartbeat_claim_for_run(run);
             }
         }
@@ -1835,7 +1988,7 @@ impl SopEngine {
     }
 
     /// Persist a run that has reached a terminal state and release its claim atomically.
-    fn persist_terminal(&self, run: &SopRun) -> Result<()> {
+    fn persist_terminal(&mut self, run: &SopRun) -> Result<()> {
         // The terminal write is the run's final revision; advance past the last
         // active snapshot so the store's revision guard accepts it.
         let pr = self.persisted_run(run);
@@ -1862,7 +2015,11 @@ impl SopEngine {
     /// Terminal counterpart to `persist_active_with_gate_event`: persist the
     /// terminal run, release its claim, and append the gate-resolution ledger row
     /// in one store transaction.
-    fn persist_terminal_with_gate_event(&self, run: &SopRun, event: &SopEventRecord) -> Result<()> {
+    fn persist_terminal_with_gate_event(
+        &mut self,
+        run: &SopRun,
+        event: &SopEventRecord,
+    ) -> Result<()> {
         let pr = self.persisted_run(run);
         self.store
             .finish_run_with_event(&run.run_id, &pr, event)
@@ -2043,12 +2200,12 @@ impl SopEngine {
         match self.store.load_active_runs() {
             Ok(runs) => runs
                 .iter()
-                .filter(|pr| pr.run.sop_name == sop_name && !holds_exec_claim(pr.run.status))
+                .filter(|pr| pr.run.sop_name == sop_name && is_authored_park(pr.run.status))
                 .count(),
             Err(_) => self
                 .active_runs
                 .values()
-                .filter(|r| r.sop_name == sop_name && !holds_exec_claim(r.status))
+                .filter(|r| r.sop_name == sop_name && is_authored_park(r.status))
                 .count(),
         }
     }
@@ -2577,17 +2734,20 @@ impl SopEngine {
         // writer has since advanced or finished the run, routing it here would
         // promote from stale state, re-run later steps, and overwrite what the
         // record says ran. Adopt the stored record and refuse instead, unless
-        // the record now carries a cancellation requested through another
-        // engine: this driver is at a safe boundary, so it finishes it here.
+        // the record carries a control request for this attempt: the driver
+        // must still record the completed result at the safe boundary.
         if let Some(stale) = self.adopt_if_stale(run_id)? {
             match self
                 .active_runs
                 .get(run_id)
                 .map(|run| (run.status, run.current_step))
             {
-                // Still on the step that produced this result: the path below
-                // records it, as for any cancellation, and then finishes the
-                // cancellation at this boundary.
+                // A pause must not attach this result to a later loop visit.
+                Some((SopRunStatus::PauseRequested, step))
+                    if step == result.step_number
+                        && stale
+                            .downcast_ref::<StaleRunCopy>()
+                            .is_some_and(StaleRunCopy::is_pause_of_current_attempt) => {}
                 Some((SopRunStatus::CancelRequested, step)) if step == result.step_number => {}
                 Some((SopRunStatus::CancelRequested, current)) => {
                     // The result is for a step the stored run has left, so it
@@ -2613,7 +2773,7 @@ impl SopEngine {
             }
         }
         let advanced = self.advance_current_step(run_id, result);
-        self.finish_cancel_after_refused_write(run_id, advanced)
+        self.finish_control_after_refused_write(run_id, advanced)
     }
 
     /// Route a result for the step this engine's copy of the run is on: the
@@ -2634,10 +2794,10 @@ impl SopEngine {
                 );
                 anyhow::Error::msg(format!("Active run not found: {run_id}"))
             })?;
-            if matches!(
-                run.status,
-                SopRunStatus::WaitingApproval | SopRunStatus::PausedCheckpoint
-            ) {
+            if run.status == SopRunStatus::PausedByOperator {
+                bail!("Run {run_id} is paused by the operator");
+            }
+            if is_authored_park(run.status) {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
@@ -3217,7 +3377,9 @@ impl SopEngine {
 
         if let Some(run) = self.active_runs.get_mut(run_id) {
             run.current_step = step_number;
-            run.status = SopRunStatus::Running;
+            if run.status != SopRunStatus::PauseRequested {
+                run.status = SopRunStatus::Running;
+            }
             run.waiting_since = None;
         }
 
@@ -3328,6 +3490,8 @@ impl SopEngine {
                 }
                 ParkPersistOutcome::Stale => return Err(self.drop_and_refuse(run_id)),
             }
+        } else if let Some(parked) = self.park_if_requested(run_id)? {
+            return Ok(parked);
         } else {
             self.persist_active_before_dispatch(run_id)?;
         }
@@ -3342,6 +3506,9 @@ impl SopEngine {
         let Some(run) = self.get_run(run_id) else {
             return;
         };
+        if !is_authored_park(run.status) {
+            return;
+        }
         let (sop_name, step, revision) = (run.sop_name.clone(), run.current_step, run.revision);
         // Edit/Revise resolve ONLY through the deterministic-checkpoint path
         // (`resolve_checkpoint`); a broker-owned approval gate refuses them
@@ -3405,7 +3572,9 @@ impl SopEngine {
 
         if let Some(run) = self.active_runs.get_mut(run_id) {
             run.current_step = step_number;
-            run.status = SopRunStatus::Running;
+            if run.status != SopRunStatus::PauseRequested {
+                run.status = SopRunStatus::Running;
+            }
             run.waiting_since = None;
         }
 
@@ -3458,6 +3627,7 @@ impl SopEngine {
         reason: String,
         persist: bool,
     ) -> SopRunAction {
+        self.clear_inline_driver(run_id);
         let now = now_iso8601();
         if let Some(run) = self.active_runs.get_mut(run_id) {
             run.current_step = step_number;
@@ -3631,6 +3801,212 @@ impl SopEngine {
         Ok(action)
     }
 
+    /// Ask the driver to stop at its next safe boundary. The request owns
+    /// the same execution slot until the next runnable step is durable.
+    pub fn request_pause(&mut self, run_id: &str, actor: Option<String>) -> Result<()> {
+        if let Some(stale) = self.adopt_if_stale(run_id)? {
+            return Err(self.refused(stale));
+        }
+        let run = self
+            .active_runs
+            .get(run_id)
+            .ok_or_else(|| anyhow::Error::msg(format!("Active run not found: {run_id}")))?;
+        match run.status {
+            SopRunStatus::PauseRequested | SopRunStatus::PausedByOperator => return Ok(()),
+            SopRunStatus::Running => {}
+            status => bail!("Cannot pause run {run_id} in state {status}"),
+        }
+        // Mark the observer before the request write, which otherwise
+        // renews the very lease maintenance must be able to see expire.
+        let observing = !self
+            .local_drivers
+            .get(run_id)
+            .is_some_and(LocalDriver::is_live)
+            && self.observed_pauses.insert(run_id.to_owned());
+        let saved = self.persist_operator_transition(
+            run_id,
+            SopRunStatus::PauseRequested,
+            "run_pause_requested",
+            actor,
+        );
+        if observing && saved.is_err() {
+            self.observed_pauses.remove(run_id);
+        }
+        saved
+    }
+
+    fn operator_event(run: &SopRun, kind: &str, actor: Option<String>) -> SopEventRecord {
+        SopEventRecord {
+            run_id: run.run_id.clone(),
+            seq: 0,
+            ts: now_iso8601(),
+            kind: kind.to_owned(),
+            actor,
+            reason: None,
+            payload: serde_json::json!({"step": run.current_step}),
+        }
+    }
+
+    fn persist_operator_transition(
+        &mut self,
+        run_id: &str,
+        status: SopRunStatus,
+        kind: &str,
+        actor: Option<String>,
+    ) -> Result<()> {
+        let run = self
+            .active_runs
+            .get_mut(run_id)
+            .ok_or_else(|| anyhow::Error::msg(format!("Active run not found: {run_id}")))?;
+        let prior = std::mem::replace(&mut run.status, status);
+        let event = Self::operator_event(run, kind, actor);
+        if let Err(error) = self.persist_active_with_gate_event(run_id, &event) {
+            if let Some(run) = self.active_runs.get_mut(run_id) {
+                run.status = prior;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// The driver may have yielded after receiving the next action.
+    /// Check again under the engine lock before starting any work.
+    pub(crate) fn before_driver_step(&mut self, run_id: &str) -> Result<Option<SopRunAction>> {
+        let stale = self.adopt_if_stale(run_id)?;
+        if let Some(cancelled) = self.finish_requested_cancellation(run_id)? {
+            return Ok(Some(cancelled));
+        }
+        if let Some(stale) = stale
+            && !stale
+                .downcast_ref::<StaleRunCopy>()
+                .is_some_and(StaleRunCopy::is_pause_of_current_attempt)
+        {
+            return Err(self.refused(stale));
+        }
+        if self
+            .active_runs
+            .get(run_id)
+            .is_some_and(|run| run.status == SopRunStatus::PausedByOperator)
+        {
+            bail!("Run {run_id} is paused by the operator");
+        }
+        self.park_if_requested(run_id)
+    }
+
+    // Only called on the driver side. Authored gates and terminal routes
+    // have priority over pausing the next executable step.
+    fn park_if_requested(&mut self, run_id: &str) -> Result<Option<SopRunAction>> {
+        let Some(run) = self.active_runs.get_mut(run_id) else {
+            return Ok(None);
+        };
+        if run.status != SopRunStatus::PauseRequested {
+            return Ok(None);
+        }
+        // A driver has reached this boundary locally. A failed park now
+        // belongs to the pending-persist retry, not abandoned-run recovery.
+        self.observed_pauses.remove(run_id);
+        run.status = SopRunStatus::PausedByOperator;
+        let sop_name = run.sop_name.clone();
+        let step = run.current_step;
+        let reason = match self.persist_parked_snapshot_then_release_claim(run_id) {
+            ParkPersistOutcome::Released => "paused_by_operator",
+            ParkPersistOutcome::PersistFailed => "operator pause awaiting durable storage",
+            ParkPersistOutcome::Stale => {
+                // A cancellation may supersede the pause after either the
+                // pre-step check or the retry routing an already-finished step.
+                // Adopt once and consume only the result fenced by that write.
+                let mut stale = self.drop_and_refuse(run_id);
+                self.restore_finished_step_for_cancel(run_id, &mut stale);
+                return match self.finish_requested_cancellation(run_id)? {
+                    Some(cancelled) => Ok(Some(cancelled)),
+                    None => Err(stale),
+                };
+            }
+            ParkPersistOutcome::CapacityFull => unreachable!("operator pauses are not approvals"),
+        };
+        Ok(Some(SopRunAction::Pending {
+            run_id: run_id.to_owned(),
+            sop_name,
+            step,
+            reason: reason.to_owned(),
+        }))
+    }
+
+    /// Resume exactly the unexecuted step. Rebuild its action from the
+    /// current definition, never reuse a saved execution witness.
+    pub fn resume_operator_pause(
+        &mut self,
+        run_id: &str,
+        actor: Option<String>,
+    ) -> Result<SopRunAction> {
+        if let Some(stale) = self.adopt_if_stale(run_id)? {
+            return Err(self.refused(stale));
+        }
+        let (_, sop) = self.resolve_active_run_sop(run_id)?;
+        let run = self
+            .active_runs
+            .get(run_id)
+            .ok_or_else(|| anyhow::Error::msg(format!("Active run not found: {run_id}")))?;
+        if run.status != SopRunStatus::PausedByOperator || self.is_park_persist_pending(run_id) {
+            bail!("Run {run_id} has no durable operator pause");
+        }
+        let step = self.resolve_sop_step(&sop, run.current_step)?;
+        let deterministic = sop.execution_mode == SopExecutionMode::Deterministic;
+        let sop = sop_for_run(&sop, run.decided_mode);
+        if step.kind == SopStepKind::Checkpoint
+            || !route::eligible(&step, &RunData::from_step_results(&run.step_results))
+        {
+            bail!("Run {run_id} cannot resume across a gate or missing dependency");
+        }
+        let input = match run.step_results.iter().rev().find(|r| !is_decision_skip(r)) {
+            Some(last)
+                if last.status == SopStepStatus::Failed && last.step_number == step.number =>
+            {
+                retry_input_value(run, step.number)
+            }
+            Some(last) if deterministic => step_result_value(last),
+            _ => step_input_value(run, step.number),
+        };
+        self.validate_step_input(&step, &input)
+            .map_err(anyhow::Error::msg)?;
+        // A just-approved step may have been paused before its driver ran.
+        // Re-present the gate rather than transferring old approval authority.
+        if !deterministic && step_requires_approval_gate(&sop, &step, run_has_executed_step(run)) {
+            if let Some(reason) = self.pending_pool_full_reason(&sop) {
+                bail!("{reason}");
+            }
+            self.reacquire_claim_on_resume(run_id)?;
+            return self.dispatch_llm_step(run_id, &sop, step.number, Some(input));
+        }
+        let action = if deterministic {
+            SopRunAction::DeterministicStep {
+                run_id: run_id.to_owned(),
+                step,
+                input,
+            }
+        } else {
+            execute_step_action(
+                self.execution_capability.as_ref(),
+                &sop,
+                &step,
+                run_id.to_owned(),
+                format_step_context(&sop, run, &step, &self.config),
+            )
+        };
+        self.reacquire_claim_on_resume(run_id)?;
+        if let Err(error) = self.persist_operator_transition(
+            run_id,
+            SopRunStatus::Running,
+            "run_resumed_by_operator",
+            actor,
+        ) {
+            self.release_claim_on_park(run_id);
+            return Err(error);
+        }
+        self.note_step_dispatch(run_id);
+        Ok(action)
+    }
+
     /// Cancel an active run immediately without an operator-supplied reason.
     ///
     /// Internal callers use this only when no step is executing concurrently.
@@ -3683,6 +4059,11 @@ impl SopEngine {
             .cloned()
             .ok_or_else(|| anyhow::Error::msg(format!("Active run not found: {run_id}")))?;
         let current_step = prior_run.current_step;
+        let mut payload = serde_json::json!({ "step": current_step });
+        if prior_run.status == SopRunStatus::PauseRequested {
+            payload["superseded_pause_revision"] =
+                serde_json::json!(self.run_revisions.lock().get(run_id).copied());
+        }
         let event = SopEventRecord {
             run_id: run_id.to_string(),
             seq: 0,
@@ -3690,7 +4071,7 @@ impl SopEngine {
             kind: "run_cancel_requested".to_string(),
             actor,
             reason,
-            payload: ::serde_json::json!({ "step": current_step }),
+            payload,
         };
         if let Some(run) = self.active_runs.get_mut(run_id) {
             run.status = SopRunStatus::CancelRequested;
@@ -3799,13 +4180,14 @@ impl SopEngine {
         };
         match status {
             SopRunStatus::CancelRequested => Ok(Some(CancelOutcome::AlreadyRequested)),
-            SopRunStatus::Running => {
+            SopRunStatus::Running | SopRunStatus::PauseRequested => {
                 self.request_run_cancellation(run_id, reason, actor)?;
                 Ok(Some(CancelOutcome::Requested))
             }
             SopRunStatus::Pending
             | SopRunStatus::WaitingApproval
-            | SopRunStatus::PausedCheckpoint => {
+            | SopRunStatus::PausedCheckpoint
+            | SopRunStatus::PausedByOperator => {
                 self.cancel_run_with_reason_and_actor(run_id, reason, actor)?;
                 Ok(Some(CancelOutcome::Cancelled))
             }
@@ -3881,8 +4263,8 @@ impl SopEngine {
     /// for them, so without this the run would hold a concurrency slot
     /// indefinitely. It goes terminal here through the normal claim-releasing
     /// path, `Failed` because the step was underway and did not finish, with a
-    /// durable `run_driver_aborted` event recording why. A run that had already
-    /// asked to cancel is settled `Cancelled` instead, honoring that request.
+    /// durable `run_driver_aborted` event recording why. An unconsumed pause
+    /// instead records `run_pause_request_lost`. A cancellation wins over both.
     ///
     /// A run parked at a gate, or already terminal, needs no settlement: parked
     /// runs are waiting on an operator, not a driver. Returns the prior status
@@ -3896,18 +4278,27 @@ impl SopEngine {
             return Ok(None);
         };
         let status = match prior {
-            SopRunStatus::Running => SopRunStatus::Failed,
+            SopRunStatus::Running | SopRunStatus::PauseRequested => SopRunStatus::Failed,
             SopRunStatus::CancelRequested => SopRunStatus::Cancelled,
             _ => return Ok(None),
         };
-        let reason = "the daemon reloaded while this run's driver was mid-step, and the \
+        let reason = if prior == SopRunStatus::PauseRequested {
+            "driver lost before the requested pause reached a safe step boundary".to_string()
+        } else {
+            "the daemon reloaded while this run's driver was mid-step, and the \
                       driver was aborted at the drain deadline; nothing would have advanced it"
-            .to_string();
+                .to_string()
+        };
         let event = SopEventRecord {
             run_id: run_id.to_string(),
             seq: 0,
             ts: now_iso8601(),
-            kind: "run_driver_aborted".to_string(),
+            kind: if prior == SopRunStatus::PauseRequested {
+                "run_pause_request_lost"
+            } else {
+                "run_driver_aborted"
+            }
+            .to_string(),
             actor: None,
             reason: Some(reason.clone()),
             payload: ::serde_json::json!({
@@ -3938,7 +4329,10 @@ impl SopEngine {
         else {
             return Ok(None);
         };
-        if !matches!(prior, SopRunStatus::Running | SopRunStatus::CancelRequested) {
+        if !matches!(
+            prior,
+            SopRunStatus::Running | SopRunStatus::PauseRequested | SopRunStatus::CancelRequested
+        ) {
             return Ok(None);
         }
         let reason = "execution authority rejected this step before target execution, so the \
@@ -3990,9 +4384,11 @@ impl SopEngine {
                 (true, OrphanedRunSettlement::DrainedBeforeAdmission) => {
                     self.settle_run_for_drained_generation(run_id)
                 }
-                (true, OrphanedRunSettlement::DriverAborted) => {
-                    self.settle_run_for_aborted_driver(run_id)
-                }
+                (
+                    true,
+                    OrphanedRunSettlement::DriverAborted
+                    | OrphanedRunSettlement::AbandonedPause { .. },
+                ) => self.settle_run_for_aborted_driver(run_id),
                 (true, OrphanedRunSettlement::ExecutionRejected) => {
                     self.settle_run_for_rejected_execution(run_id)
                 }
@@ -4026,11 +4422,31 @@ impl SopEngine {
                 self.adopt_terminal_record(run_id, stored.run);
                 return Ok(false);
             } else {
-                let needs_settlement = matches!(
-                    stored.run.status,
-                    SopRunStatus::Running | SopRunStatus::CancelRequested
-                ) || (kind == OrphanedRunSettlement::DrainedBeforeAdmission
-                    && stored.run.status == SopRunStatus::Pending);
+                // The old driver can finish parking and a successor can
+                // resume between reservation and either the first read or
+                // a retry. Never broaden a reservation to that successor.
+                // A change after this read is fenced by the terminal CAS.
+                let needs_settlement = match kind {
+                    OrphanedRunSettlement::AbandonedPause { revision } => {
+                        let request = matches!(
+                            stored.run.status,
+                            SopRunStatus::PauseRequested | SopRunStatus::CancelRequested
+                        );
+                        if request && stored.revision != revision {
+                            self.observed_pauses.insert(run_id.to_owned());
+                        }
+                        request && stored.revision == revision
+                    }
+                    _ => {
+                        matches!(
+                            stored.run.status,
+                            SopRunStatus::Running
+                                | SopRunStatus::PauseRequested
+                                | SopRunStatus::CancelRequested
+                        ) || (kind == OrphanedRunSettlement::DrainedBeforeAdmission
+                            && stored.run.status == SopRunStatus::Pending)
+                    }
+                };
                 if needs_settlement || self.active_runs.contains_key(run_id) {
                     self.note_run_revision(run_id, stored.revision);
                     self.active_runs.insert(run_id.to_string(), stored.run);
@@ -4038,7 +4454,11 @@ impl SopEngine {
                 return Ok(needs_settlement);
             }
         }
-        Ok(self.active_runs.contains_key(run_id))
+        // A cache entry alone cannot prove that a reservation is current.
+        Ok(
+            !matches!(kind, OrphanedRunSettlement::AbandonedPause { .. })
+                && self.active_runs.contains_key(run_id),
+        )
     }
 
     /// Hand this engine the retry for runs a previous engine could not settle.
@@ -5205,19 +5625,8 @@ impl SopEngine {
         run_id: &str,
         action: SopRunAction,
     ) -> Result<SopRunAction> {
-        // The driver released the engine lock since this action was handed
-        // out. If another writer moved the run on meanwhile, this copy must not
-        // execute the next capability: adopt the stored record, finish a
-        // cancellation requested through another engine at this boundary, and
-        // otherwise refuse.
-        if let Some(stale) = self.adopt_if_stale(run_id)? {
-            return match self.finish_requested_cancellation(run_id)? {
-                Some(cancelled) => Ok(cancelled),
-                None => Err(self.refused(stale)),
-            };
-        }
-        if let Some(cancelled) = self.finish_requested_cancellation(run_id)? {
-            return Ok(cancelled);
+        if let Some(stop) = self.before_driver_step(run_id)? {
+            return Ok(stop);
         }
         let advanced = match action {
             SopRunAction::DeterministicStep {
@@ -5242,7 +5651,7 @@ impl SopEngine {
             }
             terminal => Ok(terminal),
         };
-        self.finish_cancel_after_refused_write(run_id, advanced)
+        self.finish_control_after_refused_write(run_id, advanced)
     }
 
     /// Finalize an exhausted headless run, giving an accepted cancellation
@@ -5258,7 +5667,7 @@ impl SopEngine {
             SopRunStatus::Failed,
             Some("SOP headless driver step budget exhausted".to_string()),
         );
-        self.finish_cancel_after_refused_write(run_id, result)
+        self.finish_control_after_refused_write(run_id, result)
     }
 
     /// Advance a deterministic run with the output of the current step.
@@ -5269,6 +5678,13 @@ impl SopEngine {
         step_output: serde_json::Value,
         step_timestamps: Option<(String, Option<String>)>,
     ) -> Result<SopRunAction> {
+        if self
+            .active_runs
+            .get(run_id)
+            .is_some_and(|run| run.status == SopRunStatus::PausedByOperator)
+        {
+            bail!("Run {run_id} is paused by the operator");
+        }
         let (_, sop) = self.resolve_active_run_sop(run_id)?;
         let current_step_number = self
             .active_runs
@@ -6094,6 +6510,9 @@ impl SopEngine {
                 // of running inline. Shared-engine drivers can then drop the lock
                 // between capabilities, allowing cancellation to become visible at
                 // the next safe step boundary.
+                if let Some(parked) = self.park_if_requested(run_id)? {
+                    return Ok(parked);
+                }
                 self.persist_active_before_dispatch(run_id)?;
 
                 Ok(SopRunAction::DeterministicStep {
@@ -6245,6 +6664,7 @@ impl SopEngine {
         // Before the heartbeat, so a run that settles this pass releases its
         // claim instead of having it renewed once more.
         let settled_orphaned_runs = self.retry_pending_orphan_settlements();
+        self.check_restored_pauses();
         self.heartbeat_active_claims();
         let reaped_claims = self.reap_expired_claims();
         let pruned_runs = self.prune_terminal_runs();
@@ -6298,25 +6718,27 @@ impl SopEngine {
                 continue;
             }
             match self.active_runs.get(&run_id).map(|run| run.status) {
-                Some(SopRunStatus::Running) => match self.fail_headless_step_budget(&run_id) {
-                    Ok(SopRunAction::Cancelled { .. }) => cancelled += 1,
-                    Ok(_) => failed += 1,
-                    Err(error) => {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Fail
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({
-                                "run_id": run_id,
-                                "error": error.to_string(),
-                            })),
-                            "SOP maintenance: step-budget finalization retry failed"
-                        );
+                Some(SopRunStatus::Running | SopRunStatus::PauseRequested) => {
+                    match self.fail_headless_step_budget(&run_id) {
+                        Ok(SopRunAction::Cancelled { .. }) => cancelled += 1,
+                        Ok(_) => failed += 1,
+                        Err(error) => {
+                            ::zeroclaw_log::record!(
+                                WARN,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Fail
+                                )
+                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "run_id": run_id,
+                                    "error": error.to_string(),
+                                })),
+                                "SOP maintenance: step-budget finalization retry failed"
+                            );
+                        }
                     }
-                },
+                }
                 Some(SopRunStatus::CancelRequested) => {
                     // A durable operator request supersedes the pending failure.
                     // The same driver-exited proof now makes cancellation safe
@@ -6385,6 +6807,9 @@ impl SopEngine {
         };
         let mut reclaimed = 0;
         for token in &expired {
+            if self.observed_pauses.contains(&token.run_id) {
+                continue;
+            }
             match self.store.release_claim(token) {
                 Ok(()) => reclaimed += 1,
                 Err(e) => ::zeroclaw_log::record!(
@@ -6645,6 +7070,9 @@ impl SopEngine {
                     if let Some(follow_up) = follow_up {
                         self.record_gate_resolution_follow_up(run_id, follow_up);
                     }
+                    if matches!(*action, SopRunAction::ExecuteStep { .. }) {
+                        self.note_step_dispatch(run_id);
+                    }
                     *action
                 }
                 GateClearTransition::Terminal {
@@ -6754,17 +7182,46 @@ impl SopEngine {
         }
     }
 
+    fn note_step_dispatch(&mut self, run_id: &str) {
+        self.observed_pauses.remove(run_id);
+        // Follow-up actions driven after the queue drains still belong to
+        // its turn. A fresh tool turn replaces only the prior inline owner.
+        let turn = LiveActionTurn::current();
+        match self.local_drivers.get(run_id) {
+            Some(LocalDriver::Headless) => return,
+            Some(driver) if turn.is_none() && driver.is_live() => return,
+            _ => {}
+        }
+        self.local_drivers
+            .insert(run_id.to_owned(), LocalDriver::Inline(turn));
+    }
+
+    fn clear_inline_driver(&mut self, run_id: &str) {
+        // Only the task's lease guard may release a headless driver.
+        if matches!(self.local_drivers.get(run_id), Some(LocalDriver::Inline(_))) {
+            self.local_drivers.remove(run_id);
+        }
+    }
+
     /// Take the headless-driver lease for `run_id`. Returns `false` when another
     /// driver already owns the run, in which case the caller must not execute
     /// its steps: the owning driver will reach the same next action itself.
     pub(crate) fn try_lease_headless_driver(&mut self, run_id: &str) -> bool {
-        self.headless_drivers.insert(run_id.to_string())
+        if matches!(self.local_drivers.get(run_id), Some(LocalDriver::Headless)) {
+            return false;
+        }
+        self.local_drivers
+            .insert(run_id.to_owned(), LocalDriver::Headless);
+        self.observed_pauses.remove(run_id);
+        true
     }
 
     /// Release the headless-driver lease taken by `try_lease_headless_driver`.
     /// Idempotent; releasing a lease that is not held is a no-op.
     pub(crate) fn release_headless_driver(&mut self, run_id: &str) {
-        self.headless_drivers.remove(run_id);
+        if matches!(self.local_drivers.get(run_id), Some(LocalDriver::Headless)) {
+            self.local_drivers.remove(run_id);
+        }
     }
 
     /// Ordered event/ledger history for a run (from the durable store).
@@ -7556,12 +8013,16 @@ fn is_terminal_status(status: SopRunStatus) -> bool {
 }
 
 /// A1: whether a run in `active_runs` currently occupies an execution slot (holds
-/// a store CAS claim). A run parked at a HITL approval / deterministic checkpoint
+/// a store CAS claim). A run parked by an operator or at an authored gate
 /// releases its claim on park, so it does NOT hold a slot; every other non-terminal
 /// status does. Keeps the in-memory admission fallback aligned with the store's
 /// `claim_counts`, which counts only live (executing) claims.
 fn holds_exec_claim(status: SopRunStatus) -> bool {
-    !matches!(
+    !is_authored_park(status) && status != SopRunStatus::PausedByOperator
+}
+
+fn is_authored_park(status: SopRunStatus) -> bool {
+    matches!(
         status,
         SopRunStatus::WaitingApproval | SopRunStatus::PausedCheckpoint
     )
@@ -10371,6 +10832,919 @@ mod tests {
             vec![(1, SopStepStatus::Completed), (2, SopStepStatus::Completed)]
         );
         assert_eq!(owner.active_runs()[&run_id].current_step, 3);
+    }
+
+    #[test]
+    fn operator_pause_does_not_bypass_a_fresh_approval() {
+        let sop = test_sop(
+            "approved",
+            SopExecutionMode::Supervised,
+            SopPriority::Normal,
+        );
+        let mut engine = engine_with_sops(vec![sop]);
+        let first = engine.start_run("approved", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        assert!(matches!(
+            approve_gate_cli(&mut engine, id),
+            SopRunAction::ExecuteStep { .. }
+        ));
+        engine.request_pause(id, None).unwrap();
+        assert!(engine.before_driver_step(id).unwrap().is_some());
+        assert!(matches!(
+            engine.resume_operator_pause(id, None).unwrap(),
+            SopRunAction::WaitApproval { .. }
+        ));
+        assert_eq!(engine.exec_counts("approved"), (0, 0));
+        assert_eq!(
+            engine.get_run(id).unwrap().status,
+            SopRunStatus::WaitingApproval
+        );
+    }
+
+    #[test]
+    fn operator_pause_preserves_retry_input() {
+        let mut sop = deterministic_sop_all_execute("retry");
+        sop.steps[1].on_failure = StepFailure::Retry { max: 1 };
+        let mut engine = engine_with_sops(vec![sop]);
+        let first = engine.start_run("retry", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        let input = serde_json::json!({"source": "original"});
+        engine
+            .advance_deterministic_step(id, input.clone(), None)
+            .unwrap();
+        engine.request_pause(id, None).unwrap();
+        let failed = SopStepResult {
+            status: SopStepStatus::Failed,
+            ..completed(2, "transient failure")
+        };
+        assert!(matches!(
+            engine.advance_step(id, failed).unwrap(),
+            SopRunAction::Pending { step: 2, .. }
+        ));
+        assert!(matches!(engine.resume_operator_pause(id,None).unwrap(),
+            SopRunAction::DeterministicStep {step, input: actual,..} if step.number == 2 && actual == input));
+    }
+
+    #[test]
+    fn operator_pause_restore_observes_a_live_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("live.db");
+        let open = || {
+            let sop = test_sop("live", SopExecutionMode::Auto, SopPriority::Normal);
+            engine_with_sops(vec![sop])
+                .with_store(Arc::new(crate::sop::SqliteRunStore::open(&db).unwrap()))
+        };
+        let mut driver = open();
+        let first = driver.start_run("live", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        driver.request_pause(id, None).unwrap();
+        let mut observer = open();
+        observer.restore_runs();
+        observer.run_maintenance_tick();
+        assert_eq!(
+            observer.get_run(id).unwrap().status,
+            SopRunStatus::PauseRequested
+        );
+        assert_eq!(driver.store.claim_counts("live").unwrap(), (1, 1));
+        assert!(matches!(
+            driver.advance_step(id, completed(1, "once")).unwrap(),
+            SopRunAction::Pending { step: 2, .. }
+        ));
+        observer.run_maintenance_tick();
+        let run = driver.store.load_run(id).unwrap().unwrap().run;
+        assert_eq!(run.status, SopRunStatus::PausedByOperator);
+        assert_eq!(run.step_results.len(), 1);
+        assert_eq!(driver.store.claim_counts("live").unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn operator_pause_sqlite_restore_waits_for_lease_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("restore.db");
+        let store = Arc::new(crate::sop::SqliteRunStore::open(&db).unwrap());
+        let sop = test_sop("lost", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut driver = engine_with_sops(vec![sop.clone()]).with_store(store.clone());
+        let first = driver.start_run("lost", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        driver.request_pause(id, None).unwrap();
+        drop(driver);
+        let mut observer = engine_with_sops(vec![sop]).with_store(store.clone());
+        observer.restore_runs();
+        assert_eq!(store.claim_counts("lost").unwrap(), (1, 1));
+        let revision = store.load_run(id).unwrap().unwrap().revision;
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE sop_claims SET lease_expires='2000-01-01T00:00:00Z' WHERE run_id=?1",
+                [id],
+            )
+            .unwrap();
+        assert!(
+            !store
+                .try_claim_abandoned_pause(id, "lost", revision + 1)
+                .unwrap()
+        );
+        observer.run_maintenance_tick();
+        observer.run_maintenance_tick();
+        assert_eq!(
+            store.load_run(id).unwrap().unwrap().run.status,
+            SopRunStatus::Failed
+        );
+        assert_eq!(store.claim_counts("lost").unwrap(), (0, 0));
+        assert_eq!(
+            store
+                .list_events(id)
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "run_pause_request_lost")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn operator_pause_then_cancel_during_dispatch_keeps_the_result() {
+        let inner = Arc::new(crate::sop::SqliteRunStore::open_in_memory().unwrap());
+        let lagging = Arc::new(LaggingLoadStore {
+            inner: inner.clone(),
+            lagged: parking_lot::Mutex::new(None),
+        });
+        let sop = test_sop("race", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut driver = engine_with_sops(vec![sop.clone()]).with_store(lagging.clone());
+        let first = driver.start_run("race", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        let mut other = engine_with_sops(vec![sop]).with_store(inner.clone());
+        other.restore_runs();
+        *lagging.lagged.lock() = inner.load_run(id).unwrap();
+        other.request_pause(id, None).unwrap();
+        other.cancel_run_idempotent(id, None, None).unwrap();
+        driver.advance_step(id, completed(1, "once")).unwrap();
+        let stored = inner.load_run(id).unwrap().unwrap().run;
+        assert_eq!(stored.status, SopRunStatus::Cancelled);
+        assert_eq!(stored.step_results.len(), 1);
+        assert_eq!(stored.step_results[0].output, "once");
+        assert_eq!(inner.claim_counts("race").unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn operator_pause_arriving_during_dispatch_preserves_the_completed_result() {
+        let inner = Arc::new(crate::sop::SqliteRunStore::open_in_memory().unwrap());
+        let lagging = Arc::new(LaggingLoadStore {
+            inner: inner.clone(),
+            lagged: parking_lot::Mutex::new(None),
+        });
+        let sop = test_sop("race", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut driver = engine_with_sops(vec![sop.clone()]).with_store(lagging.clone());
+        let first = driver.start_run("race", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        let mut other = engine_with_sops(vec![sop]).with_store(inner.clone());
+        other.restore_runs();
+        // The driver saw Running, but the pause won the next revision.
+        *lagging.lagged.lock() = inner.load_run(id).unwrap();
+        other.request_pause(id, None).unwrap();
+        let stop = driver.advance_step(id, completed(1, "once")).unwrap();
+        assert!(matches!(stop, SopRunAction::Pending { step: 2, .. }));
+        let stored = inner.load_run(id).unwrap().unwrap().run;
+        assert_eq!(stored.status, SopRunStatus::PausedByOperator);
+        assert_eq!(stored.step_results.len(), 1);
+        assert_eq!(stored.step_results[0].output, "once");
+        assert_eq!(inner.claim_counts("race").unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn operator_pause_between_capabilities_returns_the_unstarted_action() {
+        let mut engine = engine_with_sops(vec![deterministic_sop_all_execute("det")]);
+        let first = engine.start_run("det", manual_event()).unwrap();
+        let id = extract_run_id(&first).to_owned();
+        engine.request_pause(&id, None).unwrap();
+        let stop = engine
+            .advance_headless_deterministic_step(&id, first)
+            .unwrap();
+        assert!(matches!(stop, SopRunAction::Pending { step: 1, .. }));
+        let run = engine.get_run(&id).unwrap();
+        assert_eq!(run.status, SopRunStatus::PausedByOperator);
+        assert!(run.step_results.is_empty());
+        assert!(matches!(
+            engine.resume_operator_pause(&id, None).unwrap(),
+            SopRunAction::DeterministicStep { step, .. } if step.number == 1
+        ));
+    }
+
+    #[test]
+    fn operator_pause_restarts_at_next_step_and_obeys_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("runs.db");
+        let open = || {
+            let store = Arc::new(crate::sop::SqliteRunStore::open(&db).unwrap());
+            let mut sop = test_sop("pause", SopExecutionMode::Auto, SopPriority::Normal);
+            sop.max_pending_approvals = 1;
+            engine_with_sops(vec![sop]).with_store(store)
+        };
+        let mut engine = open();
+        let first = engine.start_run("pause", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        engine.request_pause(id, Some("operator".into())).unwrap();
+        engine.request_pause(id, None).unwrap();
+        assert_eq!(
+            engine.run_summaries(None)[0].status,
+            SopRunStatus::PauseRequested
+        );
+        assert_eq!(engine.store.claim_counts("pause").unwrap(), (1, 1));
+        assert!(engine.resume_operator_pause(id, None).is_err());
+        assert!(matches!(
+            engine.advance_step(id, completed(1, "once")).unwrap(),
+            SopRunAction::Pending { step: 2, .. }
+        ));
+        assert_eq!(engine.store.claim_counts("pause").unwrap(), (0, 0));
+        drop(engine);
+
+        let mut engine = open();
+        engine.restore_runs();
+        let run = engine.get_run(id).unwrap();
+        assert_eq!(run.status, SopRunStatus::PausedByOperator);
+        assert_eq!(run.current_step, 2);
+        assert_eq!(engine.store.claim_counts("pause").unwrap(), (0, 0));
+        assert_eq!(engine.pending_count_for_sop("pause"), 0);
+        assert!(engine.approve_step(id).is_err());
+        assert!(engine.advance_step(id, completed(2, "bypass")).is_err());
+        let blocker = engine.start_run("pause", manual_event()).unwrap();
+        let error = engine.resume_operator_pause(id, None).unwrap_err();
+        assert!(err_is_resume_at_capacity(&error));
+        assert_eq!(
+            engine.get_run(id).unwrap().status,
+            SopRunStatus::PausedByOperator
+        );
+        engine.cancel_run(extract_run_id(&blocker)).unwrap();
+        let next = engine
+            .resume_operator_pause(id, Some("operator".into()))
+            .unwrap();
+        assert!(matches!(next, SopRunAction::ExecuteStep {step, ..} if step.number == 2));
+        assert!(engine.resume_operator_pause(id, None).is_err());
+        assert_eq!(engine.store.claim_counts("pause").unwrap(), (1, 1));
+        assert!(matches!(
+            engine.advance_step(id, completed(2, "done")).unwrap(),
+            SopRunAction::Completed { .. }
+        ));
+        assert_eq!(engine.get_run(id).unwrap().step_results.len(), 2);
+        assert_eq!(engine.store.claim_counts("pause").unwrap(), (0, 0));
+        let events = engine.run_events(id).unwrap();
+        for kind in [
+            "run_pause_requested",
+            "run_paused_by_operator",
+            "run_resumed_by_operator",
+        ] {
+            assert_eq!(events.iter().filter(|ev| ev.kind == kind).count(), 1);
+        }
+    }
+
+    #[test]
+    fn operator_pause_reservation_cannot_follow_a_later_pause() {
+        let store = Arc::new(FailingSaveLeasedStore::healthy());
+        let sop = test_sop("later", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut driver = engine_with_sops(vec![sop.clone()]).with_store(store.clone());
+        let first = driver.start_run("later", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        driver.request_pause(id, None).unwrap();
+        let revision = store.load_run(id).unwrap().unwrap().revision;
+        store.expire_claim_now(id);
+        assert!(
+            store
+                .try_claim_abandoned_pause(id, "later", revision)
+                .unwrap()
+        );
+        driver.advance_step(id, completed(1, "once")).unwrap();
+        driver.resume_operator_pause(id, None).unwrap();
+        driver.request_pause(id, None).unwrap();
+        let mut observer = engine_with_sops(vec![sop]).with_store(store.clone());
+        observer.restore_runs();
+        assert_eq!(
+            observer
+                .settle_orphaned_run(id, OrphanedRunSettlement::AbandonedPause { revision })
+                .unwrap(),
+            None
+        );
+        observer.run_maintenance_tick();
+        let run = store.load_run(id).unwrap().unwrap().run;
+        assert_eq!(run.status, SopRunStatus::PauseRequested);
+        assert_eq!(run.current_step, 2);
+        assert_eq!(store.claim_counts("later").unwrap(), (1, 1));
+        assert!(!observer.has_pending_orphan_settlement(id));
+    }
+
+    #[test]
+    fn operator_pause_abandoned_retry_cannot_finish_a_resumed_run() {
+        let store = Arc::new(FailingSaveLeasedStore::healthy());
+        let sop = test_sop("late", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut driver = engine_with_sops(vec![sop.clone()]).with_store(store.clone());
+        let first = driver.start_run("late", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        driver.request_pause(id, None).unwrap();
+        store.expire_claim_now(id);
+        store
+            .fail_finish
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut observer = engine_with_sops(vec![sop.clone()]).with_store(store.clone());
+        observer.restore_runs();
+        assert!(observer.has_pending_orphan_settlement(id));
+        store
+            .fail_finish
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // The delayed driver parks after recovery reserved the original
+        // revision. A fresh driver now owns the very same run ID.
+        driver.advance_step(id, completed(1, "once")).unwrap();
+        driver.resume_operator_pause(id, None).unwrap();
+        let mut replacement = engine_with_sops(vec![sop]).with_store(store.clone());
+        replacement.adopt_orphaned_run_settlement_queue(observer.orphaned_run_settlement_queue());
+        replacement.restore_runs();
+        replacement.run_maintenance_tick();
+        assert!(!observer.has_pending_orphan_settlement(id));
+        let run = store.load_run(id).unwrap().unwrap().run;
+        assert_eq!(run.status, SopRunStatus::Running);
+        assert_eq!(run.current_step, 2);
+        assert_eq!(store.claim_counts("late").unwrap(), (1, 1));
+        assert!(
+            !store
+                .list_events(id)
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == "run_pause_request_lost")
+        );
+        assert!(matches!(
+            driver.advance_step(id, completed(2, "done")).unwrap(),
+            SopRunAction::Completed { .. }
+        ));
+    }
+
+    #[test]
+    fn operator_pause_never_turns_lost_work_into_a_resumable_step() {
+        let store = Arc::new(FailingSaveLeasedStore::healthy());
+        let sop = test_sop("lost", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut owner = engine_with_sops(vec![sop.clone()]).with_store(store.clone());
+        let first = owner.start_run("lost", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        owner.request_pause(id, None).unwrap();
+        drop(owner);
+        let mut restarted = engine_with_sops(vec![sop]).with_store(store.clone());
+        restarted.restore_runs();
+        assert!(!restarted.has_pending_orphan_settlement(id));
+        store.expire_claim_now(id);
+        store
+            .fail_finish
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        restarted.run_maintenance_tick();
+        assert!(restarted.has_pending_orphan_settlement(id));
+        assert!(restarted.resume_operator_pause(id, None).is_err());
+        store
+            .fail_finish
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        restarted.run_maintenance_tick();
+        assert_eq!(
+            store.load_run(id).unwrap().unwrap().run.status,
+            SopRunStatus::Failed
+        );
+        assert_eq!(store.claim_counts("lost").unwrap(), (0, 0));
+        assert!(
+            restarted
+                .run_events(id)
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == "run_pause_request_lost")
+        );
+    }
+
+    #[test]
+    fn operator_pause_failed_writes_retain_only_the_right_claim() {
+        let store = Arc::new(FailingSaveLeasedStore::healthy());
+        let sop = test_sop("pause", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut engine = engine_with_sops(vec![sop]).with_store(store.clone());
+        let first = engine.start_run("pause", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        store.fail_next_save();
+        assert!(engine.request_pause(id, None).is_err());
+        assert_eq!(engine.get_run(id).unwrap().status, SopRunStatus::Running);
+        engine.request_pause(id, None).unwrap();
+        store.fail_next_save();
+        engine.advance_step(id, completed(1, "once")).unwrap();
+        assert!(engine.is_park_persist_pending(id));
+        assert!(
+            !engine
+                .run_events(id)
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == "run_paused_by_operator")
+        );
+        assert_eq!(
+            store.load_run(id).unwrap().unwrap().run.status,
+            SopRunStatus::PauseRequested
+        );
+        assert!(engine.resume_operator_pause(id, None).is_err());
+        store.expire_claim_now(id);
+        store.fail_next_save();
+        engine.run_maintenance_tick();
+        assert_eq!(store.claim_counts("pause").unwrap(), (1, 1));
+        engine.run_maintenance_tick();
+        assert_eq!(store.claim_counts("pause").unwrap(), (0, 0));
+        assert!(!engine.is_park_persist_pending(id));
+        assert_eq!(
+            engine
+                .run_events(id)
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "run_paused_by_operator")
+                .count(),
+            1
+        );
+        store.fail_next_save();
+        assert!(engine.resume_operator_pause(id, None).is_err());
+        assert_eq!(
+            engine.get_run(id).unwrap().status,
+            SopRunStatus::PausedByOperator
+        );
+        assert_eq!(store.claim_counts("pause").unwrap(), (0, 0));
+        assert!(engine.resume_operator_pause(id, None).is_ok());
+    }
+
+    #[test]
+    fn operator_pause_retry_yields_to_remote_cancellation() {
+        let store = Arc::new(FailingSaveLeasedStore::healthy());
+        let sop = test_sop("pause", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut driver = engine_with_sops(vec![sop.clone()]).with_store(store.clone());
+        let first = driver.start_run("pause", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        let mut other = engine_with_sops(vec![sop]).with_store(store.clone());
+        other.restore_runs();
+        driver.request_pause(id, None).unwrap();
+        store.fail_next_save();
+        driver.advance_step(id, completed(1, "done")).unwrap();
+        assert!(driver.is_park_persist_pending(id));
+        other.cancel_run_idempotent(id, None, None).unwrap();
+        driver.run_maintenance_tick();
+        let run = store.load_run(id).unwrap().unwrap().run;
+        assert_eq!(run.status, SopRunStatus::Cancelled);
+        assert_eq!(run.step_results.len(), 1);
+        assert_eq!(store.claim_counts("pause").unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn operator_pause_yields_to_cancellation_and_authored_gates() {
+        let mut sop = test_sop("pause", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut engine = engine_with_sops(vec![sop.clone()]);
+        let first = engine.start_run("pause", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        engine.request_pause(id, None).unwrap();
+        assert_eq!(
+            engine.cancel_run_idempotent(id, None, None).unwrap(),
+            Some(CancelOutcome::Requested)
+        );
+        assert!(engine.request_pause(id, None).is_err());
+        assert!(matches!(
+            engine.advance_step(id, completed(1, "ok")).unwrap(),
+            SopRunAction::Cancelled { .. }
+        ));
+
+        let first = engine.start_run("pause", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        engine.request_pause(id, None).unwrap();
+        engine.advance_step(id, completed(1, "ok")).unwrap();
+        assert_eq!(
+            engine.cancel_run_idempotent(id, None, None).unwrap(),
+            Some(CancelOutcome::Cancelled)
+        );
+        assert!(engine.resume_operator_pause(id, None).is_err());
+
+        sop.steps[1].requires_confirmation = true;
+        for (sop, expected) in [
+            (sop, SopRunStatus::WaitingApproval),
+            (deterministic_sop("pause"), SopRunStatus::PausedCheckpoint),
+        ] {
+            let mut engine = engine_with_sops(vec![sop]);
+            let first = engine.start_run("pause", manual_event()).unwrap();
+            let id = extract_run_id(&first);
+            engine.request_pause(id, None).unwrap();
+            engine.advance_step(id, completed(1, "ok")).unwrap();
+            assert_eq!(engine.get_run(id).unwrap().status, expected);
+            assert!(engine.request_pause(id, None).is_err());
+            assert!(engine.resume_operator_pause(id, None).is_err());
+            engine.cancel_run(id).unwrap();
+        }
+    }
+
+    #[test]
+    fn operator_pause_preserves_deterministic_input_and_guards_direct_advance() {
+        let sop = deterministic_sop_all_execute("det");
+        let mut engine = engine_with_sops(vec![sop]);
+        let first = engine.start_run("det", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        engine.request_pause(id, None).unwrap();
+        let input = serde_json::json!({"count": 7});
+        let stop = engine
+            .advance_deterministic_step(id, input.clone(), None)
+            .unwrap();
+        assert!(matches!(stop, SopRunAction::Pending { step: 2, .. }));
+        assert!(
+            engine
+                .advance_deterministic_step(id, Value::Null, None)
+                .is_err()
+        );
+        let next = engine.resume_operator_pause(id, None).unwrap();
+        assert!(
+            matches!(next, SopRunAction::DeterministicStep {input: actual, step, ..} if actual == input && step.number == 2)
+        );
+        engine.request_pause(id, None).unwrap();
+        assert!(matches!(
+            engine.advance_step(id, completed(2, "done")).unwrap(),
+            SopRunAction::Completed { .. }
+        ));
+    }
+
+    #[test]
+    fn operator_pause_requester_does_not_keep_a_lost_driver_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("driver.db");
+        let open = || {
+            let sop = test_sop("remote", SopExecutionMode::Auto, SopPriority::Normal);
+            engine_with_sops(vec![sop])
+                .with_store(Arc::new(crate::sop::SqliteRunStore::open(&db).unwrap()))
+        };
+        let mut driver = open();
+        let first = driver.start_run("remote", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        let mut requester = open();
+        requester.restore_runs();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let expiry = || {
+            conn.query_row(
+                "SELECT lease_expires FROM sop_claims WHERE run_id=?1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        let set_expiry = |value: &str| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE sop_claims SET lease_expires=?1 WHERE run_id=?2",
+                    [value, id]
+                )
+                .unwrap(),
+                1
+            );
+        };
+        set_expiry("2099-01-01T00:00:00Z");
+        requester.request_pause(id, None).unwrap();
+        requester.run_maintenance_tick();
+        assert_eq!(expiry(), "2099-01-01T00:00:00Z");
+        driver.run_maintenance_tick();
+        assert_ne!(expiry(), "2099-01-01T00:00:00Z");
+        assert_eq!(requester.store.claim_counts("remote").unwrap(), (1, 1));
+        drop(driver);
+        set_expiry("2000-01-01T00:00:00Z");
+        requester.run_maintenance_tick();
+        requester.run_maintenance_tick();
+        let stored = requester.store.load_run(id).unwrap().unwrap();
+        assert_eq!(stored.run.status, SopRunStatus::Failed);
+        assert!(stored.run.step_results.is_empty());
+        assert_eq!(requester.store.claim_counts("remote").unwrap(), (0, 0));
+        assert_eq!(
+            requester
+                .run_events(id)
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "run_pause_request_lost")
+                .count(),
+            1
+        );
+        requester.start_run("remote", manual_event()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn operator_pause_after_turn_drops_queued_action() {
+        assert_lost_inline_turn(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn operator_pause_after_turn_drops_live_step() {
+        assert_lost_inline_turn(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn operator_pause_adopted_while_inline_turn_is_live() {
+        assert_lost_inline_turn(true, true).await;
+    }
+
+    async fn assert_lost_inline_turn(in_flight: bool, remote_pause: bool) {
+        use crate::ports::sop::{
+            LiveSopDirective, drain_live_actions, new_live_action_queue, scope_live_action_queue,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("turn.db");
+        let sop = test_sop("turn", SopExecutionMode::Auto, SopPriority::Normal);
+        let store = Arc::new(crate::sop::SqliteRunStore::open(&db).unwrap());
+        let engine = Arc::new(std::sync::Mutex::new(
+            engine_with_sops(vec![sop.clone()]).with_store(store.clone()),
+        ));
+        let queue = new_live_action_queue();
+        let id = scope_live_action_queue(queue.clone(), async {
+            let action = engine
+                .lock()
+                .unwrap()
+                .start_run("turn", manual_event())
+                .unwrap();
+            crate::sop::executor::enqueue_live_action(engine.clone(), None, &action);
+            extract_run_id(&action).to_owned()
+        })
+        .await;
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let expire = || {
+            let sql = "UPDATE sop_claims SET lease_expires='2000-01-01T00:00:00Z' WHERE run_id=?1";
+            assert_eq!(conn.execute(sql, [&id]).unwrap(), 1);
+        };
+        assert_eq!(queue.lock().unwrap().len(), 1);
+        if in_flight {
+            let action = drain_live_actions(&queue).pop().unwrap();
+            let port = crate::sop::default_sop_runtime_port();
+            let LiveSopDirective::ExecuteStep(live) =
+                port.poll_live_action(action, None, &mut 0).unwrap()
+            else {
+                panic!("expected an inline step");
+            };
+            if remote_pause {
+                let mut requester = engine_with_sops(vec![sop]).with_store(store.clone());
+                requester.restore_runs();
+                requester.request_pause(&id, None).unwrap();
+                let mut driver = engine.lock().unwrap();
+                let stale = driver.request_pause(&id, None).unwrap_err();
+                assert!(err_is_stale_run_copy(&stale));
+                expire();
+                driver.run_maintenance_tick();
+                requester.run_maintenance_tick();
+                assert_eq!(store.claim_counts("turn").unwrap(), (1, 1));
+            }
+            drop(live);
+        }
+        // End the turn before drain or while it owns the live continuation.
+        drop(queue);
+        let mut driver = engine.lock().unwrap();
+        driver.request_pause(&id, None).unwrap();
+        expire();
+        driver.run_maintenance_tick();
+        driver.run_maintenance_tick();
+        let run = store.load_run(&id).unwrap().unwrap().run;
+        assert_eq!(run.status, SopRunStatus::Failed);
+        assert!(run.step_results.is_empty());
+        assert_eq!(store.claim_counts("turn").unwrap(), (0, 0));
+        assert_eq!(
+            driver
+                .run_events(&id)
+                .unwrap()
+                .iter()
+                .filter(|event| event.kind == "run_pause_request_lost")
+                .count(),
+            1
+        );
+        driver.start_run("turn", manual_event()).unwrap();
+    }
+
+    #[test]
+    fn operator_pause_stale_result_does_not_own_the_new_step() {
+        let store = Arc::new(FailingSaveLeasedStore::healthy());
+        let sop = test_sop("stale", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut old = engine_with_sops(vec![sop.clone()]).with_store(store.clone());
+        let first = old.start_run("stale", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        let mut new = engine_with_sops(vec![sop]).with_store(store.clone());
+        new.restore_runs();
+        new.advance_step(id, completed(1, "new")).unwrap();
+        let stale = old.advance_step(id, completed(1, "old")).unwrap_err();
+        assert!(err_is_stale_run_copy(&stale));
+        old.request_pause(id, None).unwrap();
+        store.expire_claim_now(id);
+        old.run_maintenance_tick();
+        let run = store.load_run(id).unwrap().unwrap().run;
+        assert_eq!(run.status, SopRunStatus::Failed);
+        assert_eq!(run.step_results.len(), 1);
+        assert_eq!(run.step_results[0].output, "new");
+    }
+
+    #[tokio::test]
+    async fn operator_pause_old_turn_cannot_retire_a_successor() {
+        use crate::ports::sop::{new_live_action_queue, scope_live_action_queue};
+        for headless in [false, true] {
+            let store = Arc::new(FailingSaveLeasedStore::healthy());
+            let sop = test_sop("handoff", SopExecutionMode::Auto, SopPriority::Normal);
+            let mut engine = engine_with_sops(vec![sop]).with_store(store.clone());
+            let old = new_live_action_queue();
+            let first = scope_live_action_queue(old.clone(), async {
+                engine.start_run("handoff", manual_event()).unwrap()
+            })
+            .await;
+            let id = extract_run_id(&first);
+            let next = new_live_action_queue();
+            if headless {
+                assert!(engine.try_lease_headless_driver(id));
+            } else {
+                scope_live_action_queue(next.clone(), async {
+                    engine.advance_step(id, completed(1, "ok")).unwrap()
+                })
+                .await;
+            }
+            drop(old);
+            engine.request_pause(id, None).unwrap();
+            store.expire_claim_now(id);
+            engine.run_maintenance_tick();
+            assert_eq!(store.claim_counts("handoff").unwrap(), (1, 1));
+            assert!(store.expired_claims(&now_iso8601()).unwrap().is_empty());
+            drop(next);
+        }
+    }
+
+    #[test]
+    fn operator_pause_inline_step_keeps_its_slot_across_lease_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("inline.db");
+        let open = || {
+            let sop = test_sop("inline", SopExecutionMode::Auto, SopPriority::Normal);
+            engine_with_sops(vec![sop])
+                .with_store(Arc::new(crate::sop::SqliteRunStore::open(&db).unwrap()))
+        };
+        let mut driver = open();
+        let first = driver.start_run("inline", manual_event()).unwrap();
+        assert!(matches!(first, SopRunAction::ExecuteStep { .. }));
+        let id = extract_run_id(&first);
+        driver.request_pause(id, None).unwrap();
+        let mut observer = open();
+        observer.restore_runs();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+
+        let expire = || {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE sop_claims SET lease_expires='2000-01-01T00:00:00Z' WHERE run_id=?1",
+                    [id],
+                )
+                .unwrap(),
+                1
+            );
+        };
+
+        // Hold the inline result across lease intervals without sleeping.
+        for _ in 0..2 {
+            expire();
+            driver.run_maintenance_tick();
+            observer.run_maintenance_tick();
+            assert_eq!(
+                driver.store.load_run(id).unwrap().unwrap().run.status,
+                SopRunStatus::PauseRequested
+            );
+            assert_eq!(observer.store.claim_counts("inline").unwrap(), (1, 1));
+            assert!(observer.start_run("inline", manual_event()).is_err());
+        }
+        driver.advance_step(id, completed(1, "once")).unwrap();
+        let stored = driver.store.load_run(id).unwrap().unwrap();
+        assert_eq!(stored.run.status, SopRunStatus::PausedByOperator);
+        assert_eq!(stored.run.step_results.len(), 1);
+        assert_eq!(stored.run.step_results[0].output, "once");
+        assert_eq!(observer.store.claim_counts("inline").unwrap(), (0, 0));
+        let competing = observer.start_run("inline", manual_event()).unwrap();
+        observer.cancel_run(extract_run_id(&competing)).unwrap();
+
+        // A different engine can own the next inline action after resume.
+        observer.run_maintenance_tick();
+        observer.resume_operator_pause(id, None).unwrap();
+        observer.request_pause(id, None).unwrap();
+        expire();
+        observer.run_maintenance_tick();
+        assert_eq!(observer.store.claim_counts("inline").unwrap(), (1, 1));
+        assert!(matches!(
+            observer.advance_step(id, completed(2, "last")).unwrap(),
+            SopRunAction::Completed { .. }
+        ));
+        assert_eq!(observer.store.claim_counts("inline").unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn operator_pause_headless_handoff_does_not_leave_an_inline_driver() {
+        let store = Arc::new(FailingSaveLeasedStore::healthy());
+        let sop = test_sop("handoff", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut engine = engine_with_sops(vec![sop]).with_store(store.clone());
+        let first = engine.start_run("handoff", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        assert!(engine.try_lease_headless_driver(id));
+        engine.advance_step(id, completed(1, "done")).unwrap();
+        assert!(!engine.try_lease_headless_driver(id));
+        engine.release_headless_driver(id);
+
+        // The task exited without driving step two. Its former inline caller
+        // must not keep renewing the abandoned claim.
+        engine.request_pause(id, None).unwrap();
+        store.expire_claim_now(id);
+        engine.run_maintenance_tick();
+        assert_eq!(
+            store.load_run(id).unwrap().unwrap().run.status,
+            SopRunStatus::Failed
+        );
+        assert_eq!(store.claim_counts("handoff").unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn operator_pause_local_driver_keeps_its_heartbeat() {
+        let store = Arc::new(FailingSaveLeasedStore::healthy());
+        let sop = test_sop("live", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut driver = engine_with_sops(vec![sop]).with_store(store.clone());
+        let first = driver.start_run("live", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        assert!(driver.try_lease_headless_driver(id));
+        driver.request_pause(id, None).unwrap();
+        store.expire_claim_now(id);
+        driver.run_maintenance_tick();
+        assert!(store.expired_claims(&now_iso8601()).unwrap().is_empty());
+        assert_eq!(store.claim_counts("live").unwrap(), (1, 1));
+        assert_eq!(
+            store.load_run(id).unwrap().unwrap().run.status,
+            SopRunStatus::PauseRequested
+        );
+    }
+
+    #[test]
+    fn operator_pause_cancel_wins_before_step_park() {
+        assert_cancel_wins_park(false);
+    }
+
+    #[test]
+    fn operator_pause_cancel_wins_retried_park_after_completed_step() {
+        assert_cancel_wins_park(true);
+    }
+
+    fn assert_cancel_wins_park(completed_step: bool) {
+        let store = Arc::new(FailingSaveLeasedStore::healthy());
+        let lagging = Arc::new(LaggingLoadStore {
+            inner: store.clone(),
+            lagged: parking_lot::Mutex::new(None),
+        });
+        let sop = test_sop("race", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut driver = engine_with_sops(vec![sop.clone()]).with_store(lagging.clone());
+        let first = driver.start_run("race", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        let mut other = engine_with_sops(vec![sop]).with_store(store.clone());
+        other.restore_runs();
+        if completed_step {
+            // The pre-check sees Running. The next-step write must lose to pause.
+            *lagging.lagged.lock() = store.load_run(id).unwrap();
+        }
+        other.request_pause(id, None).unwrap();
+        let run_id = id.to_owned();
+        *store.before_park.lock() = Some(Box::new(move || {
+            assert_eq!(
+                other.cancel_run_idempotent(&run_id, None, None).unwrap(),
+                Some(CancelOutcome::Requested)
+            );
+        }));
+        let stop = if completed_step {
+            driver.advance_step(id, completed(1, "once"))
+        } else {
+            driver
+                .before_driver_step(id)
+                .map(|action| action.expect("must not execute"))
+        };
+        assert!(store.before_park.lock().is_none());
+        assert!(
+            matches!(stop, Ok(SopRunAction::Cancelled { .. })),
+            "{stop:?}"
+        );
+        assert_eq!(store.claim_counts("race").unwrap(), (0, 0));
+        driver.run_maintenance_tick();
+        let run = store.load_run(id).unwrap().unwrap().run;
+        assert_eq!(run.status, SopRunStatus::Cancelled);
+        assert_eq!(run.step_results.len(), usize::from(completed_step));
+        if completed_step {
+            assert_eq!(run.step_results[0].step_number, 1);
+            assert_eq!(run.step_results[0].output, "once");
+        }
+        let events = store.list_events(id).unwrap();
+        assert_eq!(
+            events.iter().filter(|e| e.kind == "run_cancelled").count(),
+            1
+        );
+        assert!(!events.iter().any(|e| e.kind == "run_paused_by_operator"));
+        assert!(driver.resume_operator_pause(id, None).is_err());
+    }
+
+    #[test]
+    fn operator_pause_from_another_engine_is_seen_before_the_next_step() {
+        let store = Arc::new(crate::sop::SqliteRunStore::open_in_memory().unwrap());
+        let sop = test_sop("remote", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut driver = engine_with_sops(vec![sop.clone()]).with_store(store.clone());
+        let first = driver.start_run("remote", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        let mut other = engine_with_sops(vec![sop]).with_store(store.clone());
+        other.restore_runs();
+        other.request_pause(id, None).unwrap();
+        let action = driver.advance_step(id, completed(1, "once")).unwrap();
+        assert!(matches!(action, SopRunAction::Pending { step: 2, .. }));
+        assert_eq!(store.claim_counts("remote").unwrap(), (0, 0));
+        driver.resume_operator_pause(id, None).unwrap();
+        assert!(other.resume_operator_pause(id, None).is_err());
+        assert_eq!(store.claim_counts("remote").unwrap(), (1, 1));
     }
 
     /// A cancel requested through another engine lands while the driver's
@@ -15386,6 +16760,7 @@ mod tests {
     /// keeping real expiring claims, so maintenance tests can prove retained
     /// claims are renewed rather than reaped.
     struct FailingSaveLeasedStore {
+        before_park: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
         inner: InMemoryRunStore,
         claims: std::sync::Mutex<std::collections::HashMap<String, ClaimToken>>,
         fail_save: std::sync::atomic::AtomicBool,
@@ -15398,6 +16773,7 @@ mod tests {
     impl FailingSaveLeasedStore {
         fn healthy() -> Self {
             Self {
+                before_park: Default::default(),
                 inner: InMemoryRunStore::new(),
                 claims: std::sync::Mutex::new(std::collections::HashMap::new()),
                 fail_save: std::sync::atomic::AtomicBool::new(false),
@@ -15410,6 +16786,7 @@ mod tests {
         }
         fn new() -> Self {
             Self {
+                before_park: Default::default(),
                 inner: InMemoryRunStore::new(),
                 claims: std::sync::Mutex::new(std::collections::HashMap::new()),
                 fail_save: std::sync::atomic::AtomicBool::new(true),
@@ -15422,6 +16799,7 @@ mod tests {
         }
         fn finish_fails() -> Self {
             Self {
+                before_park: Default::default(),
                 inner: InMemoryRunStore::new(),
                 claims: std::sync::Mutex::new(std::collections::HashMap::new()),
                 fail_save: std::sync::atomic::AtomicBool::new(false),
@@ -15434,6 +16812,7 @@ mod tests {
         }
         fn finish_and_marker_fail() -> Self {
             Self {
+                before_park: Default::default(),
                 inner: InMemoryRunStore::new(),
                 claims: std::sync::Mutex::new(std::collections::HashMap::new()),
                 fail_save: std::sync::atomic::AtomicBool::new(false),
@@ -15488,6 +16867,12 @@ mod tests {
             r: &PersistedRun,
             e: &SopEventRecord,
         ) -> Result<u64, StoreError> {
+            // Force a competing write between the driver's check and park CAS.
+            if e.kind == "run_paused_by_operator"
+                && let Some(hook) = self.before_park.lock().take()
+            {
+                hook();
+            }
             if self.should_fail_save() {
                 Err(StoreError::Backend("injected save_run failure".into()))
             } else {
@@ -15557,6 +16942,23 @@ mod tests {
             };
             claims.insert(run_id.to_string(), token.clone());
             Ok(Some(token))
+        }
+        fn try_claim_abandoned_pause(
+            &self,
+            id: &str,
+            sop: &str,
+            revision: u64,
+        ) -> Result<bool, StoreError> {
+            if self.load_run(id)?.is_some_and(|r| r.revision == revision)
+                && self
+                    .expired_claims(&now_iso8601())?
+                    .iter()
+                    .any(|t| t.run_id == id)
+            {
+                self.renew_claim_for_restore(id, sop)?;
+                return Ok(true);
+            }
+            Ok(false)
         }
         fn renew_claim_for_restore(
             &self,

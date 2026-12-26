@@ -576,6 +576,44 @@ impl SopRunStore for SqliteRunStore {
         Ok(token)
     }
 
+    fn try_claim_abandoned_pause(
+        &self,
+        run_id: &str,
+        sop_name: &str,
+        revision: u64,
+    ) -> Result<bool, StoreError> {
+        let g = self.lock()?;
+        let now = Utc::now();
+        let token = ClaimToken {
+            run_id: run_id.to_owned(),
+            sop_name: sop_name.to_owned(),
+            claimed_at: now.to_rfc3339(),
+            lease_expires: (now + Duration::seconds(DEFAULT_CLAIM_LEASE_SECS)).to_rfc3339(),
+            holder: format!("pid-{}", std::process::id()),
+        };
+        // The heartbeat updates the indexed lease column, not the token JSON.
+        // Check it and the run revision in the same write as the reservation.
+        let changed = g
+            .execute(
+                "INSERT INTO sop_claims (run_id, sop_name, lease_expires, json)
+             SELECT run_id, ?2, ?3, ?4 FROM sop_runs
+             WHERE run_id=?1 AND revision=?5 AND terminal=0
+             ON CONFLICT(run_id) DO UPDATE SET
+                 lease_expires=excluded.lease_expires, json=excluded.json
+             WHERE sop_claims.lease_expires <= ?6",
+                params![
+                    run_id,
+                    sop_name,
+                    token.lease_expires,
+                    serde_json::to_string(&token)?,
+                    revision,
+                    token.claimed_at
+                ],
+            )
+            .map_err(sql_err)?;
+        Ok(changed == 1)
+    }
+
     fn mark_claim_retained_after_terminal_rollback(&self, run_id: &str) -> Result<(), StoreError> {
         let g = self.lock()?;
         let raw: Option<String> = g
