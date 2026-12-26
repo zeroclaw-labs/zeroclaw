@@ -1,10 +1,7 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { Gauge } from 'lucide-react';
-import { AUTH_EVENTS, subscribeOidcSession } from '@/lib/auth';
+import { useId, useSyncExternalStore } from 'react';
 import {
-  CodexUsageChecker,
+  type CodexUsageChecker,
   formatPercent,
-  type CodexUsageFetcher,
   type CodexUsageOk,
   type CodexUsageWindow,
 } from '@/lib/codexUsage.logic';
@@ -26,11 +23,11 @@ function WindowRow({ label, window }: { label: string; window: CodexUsageWindow 
     window.resets_at ? localTime(window.resets_at) : t('agent.codex_usage_unknown'),
   );
   return (
-    <div className="flex flex-col gap-0.5">
+    <div className="grid grid-cols-[1fr_auto] gap-x-2 gap-y-0.5">
       <dt className="text-pc-text-secondary">{label}</dt>
-      <dd className="text-pc-text">
-        {used}
-        <span className="block text-pc-text-secondary">{reset}</span>
+      <dd className="contents">
+        <span className="font-medium tabular-nums text-pc-text">{used}</span>
+        <span className="col-span-2 text-pc-text-secondary">{reset}</span>
       </dd>
     </div>
   );
@@ -53,124 +50,40 @@ function Windows({ usage }: { usage: CodexUsageOk }) {
   );
 }
 
-/**
- * Operator-only, on-demand Codex subscription usage, beside the model picker.
- * Nothing is requested until "Check Codex usage" is pressed. The chat socket
- * owns the route; loading the model picker's label doesn't change it.
- */
-export default function CodexUsage({
-  agentAlias,
-  modelInfoVersion,
-  switching,
-  connected,
-  busy,
-  sessionId,
-  fetchUsage,
-}: {
-  agentAlias: string;
-  modelInfoVersion: number;
-  switching: boolean;
-  connected: boolean;
+export default function CodexUsage({ checker, busy, onRefresh }: {
+  checker: CodexUsageChecker;
   busy: boolean;
-  sessionId: string;
-  fetchUsage: CodexUsageFetcher;
+  onRefresh: () => void;
 }) {
-  const checker = useMemo(() => new CodexUsageChecker(fetchUsage), [fetchUsage]);
   const state = useSyncExternalStore(
     (listener) => checker.subscribe(listener),
     () => checker.state,
   );
-  const [open, setOpen] = useState(false);
-  const panelId = useId();
-  const rootRef = useRef<HTMLDivElement>(null);
-  const buttonRef = useRef<HTMLButtonElement>(null);
-
-  // Before paint: an old result must not flicker under a new chat/route.
-  useLayoutEffect(() => {
-    checker.reset();
-  }, [checker, agentAlias, modelInfoVersion, sessionId, connected, busy, switching]);
-
-  useLayoutEffect(() => {
-    const clear = () => checker.reset();
-    const unsubscribe = subscribeOidcSession(clear);
-    const events = [...Object.values(AUTH_EVENTS), 'storage', 'blur', 'pagehide'];
-    events.forEach((name) => window.addEventListener(name, clear));
-    document.addEventListener('visibilitychange', clear);
-    return () => {
-      unsubscribe();
-      events.forEach((name) => window.removeEventListener(name, clear));
-      document.removeEventListener('visibilitychange', clear);
-      clear();
-    };
-  }, [checker]);
-
-  useEffect(() => {
-    if (!open) return;
-    const close = () => { checker.reset(); setOpen(false); };
-    const onDown = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) close();
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
-      close();
-      const active = document.activeElement;
-      if (!active || active === document.body || rootRef.current?.contains(active)) {
-        buttonRef.current?.focus();
-      }
-    };
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [open, checker]);
+  const headingId = useId();
 
   const loading = state.kind === 'loading';
   const usage = state.kind === 'ok' ? state.usage : null;
 
   return (
-    <div className="min-w-0 @xl/chat-header:relative" ref={rootRef}>
-      <button
-        ref={buttonRef}
-        type="button"
-        title={t('agent.codex_usage')}
-        onClick={() => { checker.reset(); setOpen(!open); }}
-        aria-expanded={open}
-        aria-controls={open ? panelId : undefined}
-        className="flex max-w-full items-center gap-1.5 px-3 h-7 rounded-[var(--radius-md)] text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary transition-colors hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+    <div role="group" aria-labelledby={headingId} className="flex flex-col gap-2 border-t border-pc-border pt-2">
+      <h2 id={headingId} className="text-sm font-semibold text-pc-text">
+        {t('agent.codex_usage_heading')}
+      </h2>
+      <Button
+        size="sm"
+        variant="ghost"
+        disabled={busy || loading}
+        onClick={onRefresh}
       >
-        <Gauge className="h-3 w-3 shrink-0" aria-hidden="true" />
-        <span className="truncate">{t('agent.codex_usage')}</span>
-      </button>
-
-      {open && (
-        <section
-          id={panelId}
-          aria-labelledby={`${panelId}-h`}
-          className="absolute start-0 @xl/chat-header:start-auto @xl/chat-header:end-0 mt-1.5 z-50 w-72 max-w-[100cqw] rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated p-3 text-xs shadow-[var(--pc-shadow-md)] flex flex-col gap-2"
-        >
-          <h2 id={`${panelId}-h`} className="text-sm font-semibold text-pc-text">
-            {t('agent.codex_usage_heading')}
-          </h2>
-          <p className="text-pc-text-secondary">{t('agent.codex_usage_note')}</p>
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={busy || loading}
-            onClick={() => void checker.check({ connected, switching })}
-          >
-            {loading ? t('agent.codex_usage_checking') : t('agent.codex_usage_check')}
-          </Button>
-          <div role="status" aria-live="polite" className="flex flex-col gap-2">
-            {busy && <p className="text-pc-text-secondary">{t('agent.codex_usage_busy')}</p>}
-            {state.kind === 'problem' && (
-              <p className="text-status-error">{t(`agent.codex_usage_p_${state.problem}`)}</p>
-            )}
-            {usage && <Windows usage={usage} />}
-          </div>
-        </section>
-      )}
+        {loading ? t('agent.codex_usage_checking') : t('agent.codex_usage_refresh')}
+      </Button>
+      <div role="status" aria-live="polite" className="flex flex-col gap-2">
+        {busy && <p className="text-pc-text-secondary">{t('agent.codex_usage_busy')}</p>}
+        {state.kind === 'problem' && (
+          <p className="text-status-error">{t(`agent.codex_usage_p_${state.problem}`)}</p>
+        )}
+        {usage && <Windows usage={usage} />}
+      </div>
     </div>
   );
 }

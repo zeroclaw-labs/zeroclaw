@@ -512,7 +512,7 @@ impl Tool for ReadImageTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wrappers::{PathGuardedTool, RateLimitedTool};
+    use crate::wrappers::{PathAccessMode, PathGuardedTool, RateLimitedTool};
     use std::path::{Component, Path, PathBuf};
     use tempfile::TempDir;
     use zeroclaw_config::autonomy::AutonomyLevel;
@@ -566,7 +566,11 @@ mod tests {
     fn wrapped_tool(workspace: std::path::PathBuf) -> Box<dyn Tool> {
         let security = workspace_security(workspace);
         Box::new(RateLimitedTool::new(
-            PathGuardedTool::new(ReadImageTool::new(security.clone()), security.clone()),
+            PathGuardedTool::new(
+                ReadImageTool::new(security.clone()),
+                security.clone(),
+                PathAccessMode::Read,
+            ),
             security,
         ))
     }

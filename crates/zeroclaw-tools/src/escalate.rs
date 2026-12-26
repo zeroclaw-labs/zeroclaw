@@ -264,10 +264,23 @@ impl Tool for EscalateToHumanTool {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let timeout_secs = args
-            .get("timeout_secs")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(DEFAULT_TIMEOUT_SECS);
+        // A value like "60" must not fall back to the default wait, or the
+        // tool blocks for minutes longer than the caller asked for.
+        let timeout_secs = match args.get("timeout_secs") {
+            None | Some(serde_json::Value::Null) => DEFAULT_TIMEOUT_SECS,
+            Some(raw) => match raw.as_u64() {
+                Some(value) => value,
+                None => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(crate::i18n::get_required_tool_string(
+                            "tool-escalate-to-human-timeout-secs-argument",
+                        )),
+                    });
+                }
+            },
+        };
 
         // Format the message
         let text = Self::format_message(urgency, &summary, context.as_deref());
@@ -2016,6 +2029,24 @@ mod tests {
         assert!(result.success, "error: {:?}", result.error);
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert!(calls[0].starts_with("wss:ask["));
+    }
+
+    #[tokio::test]
+    async fn non_integer_timeout_is_rejected_before_escalating() {
+        for timeout in [json!("9"), json!(9.5), json!(-1)] {
+            let mut args = waiting("high");
+            args["timeout_secs"] = timeout.clone();
+            let (result, calls) =
+                escalate_through_stub(crate::ask_user::answer_stub::Script::Answer("go"), args)
+                    .await;
+
+            assert!(!result.success, "timeout_secs {timeout} was accepted");
+            assert_eq!(
+                result.error.as_deref(),
+                Some("'timeout_secs' must be a non-negative whole number of seconds")
+            );
+            assert!(calls.is_empty(), "nothing is sent or asked: {calls:?}");
+        }
     }
 
     #[tokio::test]
