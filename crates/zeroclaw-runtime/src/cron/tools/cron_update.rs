@@ -213,7 +213,7 @@ impl Tool for CronUpdateTool {
                                 "channel": {
                                     "type": "string",
                                     "pattern": cron::cron_delivery_channel_pattern(),
-                                    "description": "Channel to deliver output to. Use '<type>.<alias>' (e.g. 'telegram.work'); a bare type resolves only while that type has one configured instance. Supported types: telegram, discord, slack, mattermost, matrix, xmpp, qq, whatsapp, webhook, lark, feishu, dingtalk, wechat, signal, email. Unlike cron_add, this patch is never filled in from the current conversation."
+                                    "description": "Channel to deliver output to. Use '<type>.<alias>' (e.g. 'telegram.work'); a bare type resolves only while that type has one configured instance. Supported types: telegram, discord, slack, mattermost, matrix, xmpp, qq, whatsapp, webhook, lark, feishu, dingtalk, wechat, signal, email, nostr. Unlike cron_add, this patch is never filled in from the current conversation."
                                 },
                                 "to": {
                                     "type": "string",
@@ -1094,6 +1094,8 @@ mod tests {
         assert!(channel.is_match("wechat"));
         assert!(channel.is_match("signal"));
         assert!(channel.is_match("email"));
+        assert!(channel.is_match("nostr"));
+        assert!(channel.is_match("nostr.home"));
         assert!(channel.is_match("xmpp"));
         assert!(channel.is_match("xmpp.work"));
         assert!(!channel.is_match("xmpp."));
