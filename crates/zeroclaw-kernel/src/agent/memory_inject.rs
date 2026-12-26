@@ -350,22 +350,26 @@ static ATTACHMENT_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::Lazy
     .expect("attachment marker regex must compile")
 });
 
-/// `[Document: name] /path` markers include the saved path right after the
-/// marker; remove the marker and its path token without stripping same-line
-/// user prose that follows.
+/// `[Document: name]` marker header; paired with `strip_document_markers` to
+/// also remove an immediately following saved path (including filenames with
+/// spaces) without stripping same-line user prose.
 static DOCUMENT_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(
-        r"(?i)\[\s*DOCUMENT\s*:[^\]]*\](?:[ \t]+(?:(?:/|~/|\.\.?[\\/]|[A-Za-z]:[\\/]|\\\\|[a-z][a-z0-9+.-]*://)\S*))?",
-    )
-    .expect("document marker regex must compile")
+    regex::Regex::new(r"(?i)\[\s*DOCUMENT\s*:([^\]]*)\]")
+        .expect("document marker regex must compile")
 });
+
+static DOCUMENT_PATH_PREFIX_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:/|~/|\.\.?[\\/]|[A-Za-z]:[\\/]|\\\\|[a-zA-Z][a-zA-Z0-9+.-]*://)")
+            .expect("document path prefix regex must compile")
+    });
 
 /// Build the automatic memory recall query from a raw turn message: drop
 /// inline attachment markers and file preview blocks, collapse whitespace, and
 /// cap the normalized output at `MAX_MEMORY_RECALL_QUERY_CHARS`.
 fn memory_recall_query(raw: &str) -> String {
     let without_preview = strip_file_previews(raw);
-    let without_documents = DOCUMENT_MARKER_RE.replace_all(&without_preview, " ");
+    let without_documents = strip_document_markers(&without_preview);
     let without_markers = ATTACHMENT_MARKER_RE.replace_all(&without_documents, " ");
     let mut query = String::with_capacity(MAX_MEMORY_RECALL_QUERY_CHARS);
     let mut chars = 0usize;
@@ -388,6 +392,88 @@ fn memory_recall_query(raw: &str) -> String {
         }
     }
     query
+}
+
+/// Strip `[Document: name]` markers and any immediately following saved path on
+/// the same line (including paths whose filename contains spaces), while
+/// preserving trailing user prose.
+fn strip_document_markers(raw: &str) -> Cow<'_, str> {
+    let Some(first) = DOCUMENT_MARKER_RE.captures(raw) else {
+        return Cow::Borrowed(raw);
+    };
+    let mut out = String::with_capacity(raw.len().min(MAX_MEMORY_RECALL_QUERY_CHARS * 2));
+    let mut cursor = 0usize;
+    let mut next_caps = Some(first);
+    while let Some(caps) = next_caps {
+        let Some(whole) = caps.get(0) else {
+            break;
+        };
+        out.push_str(raw.get(cursor..whole.start()).unwrap_or_default());
+        out.push(' ');
+        let name = caps.get(1).map_or("", |m| m.as_str()).trim();
+        let after_marker = whole.end();
+        cursor = after_marker
+            + document_path_tail_len(raw.get(after_marker..).unwrap_or_default(), name);
+        next_caps = DOCUMENT_MARKER_RE.captures_at(raw, cursor);
+    }
+    out.push_str(raw.get(cursor..).unwrap_or_default());
+    Cow::Owned(out)
+}
+
+/// Return the byte length of an optional same-line saved path immediately
+/// following a `[Document: name]` marker (including leading horizontal spaces).
+fn document_path_tail_len(rest: &str, doc_name: &str) -> usize {
+    let ws_len = rest
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    if ws_len == 0 {
+        return 0;
+    }
+    let after_ws = rest.get(ws_len..).unwrap_or_default();
+    let line_len = after_ws.find('\n').unwrap_or(after_ws.len());
+    let line = after_ws
+        .get(..line_len)
+        .unwrap_or_default()
+        .trim_end_matches('\r');
+    if !DOCUMENT_PATH_PREFIX_RE.is_match(line) {
+        return 0;
+    }
+
+    // Prefer matching up to the declared filename so paths containing spaces
+    // (e.g. `/tmp/telegram_files/annual report.pdf`) are stripped completely
+    // without eating a trailing same-line user question.
+    if !doc_name.is_empty() {
+        let mut search_from = 0usize;
+        while let Some(rel) = line.get(search_from..).and_then(|s| s.find(doc_name)) {
+            let start = search_from + rel;
+            let end = start + doc_name.len();
+            let prefix = line.get(..start).unwrap_or_default();
+            let valid_before = prefix
+                .bytes()
+                .last()
+                .is_some_and(|b| matches!(b, b'/' | b'\\' | b'_' | b'-'));
+            let valid_after = line
+                .get(end..)
+                .and_then(|s| s.bytes().next())
+                .is_none_or(|b| b.is_ascii_whitespace());
+            if valid_before && valid_after && !prefix.contains(" /") && !prefix.contains(" \\") {
+                return ws_len + end;
+            }
+            search_from = start + 1;
+            while search_from < line.len() && !line.is_char_boundary(search_from) {
+                search_from += 1;
+            }
+        }
+    }
+
+    // Fallback for content-addressed or renamed paths (e.g. sha256 hashes):
+    // strip the single whitespace-delimited path token.
+    let token_len = line
+        .bytes()
+        .take_while(|b| !b.is_ascii_whitespace())
+        .count();
+    ws_len + token_len
 }
 
 /// Remove each `[FILE:...]` fenced preview block while preserving text outside
@@ -1366,6 +1452,32 @@ mod tests {
         assert_eq!(
             memory_recall_query("Before [DOCUMENT:/doc.pdf] middle [PHOTO:/p.jpg] after"),
             "Before middle after"
+        );
+        assert_eq!(
+            memory_recall_query("[Document: report.pdf] /tmp/uploads/sha256_abc.pdf my report.pdf"),
+            "my report.pdf"
+        );
+    }
+
+    #[test]
+    fn memory_recall_query_strips_document_path_with_spaces_in_filename() {
+        assert!(
+            memory_recall_query(
+                "[Document: annual report.pdf] /tmp/telegram_files/annual report.pdf"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            memory_recall_query(
+                "[Document: annual report.pdf] /tmp/telegram_files/annual report.pdf summarize this"
+            ),
+            "summarize this"
+        );
+        assert_eq!(
+            memory_recall_query(
+                "[Document: annual report.pdf] /tmp/telegram_files/12345_annual report.pdf what changed?"
+            ),
+            "what changed?"
         );
     }
 
