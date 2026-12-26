@@ -215,9 +215,38 @@ leave a session `pending` until it installs the change and reports
 revision while the record still identifies the original change.
 
 Each profile owns its endpoint and model ID. Two profiles can point to the
-same endpoint and serve different models. Editing the shared profile itself,
-changing routes or sending a batch can still return `SESSION_BUSY`. Direct
-file edits and dashboard writes follow their existing reload rules.
+same endpoint and serve different models.
+
+A single `config/set` on an existing profile uses the same handoff for
+`temperature`, `max_tokens`, `timeout_secs`, `model`, `api_key` and `uri`. It
+reaches every session configured to use that setting, whether the profile is its
+own, a route or a fallback. When an edit waits for a turn that switches models
+itself, the session keeps that choice and its next turn combines it with the
+saved settings. If the chosen profile is gone by then, the session returns to
+its configured one. A session that uses a profile only because a turn switched
+to it does not follow edits to that profile. It can miss even an edit saved
+while it sets up the chosen model.
+
+If that model can't be set up with the saved settings, the session answers each
+prompt with `SESSION_BUSY`, and no model request goes out. The message names the
+profile, and the edit stays `pending`. Fix the profile or choose another model
+for the session. If the message says that the config changed meanwhile, send the
+prompt again.
+
+`applied_live` means the session's provider was rebuilt with the saved setting.
+The provider can still ignore it. OpenRouter, for example, always uses its own
+endpoint, so a saved `uri` changes nothing there.
+
+Status can also miss a setting that is in use. A fallback's `temperature` has no
+session record, because each session takes its temperature from its own profile.
+If another edit during the same turn makes that fallback the session's own
+profile, the session then uses the saved temperature without a record.
+
+Other profile fields, route changes and batches can still return
+`SESSION_BUSY`. An edit to another field does not reach a session that only
+falls back to that profile. A batch reaches such a session only if another
+entry rebuilds it. Direct file edits and dashboard writes follow their existing
+reload rules.
 
 ## Reload access
 

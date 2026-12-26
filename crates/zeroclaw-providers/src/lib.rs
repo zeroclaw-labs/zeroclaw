@@ -2183,7 +2183,7 @@ pub fn model_route_resolver(
 /// Routes whose three identity fields are all present. Config map editing
 /// creates a default route entry and fills its fields through separate
 /// writes; a staged entry is not yet a routing fact.
-fn materialized_model_routes(
+pub fn materialized_model_routes(
     model_routes: &[zeroclaw_config::schema::ModelRouteConfig],
 ) -> impl Iterator<Item = &zeroclaw_config::schema::ModelRouteConfig> {
     model_routes.iter().filter(|route| {

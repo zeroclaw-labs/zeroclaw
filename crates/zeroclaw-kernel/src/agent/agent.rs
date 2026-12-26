@@ -2255,6 +2255,13 @@ impl Agent {
         self.automatic_model_routing = false;
     }
 
+    /// Whether a turn chose the current model and RPC has yet to reconcile
+    /// that choice with an edit saved meanwhile.
+    #[doc(hidden)]
+    pub fn turn_model_switched(&self) -> bool {
+        self.switched_in_turn
+    }
+
     /// RPC consumes this signal once, while holding both the canonical session
     /// and its agent, before reconciling a queued profile with the last turn.
     #[doc(hidden)]

@@ -392,6 +392,36 @@ impl ModelProviders {
         hit
     }
 
+    /// Profiles a provider built from `start` can fall back to, with how many
+    /// links away each one is.
+    ///
+    /// Follows the links the provider constructor follows: at most
+    /// [`MAX_FALLBACK_DEPTH`] of them, skipping references that do not resolve.
+    /// The constructor prunes a cycle on each path. Taking every profile at its
+    /// shortest distance reaches the same set, including shared fallbacks.
+    pub fn fallback_links(&self, start: &str) -> std::collections::BTreeMap<String, usize> {
+        let mut links = std::collections::BTreeMap::new();
+        let mut frontier = vec![start.to_owned()];
+        for distance in 1..=MAX_FALLBACK_DEPTH {
+            let mut next = Vec::new();
+            for (_, _, profile) in frontier.iter().filter_map(|name| self.find_by_name(name)) {
+                for fallback in &profile.fallback {
+                    let Some((family, alias, _)) = self.find_by_name(fallback.as_str().trim())
+                    else {
+                        continue;
+                    };
+                    let name = format!("{family}.{alias}");
+                    if name != start && !links.contains_key(&name) {
+                        links.insert(name.clone(), distance);
+                        next.push(name);
+                    }
+                }
+            }
+            frontier = next;
+        }
+        links
+    }
+
     pub fn ensure(&mut self, family: &str, alias: &str) -> Option<&mut ModelProviderConfig> {
         macro_rules! emit_ensure {
             ($(($field:ident, $type_str:literal, $cfg_ty:ty)),+ $(,)?) => {
@@ -754,6 +784,41 @@ impl TranscriptionProviders {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_links_stop_where_a_provider_does() {
+        let mut models = ModelProviders::default();
+        for (alias, fallback) in [
+            ("a", vec!["openai.b", "openai.missing", "openai.a"]),
+            ("b", vec!["openai.c", "openai.a"]),
+            ("c", vec!["openai.d", "openai.b"]),
+            // `d` is three links from `a`, so its own fallback is out of reach.
+            ("d", vec!["openai.e"]),
+            ("e", vec!["openai.a"]),
+        ] {
+            models.ensure("openai", alias).unwrap().fallback =
+                fallback.into_iter().map(Into::into).collect();
+        }
+        let links = |models: &ModelProviders, start: &str| {
+            let links = models.fallback_links(start);
+            links
+                .into_iter()
+                .map(|(name, distance)| format!("{name}:{distance}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            links(&models, "openai.a"),
+            ["openai.b:1", "openai.c:2", "openai.d:3"]
+        );
+        // A second, shorter path brings `e` within reach.
+        let b = models.ensure("openai", "b").unwrap();
+        b.fallback.push("openai.d".into());
+        assert_eq!(
+            links(&models, "openai.a"),
+            ["openai.b:1", "openai.c:2", "openai.d:2", "openai.e:3"]
+        );
+        assert!(links(&models, "openai.missing").is_empty());
+    }
 
     #[test]
     fn model_iter_entries_sorts_aliases_within_each_slot() {
