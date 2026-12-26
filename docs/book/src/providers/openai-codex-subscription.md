@@ -310,8 +310,14 @@ The key is derived from the session key with the install's secret key
 (`.secret_key`), so the channel and user identifiers a session key contains are
 not sent, and the backend cannot confirm a guessed session key against it. It is
 the same after a daemon restart and different on every install. An install with
-no secret key sends no key, and so do requests made outside a conversation, such
-as a cron job.
+no secret key sends no key.
+
+For cron agent jobs, the Codex backend receives a separate key derived from
+the current turn ID, not a job name, prompt or conversation identifier. Tool
+rounds and provider retries in that turn reuse the key. A new invocation,
+including a scheduler retry, gets a new key even for the same job. This does
+not attach a job to a chat, change its memory scope or alter cost attribution.
+Outside a cron turn or a conversation the provider sends neither field.
 
 To check it, look at `cached_input_tokens` beside `input_tokens` in the cost
 log (see [Cost tracking](../ops/cost-tracking.md)); the field is omitted when a

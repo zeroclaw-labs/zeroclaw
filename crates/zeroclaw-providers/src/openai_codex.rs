@@ -32,6 +32,7 @@ const RESPONSES_HISTORY_KIND: &str = "responses_output_items";
 /// Domain-separation tag for the keyed conversation digest sent as the prompt
 /// cache key.
 const PROMPT_CACHE_KEY_DOMAIN: &str = "zeroclaw.openai_codex.prompt_cache_key.v1";
+const CRON_CACHE_KEY_DOMAIN: &str = "zeroclaw.openai_codex.cron_turn.v1";
 
 #[derive(Clone)]
 pub struct OpenAiCodexModelProvider {
@@ -230,8 +231,8 @@ impl OpenAiCodexModelProvider {
         crate::stream_idle_timeout(self.timeout_secs)
     }
 
-    /// Cache-affinity key for the calling conversation. `None` outside a
-    /// conversation, on a custom endpoint, and on an install with no secret key.
+    /// Cache-affinity key for one cron turn or the calling conversation.
+    /// Absent outside either scope, on a custom endpoint, or without an install key.
     ///
     /// The Codex backend picks a prompt cache per request unless the request
     /// says which conversation it belongs to. A tool loop re-sends the same
@@ -253,6 +254,16 @@ impl OpenAiCodexModelProvider {
     fn prompt_cache_key(&self) -> Option<String> {
         if self.custom_endpoint {
             return None;
+        }
+        if let Some(turn) = crate::dispatch::cron_turn() {
+            if turn.trim().is_empty() {
+                return None;
+            }
+            return crate::conversation_affinity::keyed_token(
+                self.auth.install_secrets(),
+                CRON_CACHE_KEY_DOMAIN,
+                &turn,
+            );
         }
         let scope = crate::conversation_affinity::scope()?;
         crate::conversation_affinity::keyed_token(
@@ -3489,6 +3500,11 @@ mod tests {
                 .await;
             let is_default = endpoint.is_none_or(|url| url == DEFAULT_CODEX_RESPONSES_URL);
             assert_eq!(key.is_some(), is_default, "endpoint: {endpoint:?}");
+            let cron = crate::dispatch::scope_cron_turn(Some("synthetic-run"), async {
+                provider.prompt_cache_key()
+            })
+            .await;
+            assert_eq!(cron.is_some(), is_default, "endpoint: {endpoint:?}");
         }
     }
 
@@ -3530,6 +3546,13 @@ mod tests {
     async fn install_without_a_secret_key_sends_no_prompt_cache_key() {
         let (provider, captured, server_handle, temp_dir, _proxy_guard) =
             mock_default_codex_provider(vec![ok_reply()]).await;
+        assert!(
+            crate::dispatch::scope_cron_turn(Some("synthetic-run"), async {
+                provider.prompt_cache_key()
+            })
+            .await
+            .is_none()
+        );
         let messages = vec![ChatMessage::user("hello")];
 
         zeroclaw_api::TOOL_LOOP_SESSION_KEY
@@ -3680,6 +3703,69 @@ mod tests {
         }
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cron_prompt_cache_key_is_per_turn_and_only_scopes_provider_requests() {
+        use crate::dispatch::scope_cron_turn;
+        let (provider, captured, server, _dir, _guard) =
+            mock_codex_provider_with_cache_affinity(vec![
+                ok_reply(),
+                MockCodexReply::Sse("data: not-json\n\ndata: [DONE]\n"),
+                ok_reply(),
+                MockCodexReply::Sse("data: {\"type\":\"response.completed\",\"response\":{\"output_text\":\"done\"}}\n\ndata: [DONE]\n"),
+                ok_reply(),
+                ok_reply(),
+            ]).await;
+        let messages = [ChatMessage::user("hello")];
+        let request = || ProviderChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking: None,
+            thinking_level: None,
+        };
+        let chat = || provider.chat(request(), "gpt-5-codex", None);
+        let first = "synthetic-run-one";
+        let second = "synthetic-run-two";
+        // Neither an isolated run nor a manually triggered run should set a
+        // session key. A manual caller's actual scope must survive the run.
+        scope_cron_turn(Some(first), chat()).await.unwrap();
+        assert!(provider.prompt_cache_key().is_none());
+        zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            .scope(Some(first.to_owned()), async {
+                scope_cron_turn(Some(first), chat()).await.unwrap();
+                scope_cron_turn(Some(first), async {
+                    let mut stream = provider.stream_chat(
+                        request(),
+                        "gpt-5-codex",
+                        None,
+                        StreamOptions::new(true),
+                    );
+                    while let Some(event) = stream.next().await {
+                        event.unwrap();
+                    }
+                })
+                .await;
+                scope_cron_turn(Some(second), chat()).await.unwrap();
+                chat().await.unwrap();
+            })
+            .await;
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 6);
+        let key = requests[0]["prompt_cache_key"].as_str().unwrap();
+        for body in &requests[1..4] {
+            assert_eq!(body["prompt_cache_key"], key);
+        }
+        assert_ne!(requests[4]["prompt_cache_key"].as_str().unwrap(), key);
+        assert_eq!(
+            requests[5]["prompt_cache_key"],
+            expected_prompt_cache_key(&provider, first)
+        );
+        assert_ne!(requests[5]["prompt_cache_key"], key);
+        for body in requests.iter() {
+            assert!(!body.to_string().contains(first) && !body.to_string().contains(second));
+        }
+        server.abort();
     }
 
     #[tokio::test]
