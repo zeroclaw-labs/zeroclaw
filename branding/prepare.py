@@ -1,6 +1,7 @@
 """Export a clean distribution from Git HEAD. Never write into a live checkout."""
 import io
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -147,6 +148,10 @@ def export(out):
     if git.returncode:
         raise RuntimeError("git archive failed")
     brand = tomllib.loads((out / "branding/brand.toml").read_text())
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*", brand["name"]):
+        raise ValueError("Invalid product command name")
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", brand["repository"]):
+        raise ValueError("Invalid repository slug")
     artwork(out, brand)
     dashboard(out, brand)
     applications(out, brand)
