@@ -11,13 +11,27 @@
 <p align="center">
   <a href="#build-the-fork">Build</a> ·
   <a href="#make-it-yours">Configure</a> ·
-  <a href="docs/book/src/architecture/overview.md">Architecture</a> ·
+  <a href="CONTRIBUTING.md">Develop</a> ·
+  <a href="AGENTS.md">Agents</a> ·
   <a href="#security">Security</a>
 </p>
 
 I want an agent I can run from a shell, point at a model I choose, and give just enough access for the task at hand. **0x1337Claw** is where I adapt [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw) to that setup.
 
 The [distribution build](branding/README.md) applies my branding to an isolated copy of the committed source. The Rust core, command syntax, workspace format and configuration keys stay compatible with ZeroClaw.
+
+## Project map
+
+| Area | Purpose |
+| --- | --- |
+| [ZeroClaw core](docs/book/src/contributing/architecture-map.md) | Runtime, protocols, configuration and upstream updates |
+| [Branding](branding/README.md) | Product identity, Linux launcher, icons and distribution build |
+| [Customizations](customizations/README.md) | Optional personal integrations and workflows |
+
+For development on Linux, open the repository root in your editor and start
+with the [short Git workflow](CONTRIBUTING.md). Coding agents should read
+[AGENTS.md](AGENTS.md) before editing. The technical book describes upstream
+ZeroClaw. Fork-specific setup and maintenance live here.
 
 ## Build the fork
 
@@ -54,13 +68,13 @@ For an interactive session, omit `-m` and the message. A plain `cargo build` sti
 | Give the agent access to files, a shell or the web | [Tools](docs/book/src/tools/overview.md) |
 | Talk to the agent outside the terminal | [Messaging channels](docs/book/src/channels/overview.md) |
 
-For code changes, use the [architecture map](docs/book/src/contributing/architecture-map.md) to find the relevant crate and the [contribution guide](docs/book/src/contributing/how-to.md) for validation steps.
+See the [dashboard and mobile previews](branding/README.md#interface-previews) or [start a personal extension](customizations/README.md).
 
 ## Security
 
 A hosted provider receives the prompts and context sent to it. Review tool permissions and workspace access before letting an agent work with sensitive files.
 
-[SECURITY.md](SECURITY.md) lists upstream reporting channels. The fork has no dedicated private reporting channel yet. Keep vulnerability details out of public issues.
+Follow the [private reporting guidance](SECURITY.md) for fork and upstream issues.
 
 ## Upstream and license
 

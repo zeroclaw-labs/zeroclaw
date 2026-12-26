@@ -95,8 +95,14 @@ tmp/
 # Coverage artifacts
 lcov.info
 
-# IDE's stuff
+# Local editor settings, agent sessions and machine credentials
 .idea
+/.vscode/
+/.zed/
+/.codex/
+/.opencode/
+/.aws/
+*.code-workspace
 
 # Wrangler cache
 .wrangler/

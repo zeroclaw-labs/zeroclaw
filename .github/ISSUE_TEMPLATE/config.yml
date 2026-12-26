@@ -1,20 +1,5 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Upstream ZeroClaw security reports
-    url: https://github.com/zeroclaw-labs/zeroclaw/security/policy
-    about: Please report security vulnerabilities privately via SECURITY.md policy.
-  - name: Upstream Discord help
-    url: https://www.zeroclaw.com/discord
-    about: Use Discord for quick back-and-forth setup or usage help that does not need durable tracking yet.
-  - name: Upstream GitHub Discussions
-    url: https://github.com/zeroclaw-labs/zeroclaw/discussions
-    about: Use Discussions for community-facing ideas, Q&A, show-and-tell, polls, and early design exploration.
-  - name: Contribution guide
-    url: https://github.com/pierelucas/0x1337Claw/blob/master/CONTRIBUTING.md
-    about: Please read contribution and PR requirements before opening an issue.
-  - name: RFC process
-    url: https://github.com/pierelucas/0x1337Claw/blob/master/docs/book/src/contributing/rfcs.md
-    about: Most work starts as an ordinary issue or PR. Read this only when a durable project-level decision may be required.
-  - name: PR workflow & reviewer expectations
-    url: https://github.com/pierelucas/0x1337Claw/blob/master/docs/book/src/maintainers/pr-workflow.md
-    about: Read risk-based PR tracks, CI gates, and merge criteria before filing feature requests.
+  - name: Security reporting
+    url: https://github.com/pierelucas/0x1337Claw/blob/master/SECURITY.md
+    about: Keep vulnerabilities and sensitive details out of public issues.
