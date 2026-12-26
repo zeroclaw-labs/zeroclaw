@@ -29,7 +29,7 @@ function humanize(key: string): string {
 export default function UnsavedChangesBanner() {
   const dirtyCount = useConfigDirtyCount();
   const dirtySections = useConfigDirtySections();
-  const { drafts, saveAll, discardAll } = useConfigDraft();
+  const { drafts, providerRegistrySaveState, saveAll, discardAll } = useConfigDraft();
   const invalidPath = invalidNumberDraftPath(drafts);
 
   const [labels, setLabels] = useState<Record<string, string>>({});
@@ -107,7 +107,7 @@ export default function UnsavedChangesBanner() {
               setError(null);
               setWarnings([]);
             }}
-            disabled={saving}
+            disabled={saving || providerRegistrySaveState === 'saving'}
           >
             <X className="h-3.5 w-3.5" />
             {t('unsaved_banner.discard_all')}
@@ -116,7 +116,7 @@ export default function UnsavedChangesBanner() {
             size="sm"
             variant="primary"
             onClick={() => void onSave()}
-            disabled={saving || invalidPath !== undefined}
+            disabled={saving || providerRegistrySaveState !== 'idle' || invalidPath !== undefined}
           >
             <Save className="h-3.5 w-3.5" />
             {saving ? t('unsaved_banner.saving') : t('unsaved_banner.save_all')}

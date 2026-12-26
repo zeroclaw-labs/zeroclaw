@@ -1,5 +1,5 @@
 use zeroclaw_api::model_provider::{ChatMessage, ChatRequest as ProviderChatRequest};
-use zeroclaw_providers::{ModelProviderRuntimeOptions, create_model_provider_with_options};
+use zeroclaw_providers::{ModelProviderRuntimeOptions, create_model_provider};
 
 #[tokio::test]
 #[ignore = "requires explicit Qwen credentials and a local MP4; makes a paid model request"]
@@ -16,7 +16,7 @@ async fn qwen_video_file_factory_to_real_provider() {
         provider_extra: Some(serde_json::json!({"enable_thinking": false})),
         ..Default::default()
     };
-    let provider = create_model_provider_with_options("qwen", Some(&key), &options).unwrap();
+    let provider = create_model_provider("qwen", Some(&key), &options).unwrap();
     let messages = [ChatMessage::user(format!(
         "Describe the visible movement in this video. Do not invent hidden events. [VIDEO:{path}]"
     ))];

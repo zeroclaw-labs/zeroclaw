@@ -80,8 +80,7 @@ async fn check_agent_turn(
         ..Default::default()
     };
     let provider =
-        zeroclaw_providers::create_model_provider_with_options("qwen", Some("test-only"), &options)
-            .unwrap();
+        zeroclaw_providers::create_model_provider("qwen", Some("test-only"), &options).unwrap();
     let mut agent = agent(provider, tool, policy, prompt_mode);
     let answer = agent
         .turn("Obtain the event clip and describe visible motion")

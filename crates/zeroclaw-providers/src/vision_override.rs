@@ -7,6 +7,7 @@ use super::traits::{
 };
 use async_trait::async_trait;
 use futures_util::stream::BoxStream;
+use zeroclaw_api::model_provider::CallSampling;
 use zeroclaw_api::model_provider::ModelInfo;
 
 /// Transparent decorator for factory-owned provider metadata.
@@ -174,9 +175,25 @@ impl ModelProvider for VisionOverrideProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<String> {
+        self.chat_with_system_with_sampling(
+            system_prompt,
+            message,
+            model,
+            CallSampling::Explicit(temperature),
+        )
+        .await
+    }
+
+    async fn chat_with_system_with_sampling(
+        &self,
+        system_prompt: Option<&str>,
+        message: &str,
+        model: &str,
+        temperature: CallSampling,
+    ) -> anyhow::Result<String> {
         mark_current_dispatch_composite();
         ProviderDispatch::from_ref(&*self.inner)
-            .chat_with_system(system_prompt, message, model, temperature)
+            .chat_with_system_with_sampling(system_prompt, message, model, temperature)
             .await
     }
 
@@ -186,9 +203,19 @@ impl ModelProvider for VisionOverrideProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<String> {
+        self.chat_with_history_with_sampling(messages, model, CallSampling::Explicit(temperature))
+            .await
+    }
+
+    async fn chat_with_history_with_sampling(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        temperature: CallSampling,
+    ) -> anyhow::Result<String> {
         mark_current_dispatch_composite();
         ProviderDispatch::from_ref(&*self.inner)
-            .chat_with_history(messages, model, temperature)
+            .chat_with_history_with_sampling(messages, model, temperature)
             .await
     }
 
@@ -198,7 +225,17 @@ impl ModelProvider for VisionOverrideProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ChatResponse> {
-        self.chat_with_tool_round_policy(
+        self.chat_with_sampling(request, model, CallSampling::Explicit(temperature))
+            .await
+    }
+
+    async fn chat_with_sampling(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: CallSampling,
+    ) -> anyhow::Result<ChatResponse> {
+        self.chat_with_sampling_and_tool_round_policy(
             request,
             model,
             temperature,
@@ -214,9 +251,25 @@ impl ModelProvider for VisionOverrideProvider {
         temperature: Option<f64>,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> anyhow::Result<ChatResponse> {
+        self.chat_with_sampling_and_tool_round_policy(
+            request,
+            model,
+            CallSampling::Explicit(temperature),
+            policy,
+        )
+        .await
+    }
+
+    async fn chat_with_sampling_and_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: CallSampling,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> anyhow::Result<ChatResponse> {
         mark_current_dispatch_composite();
         ProviderDispatch::from_ref(&*self.inner)
-            .chat_with_tool_round_policy(request, model, temperature, policy)
+            .chat_with_sampling_and_tool_round_policy(request, model, temperature, policy)
             .await
     }
 
@@ -234,6 +287,20 @@ impl ModelProvider for VisionOverrideProvider {
             .await
     }
 
+    async fn chat_with_sampling_and_attempt_budget(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: CallSampling,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        mark_current_dispatch_composite();
+        ProviderDispatch::from_ref(&*self.inner)
+            .chat_with_sampling_and_attempt_budget(request, model, temperature, policy, budget)
+            .await
+    }
+
     async fn chat_with_tools(
         &self,
         messages: &[ChatMessage],
@@ -241,9 +308,25 @@ impl ModelProvider for VisionOverrideProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ChatResponse> {
+        self.chat_with_tools_with_sampling(
+            messages,
+            tools,
+            model,
+            CallSampling::Explicit(temperature),
+        )
+        .await
+    }
+
+    async fn chat_with_tools_with_sampling(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        model: &str,
+        temperature: CallSampling,
+    ) -> anyhow::Result<ChatResponse> {
         mark_current_dispatch_composite();
         ProviderDispatch::from_ref(&*self.inner)
-            .chat_with_tools(messages, tools, model, temperature)
+            .chat_with_tools_with_sampling(messages, tools, model, temperature)
             .await
     }
 
@@ -255,8 +338,25 @@ impl ModelProvider for VisionOverrideProvider {
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> BoxStream<'static, StreamResult<StreamChunk>> {
+        self.stream_chat_with_system_with_sampling(
+            system_prompt,
+            message,
+            model,
+            CallSampling::Explicit(temperature),
+            options,
+        )
+    }
+
+    fn stream_chat_with_system_with_sampling(
+        &self,
+        system_prompt: Option<&str>,
+        message: &str,
+        model: &str,
+        temperature: CallSampling,
+        options: StreamOptions,
+    ) -> BoxStream<'static, StreamResult<StreamChunk>> {
         stream_as_dispatch_composite(
-            ProviderDispatch::from_ref(&*self.inner).stream_chat_with_system(
+            ProviderDispatch::from_ref(&*self.inner).stream_chat_with_system_with_sampling(
                 system_prompt,
                 message,
                 model,
@@ -273,8 +373,23 @@ impl ModelProvider for VisionOverrideProvider {
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> BoxStream<'static, StreamResult<StreamChunk>> {
+        self.stream_chat_with_history_with_sampling(
+            messages,
+            model,
+            CallSampling::Explicit(temperature),
+            options,
+        )
+    }
+
+    fn stream_chat_with_history_with_sampling(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        temperature: CallSampling,
+        options: StreamOptions,
+    ) -> BoxStream<'static, StreamResult<StreamChunk>> {
         stream_as_dispatch_composite(
-            ProviderDispatch::from_ref(&*self.inner).stream_chat_with_history(
+            ProviderDispatch::from_ref(&*self.inner).stream_chat_with_history_with_sampling(
                 messages,
                 model,
                 temperature,
@@ -290,7 +405,17 @@ impl ModelProvider for VisionOverrideProvider {
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> BoxStream<'static, StreamResult<StreamEvent>> {
-        self.stream_chat_with_tool_round_policy(
+        self.stream_chat_with_sampling(request, model, CallSampling::Explicit(temperature), options)
+    }
+
+    fn stream_chat_with_sampling(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: CallSampling,
+        options: StreamOptions,
+    ) -> BoxStream<'static, StreamResult<StreamEvent>> {
+        self.stream_chat_with_sampling_and_tool_round_policy(
             request,
             model,
             temperature,
@@ -307,14 +432,32 @@ impl ModelProvider for VisionOverrideProvider {
         options: StreamOptions,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> BoxStream<'static, StreamResult<StreamEvent>> {
+        self.stream_chat_with_sampling_and_tool_round_policy(
+            request,
+            model,
+            CallSampling::Explicit(temperature),
+            options,
+            policy,
+        )
+    }
+
+    fn stream_chat_with_sampling_and_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: CallSampling,
+        options: StreamOptions,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> BoxStream<'static, StreamResult<StreamEvent>> {
         stream_as_dispatch_composite(
-            ProviderDispatch::from_ref(&*self.inner).stream_chat_with_tool_round_policy(
-                request,
-                model,
-                temperature,
-                options,
-                policy,
-            ),
+            ProviderDispatch::from_ref(&*self.inner)
+                .stream_chat_with_sampling_and_tool_round_policy(
+                    request,
+                    model,
+                    temperature,
+                    options,
+                    policy,
+                ),
         )
     }
 }

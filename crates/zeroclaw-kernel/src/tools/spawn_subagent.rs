@@ -271,7 +271,10 @@ fn resolve_model_hint(
         },
     };
     match config.model_routes.iter().find(|route| route.hint == hint) {
-        Some(route) => Ok(Some((route.model_provider.clone(), route.model.clone()))),
+        Some(route) => Ok(Some((
+            route.model_ref.clone(),
+            route.effective_model(config),
+        ))),
         None => {
             let known: Vec<&str> = config
                 .model_routes
@@ -542,17 +545,6 @@ impl Tool for SpawnSubagentTool {
 
         let run_id = uuid::Uuid::new_v4().to_string();
 
-        // Sampling belongs to the provider that serves the run: a routed
-        // subagent takes its route's temperature, not its parent's.
-        let temperature: Option<f64> = match provider_override.as_deref() {
-            Some(provider_ref) => provider_ref
-                .split_once('.')
-                .and_then(|(ty, alias)| config.providers.models.find(ty, alias))
-                .and_then(|e| e.temperature),
-            None => config
-                .model_provider_for_agent(&self.parent_alias)
-                .and_then(|e| e.temperature),
-        };
         let session_path = std::path::PathBuf::from(format!("subagent-{run_id}"));
 
         let mut run_overrides =
@@ -597,51 +589,20 @@ impl Tool for SpawnSubagentTool {
         // configurable agentic timeout hierarchy used by `delegate`:
         // agent runtime profile `agentic_timeout_secs` -> `[delegate].agentic_timeout_secs`.
         let bound = self.capabilities.get().cloned();
-        let config = (*config).clone();
         let timeout_secs = resolve_subagent_timeout_secs(&config, &self.parent_alias);
         let subagent_turn = Box::pin(scope!(
             agent_alias: parent_alias,
             session_key: run_id,
             =>
             async {
-                match bound {
-                    Some(bound) => {
-                        crate::agent::run_with_capabilities(
-                            config,
-                            bound.capabilities,
-                            bound.principal,
-                            &self.parent_alias,
-                            Some(prompt),
-                            provider_override,
-                            model_override,
-                            temperature,
-                            vec![],
-                            false,
-                            Some(session_path),
-                            None,
-                            zeroclaw_api::ingress::TurnOrigin::SubTurn,
-                            run_overrides,
-                        )
-                        .await
-                    }
-                    None => {
-                        crate::agent::run(
-                            config,
-                            &self.parent_alias,
-                            Some(prompt),
-                            provider_override,
-                            model_override,
-                            temperature,
-                            vec![],
-                            false,
-                            Some(session_path),
-                            None,
-                            zeroclaw_api::ingress::TurnOrigin::SubTurn,
-                            run_overrides,
-                        )
-                        .await
-                    }
-                }
+                let mut request = crate::agent::AgentRunRequest::new(&self.parent_alias);
+                request.message = Some(prompt);
+                request.model.provider = provider_override.as_deref();
+                request.model.model = model_override.as_deref();
+                request.session_state_file = Some(session_path);
+                request.origin = zeroclaw_api::ingress::TurnOrigin::SubTurn;
+                request.capabilities = bound;
+                crate::agent::run_with_request(config, request, run_overrides).await
             }
         ));
         let scoped_turn =
@@ -1257,13 +1218,17 @@ mod tests {
     /// profile does not do on its own.
     fn config_with_route(alias: &str, hint: &str) -> (TempDir, Config) {
         let (tmp, mut config) = config_with_agent(alias);
+        zeroclaw_config::migration::bind_test_route_model(
+            &mut config,
+            "custom.light",
+            "light-model",
+            None,
+        );
         config
             .model_routes
             .push(zeroclaw_config::schema::ModelRouteConfig {
                 hint: hint.into(),
-                model_provider: "custom.light".into(),
-                model: "light-model".into(),
-                ..Default::default()
+                model_ref: "custom.light".into(),
             });
         authorize_model_switch(&mut config);
         (tmp, config)
@@ -1345,9 +1310,7 @@ mod tests {
             .model_routes
             .push(zeroclaw_config::schema::ModelRouteConfig {
                 hint: "light".into(),
-                model_provider: "custom.light".into(),
-                model: "light-model".into(),
-                ..Default::default()
+                model_ref: "custom.light".into(),
             });
         let tool = SpawnSubagentTool::new(
             Arc::new(config),
@@ -1580,9 +1543,7 @@ mod tests {
             .model_routes
             .push(zeroclaw_config::schema::ModelRouteConfig {
                 hint: "light".into(),
-                model_provider: "ollama.light".into(),
-                model: "light-model".into(),
-                ..Default::default()
+                model_ref: "ollama.light".into(),
             });
         config
     }
@@ -1790,16 +1751,12 @@ mod tests {
         // The route's provider is unreachable, so only a fallback could answer.
         let mut config = routed_dispatch_config(tmp.path(), &parent_uri, "http://127.0.0.1:9");
         authorize_model_switch(&mut config);
-        config
-            .providers
-            .models
-            .ollama
-            .get_mut("light")
-            .expect("route provider")
-            .base
-            .fallback = vec![zeroclaw_config::providers::ModelProviderRef::new(
-            "ollama.cloud",
-        )];
+        config.providers.fallback.insert(
+            zeroclaw_config::provider_registry::ModelRef::new("ollama.light"),
+            vec![zeroclaw_config::provider_registry::ModelRef::new(
+                "ollama.cloud",
+            )],
+        );
         config.providers.models.ollama.insert(
             "cloud".into(),
             OllamaModelProviderConfig {
@@ -1869,15 +1826,11 @@ mod tests {
         config.model_routes = vec![
             ModelRouteConfig {
                 hint: "local".into(),
-                model_provider: "ollama.parent".into(),
-                model: "parent-model".into(),
-                ..Default::default()
+                model_ref: "ollama.parent".into(),
             },
             ModelRouteConfig {
                 hint: "cloud".into(),
-                model_provider: "ollama.cloud".into(),
-                model: "cloud-model".into(),
-                ..Default::default()
+                model_ref: "ollama.cloud".into(),
             },
         ];
         config.runtime_profiles.insert(

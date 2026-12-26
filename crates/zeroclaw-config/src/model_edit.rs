@@ -85,92 +85,151 @@ impl Config {
         tokio::task::spawn_blocking(move || {
             // Parse errors can quote the offending TOML line. The guard's
             // errors are returned to the caller through config/set.
-            let mut disk = Box::new(
-                crate::migration::migrate_to_current(&raw).map_err(|_| ModelEditError::ParseDisk)?,
+            let disk = Box::new(
+                crate::migration::migrate_to_current(&raw)
+                    .map_err(|_| ModelEditError::ParseDisk)?,
             );
             if disk.agent(&alias).map(|a| &a.model_provider)
                 != source.agent(&alias).map(|a| &a.model_provider)
             {
                 return Err(ModelEditError::AgentSelectionDrift);
             }
+            // Follow exact model references, including route targets and transitive
+            // fallbacks. Unrelated connections must never trigger a credential read.
+            let mut saved = disk
+                .provider_registry_for_diagnostics()
+                .map_err(|_| ModelEditError::ParseDisk)?;
+            let mut pending = vec![crate::provider_registry::ModelRef::from(target.as_str())];
+            pending.extend(
+                disk.model_routes
+                    .iter()
+                    .map(|route| route.model_ref.as_str().into()),
+            );
+            let mut visited = std::collections::BTreeSet::new();
+            let mut paths = std::collections::BTreeSet::new();
+            let mut include = |section: &str, id: &str| {
+                let id = id.replace('~', "~0").replace('/', "~1");
+                paths.insert(format!("/providers/{section}/{id}"));
+            };
+            while let Some(key) = pending.pop() {
+                if !visited.insert(key.clone()) {
+                    continue;
+                }
+                let model = saved
+                    .models
+                    .get(&key)
+                    .ok_or(ModelEditError::ProviderReferenceDrift)?;
+                include("models", key.as_str());
+                include("fallback", key.as_str());
+                include("connections", model.provider().as_str());
+                let connection = saved
+                    .connections
+                    .get(model.provider())
+                    .ok_or(ModelEditError::MissingProviderProfile)?;
+                if let Some((Some(preset), _)) = connection.chat_defaults() {
+                    include("model_presets", preset.as_str());
+                }
+                if let crate::provider_registry::ModelDefinition::Chat(chat) = model
+                    && let Some(preset) = &chat.preset
+                {
+                    include("model_presets", preset.as_str());
+                }
+                if let Some(next) = saved.fallback.get(&key) {
+                    pending.extend(next.iter().cloned());
+                }
+            }
             // Unwind environment injection first, then restore op:// references.
             // Compare these references literally, without executing a subprocess.
-            let overrides = std::mem::take(&mut source.pre_override_snapshots);
-            let external = std::mem::take(&mut source.onepassword_reference_snapshots);
-            let restore = |config: &mut Config, prefix: &str| -> Result<(), ModelEditError> {
-                for (path, original) in overrides.iter().chain(&external) {
-                    if path.starts_with(prefix) {
-                        config
-                            .set_prop(path, original)
-                            .map_err(|_| ModelEditError::RestoreSettings)?;
-                    }
-                }
-                Ok(())
+            let mut overrides = std::mem::take(&mut source.pre_override_snapshots);
+            let mut external = std::mem::take(&mut source.onepassword_reference_snapshots);
+            let relevant = |path: &str| {
+                path == "model_routes"
+                    || path.starts_with("model_routes.")
+                    || paths.iter().any(|prefix| {
+                        path.strip_prefix(prefix.as_str())
+                            .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+                    })
             };
-            restore(&mut source, "model_routes.")?;
+            overrides.retain(|path, _| relevant(path));
+            external.retain(|path, _| relevant(path));
+            crate::env_overrides::mask_env_overrides_for_save(&mut source, &overrides)
+                .map_err(|_| ModelEditError::RestoreSettings)?;
+            crate::schema::restore_onepassword_references_for_save(
+                &mut source,
+                &external,
+                &Default::default(),
+            )
+            .map_err(|_| ModelEditError::RestoreSettings)?;
             let root = source
                 .config_path
                 .parent()
                 .ok_or(ModelEditError::MissingConfigDir)?;
-            // Use the same #[secret] traversal as normal loading, scoped to
-            // the selected dependency graph and without resolving op://.
             let store = SecretStore::for_local_comparison(root, disk.secrets.encrypt);
-            let mut pending = vec![target];
-            for route in &mut disk.model_routes {
-                route
-                    .decrypt_secrets(&store)
-                    .map_err(|_| ModelEditError::RouteCredentials)?;
-                pending.push(route.model_provider.clone());
-            }
-            if serde_json::to_value(&disk.model_routes).map_err(|_| ModelEditError::CompareSettings)?
+            if serde_json::to_value(&disk.model_routes)
+                .map_err(|_| ModelEditError::CompareSettings)?
                 != serde_json::to_value(&source.model_routes)
                     .map_err(|_| ModelEditError::CompareSettings)?
             {
                 return Err(ModelEditError::RoutesDrift);
             }
-            // Route construction also uses the target's transitive fallbacks.
-            // Ignore unrelated profiles, even when they have changed on disk.
-            let mut visited = std::collections::HashSet::new();
-            let saved = &mut disk.providers.models;
-            while let Some(key) = pending.pop() {
-                let resolve = |c: &crate::providers::ModelProviders| {
-                    c.find_by_name(key.trim())
-                        .map(|(family, name, _)| (family, name))
-                };
-                let resolved = resolve(saved);
-                if resolved != resolve(&source.providers.models) {
+            let current = source
+                .provider_registry_for_diagnostics()
+                .map_err(|_| ModelEditError::CompareSettings)?;
+            let mut decrypted = std::collections::BTreeSet::new();
+            for key in visited {
+                let route_only = key.as_str() != target
+                    && disk
+                        .model_routes
+                        .iter()
+                        .any(|route| route.model_ref.as_str() == key.as_str());
+                let (Some(model), Some(expected)) =
+                    (saved.models.get(&key), current.models.get(&key))
+                else {
                     return Err(ModelEditError::ProviderReferenceDrift);
-                }
-                let Some((family, name)) = resolved else {
-                    continue;
                 };
-                if !visited.insert((family, name.clone())) {
-                    continue;
+                let provider = model.provider();
+                let connection = saved
+                    .connections
+                    .get_mut(provider)
+                    .ok_or(ModelEditError::MissingProviderProfile)?;
+                if decrypted.insert(provider.clone()) {
+                    connection
+                        .decrypt_secrets(&store, "providers.connections")
+                        .map_err(|_| {
+                            if route_only {
+                                ModelEditError::RouteCredentials
+                            } else {
+                                ModelEditError::ProviderCredentials
+                            }
+                        })?;
                 }
-                if !overrides.is_empty() || !external.is_empty() {
-                    restore(
-                        &mut source,
-                        &format!("providers.models.{family}.{name}."),
-                    )?;
-                }
-                macro_rules! unchanged {
-                    ($(($field:ident, $kind:literal, $ty:ty)),+ $(,)?) => {
-                        match family {
-                            $($kind => {
-                                let profile = saved.$field.get_mut(&name).ok_or(ModelEditError::MissingProviderProfile)?;
-                                profile.decrypt_secrets(&store)
-                                    .map_err(|_| ModelEditError::ProviderCredentials)?;
-                                pending.extend(profile.base.fallback.iter().map(ToString::to_string));
-                                serde_json::to_value(profile).map_err(|_| ModelEditError::CompareSettings)?
-                                    == serde_json::to_value(source.providers.models.$field.get(&name))
-                                        .map_err(|_| ModelEditError::CompareSettings)?
-                            },)+
-                            _ => false,
-                        }
-                    };
-                }
-                if !crate::for_each_model_provider_slot!(unchanged) {
-                    return Err(ModelEditError::ProviderSettingsDrift);
+                let preset = match model {
+                    crate::provider_registry::ModelDefinition::Chat(chat) => chat.preset.as_ref(),
+                    _ => None,
+                };
+                let defaults = connection.chat_defaults().and_then(|(preset, _)| preset);
+                let left = (
+                    model,
+                    Some(&*connection),
+                    saved.fallback.get(&key),
+                    preset.and_then(|p| saved.model_presets.get(p)),
+                    defaults.and_then(|p| saved.model_presets.get(p)),
+                );
+                let right = (
+                    expected,
+                    current.connections.get(provider),
+                    current.fallback.get(&key),
+                    preset.and_then(|p| current.model_presets.get(p)),
+                    defaults.and_then(|p| current.model_presets.get(p)),
+                );
+                if serde_json::to_value(left).map_err(|_| ModelEditError::CompareSettings)?
+                    != serde_json::to_value(right).map_err(|_| ModelEditError::CompareSettings)?
+                {
+                    return Err(if route_only {
+                        ModelEditError::RoutesDrift
+                    } else {
+                        ModelEditError::ProviderSettingsDrift
+                    });
                 }
             }
             Ok(())
@@ -209,8 +268,30 @@ model_provider = "custom.a"
     #[tokio::test]
     async fn guard_distinguishes_drift_from_an_unrelated_agent_edit() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = committed(&dir, INPUT);
-        let changed = INPUT.replace(
+        // Use explicit V5 settings so changing the selected agent cannot
+        // implicitly change a model's migrated tool-call policy.
+        let input = r#"schema_version = 5
+[providers.connections.a]
+kind = "custom"
+uri = "http://127.0.0.1:9001"
+[providers.connections.b]
+kind = "custom"
+uri = "http://127.0.0.1:9002"
+[providers.models."custom.a"]
+capability = "chat"
+provider = "a"
+model = "enc:literal-model-name"
+[providers.models."custom.b"]
+capability = "chat"
+provider = "b"
+model = "test-model"
+[agents.research]
+model_provider = "custom.a"
+[agents.support]
+model_provider = "custom.a"
+"#;
+        let cfg = committed(&dir, input);
+        let changed = input.replace(
             "[agents.support]\nmodel_provider = \"custom.a\"",
             "[agents.support]\nmodel_provider = \"custom.b\"",
         );
@@ -224,7 +305,7 @@ model_provider = "custom.a"
                 .is_err()
         );
         assert_eq!(std::fs::read_to_string(&cfg.config_path).unwrap(), changed);
-        let moved = INPUT.replace("9002", "9003");
+        let moved = input.replace("9002", "9003");
         std::fs::write(&cfg.config_path, &moved).unwrap();
         cfg.check_model_edit_base("research", "custom.a")
             .await
@@ -273,19 +354,11 @@ api_key = "{protected}"
 "#
         );
         let mut cfg = committed(&dir, &input);
-        cfg.providers
-            .models
-            .custom
-            .get_mut("a")
-            .unwrap()
-            .base
-            .extra_headers
-            .insert("X-Test".into(), "fixture".into());
-        cfg.model_routes[0].api_key = Some("fixture".into());
+        cfg.decrypt_secrets(&store).unwrap();
         cfg.check_model_edit_base("research", "custom.a")
             .await
             .unwrap();
-        cfg.model_routes[0].api_key = Some("different".into());
+        cfg.model_routes[0].model_ref = "custom.a".into();
         assert!(
             cfg.check_model_edit_base("research", "custom.b")
                 .await
@@ -305,10 +378,15 @@ api_key = "{protected}"
             ("openrouter", "management_api_key"),
         ] {
             let target = format!("{family}.selected");
+            let auth = if family == "minimax" {
+                "auth_mode = \"o_auth\"\n"
+            } else {
+                ""
+            };
             let input = |secret: &str| {
                 let encrypted = store.encrypt(secret).unwrap();
                 format!(
-                    "{INPUT}\n[secrets]\nencrypt = true\n[providers.models.{target}]\nmodel = \"demo\"\n{field} = \"{encrypted}\"\n"
+                    "{INPUT}\n[secrets]\nencrypt = true\n[providers.models.{target}]\nmodel = \"demo\"\n{auth}{field} = \"{encrypted}\"\n"
                 )
             };
             let mut cfg = committed(&dir, &input("original-fixture"));
@@ -343,7 +421,7 @@ api_key = "{protected}"
 
         std::fs::write(&cfg.config_path, INPUT).unwrap();
         cfg.pre_override_snapshots.insert(
-            "providers.models.custom.b.max_tokens".into(),
+            "/providers/models/custom.b/options/max_tokens".into(),
             "bad-override-fixture".into(),
         );
         cfg.check_model_edit_base("research", "custom.a")
@@ -395,10 +473,11 @@ oauth_client_secret = "enc2:invalid-fixture"
 "#
         );
         let mut cfg = committed(&dir, &input);
-        let key = "providers.models.qwen.selected.oauth_refresh_token";
-        cfg.onepassword_reference_snapshots
-            .insert(key.into(), "op://test/fixture/reference".into());
-        cfg.set_prop(key, "resolved-fixture").unwrap();
+        let key = "/providers/connections/legacy.qwen.selected/auth/refresh_token";
+        cfg.onepassword_reference_snapshots =
+            crate::schema::collect_onepassword_reference_snapshots(&cfg).unwrap();
+        assert!(cfg.onepassword_reference_snapshots.contains_key(key));
+        crate::provider_registry::env_input::set(&mut cfg, key, "resolved-fixture", false).unwrap();
         cfg.check_model_edit_base("research", "qwen.selected")
             .await
             .unwrap();
@@ -428,12 +507,14 @@ oauth_client_secret = "enc2:invalid-fixture"
             "model = \"test-model\"\napi_key = \"op://test/fixture/key\"",
         );
         let mut cfg = committed(&dir, &input);
-        let key = "providers.models.custom.b.api_key";
-        cfg.onepassword_reference_snapshots
-            .insert(key.into(), "op://test/fixture/key".into());
-        cfg.pre_override_snapshots
-            .insert(key.into(), "before-injection".into());
-        cfg.set_prop(key, "injected").unwrap();
+        let key = "/providers/connections/legacy.custom.b/auth/api_key";
+        cfg.onepassword_reference_snapshots =
+            crate::schema::collect_onepassword_reference_snapshots(&cfg).unwrap();
+        assert!(cfg.onepassword_reference_snapshots.contains_key(key));
+        crate::provider_registry::env_input::set(&mut cfg, key, "resolved-fixture", false).unwrap();
+        let before = crate::provider_registry::env_input::snapshot(&cfg, key).unwrap();
+        cfg.pre_override_snapshots.insert(key.into(), before);
+        crate::provider_registry::env_input::set(&mut cfg, key, "injected", false).unwrap();
         cfg.check_model_edit_base("research", "custom.b")
             .await
             .unwrap();

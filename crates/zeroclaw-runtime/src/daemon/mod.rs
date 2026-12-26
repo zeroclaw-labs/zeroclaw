@@ -1101,7 +1101,7 @@ pub async fn run_with_authority(
         {
             None
         } else {
-            match zeroclaw_memory::create_memory_from_config(&config, None) {
+            match zeroclaw_memory::create_memory_from_config(&config) {
                 Ok(mem) => Some(std::sync::Arc::from(mem)),
                 Err(e) => {
                     ::zeroclaw_log::record!(
@@ -2502,16 +2502,6 @@ async fn retry_heartbeat_mcp_registry(
     Ok(())
 }
 
-/// The sampling temperature a heartbeat turn sends: the agent's configured
-/// provider temperature, or none, so the provider's own default applies.
-/// Never a fixed value: some models reject any temperature, and the
-/// heartbeat's turns must work wherever the agent's own turns do.
-fn heartbeat_temperature(config: &Config, agent_alias: &str) -> Option<f64> {
-    config
-        .model_provider_for_agent(agent_alias)
-        .and_then(|e| e.temperature)
-}
-
 /// Phase 1 of a two-phase tick: ask the agent which of `tasks` to run. Returns
 /// the turn itself rather than wrapping it in another `async fn`, as
 /// [`crate::agent::run`] does, so the caller's `Send` future stays shallow.
@@ -2532,7 +2522,8 @@ fn heartbeat_decision_turn<'a>(
         Some(decision_prompt),
         None,
         None,
-        heartbeat_temperature(config, agent_alias),
+        // Inherit sampling from each selected route/fallback model.
+        None,
         vec![],
         false,
         None,
@@ -2812,14 +2803,10 @@ async fn run_heartbeat_worker(
             None
         };
 
-        let heartbeat_memory: Option<Box<dyn zeroclaw_memory::Memory>> =
-            zeroclaw_memory::create_memory_from_config(
-                &config,
-                config
-                    .model_provider_for_agent(&agent_alias)
-                    .and_then(|e| e.api_key.as_deref()),
-            )
-            .ok();
+        let heartbeat_memory: Option<Arc<dyn zeroclaw_memory::Memory>> =
+            zeroclaw_memory::create_memory_for_agent(&config, &agent_alias)
+                .await
+                .ok();
 
         let mut tick_had_error = false;
         for task in &tasks_to_run {
@@ -2834,14 +2821,14 @@ async fn run_heartbeat_worker(
                 Some(sc) => format!("{sc}\n\n{task_prompt}"),
                 None => task_prompt,
             };
-            let temp = heartbeat_temperature(&config, &agent_alias);
             let phase2_fut = Box::pin(crate::agent::run(
                 config.clone(),
                 &agent_alias,
                 Some(prompt),
                 None,
                 None,
-                temp,
+                // Keep configured sampling as a model default, not an invocation override.
+                None,
                 vec![],
                 false,
                 None,
@@ -3907,10 +3894,9 @@ mod tests {
         assert!(!config.data_dir.join("HEARTBEAT.md").exists());
     }
 
-    /// Phase 1's decision turn sends the agent's configured temperature, or
-    /// none when it is unset, never a fixed value a model may reject. Drives
-    /// the real decision turn against a local Messages API for
-    /// `claude-opus-5-5` and reads the request body it received.
+    /// Phase 1 inherits canonical model sampling, including preset inheritance,
+    /// overrides and explicit omission. Drives the real decision turn against
+    /// a local Messages API and reads the request body it received.
     #[tokio::test]
     async fn heartbeat_decision_turn_sends_only_the_configured_temperature() {
         use crate::heartbeat::engine::{HeartbeatTask, TaskPriority, TaskStatus};
@@ -3946,18 +3932,38 @@ mod tests {
             priority: TaskPriority::Medium,
             status: TaskStatus::Active,
         }];
-        for configured in [None, Some(0.25)] {
+        for (preset, options, expected) in [
+            (serde_json::json!({}), serde_json::json!({}), None),
+            (
+                serde_json::json!({"temperature":0.8}),
+                serde_json::json!({}),
+                Some(0.8),
+            ),
+            (
+                serde_json::json!({"temperature":0.8}),
+                serde_json::json!({"temperature":0.25}),
+                Some(0.25),
+            ),
+            (
+                serde_json::json!({"temperature":0.8}),
+                serde_json::json!({"temperature":"null"}),
+                None,
+            ),
+        ] {
             let tmp = TempDir::new().unwrap();
             let mut config = test_config(&tmp);
-            let provider = config
-                .providers
-                .models
-                .ensure("anthropic", "heartbeat")
-                .expect("anthropic provider slot");
-            provider.api_key = Some("sk-ant-fixture".to_string());
-            provider.model = Some("claude-opus-5-5".to_string());
-            provider.uri = Some(format!("http://{addr}"));
-            provider.temperature = configured;
+            config.providers = serde_json::from_value(serde_json::json!({
+                "connections":{"heartbeat.connection":{
+                    "kind":"anthropic", "uri":format!("http://{addr}"),
+                    "auth":{"mode":"api_key", "api_key":"sk-ant-fixture"}
+                }},
+                "model_presets":{"heartbeat.defaults":{"capability":"chat", "options":preset}},
+                "models":{"chat.heartbeat":{
+                    "capability":"chat", "provider":"heartbeat.connection", "model":"claude-opus-5-5",
+                    "preset":"heartbeat.defaults", "options":options
+                }}
+            }))
+            .unwrap();
             config.memory.backend = "none".to_string();
             config.memory.auto_save = false;
             config.risk_profiles.insert(
@@ -3970,7 +3976,7 @@ mod tests {
             config.agents.insert(
                 "ops".to_string(),
                 AliasedAgentConfig {
-                    model_provider: "anthropic.heartbeat".into(),
+                    model_provider: "chat.heartbeat".into(),
                     risk_profile: "heartbeat-profile".into(),
                     ..Default::default()
                 },
@@ -3993,9 +3999,8 @@ mod tests {
             assert_eq!(body["model"], "claude-opus-5-5");
             assert_eq!(
                 body.get("temperature").cloned(),
-                configured.map(|t| serde_json::json!(t)),
-                "the decision turn must send the configured temperature ({configured:?}), \
-                 and none when unset: {body}"
+                expected.map(|t| serde_json::json!(t)),
+                "the decision turn must inherit model sampling ({expected:?}): {body}"
             );
         }
         server.abort();
@@ -5113,7 +5118,7 @@ mod tests {
         config.loaded_from = Some(path.clone());
         std::fs::write(
             &path,
-            "schema_version = 4\n[pacing]\nstep_timeout_secs = 45\n",
+            "schema_version = 5\n[pacing]\nstep_timeout_secs = 45\n",
         )
         .unwrap();
         // Some umasks create a group-writable path, which the observer refuses.
@@ -5147,7 +5152,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let updated = "schema_version = 4\n[pacing]\nstep_timeout_secs = 90\n# preserve\n";
+        let updated = "schema_version = 5\n[pacing]\nstep_timeout_secs = 90\n# preserve\n";
         let temp = tmp.path().join("replacement");
         std::fs::write(&temp, updated).unwrap();
         private(&temp, 0o600);
@@ -5638,7 +5643,12 @@ mod tests {
                     .unwrap();
                 let agent = crate::agent::agent::Agent::builder()
                     .model_provider(
-                        zeroclaw_providers::create_model_provider("ollama", None).unwrap(),
+                        zeroclaw_providers::create_model_provider(
+                            "ollama",
+                            None,
+                            &Default::default(),
+                        )
+                        .unwrap(),
                     )
                     .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
                         vec![],
@@ -8115,6 +8125,7 @@ mod tests {
         );
         // No gateway is registered: the daemon runs with the gateway disabled.
         let registry = DaemonRegistry::new();
+        let config = zeroclaw_config::migration::admit_test_input(&config);
         let daemon = run(config, "127.0.0.1".to_string(), 0, registry, false, false);
         tokio::pin!(daemon);
 
@@ -8353,6 +8364,7 @@ mod tests {
             ));
         }
 
+        let config = zeroclaw_config::migration::admit_test_input(&config);
         let daemon = run(config, "127.0.0.1".to_string(), 0, registry, false, false);
         tokio::pin!(daemon);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -8373,14 +8385,23 @@ mod tests {
 
         let commit = live.begin_config_commit().await.unwrap();
         let mut published = commit.current_config();
-        published
-            .providers
+        let mut registry = published
+            .provider_registry()
+            .expect("the opted-in provider exists");
+        let connection_id = registry
             .models
-            .ollama
-            .get_mut("priced")
-            .expect("the opted-in provider exists")
-            .base
-            .live_pricing = false;
+            .get("ollama.priced")
+            .expect("the opted-in model exists")
+            .provider()
+            .clone();
+        let connection = registry
+            .connections
+            .get_mut(&connection_id)
+            .expect("the opted-in connection exists");
+        let mut raw = serde_json::to_value(&*connection).expect("connection serializes");
+        raw["api"]["chat"]["live_pricing"] = serde_json::json!(false);
+        *connection = serde_json::from_value(raw).expect("connection remains valid");
+        published.providers.connections = registry.connections;
         let revision = commit.next_revision().unwrap();
         commit.publish(revision, published).unwrap();
         assert!(

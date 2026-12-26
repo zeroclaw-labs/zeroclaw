@@ -10,9 +10,7 @@ use zeroclaw_api::ingress::TurnOrigin;
 use zeroclaw_api::model_provider::{
     ChatMessage, ChatRequest, ChatResponse, ModelProvider, ProviderCapabilities, ToolCall,
 };
-use zeroclaw_config::schema::{
-    AliasedAgentConfig, Config, ModelProviderConfig, OpenAIModelProviderConfig, RiskProfileConfig,
-};
+use zeroclaw_config::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
 
 struct ScriptedModelProvider {
     responses: Arc<Mutex<VecDeque<ChatResponse>>>,
@@ -152,7 +150,7 @@ async fn skill_review_routes_vision_through_the_turns_binding() {
             &model_provider,
             "mock-provider",
             "mock-model",
-            None,
+            None.into(),
             &NoopObserver,
             &config.multimodal,
             &zeroclaw_config::schema::PacingConfig::default(),
@@ -234,7 +232,7 @@ async fn skill_review_fork_records_cost_usage_under_parent_scope() {
                 &model_provider,
                 "mock-provider",
                 "mock-model",
-                None,
+                None.into(),
                 &observer,
                 &zeroclaw_config::schema::MultimodalConfig::default(),
                 &zeroclaw_config::schema::PacingConfig::default(),
@@ -323,7 +321,7 @@ async fn skill_review_fork_respects_budget_under_parent_scope() {
                 &model_provider,
                 "mock-provider",
                 "mock-model",
-                None,
+                None.into(),
                 &observer,
                 &zeroclaw_config::schema::MultimodalConfig::default(),
                 &zeroclaw_config::schema::PacingConfig::default(),
@@ -434,7 +432,7 @@ async fn skill_review_fork_survives_history_trim_without_panic() {
         &model_provider,
         "mock-provider",
         "mock-model",
-        None,
+        None.into(),
         &observer,
         &zeroclaw_config::schema::MultimodalConfig::default(),
         &zeroclaw_config::schema::PacingConfig::default(),
@@ -515,9 +513,14 @@ async fn reflected_skill_creation_records_cost_usage_under_parent_scope() {
                 &tool_calls,
                 "All tests passed.",
                 None,
-                "mock-provider",
-                &model_provider,
-                "mock-model",
+                crate::agent::loop_::ResolvedModelAccess {
+                    model_provider: &model_provider,
+                    provider_name: "mock-provider",
+                    model: "mock-model",
+                    dispatch_model: "mock-model",
+                    temperature: None.into(),
+                },
+                None.into(),
             ),
         )
         .await
@@ -703,7 +706,7 @@ async fn run_skill_hook_turn(native: bool, native_calls: bool) -> (usize, usize,
     let mut config = Config {
         data_dir: tmp.path().join("data"),
         config_path: tmp.path().join("config.toml"),
-        ..Default::default()
+        ..crate::composition::text_tool_test_config("openai.fast", "gpt-4o-mini")
     };
     config.memory.backend = "none".to_string();
     config.memory.auto_save = false;
@@ -721,17 +724,6 @@ async fn run_skill_hook_turn(native: bool, native_calls: bool) -> (usize, usize,
             allowed_tools: vec!["skill_probe".into()],
             auto_approve: vec!["skill_probe".into()],
             ..Default::default()
-        },
-    );
-    config.providers.models.openai.insert(
-        "fast".to_string(),
-        OpenAIModelProviderConfig {
-            base: ModelProviderConfig {
-                model: Some("gpt-4o-mini".to_string()),
-                // Unroutable: only the supplied provider can answer.
-                uri: Some("http://127.0.0.1:9".to_string()),
-                ..Default::default()
-            },
         },
     );
     config.agents.insert(
@@ -825,4 +817,114 @@ async fn run_native_compat_turn_keeps_post_turn_skill_creation_and_review() {
         chats > 3,
         "the skill review asked the provider again: {chats}"
     );
+}
+
+#[tokio::test]
+async fn run_skill_reflection_inherits_selected_temperature_on_wire() {
+    crate::install_default_ports();
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    use zeroclaw_config::schema::{AliasedAgentConfig, ModelEntryConfig, RiskProfileConfig};
+
+    for (configured_temperature, invocation_temperature, expected) in [
+        (Some(0.2), None, 0.2),
+        (None, None, 0.9),
+        (Some(0.2), Some(0.6), 0.6),
+    ] {
+        let server = MockServer::start().await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let response_calls = Arc::clone(&calls);
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                let call = response_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let message = match call {
+                    0 => serde_json::json!({"content": null, "tool_calls": [
+                        {"id": "read-first", "type": "function", "function": {
+                            "name": "file_read", "arguments": "{\"path\":\"first.txt\"}"
+                        }},
+                        {"id": "read-second", "type": "function", "function": {
+                            "name": "file_read", "arguments": "{\"path\":\"second.txt\"}"
+                        }}
+                    ]}),
+                    1 => serde_json::json!({"content": "done"}),
+                    _ => serde_json::json!({"content": "---\nname: read-files\ndescription: Read two files.\n---\n\nRead the requested files."}),
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{"message": message}]
+                }))
+            })
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            data_dir: temp.path().join("data"),
+            config_path: temp.path().join("config.toml"),
+            ..Default::default()
+        };
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("first.txt"), "first fixture").unwrap();
+        std::fs::write(workspace.join("second.txt"), "second fixture").unwrap();
+        config.memory.backend = "none".into();
+        config.skills.skill_creation.enabled = true;
+        config.skills.skill_creation.reflection_enabled = true;
+        let profile = config.providers.models.ensure("custom", "gw").unwrap();
+        profile.uri = Some(server.uri());
+        profile.native_tools = Some(true);
+        profile.temperature = Some(0.9);
+        profile.models.insert(
+            "selected".into(),
+            ModelEntryConfig {
+                id: Some("reflection-id".into()),
+                temperature: configured_temperature,
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "worker".into(),
+            AliasedAgentConfig {
+                model_provider: "custom.gw.selected".into(),
+                risk_profile: "default".into(),
+                workspace: zeroclaw_config::multi_agent::AgentWorkspaceConfig {
+                    path: Some(workspace),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        config
+            .risk_profiles
+            .insert("default".into(), RiskProfileConfig::default());
+        let run = crate::agent::loop_::run(
+            zeroclaw_config::migration::try_admit_test_input(&config)
+                .expect("admit selected model"),
+            "worker",
+            Some("Read both files".into()),
+            None,
+            None,
+            invocation_temperature,
+            Vec::new(),
+            false,
+            None,
+            None,
+            TurnOrigin::SubTurn,
+            crate::agent::loop_::AgentRunOverrides::default(),
+        );
+        let result = run.await.unwrap();
+        assert_eq!(result, "done");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            3,
+            "the third request must be post-turn reflection"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
+        assert_eq!(body["model"], "reflection-id");
+        assert_eq!(body["temperature"], expected);
+        assert!(
+            body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("reusable agent skill")
+        );
+    }
 }

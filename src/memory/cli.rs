@@ -61,7 +61,7 @@ fn create_memory_with_embedder(config: &Config) -> Result<Box<dyn Memory>> {
     if matches!(classify_memory_backend(&backend), MemoryBackendKind::None) {
         bail!("Memory backend is 'none' (disabled). No entries to manage.");
     }
-    create_memory_from_config(config, None)
+    create_memory_from_config(config)
 }
 
 async fn handle_reindex(config: &Config) -> Result<()> {
@@ -586,7 +586,7 @@ mod tests {
 
         let tmp = TempDir::new()?;
         let config = markdown_config(&tmp, "default");
-        let agent = zeroclaw_memory::create_memory_for_agent(&config, "default", None).await?;
+        let agent = zeroclaw_memory::create_memory_for_agent(&config, "default").await?;
         agent
             .store("plan", "agent note", MemoryCategory::Core, None)
             .await?;

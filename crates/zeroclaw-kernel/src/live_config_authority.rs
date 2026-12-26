@@ -105,7 +105,7 @@ impl LiveConfigAuthority {
     pub fn for_tests(config: Config) -> Self {
         Self {
             config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
-            ..Self::new(config)
+            ..Self::new(zeroclaw_config::migration::admit_test_input(&config))
         }
     }
 
@@ -118,7 +118,7 @@ impl LiveConfigAuthority {
     pub fn for_tests_sharing_writer(config: Config, writer: &Self) -> Self {
         Self {
             config_write_lock: Arc::clone(&writer.config_write_lock),
-            ..Self::new(config)
+            ..Self::new(zeroclaw_config::migration::admit_test_input(&config))
         }
     }
 
@@ -299,6 +299,7 @@ impl LiveConfigAuthority {
     /// commits instead of using this.
     #[cfg(any(test, feature = "test-util"))]
     pub fn publish_for_test(&self, config: Config) -> zeroclaw_config::live::ConfigRevision {
+        let config = zeroclaw_config::migration::admit_test_input(&config);
         let revision = self.live.next_revision().expect("test revision available");
         self.live
             .publish(revision, config)
@@ -1628,6 +1629,13 @@ impl ConfigCommit {
     /// commit's serialization: no other admitted writer can interleave.
     pub fn current_config(&self) -> Config {
         self.live.snapshot()
+    }
+
+    /// Check a generic write against the published credential map without
+    /// cloning the full configuration or retaining a read guard across I/O.
+    pub fn scoped_credentials_match(&self, candidate: &Config) -> bool {
+        self.live.handle().read().http_request.scoped_credentials
+            == candidate.http_request.scoped_credentials
     }
 
     /// The revision currently published.

@@ -6,7 +6,7 @@ use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
     matchers::{method, path},
 };
-use zeroclaw_config::schema::{Config, TtsProviderConfig};
+use zeroclaw_config::schema::Config;
 
 const OPENER: &str =
     "The opening sentence is long enough to synthesize before the response finishes.";
@@ -15,7 +15,7 @@ async fn speech_fixture() -> (Arc<TtsManager>, MockServer, mpsc::UnboundedReceiv
     let server = MockServer::start().await;
     let (tx, rx) = mpsc::unbounded_channel();
     Mock::given(method("POST"))
-        .and(path("/speech"))
+        .and(path("/v1/audio/speech"))
         .respond_with(move |request: &Request| {
             let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
             let text = body["input"].as_str().unwrap().to_owned();
@@ -34,17 +34,10 @@ async fn speech_fixture() -> (Arc<TtsManager>, MockServer, mpsc::UnboundedReceiv
             ..Default::default()
         },
     );
-    config.providers.tts.openai.insert(
-        "fixture".into(),
-        zeroclaw_config::schema::OpenAITtsProviderConfig {
-            base: TtsProviderConfig {
-                api_key: Some("fixture".into()),
-                model: Some("tts-1".into()),
-                uri: Some(format!("{}/speech", server.uri())),
-                ..Default::default()
-            },
-        },
-    );
+    config.providers = serde_json::from_value(serde_json::json!({
+            "connections": {"speech.openai": {"kind": "openai", "uri": format!("{}/v1", server.uri()), "auth": {"mode": "api_key", "api_key": "k"}}},
+            "models": {"openai.fixture": {"capability": "tts", "provider": "speech.openai", "model": "tts-1", "options": {}}}
+        })).unwrap();
     (
         Arc::new(TtsManager::from_config_for_agent(&config, Some("fixture")).unwrap()),
         server,

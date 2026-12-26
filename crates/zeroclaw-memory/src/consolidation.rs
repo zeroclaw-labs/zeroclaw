@@ -10,7 +10,7 @@ use crate::policy_gate;
 use crate::traits::{
     Memory, MemoryCategory, MemoryEntry, MemoryKind, SemanticSubtype, StoreOptions,
 };
-use zeroclaw_api::model_provider::ModelProvider;
+use zeroclaw_api::model_provider::{CallSampling, ModelProvider};
 use zeroclaw_config::schema::MemoryConfig;
 use zeroclaw_providers::multimodal::strip_media_markers;
 
@@ -81,11 +81,32 @@ pub async fn consolidate_turn(
     user_message: &str,
     assistant_response: &str,
 ) -> anyhow::Result<()> {
+    consolidate_turn_with_sampling(
+        model_provider,
+        model,
+        temperature.into(),
+        memory,
+        memory_config,
+        user_message,
+        assistant_response,
+    )
+    .await
+}
+
+pub async fn consolidate_turn_with_sampling(
+    model_provider: &dyn ModelProvider,
+    model: &str,
+    sampling: CallSampling,
+    memory: &dyn Memory,
+    memory_config: &MemoryConfig,
+    user_message: &str,
+    assistant_response: &str,
+) -> anyhow::Result<()> {
     let mut report = ConsolidationReport::default();
     consolidate_turn_reporting(
         model_provider,
         model,
-        temperature,
+        sampling,
         memory,
         memory_config,
         user_message,
@@ -100,7 +121,7 @@ pub async fn consolidate_turn(
 pub async fn consolidate_turn_reporting(
     model_provider: &dyn ModelProvider,
     model: &str,
-    temperature: Option<f64>,
+    sampling: impl Into<CallSampling>,
     memory: &dyn Memory,
     memory_config: &MemoryConfig,
     user_message: &str,
@@ -140,7 +161,7 @@ pub async fn consolidate_turn_reporting(
     let extraction = extraction::extract(
         model_provider,
         model,
-        temperature,
+        sampling.into(),
         system_prompt,
         &truncated,
     )
@@ -570,6 +591,15 @@ mod tests {
     }
 
     #[test]
+    fn parse_think_wrapped_json_response() {
+        let raw = r#"<think>plan the memory update</think>
+{"history_entry":"User prefers Rust.","memory_update":"User prefers Rust."}"#;
+        let result = parse_consolidation_response(raw, "fallback");
+        assert_eq!(result.history_entry, "User prefers Rust.");
+        assert_eq!(result.memory_update.as_deref(), Some("User prefers Rust."));
+    }
+
+    #[test]
     fn parse_json_with_null_memory() {
         let raw = r#"{"history_entry": "Routine greeting.", "memory_update": null}"#;
         let result = parse_consolidation_response(raw, "fallback");
@@ -765,6 +795,7 @@ mod tests {
     struct ScriptedProvider {
         response: &'static str,
         system_prompts: Mutex<Vec<String>>,
+        sampling: Mutex<Vec<CallSampling>>,
     }
 
     impl ScriptedProvider {
@@ -772,20 +803,23 @@ mod tests {
             Self {
                 response,
                 system_prompts: Mutex::new(Vec::new()),
+                sampling: Mutex::new(Vec::new()),
             }
         }
     }
 
     #[async_trait]
     impl ModelProvider for ScriptedProvider {
-        async fn chat_with_attempt_budget(
+        async fn chat_with_sampling_and_attempt_budget(
             &self,
             request: ChatRequest<'_>,
             model: &str,
-            temperature: Option<f64>,
+            sampling: CallSampling,
             policy: ToolRoundPolicy,
             budget: &GenerationAttemptBudget,
         ) -> anyhow::Result<ChatResponse> {
+            let temperature = sampling.resolve_for(None);
+            self.sampling.lock().push(sampling);
             budget.try_spend()?;
             self.chat_with_tool_round_policy(request, model, temperature, policy)
                 .await
@@ -854,6 +888,36 @@ mod tests {
             "We use a staged rollout.",
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn consolidation_preserves_candidate_sampling_and_explicit_omission() {
+        let provider = ScriptedProvider::new(TYPED_RESPONSE);
+        let memory = RecordingMemory::default();
+        let config = MemoryConfig::default();
+        consolidate_turn_with_sampling(
+            &provider,
+            "test-model",
+            CallSampling::for_selection(Some(0.2), |reference| {
+                (reference == "custom.fallback").then_some(0.8)
+            }),
+            &memory,
+            &config,
+            "How do we deploy?",
+            "Use a staged rollout.",
+        )
+        .await
+        .unwrap();
+        run_consolidation(&provider, &memory, &config)
+            .await
+            .unwrap();
+
+        let sampling = provider.sampling.lock();
+        assert_eq!(sampling.len(), 2);
+        assert_eq!(sampling[0].resolve_for(None), Some(0.2));
+        assert_eq!(sampling[0].resolve_for(Some("custom.fallback")), Some(0.8));
+        assert_eq!(sampling[1].resolve_for(None), None);
+        assert_eq!(sampling[1].resolve_for(Some("custom.fallback")), None);
     }
 
     #[tokio::test]

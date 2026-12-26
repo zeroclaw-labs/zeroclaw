@@ -216,52 +216,42 @@ fn convert_window(window: &WireWindow) -> Result<CodexUsageWindow, CodexUsageErr
 
 // ── Route selection ──
 
-fn validate_codex_usage_route<'a, 'b>(
-    config: &'a Config,
-    model_provider: &'b str,
-) -> Result<(&'b str, &'a zeroclaw_config::schema::ModelProviderConfig), CodexUsageError> {
-    let (family, alias) = model_provider
-        .trim()
-        .split_once('.')
-        .filter(|(family, alias)| !family.is_empty() && !alias.is_empty())
-        .ok_or(CodexUsageError::UnsupportedRoute(
-            "expected `openai.<alias>`",
-        ))?;
-    if family != "openai" {
-        return Err(CodexUsageError::UnsupportedRoute(
-            "only `openai.<alias>` routes are supported",
-        ));
-    }
-    let entry =
-        config
-            .providers
-            .models
-            .find(family, alias)
-            .ok_or(CodexUsageError::UnsupportedRoute(
-                "the alias is not configured",
-            ))?;
-    if !entry.requires_openai_auth {
-        return Err(CodexUsageError::UnsupportedRoute(
-            "the alias does not use Codex OAuth (`requires_openai_auth`)",
-        ));
-    }
-    if let Some(kind) = entry
-        .kind
-        .as_deref()
-        .map(str::trim)
-        .filter(|kind| !kind.is_empty())
-        && !matches!(kind, "openai" | "openai-codex" | "openai_codex" | "codex")
-    {
-        return Err(CodexUsageError::UnsupportedRoute(
-            "the alias is not a native OpenAI Codex provider",
-        ));
-    }
+/// Check availability without fetching credentials or contacting the provider.
+pub fn is_native_codex_usage_route(config: &Config, model_provider: &str) -> bool {
+    native_codex_usage_options(config, model_provider).is_ok()
+}
 
-    // Validate the endpoint override quietly (no provider construction, no
-    // logging, no echo of the configured value) before building anything.
-    if let Some(uri) = super::first_nonempty(entry.uri.as_deref()) {
+/// Resolve an exact chat-model reference for a usage lookup. Only a native
+/// OpenAI connection with Codex OAuth on the default endpoint is accepted.
+/// Nothing here reads auth state or touches the network.
+pub fn codex_usage_provider_for_route(
+    config: &Config,
+    model_provider: &str,
+) -> Result<OpenAiCodexModelProvider, CodexUsageError> {
+    let options = native_codex_usage_options(config, model_provider)?;
+    OpenAiCodexModelProvider::new(model_provider.trim(), &options, None)
+        .map_err(|_| CodexUsageError::UnsupportedRoute("the provider could not be constructed"))
+}
+
+fn native_codex_usage_options(
+    config: &Config,
+    model_provider: &str,
+) -> Result<crate::ModelProviderRuntimeOptions, CodexUsageError> {
+    let registry = config
+        .provider_registry()
+        .map_err(|_| CodexUsageError::UnsupportedRoute("the provider registry is invalid"))?;
+    let selected = registry
+        .resolve_chat(&model_provider.trim().into())
+        .map_err(|_| CodexUsageError::UnsupportedRoute("the chat model is not configured"))?;
+    if !selected.selection.connection.uses_openai_codex_auth() {
+        return Err(CodexUsageError::UnsupportedRoute(
+            "the connection does not use native OpenAI Codex OAuth",
+        ));
+    }
+    // Validate quietly before construction; never echo the configured URL.
+    if let Some(uri) = super::first_nonempty(selected.selection.connection.uri()) {
         let normalized = super::normalize_responses_url(&uri).map_err(|_| {
-            CodexUsageError::UnsupportedRoute("the alias has an invalid endpoint override")
+            CodexUsageError::UnsupportedRoute("the connection has an invalid endpoint override")
         })?;
         if !super::is_default_responses_url(&normalized) {
             return Err(CodexUsageError::UnsupportedRoute(
@@ -269,34 +259,14 @@ fn validate_codex_usage_route<'a, 'b>(
             ));
         }
     }
-
-    Ok((alias, entry))
-}
-
-/// Return true when `model_provider` names a configured native Codex OAuth
-/// alias on the default Codex endpoint. Reads configuration only.
-pub fn is_native_codex_usage_route(config: &Config, model_provider: &str) -> bool {
-    validate_codex_usage_route(config, model_provider).is_ok()
-}
-
-/// Resolve `openai.<alias>` from configuration into a provider usable for the
-/// usage lookup, or reject it. Only a configured `openai` alias that opts into
-/// Codex OAuth (`requires_openai_auth = true`) on the default Codex endpoint is
-/// accepted. Nothing here reads auth state or touches the network.
-pub fn codex_usage_provider_for_route(
-    config: &Config,
-    model_provider: &str,
-) -> Result<OpenAiCodexModelProvider, CodexUsageError> {
-    let (alias, entry) = validate_codex_usage_route(config, model_provider)?;
-
-    // Build with the override cleared: the endpoint was just proven to be the
-    // default, so construction cannot fail or log on it.
-    let mut options =
-        crate::model_provider_runtime_options_from_model_provider_entry(config, Some(entry));
+    let mut options = crate::factory::runtime_options_for_chat(
+        &selected,
+        &crate::provider_runtime_options_for_bare_family(config),
+    );
+    // The endpoint was proven to be the default, so construction cannot log
+    // or fail on a configured override.
     options.provider_api_url = None;
-    let provider = OpenAiCodexModelProvider::new(alias, &options, None)
-        .map_err(|_| CodexUsageError::UnsupportedRoute("the provider could not be constructed"))?;
-    Ok(provider)
+    Ok(options)
 }
 
 /// Dashboard lookup: validate the native route, then use only plaintext or
@@ -641,7 +611,7 @@ mod tests {
             .models
             .openai
             .insert(alias.to_string(), OpenAIModelProviderConfig { base });
-        config
+        zeroclaw_config::migration::admit_test_input(&config)
     }
 
     fn codex_base() -> ModelProviderConfig {
@@ -658,6 +628,27 @@ mod tests {
         let provider = codex_usage_provider_for_route(&config, "openai.codex").unwrap();
         assert!(!provider.custom_endpoint);
         assert!(provider.auth_profile_override.is_none());
+    }
+
+    #[test]
+    fn route_resolves_exact_model_keys_independently_of_connection_names() {
+        let config = Config {
+            providers: toml::from_str(
+                r#"
+[connections."subscription.prod"]
+kind = "openai"
+auth = { mode = "codex" }
+[models."coding.team.eu"]
+capability = "chat"
+provider = "subscription.prod"
+model = "gpt-5.4"
+"#,
+            )
+            .unwrap(),
+            ..Config::default()
+        };
+        assert!(codex_usage_provider_for_route(&config, "coding.team.eu").is_ok());
+        assert!(codex_usage_provider_for_route(&config, "subscription.prod").is_err());
     }
 
     #[test]

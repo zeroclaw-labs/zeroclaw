@@ -116,3 +116,16 @@ pub mod xmpp;
 mod xmpp_omemo;
 #[cfg(feature = "channel-zulip")]
 pub mod zulip;
+
+#[cfg(test)]
+fn transcription_fixture(
+    section: &zeroclaw_config::schema::TranscriptionConfig,
+) -> Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>> {
+    if !section.enabled {
+        return None;
+    }
+    let config = zeroclaw_config::schema::Config::from_transcription_input(section);
+    zeroclaw_providers::transcription::build_transcription_manager(&config, "")
+        .ok()
+        .map(std::sync::Arc::new)
+}

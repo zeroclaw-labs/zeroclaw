@@ -685,15 +685,13 @@ impl WhatsAppWebChannel {
 
     /// Configure voice transcription from a `[transcription]` snapshot.
     ///
-    /// Compatibility and test path. The daemon routes every channel through
-    /// `with_transcription_manager` with a manager built from live
-    /// config and the owning agent's resolved provider; this path can only see
-    /// the legacy section, so it binds a lone registered provider and
-    /// otherwise leaves the choice unbound (see
-    /// `transcription::manager_from_snapshot`).
+    /// Test fixture only: project historical input before constructing the
+    /// canonical manager. Production injects a manager built from the live
+    /// configuration and the owning agent's exact model reference.
     #[cfg(feature = "whatsapp-web")]
-    pub fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
-        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config);
+    #[cfg(test)]
+    fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
+        let manager = crate::transcription_fixture(&config);
         self.with_transcription_manager(config, manager)
     }
 
@@ -715,7 +713,7 @@ impl WhatsAppWebChannel {
 
     #[cfg(feature = "whatsapp-web")]
     pub fn with_tts(mut self, config: &zeroclaw_config::schema::Config) -> Self {
-        if config.tts.enabled {
+        if zeroclaw_providers::tts::is_enabled(config) {
             let owner = config.agent_for_channel(&format!("whatsapp.{}", self.alias));
             match zeroclaw_providers::tts::TtsManager::from_config_for_agent(config, owner) {
                 Ok(m) => self.tts_manager = Some(Arc::new(m)),
@@ -5802,7 +5800,8 @@ impl WhatsAppWebChannel {
         Self { _private: () }
     }
 
-    pub fn with_transcription(self, _config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
+    #[cfg(test)]
+    fn with_transcription(self, _config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
         self
     }
 
@@ -8385,7 +8384,7 @@ mod tests {
             ..Default::default()
         };
         let manager = Arc::new(
-            zeroclaw_providers::transcription::manager_from_snapshot(&transcription)
+            crate::transcription_fixture(&transcription)
                 .expect("an enabled snapshot builds a manager"),
         );
 
@@ -8931,21 +8930,13 @@ mod tests {
     fn with_transcription_manager_installs_caller_resolved_manager() {
         let mut config = zeroclaw_config::schema::Config::default();
         config.transcription.enabled = true;
-        config.providers.transcription.groq.insert(
-            "fast".to_string(),
-            zeroclaw_config::schema::GroqTranscriptionProviderConfig {
-                base: zeroclaw_config::schema::TranscriptionProviderConfig {
-                    api_key: Some("test-key".into()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        );
-        let manager = zeroclaw_providers::transcription::build_channel_transcription_manager(
-            &config,
-            "groq.fast",
-        )
-        .expect("typed provider must build a manager");
+        config.providers = serde_json::from_value(serde_json::json!({
+            "connections": {"groq": {"kind":"groq", "auth":{"mode":"api_key","api_key":"test-key"}}},
+            "models": {"groq.fast": {"capability":"asr","provider":"groq","model":"whisper-large-v3-turbo"}}
+        })).unwrap();
+        let manager =
+            zeroclaw_providers::transcription::build_transcription_manager(&config, "groq.fast")
+                .expect("typed provider must build a manager");
 
         let cfg = zeroclaw_config::schema::WhatsAppConfig {
             enabled: true,
@@ -9986,7 +9977,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&base_config)
+        let manager = crate::transcription_fixture(&base_config)
             .expect("local_whisper snapshot builds a transcription manager");
 
         // 1. Missing config/manager skips before download.
@@ -10147,8 +10138,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config)
-            .expect("local_whisper manager");
+        let manager = crate::transcription_fixture(&config).expect("local_whisper manager");
 
         assert_eq!(
             WhatsAppWebChannel::transcribe_media_bytes(
@@ -10337,8 +10327,7 @@ mod tests {
             ..Default::default()
         };
         let transcription_manager =
-            zeroclaw_providers::transcription::manager_from_snapshot(&transcription_config)
-                .expect("local_whisper manager");
+            crate::transcription_fixture(&transcription_config).expect("local_whisper manager");
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let context = WhatsAppInboundContext {
@@ -10471,8 +10460,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config)
-            .expect("local_whisper manager");
+        let manager = crate::transcription_fixture(&config).expect("local_whisper manager");
 
         let pipeline_config = zeroclaw_config::schema::MediaPipelineConfig {
             enabled: true,
@@ -10648,8 +10636,7 @@ mod tests {
             ..Default::default()
         };
         let transcription_manager =
-            zeroclaw_providers::transcription::manager_from_snapshot(&transcription_config)
-                .expect("local_whisper manager");
+            crate::transcription_fixture(&transcription_config).expect("local_whisper manager");
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let context = WhatsAppInboundContext {
@@ -10758,24 +10745,26 @@ mod tests {
             .mount(&server)
             .await;
 
-        // Reproduce the MediaPipeline typed-only fallback where the pipeline's
-        // TranscriptionManager starts from `empty()` with no global byte limit,
-        // and the provider itself accepts larger files.
-        let mut typed = zeroclaw_config::providers::TranscriptionProviders::default();
-        typed.local_whisper.insert(
-            "default".to_string(),
-            zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig {
-                uri: format!("{}/v1/audio/transcriptions", server.uri()),
-                bearer_token: None,
-                model: None,
-                max_audio_bytes: 100 * 1024 * 1024,
-                timeout_secs: 30,
-                ..Default::default()
-            },
-        );
-        let pipeline_manager = zeroclaw_providers::transcription::TranscriptionManager::empty()
-            .with_typed_providers(&typed)
-            .with_agent_transcription_provider("local_whisper.default");
+        // The pipeline has no global limit and its provider accepts larger files.
+        let pipeline_settings = zeroclaw_config::schema::Config {
+            providers: serde_json::from_value(serde_json::json!({
+                "connections": {"whisper": {
+                    "kind": "local_whisper", "uri": format!("{}/v1/audio/transcriptions", server.uri()),
+                    "api": {"asr": {"max_audio_bytes": 100 * 1024 * 1024}}
+                }},
+                "models": {"asr.default": {
+                    "capability": "asr", "provider": "whisper", "model": "base"
+                }}
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
+        let pipeline_manager =
+            zeroclaw_providers::transcription::TranscriptionManager::from_config_with_provider(
+                &pipeline_settings,
+                "asr.default".into(),
+            )
+            .unwrap();
         let pipeline_config = zeroclaw_config::schema::MediaPipelineConfig {
             enabled: true,
             transcribe_audio: true,
@@ -11060,8 +11049,8 @@ mod tests {
             max_duration_secs: 5,
             ..Default::default()
         };
-        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config)
-            .expect("an enabled snapshot builds a manager");
+        let manager =
+            crate::transcription_fixture(&config).expect("an enabled snapshot builds a manager");
         assert_eq!(
             WhatsAppWebChannel::try_transcribe_voice_note(
                 &client,

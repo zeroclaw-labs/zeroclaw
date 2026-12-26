@@ -161,7 +161,7 @@ fn two_provider_config(tmp: &tempfile::TempDir) -> Config {
             ..Default::default()
         },
     );
-    config
+    zeroclaw_config::migration::try_admit_test_input(&config).unwrap()
 }
 
 fn audit_test_sop(mode: crate::sop::types::SopExecutionMode) -> crate::sop::types::Sop {
@@ -960,14 +960,8 @@ async fn native_sop_self_build_reuses_initial_memory_and_caller_handles_are_exac
             .contains("actual-memory-identity")
     );
 
-    let (engine, audit) = crate::sop::build_sop_engine(
-        config.sop.clone(),
-        &config.decision_models,
-        &config.data_dir,
-        &config.install_root_dir(),
-        Arc::clone(&actual),
-        Default::default(),
-    );
+    let (engine, audit) =
+        crate::sop::build_sop_engine(&config, Arc::clone(&actual), Default::default(), None);
     let expected_engine = Arc::downgrade(&engine);
     let expected_audit = Arc::downgrade(&audit);
     let source = StatefulRecipe {

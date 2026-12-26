@@ -217,12 +217,10 @@ mod tests {
             config_path: dir.join("config.toml"),
             ..Config::default()
         };
-        config
-            .providers
-            .models
-            .ensure("openai", "fixture")
-            .unwrap()
-            .requires_openai_auth = true;
+        config.providers = serde_json::from_value(json!({
+            "connections": {"primary": {"kind":"openai","auth":{"mode":"codex"}}},
+            "models": {"openai.fixture": {"capability":"chat", "provider":"primary", "model":"codex-test"}}
+        })).unwrap();
         let bytes = serde_json::to_vec(&json!({"profiles": {"openai-codex:default": {
             "model_provider": "openai-codex", "profile_name": "default", "kind": "oauth",
             "access_token": access, "expires_at": "2000-01-01T00:00:00Z",
@@ -311,11 +309,14 @@ printf '%s\n' synthetic-op-token
         let dir = tempfile::tempdir().unwrap();
         let (mut config, before) = native_fixture(dir.path(), REFERENCE);
         // Construction must not resolve unrelated provider credentials either.
-        let entry = config.providers.models.ensure("openai", "fixture").unwrap();
-        entry.api_key = Some("op://synthetic-vault/unused/key".into());
-        entry.extra_headers.insert(
-            "X-Unused".into(),
-            "op://synthetic-vault/unused/header".into(),
+        config.providers.connections.insert(
+            "unused".into(),
+            serde_json::from_value(json!({
+                "kind":"openai",
+                "auth":{"mode":"api_key","api_key":"op://synthetic-vault/unused/key"},
+                "extra_headers":{"X-Unused":"op://synthetic-vault/unused/header"}
+            }))
+            .unwrap(),
         );
         let store = dir.path().join("auth-profiles.json");
         let frame = check(

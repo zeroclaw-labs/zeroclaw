@@ -1606,31 +1606,43 @@ const GEMINI_PER_USER_QUOTA_NOTICE: &str = concat!(
 pub struct GeminiFlow;
 
 impl GeminiFlow {
-    /// Locate the Gemini alias configuration for `profile`, falling back to
-    /// the sole configured Gemini alias with `oauth_client_id` when the user
-    /// runs `zeroclaw auth login --model-provider gemini` with the default
-    /// profile name and only one Gemini OAuth alias exists.
-    fn resolve_alias_entry<'a>(
-        config: &'a Config,
+    fn resolve_alias_entry(
+        config: &Config,
         profile: &str,
-    ) -> Option<&'a zeroclaw_config::schema::GeminiModelProviderConfig> {
-        if let Some(exact) = config.providers.models.gemini.get(profile) {
-            return Some(exact);
-        }
-        if profile == DEFAULT_PROFILE_NAME {
-            let mut candidates = config.providers.models.gemini.values().filter(|cfg| {
-                cfg.oauth_client_id
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|id| !id.is_empty())
-            });
-            if let Some(first) = candidates.next()
-                && candidates.next().is_none()
-            {
-                return Some(first);
+    ) -> Result<Option<zeroclaw_config::schema::GeminiModelProviderConfig>> {
+        use zeroclaw_config::provider_registry::{GeminiAuth, ProviderConnection};
+        let connection = match config.gemini_oauth_connection(profile)? {
+            Some(connection) => connection,
+            None if profile == DEFAULT_PROFILE_NAME => {
+                let registry = config.provider_registry()?;
+                let mut candidates = registry.connections.into_values().filter_map(|value| match value {
+                    ProviderConnection::Gemini(connection) if matches!(&connection.auth,
+                        Some(GeminiAuth::OAuth {client_id: Some(id), ..}) if !id.trim().is_empty()) => Some(connection),
+                    _ => None,
+                });
+                let Some(first) = candidates.next() else {
+                    return Ok(None);
+                };
+                if candidates.next().is_some() {
+                    return Ok(None);
+                }
+                first
             }
-        }
-        None
+            None => return Ok(None),
+        };
+        let Some(GeminiAuth::OAuth {
+            client_id,
+            client_secret,
+        }) = connection.auth
+        else {
+            return Ok(None);
+        };
+        Ok(Some(zeroclaw_config::schema::GeminiModelProviderConfig {
+            oauth_mode: connection.extra.oauth_mode,
+            oauth_client_id: client_id,
+            oauth_client_secret: client_secret,
+            ..Default::default()
+        }))
     }
 
     /// Resolve OAuth mode and client credentials for `[providers.models.gemini.<profile>]`.
@@ -1643,14 +1655,14 @@ impl GeminiFlow {
     /// - `CodeAssist` requires both `oauth_client_id` and `oauth_client_secret`.
     /// - `PerUserQuota` requires `oauth_client_id`; `oauth_client_secret` is
     ///   optional because PKCE + DPoP Desktop clients may be public clients.
-    fn alias_oauth_config<'a>(
-        config: &'a Config,
+    fn alias_oauth_config(
+        config: &Config,
         profile: &str,
         format_cli: Option<CliTextFormatter<'_>>,
     ) -> Result<(
         zeroclaw_config::schema::GeminiOAuthMode,
-        &'a str,
-        Option<&'a str>,
+        String,
+        Option<String>,
     )> {
         let cli_msg = |key: &str, args: &[(&str, &str)], fallback: String| -> String {
             match format_cli {
@@ -1659,7 +1671,7 @@ impl GeminiFlow {
             }
         };
 
-        let alias_cfg = Self::resolve_alias_entry(config, profile).ok_or_else(|| {
+        let alias_cfg = Self::resolve_alias_entry(config, profile)?.ok_or_else(|| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
@@ -1667,9 +1679,9 @@ impl GeminiFlow {
                     .with_attrs(::serde_json::json!({
                         "oauth_provider": "gemini",
                         "profile": profile,
-                        "missing": "alias_cfg",
+                        "missing": "connection",
                     })),
-                "auth: gemini OAuth missing alias config"
+                "auth: gemini OAuth missing client credentials"
             );
             anyhow::Error::msg(cli_msg(
                 "cli-auth-gemini-missing-alias-config",
@@ -1750,7 +1762,11 @@ impl GeminiFlow {
                 )
             );
         }
-        Ok((oauth_mode, client_id, client_secret))
+        Ok((
+            oauth_mode,
+            client_id.to_owned(),
+            client_secret.map(ToOwned::to_owned),
+        ))
     }
 }
 
@@ -1764,9 +1780,11 @@ impl AuthProviderFlow for GeminiFlow {
         import: Option<&std::path::Path>,
     ) -> Result<()> {
         if let Some(import_path) = import {
-            let alias_cfg = Self::resolve_alias_entry(ctx.config, profile);
-            let fallback_client_id = alias_cfg.and_then(|cfg| cfg.oauth_client_id.as_deref());
-            let alias_is_per_user_quota = alias_cfg.is_some_and(|cfg| {
+            let alias_cfg = Self::resolve_alias_entry(ctx.config, profile)?;
+            let fallback_client_id = alias_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.oauth_client_id.as_deref());
+            let alias_is_per_user_quota = alias_cfg.as_ref().is_some_and(|cfg| {
                 cfg.oauth_mode == Some(zeroclaw_config::schema::GeminiOAuthMode::PerUserQuota)
             });
             let parsed = crate::auth::gemini_oauth::parse_gemini_import_file(
@@ -1810,6 +1828,8 @@ impl AuthProviderFlow for GeminiFlow {
         }
         let (oauth_mode, client_id, client_secret) =
             Self::alias_oauth_config(ctx.config, profile, Some(ctx.format_cli))?;
+        let client_id = client_id.as_str();
+        let client_secret = client_secret.as_deref();
         let scopes = crate::auth::gemini_oauth::scopes_for_oauth_mode(oauth_mode);
         let is_per_user_quota =
             oauth_mode == zeroclaw_config::schema::GeminiOAuthMode::PerUserQuota;
@@ -2032,6 +2052,8 @@ impl AuthProviderFlow for GeminiFlow {
     ) -> Result<()> {
         let (_oauth_mode, client_id, client_secret) =
             Self::alias_oauth_config(ctx.config, profile, Some(ctx.format_cli))?;
+        let client_id = client_id.as_str();
+        let client_secret = client_secret.as_deref();
         let pending = load_pending_oauth_login(ctx.config, "gemini")?.ok_or_else(|| {
             ::zeroclaw_log::record!(
                 WARN,
@@ -2120,21 +2142,25 @@ impl AuthProviderFlow for GeminiFlow {
         ctx: &AuthFlowContext<'_>,
         profile_override: Option<&str>,
     ) -> Result<RefreshStatus> {
-        let alias_name = profile_override.unwrap_or(DEFAULT_PROFILE_NAME);
-        let alias_cfg = Self::resolve_alias_entry(ctx.config, alias_name);
-        let client_id = alias_cfg
-            .and_then(|c| c.oauth_client_id.as_deref())
-            .unwrap_or("");
-        let client_secret = alias_cfg
-            .and_then(|c| c.oauth_client_secret.as_deref())
-            .unwrap_or("");
+        let Some(selected) = ctx
+            .auth_service
+            .get_gemini_profile(profile_override)
+            .await?
+        else {
+            return Ok(RefreshStatus::NoProfile);
+        };
+        let profile_name = selected.profile_name;
+        let (client_id, client_secret) = ctx
+            .config
+            .gemini_oauth_client_credentials(&profile_name)?
+            .unwrap_or_default();
         match ctx
             .auth_service
-            .get_valid_gemini_credentials(profile_override, client_id, client_secret)
+            .get_valid_gemini_credentials(Some(&profile_name), &client_id, &client_secret)
             .await?
         {
             Some(_) => Ok(RefreshStatus::Refreshed {
-                profile: alias_name.to_string(),
+                profile: profile_name,
             }),
             None => Ok(RefreshStatus::NoProfile),
         }
@@ -2436,10 +2462,104 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
+    fn gemini_login_resolves_connection_and_model_keys_and_legacy_input() {
+        let config = Config {
+            providers: serde_json::from_value(serde_json::json!({
+                "connections": {
+                    "google.prod":{"kind":"gemini", "auth":{
+                        "mode":"oauth", "client_id":" fixture-client ", "client_secret":" fixture-secret "
+                    }},
+                    "other.prod":{"kind":"openai"}
+                },
+                "models": {
+                    "chat.google.prod":{"capability":"chat", "provider":"google.prod", "model":"gemini-model"},
+                    "gemini":{"old.alias":{"oauth_client_id":"fixture-client", "oauth_client_secret":"fixture-secret"}}
+                }
+            }))
+            .unwrap(),
+            ..Config::default()
+        };
+        let config = zeroclaw_config::migration::admit_test_input(&config);
+        for profile in ["google.prod", "chat.google.prod", "gemini.old.alias"] {
+            assert_eq!(
+                {
+                    let (_, id, secret) =
+                        GeminiFlow::alias_oauth_config(&config, profile, None).unwrap();
+                    (id, secret.unwrap())
+                },
+                ("fixture-client".into(), "fixture-secret".into())
+            );
+        }
+        assert!(GeminiFlow::alias_oauth_config(&config, "other.prod", None).is_err());
+        assert!(GeminiFlow::alias_oauth_config(&config, "missing", None).is_err());
+        assert!(
+            config
+                .gemini_oauth_client_credentials("missing")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn normalize_provider_aliases() {
         assert_eq!(normalize_model_provider("codex").unwrap(), "openai-codex");
         assert_eq!(normalize_model_provider("claude").unwrap(), "anthropic");
         assert_eq!(normalize_model_provider("openai").unwrap(), "openai");
+    }
+
+    #[tokio::test]
+    async fn gemini_refresh_uses_the_selected_auth_profile_connection() {
+        let config = Config {
+            providers: serde_json::from_value(serde_json::json!({
+                "connections": {
+                    "google.prod":{"kind":"gemini", "auth":{
+                        "mode":"oauth", "client_id":"fixture-client", "client_secret":"fixture-secret"
+                    }},
+                    "default":{"kind":"openai"}
+                }
+            }))
+            .unwrap(),
+            ..Config::default()
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let auth_service = AuthService::new(directory.path(), false);
+        let client = reqwest::Client::new();
+        let ctx = AuthFlowContext {
+            config: &config,
+            auth_service: &auth_service,
+            client: &client,
+            format_cli: &|_, _, fallback| fallback.to_owned(),
+            assume_yes: false,
+        };
+        assert!(matches!(
+            GeminiFlow.refresh_status(&ctx, None).await.unwrap(),
+            RefreshStatus::NoProfile
+        ));
+        auth_service
+            .store_gemini_tokens(
+                "google.prod",
+                TokenSet {
+                    access_token: "fixture-access-token".into(),
+                    refresh_token: None,
+                    id_token: None,
+                    expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                    token_type: Some("Bearer".into()),
+                    scope: None,
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
+                },
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        for selected in [None, Some("google.prod"), Some("gemini:google.prod")] {
+            let status = GeminiFlow.refresh_status(&ctx, selected).await.unwrap();
+            assert!(
+                matches!(status, RefreshStatus::Refreshed { profile } if profile == "google.prod")
+            );
+        }
     }
 
     #[test]
@@ -2761,14 +2881,7 @@ mod tests {
     #[test]
     fn gemini_flow_alias_config_infers_per_user_quota_and_resolves_single_alias() {
         let mut config = Config::default();
-        config.providers.models.gemini.insert(
-            "ultra".to_string(),
-            zeroclaw_config::schema::GeminiModelProviderConfig {
-                oauth_client_id: Some("desktop-client.apps.googleusercontent.com".into()),
-                ..Default::default()
-            },
-        );
-
+        config.providers.connections.insert("ultra".into(), serde_json::from_value(serde_json::json!({"kind":"gemini", "auth":{"mode":"oauth","client_id":"desktop-client.apps.googleusercontent.com"}})).unwrap());
         // `zeroclaw auth login --model-provider gemini` (default profile) falls
         // back to the sole configured Gemini OAuth alias and infers public
         // PKCE+DPoP `PerUserQuota` when `oauth_client_secret` is unset.
@@ -2779,14 +2892,7 @@ mod tests {
         assert_eq!(secret, None);
 
         // Explicit secret without explicit oauth_mode preserves CodeAssist.
-        config.providers.models.gemini.insert(
-            "enterprise".to_string(),
-            zeroclaw_config::schema::GeminiModelProviderConfig {
-                oauth_client_id: Some("corp-client".into()),
-                oauth_client_secret: Some("corp-secret".into()),
-                ..Default::default()
-            },
-        );
+        config.providers.connections.insert("enterprise".into(),serde_json::from_value(serde_json::json!({"kind":"gemini","auth":{"mode":"oauth","client_id":"corp-client","client_secret":"corp-secret"}})).unwrap());
         let (corp_mode, corp_id, corp_secret) =
             GeminiFlow::alias_oauth_config(&config, "enterprise", None).expect("enterprise alias");
         assert_eq!(
@@ -2794,17 +2900,10 @@ mod tests {
             zeroclaw_config::schema::GeminiOAuthMode::CodeAssist
         );
         assert_eq!(corp_id, "corp-client");
-        assert_eq!(corp_secret, Some("corp-secret"));
+        assert_eq!(corp_secret.as_deref(), Some("corp-secret"));
 
         // Fluent formatter is invoked for missing-secret error in CodeAssist mode.
-        config.providers.models.gemini.insert(
-            "codeassist-no-secret".to_string(),
-            zeroclaw_config::schema::GeminiModelProviderConfig {
-                oauth_mode: Some(zeroclaw_config::schema::GeminiOAuthMode::CodeAssist),
-                oauth_client_id: Some("corp-client".into()),
-                ..Default::default()
-            },
-        );
+        config.providers.connections.insert("codeassist-no-secret".into(),serde_json::from_value(serde_json::json!({"kind":"gemini","auth":{"mode":"oauth","client_id":"corp-client"},"extra":{"oauth_mode":"code_assist"}})).unwrap());
         let err = GeminiFlow::alias_oauth_config(
             &config,
             "codeassist-no-secret",

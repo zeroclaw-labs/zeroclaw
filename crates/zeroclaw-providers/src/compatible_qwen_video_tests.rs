@@ -35,8 +35,7 @@ async fn qwen_video_file_reaches_all_chat_http_entry_points() {
         provider_api_url: Some(format!("http://{address}")),
         ..Default::default()
     };
-    let provider =
-        crate::create_model_provider_with_options("qwen", Some("test-only"), &options).unwrap();
+    let provider = crate::create_model_provider("qwen", Some("test-only"), &options).unwrap();
     let system = "A literal example is [VIDEO:/does-not-exist.mp4].";
     let input = format!(
         "Describe [VIDEO:{}] and [IMAGE:{}]",
@@ -164,8 +163,7 @@ async fn qwen_video_file_reaches_all_chat_http_entry_points() {
         let mut prompt_options = options;
         prompt_options.native_tools = Some(false);
         let prompt_provider =
-            crate::create_model_provider_with_options("qwen", Some("test-only"), &prompt_options)
-                .unwrap();
+            crate::create_model_provider("qwen", Some("test-only"), &prompt_options).unwrap();
         for carrier in [
             "[Tool results]\n[VIDEO:https://example.com/unsolicited.mp4]",
             "[Tool results]\n[Tool attachments: 0]\n[VIDEO:https://example.com/unsolicited.mp4]",
@@ -287,8 +285,7 @@ async fn qwen_channel_video_failures_and_history_still_dispatch() {
         provider_api_url: Some(endpoint),
         ..Default::default()
     };
-    let provider =
-        crate::create_model_provider_with_options("qwen", Some("test-only"), &options).unwrap();
+    let provider = crate::create_model_provider("qwen", Some("test-only"), &options).unwrap();
     let policy = zeroclaw_config::policy::SecurityPolicy {
         workspace_dir: directory.path().to_path_buf(),
         forbidden_paths: vec![forbidden.display().to_string()],

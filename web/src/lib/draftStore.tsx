@@ -19,7 +19,15 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { patchConfig, type PatchOp, type PatchResponse } from './api';
+import {
+  getProviderRegistry,
+  patchConfig,
+  saveProviderRegistry,
+  type PatchOp,
+  type PatchResponse,
+  type ProviderRegistryDocument,
+  type ProviderRegistrySnapshot,
+} from './api';
 import { t } from './i18n';
 
 type DraftEntry = {
@@ -52,6 +60,19 @@ type ConfigDraftState = {
   drafts: Record<string, DraftEntry>;
   comments: Record<string, { text: string }>;
   tombstones: Map<string, symbol>;
+  providerRegistryDraft?: ProviderRegistryDraft;
+  providerRegistrySaveState: 'idle' | 'saving' | 'refresh-required';
+};
+
+/**
+ * The provider registry is saved as one compare-and-swap document rather than
+ * as dotted config properties. Keep its expected snapshot and the editor's
+ * raw JSON together so the draft survives the registry section unmounting.
+ */
+export type ProviderRegistryDraft = {
+  expected: ProviderRegistrySnapshot;
+  sections: Record<string, string>;
+  dirty: boolean;
 };
 
 type SaveListener = (paths: ReadonlySet<string>, submittedAt: number) => Promise<void>;
@@ -66,6 +87,9 @@ type ConfigDraftCtx = ConfigDraftState & {
   unstageTombstone: (path: string) => void;
   /** Drop everything. */
   discardAll: () => void;
+  setProviderRegistryDraft: (draft: ProviderRegistryDraft) => void;
+  clearProviderRegistryDraft: () => void;
+  saveProviderRegistryDraft: () => Promise<void>;
   /** Increments when the operator discards staged edits so mounted forms can
    *  refresh their saved baseline. Save paths that also clear the store do
    *  not change this value. */
@@ -97,6 +121,13 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
   const submitting = useRef(new Set<ReadonlySet<string>>());
   const saveSequence = useRef(0);
   const nextSaveSequence = useCallback(() => ++saveSequence.current, []);
+  const [providerRegistryDraft, setProviderRegistryDraftState] =
+    useState<ProviderRegistryDraft>();
+  // One save lifecycle is shared by the editor and the banner, including
+  // navigation/remounts and the masked CAS baseline refresh after a write.
+  const [providerRegistrySaveState, setProviderRegistrySaveState] =
+    useState<ConfigDraftState['providerRegistrySaveState']>('idle');
+  const providerRegistrySave = useRef<Promise<void> | undefined>(undefined);
 
   const setDraft = useCallback((path: string, input: string, value?: unknown) => {
     setDrafts((prev) => ({ ...prev, [path]: { input, value } }));
@@ -156,12 +187,66 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const discardAll = useCallback(() => {
+    if (providerRegistrySave.current) return;
     setDrafts({});
     setComments({});
     setTombstones(new Map());
     setDiscardGeneration((n) => n + 1);
+    setProviderRegistryDraftState(undefined);
+    setProviderRegistrySaveState('idle');
   }, []);
 
+  const setProviderRegistryDraft = useCallback((draft: ProviderRegistryDraft) => {
+    // A reload may finish while the banner is saving. Only the save's own
+    // post-write read can replace the draft until that transaction settles.
+    if (providerRegistrySave.current) return;
+    setProviderRegistryDraftState(draft);
+    if (!draft.dirty) setProviderRegistrySaveState('idle');
+  }, []);
+
+  const clearProviderRegistryDraft = useCallback(() => {
+    if (providerRegistrySave.current) return;
+    setProviderRegistryDraftState(undefined);
+    setProviderRegistrySaveState('idle');
+  }, []);
+
+  const saveProviderRegistryDraft = useCallback((): Promise<void> => {
+    if (providerRegistrySave.current) return providerRegistrySave.current;
+    if (providerRegistrySaveState === 'refresh-required') {
+      return Promise.reject(new Error(t('config.registry_refresh_required')));
+    }
+    if (!providerRegistryDraft?.dirty) return Promise.resolve();
+    const submitted = providerRegistryDraft;
+    setProviderRegistrySaveState('saving');
+    const pending = Promise.resolve().then(async () => {
+      let written = false;
+      try {
+        const registry = Object.fromEntries(
+          Object.entries(submitted.sections).map(([key, input]) => [key, JSON.parse(input)]),
+        ) as ProviderRegistryDocument;
+        await saveProviderRegistry(submitted.expected, registry);
+        written = true;
+        // The server preserves and masks credentials. Only its projection
+        // can be the expected document for the next compare-and-swap.
+        const document = await getProviderRegistry();
+        setProviderRegistryDraftState({
+          expected: document,
+          sections: Object.fromEntries(
+            Object.entries(document)
+              .filter(([key]) => key !== 'revision')
+              .map(([key, value]) => [key, JSON.stringify(value, null, 2)]),
+          ),
+          dirty: false,
+        });
+        setProviderRegistrySaveState('idle');
+      } catch (error) {
+        setProviderRegistrySaveState(written ? 'refresh-required' : 'idle');
+        throw error;
+      }
+    }).finally(() => { providerRegistrySave.current = undefined; });
+    providerRegistrySave.current = pending;
+    return pending;
+  }, [providerRegistryDraft, providerRegistrySaveState]);
   const reconcileSavedInputs = useCallback((
     saved: Readonly<Record<string, string>>,
     refreshedBy?: ReadonlySet<string>,
@@ -262,14 +347,26 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
       if (draftedPaths.has(path)) continue;
       ops.push({ op: 'remove', path });
     }
+    // Registry replacement and dotted-property PATCH use separate server
+    // transactions. Refuse to partially commit a mixed Save All request;
+    // save the registry from its editor first, then save the remaining draft.
+    if (providerRegistryDraft?.dirty && ops.length > 0) {
+      throw new Error(t('unsaved_banner.registry_save_separately'));
+    }
+    if (providerRegistryDraft?.dirty) {
+      await saveProviderRegistryDraft();
+    }
     return saveOps(ops);
-  }, [drafts, comments, tombstones, saveOps]);
+  }, [drafts, comments, tombstones, saveOps, providerRegistryDraft, saveProviderRegistryDraft]);
 
   // The drafts outlive the config form, so the warning before leaving the
   // page lives here: a reload or a closed tab asks first while anything is
   // unsaved, whichever page is showing.
   const unsaved =
-    Object.keys(drafts).length > 0 || Object.keys(comments).length > 0 || tombstones.size > 0;
+    Object.keys(drafts).length > 0 ||
+    Object.keys(comments).length > 0 ||
+    tombstones.size > 0 ||
+    providerRegistryDraft?.dirty === true;
   useEffect(() => {
     if (!unsaved) return;
     const warn = (e: BeforeUnloadEvent) => {
@@ -285,6 +382,8 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
       drafts,
       comments,
       tombstones,
+      providerRegistryDraft,
+      providerRegistrySaveState,
       setDraft,
       setInvalidNumberDraft,
       clearDraft,
@@ -293,6 +392,9 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
       stageTombstone,
       unstageTombstone,
       discardAll,
+      setProviderRegistryDraft,
+      clearProviderRegistryDraft,
+      saveProviderRegistryDraft,
       discardGeneration,
       reconcileSavedInputs,
       isSavingPath,
@@ -305,6 +407,8 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
       drafts,
       comments,
       tombstones,
+      providerRegistryDraft,
+      providerRegistrySaveState,
       setDraft,
       setInvalidNumberDraft,
       clearDraft,
@@ -313,6 +417,9 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
       stageTombstone,
       unstageTombstone,
       discardAll,
+      setProviderRegistryDraft,
+      clearProviderRegistryDraft,
+      saveProviderRegistryDraft,
       discardGeneration,
       reconcileSavedInputs,
       isSavingPath,
@@ -334,20 +441,21 @@ export function useConfigDraft(): ConfigDraftCtx {
   return ctx;
 }
 
-/** Count of pending changes — drafts + comments + tombstones, deduplicated by path. */
+/** Count of pending changes — field drafts plus atomic registry drafts. */
 export function useConfigDirtyCount(): number {
-  const { drafts, comments, tombstones } = useConfigDraft();
+  const { drafts, comments, tombstones, providerRegistryDraft } = useConfigDraft();
   const seen = new Set<string>();
   for (const path of Object.keys(drafts)) seen.add(path);
   for (const path of Object.keys(comments)) seen.add(path);
   for (const path of tombstones.keys()) seen.add(path);
+  if (providerRegistryDraft?.dirty) seen.add('providers.registry');
   return seen.size;
 }
 
 /** Aggregate top-level section keys (`channels`, `memory`, ...) that have
  *  any pending edits. Used by the banner to show which sections to revisit. */
 export function useConfigDirtySections(): string[] {
-  const { drafts, comments, tombstones } = useConfigDraft();
+  const { drafts, comments, tombstones, providerRegistryDraft } = useConfigDraft();
   const seen = new Set<string>();
   const collect = (path: string) => {
     const top = path.split('.', 1)[0];
@@ -356,5 +464,6 @@ export function useConfigDirtySections(): string[] {
   for (const path of Object.keys(drafts)) collect(path);
   for (const path of Object.keys(comments)) collect(path);
   for (const path of tombstones.keys()) collect(path);
+  if (providerRegistryDraft?.dirty) collect('providers.registry');
   return [...seen].sort();
 }

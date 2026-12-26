@@ -292,7 +292,7 @@ fn sop_workshop_registered_only_when_procedural_memory_enabled() {
         ..MemoryConfig::default()
     };
     let mem: Arc<dyn Memory> =
-        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
     let browser = BrowserConfig {
         enabled: false,
@@ -350,7 +350,7 @@ fn shared_sop_engine_arc_is_observed_by_multiple_registrations() {
         ..MemoryConfig::default()
     };
     let mem: Arc<dyn Memory> =
-        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
     let cfg = test_config(&tmp);
     let browser = BrowserConfig::default();
@@ -440,7 +440,7 @@ async fn sop_approve_registry_binds_the_calling_agent_alias() {
         ..MemoryConfig::default()
     };
     let mem: Arc<dyn Memory> =
-        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
     let mut groups = HashMap::new();
     groups.insert(
         "release".to_string(),
@@ -598,7 +598,7 @@ async fn registered_sop_tools_persist_audit_trail() {
         ..MemoryConfig::default()
     };
     let mem: Arc<dyn Memory> =
-        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
     let security = Arc::new(SecurityPolicy::default());
     let mut cfg = test_config(&tmp);
@@ -782,7 +782,7 @@ fn maximal_config(tmp: &TempDir) -> Config {
     cfg.composio.enabled = true;
     cfg.composio.api_key = Some("inventory-placeholder".into());
     cfg.sop.sops_dir = Some(tmp.path().join("sops").display().to_string());
-    cfg
+    zeroclaw_config::migration::try_admit_test_input(&cfg).unwrap()
 }
 
 /// Names in the scoped registry assembled from [`maximal_config`], with the
@@ -803,7 +803,7 @@ async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<Str
         ..MemoryConfig::default()
     };
     let mem: Arc<dyn Memory> =
-        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
     let delegate_targets = HashMap::from([(
         "researcher".to_string(),
@@ -1150,7 +1150,7 @@ fn sop_tools_present_when_engine_provided() {
         ..MemoryConfig::default()
     };
     let mem: Arc<dyn Memory> =
-        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
     let browser = BrowserConfig {
         enabled: false,
@@ -1239,7 +1239,7 @@ fn all_tools_registers_schedule_cron_tool() {
         ..MemoryConfig::default()
     };
     let mem: Arc<dyn Memory> =
-        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
     let browser = BrowserConfig {
         enabled: false,
         allowed_domains: vec!["example.com".into()],
@@ -1283,7 +1283,7 @@ fn runtime_approval_is_private_in_registered_tool_schemas() {
         ..MemoryConfig::default()
     };
     let mem: Arc<dyn Memory> =
-        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
     let cfg = test_config(&tmp);
 
     let tools = all_tools(
@@ -1332,7 +1332,7 @@ fn all_tools_includes_read_skill_in_compact_mode() {
         ..MemoryConfig::default()
     };
     let mem: Arc<dyn Memory> =
-        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
     let browser = BrowserConfig::default();
     let http = zeroclaw_config::schema::HttpRequestConfig::default();
@@ -1373,7 +1373,7 @@ fn all_tools_includes_read_skill_for_on_demand_builtin_in_full_mode() {
         ..MemoryConfig::default()
     };
     let mem: Arc<dyn Memory> =
-        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
     let browser = BrowserConfig::default();
     let http = zeroclaw_config::schema::HttpRequestConfig::default();
@@ -1415,7 +1415,7 @@ fn all_tools_omits_read_skill_in_full_mode_when_builtin_skills_are_off() {
         ..MemoryConfig::default()
     };
     let mem: Arc<dyn Memory> =
-        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
     let browser = BrowserConfig::default();
     let http = zeroclaw_config::schema::HttpRequestConfig::default();
@@ -1459,7 +1459,7 @@ fn all_tools_excludes_read_skill_for_operator_override_in_full_mode() {
         ..MemoryConfig::default()
     };
     let mem: Arc<dyn Memory> =
-        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
     let browser = BrowserConfig::default();
     let http = zeroclaw_config::schema::HttpRequestConfig::default();
@@ -1510,7 +1510,7 @@ fn all_tools_registers_read_skill_for_compact_agent_override_over_global_full() 
         ..MemoryConfig::default()
     };
     let mem: Arc<dyn Memory> =
-        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
     let browser = BrowserConfig::default();
     let http = zeroclaw_config::schema::HttpRequestConfig::default();
@@ -1570,7 +1570,7 @@ fn all_tools_keeps_read_skill_for_on_demand_builtin_with_full_agent_override() {
         ..MemoryConfig::default()
     };
     let mem: Arc<dyn Memory> =
-        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
 
     let browser = BrowserConfig::default();
     let http = zeroclaw_config::schema::HttpRequestConfig::default();
@@ -1844,9 +1844,8 @@ async fn colliding_plugin_tools_taking_late_host_tool_names_are_refused_in_assem
 fn session_prompt_tools_are_direct_only_through_production_assembly() {
     let tmp = TempDir::new().unwrap();
     let security = Arc::new(SecurityPolicy::default());
-    let memory: Arc<dyn Memory> = Arc::from(
-        zeroclaw_memory::create_memory(&MemoryConfig::default(), tmp.path(), None).unwrap(),
-    );
+    let memory: Arc<dyn Memory> =
+        Arc::from(zeroclaw_memory::create_memory(&MemoryConfig::default(), tmp.path()).unwrap());
     let mut config = test_config(&tmp);
     config.tools.optional = vec!["*".into()];
     config.channels.session_persistence = true;

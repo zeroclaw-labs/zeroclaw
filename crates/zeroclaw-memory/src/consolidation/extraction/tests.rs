@@ -371,7 +371,12 @@ async fn anthropic_wire_fixture(reply: Value) -> (WireProvider, tokio::task::Joi
         request
     });
     let provider = WireProvider {
-        official: zeroclaw_providers::create_model_provider("anthropic", Some("test-key")).unwrap(),
+        official: zeroclaw_providers::create_model_provider(
+            "anthropic",
+            Some("test-key"),
+            &Default::default(),
+        )
+        .unwrap(),
         loopback: zeroclaw_providers::anthropic::AnthropicModelProvider::builder("wire")
             .credential(Some("test-key"))
             .base_url(&format!("http://{address}"))

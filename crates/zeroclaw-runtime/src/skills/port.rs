@@ -197,9 +197,17 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
                     &tool_calls,
                     request.response,
                     None,
-                    request.provider_name,
-                    request.model_provider,
-                    request.model_name,
+                    crate::agent::loop_::ResolvedModelAccess {
+                        provider_name: request.provider_name,
+                        model_provider: request.model_provider,
+                        model: request.model_name,
+                        dispatch_model: request.model_name,
+                        temperature: request.temperature,
+                    },
+                    request.temperature.for_call(
+                        Some(Arc::new(request.config.clone())),
+                        request.provider_name,
+                    ),
                 )
                 .await
         } else {

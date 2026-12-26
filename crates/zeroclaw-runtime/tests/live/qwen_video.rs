@@ -18,9 +18,7 @@ async fn mcp_video_agent_to_real_qwen() {
         provider_extra: Some(json!({"enable_thinking":false})),
         ..Default::default()
     };
-    let provider =
-        zeroclaw_providers::create_model_provider_with_options("qwen", Some(&key), &options)
-            .unwrap();
+    let provider = zeroclaw_providers::create_model_provider("qwen", Some(&key), &options).unwrap();
     let mut agent = agent(provider, tool, policy, false);
     let started = std::time::Instant::now();
     let answer = agent.turn("Call evidence__clip exactly once to obtain the event video, then describe the visible pedestrians and their motion in English based on that video.").await.unwrap();

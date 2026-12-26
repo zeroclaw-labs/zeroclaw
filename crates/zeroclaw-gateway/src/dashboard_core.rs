@@ -2645,6 +2645,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let mut config = config(&idp.uri(), &model.uri(), root.path());
             tweak(&mut config);
+            zeroclaw_config::migration::normalize_test_input(&mut config);
             let (start_gate, end_gate) = (HookGate::new(), HookGate::new());
             let (generation, connector, core, store, core_auth) =
                 core_generation(&config, (&start_gate, &end_gate));
@@ -8692,6 +8693,7 @@ mod tests {
                 },
             );
             config.agents.get_mut("support").unwrap().model_provider = "openai.codex".into();
+            *config = zeroclaw_config::migration::try_admit_test_input(config).unwrap();
         });
         // After config moves the route onto Codex, reattaching to the earlier
         // turn must re-stamp the replay from the receiving socket's fresh route
@@ -8953,6 +8955,7 @@ mod tests {
             provider.api_key = Some("test-key".into());
             provider.model = Some("replacement-model".into());
             config.agents.get_mut("support").unwrap().model_provider = "openai.replacement".into();
+            *config = zeroclaw_config::migration::try_admit_test_input(config).unwrap();
         });
         let mut replacement = open_paired(addr, Some(sid)).await;
         let params = json!({"sessionId": sid});
@@ -9088,6 +9091,7 @@ mod tests {
             provider.api_key = Some("test-key".into());
             provider.model = Some("test-model".into());
             config.agents.get_mut("support").unwrap().model_provider = "openai.replacement".into();
+            *config = zeroclaw_config::migration::try_admit_test_input(config).unwrap();
         });
         lookup.release.notify_one();
         let stale = receive_acp(&mut admin_ws, 12).await;

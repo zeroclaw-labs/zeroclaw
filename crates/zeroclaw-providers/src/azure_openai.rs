@@ -27,6 +27,7 @@ enum Auth {
 tokio::task_local! { pub(crate) static TEST_BASE_URL: String; }
 
 pub struct AzureOpenAiModelProvider {
+    http_timeouts: crate::transport::ChatHttpTimeouts,
     /// `[providers.models.azure.<alias>]` config-key alias.
     alias: String,
     auth: Auth,
@@ -134,11 +135,11 @@ impl ResponseMessage {
     }
 }
 
-/// String-only completions have no native tool-call escape hatch. An empty or
-/// reasoning-only result is therefore a typed terminal failure, not a valid
-/// string result for direct callers that do not use the structured chat API.
+/// Validate only the raw wire content. Candidate-specific extraction belongs
+/// to Reliable, which knows the exact configured reference rather than only
+/// the upstream deployment ID sent to Azure.
 fn require_terminal_text(content: String) -> anyhow::Result<String> {
-    if zeroclaw_api::model_provider::strip_think_tags(&content).is_empty() {
+    if content.trim().is_empty() {
         return Err(anyhow::Error::new(
             zeroclaw_api::model_provider::SemanticEmptyTerminalCompletion,
         ));
@@ -275,6 +276,7 @@ impl NativeResponseMessage {
 /// reasoning effort and the output cap are optional.
 #[must_use]
 pub struct AzureOpenAiBuilder {
+    http_timeouts: crate::transport::ChatHttpTimeouts,
     alias: String,
     resource_name: Option<String>,
     deployment_name: Option<String>,
@@ -286,6 +288,11 @@ pub struct AzureOpenAiBuilder {
 }
 
 impl AzureOpenAiBuilder {
+    pub(crate) fn http_timeouts(mut self, options: &crate::ModelProviderRuntimeOptions) -> Self {
+        self.http_timeouts = crate::transport::ChatHttpTimeouts::from_options(options);
+        self
+    }
+
     /// The `<resource>` half of Azure's deployment URL
     /// `https://<resource>.openai.azure.com/…`. Required.
     pub fn resource_name(mut self, resource: &str) -> Self {
@@ -372,6 +379,7 @@ impl AzureOpenAiBuilder {
         #[cfg(test)]
         let base_url = TEST_BASE_URL.try_with(Clone::clone).unwrap_or(base_url);
         AzureOpenAiModelProvider {
+            http_timeouts: self.http_timeouts,
             alias: self.alias,
             auth: self.auth,
             api_version: version,
@@ -389,6 +397,7 @@ impl AzureOpenAiModelProvider {
     /// via a labelled chain method on the returned [`AzureOpenAiBuilder`].
     pub fn builder(alias: &str) -> AzureOpenAiBuilder {
         AzureOpenAiBuilder {
+            http_timeouts: Default::default(),
             alias: alias.to_string(),
             resource_name: None,
             deployment_name: None,
@@ -690,13 +699,7 @@ impl AzureOpenAiModelProvider {
     fn http_client(&self) -> anyhow::Result<reqwest::Client> {
         let service = "model_provider.azure_openai";
         if matches!(&self.auth, Auth::ApiKey(_)) {
-            return Ok(
-                zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
-                    service,
-                    self.timeout_secs,
-                    10,
-                ),
-            );
+            return self.http_timeouts.client(service);
         }
         zeroclaw_config::schema::try_build_runtime_proxy_client_without_redirects(
             service,
@@ -1069,7 +1072,7 @@ auth_method = "managed_identity"
         let port = std::env::var("ZEROCLAW_TEST_AZURE_CHAT_PORT")?.parse::<u16>()?;
         let base_url = format!("http://127.0.0.1:{port}/openai/deployments/example-deployment");
         let provider = TEST_BASE_URL.sync_scope(base_url, || {
-            crate::create_model_provider_for_alias(
+            crate::factory::dispatch_test_alias(
                 &config,
                 "azure",
                 "example",
@@ -2067,10 +2070,10 @@ auth_method = "managed_identity"
     }
 
     #[test]
-    fn string_completion_rejects_empty_and_think_only_text() {
-        for text in ["", "  \n", "<think>internal reasoning</think>"] {
+    fn string_completion_rejects_empty_wire_text() {
+        for text in ["", "  \n"] {
             let error = require_terminal_text(text.to_string())
-                .expect_err("a string-only semantic-empty completion must fail");
+                .expect_err("an empty wire completion must fail");
             assert!(error.chain().any(|cause| {
                 cause.is::<zeroclaw_api::model_provider::SemanticEmptyTerminalCompletion>()
             }));
@@ -2083,6 +2086,12 @@ auth_method = "managed_identity"
             require_terminal_text("final answer".to_string()).unwrap(),
             "final answer"
         );
+    }
+
+    #[test]
+    fn string_completion_keeps_think_only_text_when_reasoning_extraction_is_disabled() {
+        let text = "<think>keep this literal</think>".to_string();
+        assert_eq!(require_terminal_text(text.clone()).unwrap(), text);
     }
 
     #[test]

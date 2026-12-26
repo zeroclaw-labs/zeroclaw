@@ -240,7 +240,7 @@ fn log_failure(reason: &'static str, attempt: usize) {
 pub(super) async fn extract(
     provider: &dyn ModelProvider,
     model: &str,
-    temperature: Option<f64>,
+    sampling: impl Into<zeroclaw_api::model_provider::CallSampling>,
     system_prompt: &str,
     turn: &str,
 ) -> anyhow::Result<Option<ConsolidationResult>> {
@@ -273,6 +273,7 @@ pub(super) async fn extract(
     let mut messages = vec![ChatMessage::system(instructions), ChatMessage::user(turn)];
     // Submission admission belongs to the provider. Keep the same allowance
     // across semantic repair and every underlying retry or failover.
+    let sampling = sampling.into();
     let budget = GenerationAttemptBudget::new(2);
     for attempt in 0..2 {
         if budget.remaining() == 0 {
@@ -282,7 +283,7 @@ pub(super) async fn extract(
         let response = zeroclaw_api::TOOL_CHOICE_OVERRIDE
             .scope(
                 native.then(|| "any".to_string()),
-                ProviderDispatch::from_ref(provider).chat_with_attempt_budget(
+                ProviderDispatch::from_ref(provider).chat_with_sampling_and_attempt_budget(
                     ChatRequest {
                         messages: &messages,
                         tools: native.then_some(tools.as_slice()),
@@ -290,7 +291,7 @@ pub(super) async fn extract(
                         thinking_level: None,
                     },
                     model,
-                    temperature,
+                    sampling.clone(),
                     if native {
                         ToolRoundPolicy::Single
                     } else {

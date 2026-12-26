@@ -117,7 +117,7 @@ fn enriched_prompt_resolves_explicit_global_full_skill_mode() {
         location: None,
     }];
 
-    let tool = DelegateTool::new(root_config.agents.clone(), None, test_security())
+    let tool = DelegateTool::for_test(root_config.agents.clone(), test_security())
         .with_root_config(root_config)
         .with_workspace_dir(workspace.to_path_buf());
     assert_eq!(
@@ -175,7 +175,7 @@ fn enriched_prompt_loads_skills_from_scoped_directory() {
 
     let tools: Vec<Box<dyn Tool>> = vec![Box::new(EchoTool)];
 
-    let tool = DelegateTool::new(HashMap::new(), None, test_security())
+    let tool = DelegateTool::for_test(HashMap::new(), test_security())
         .with_skill_bundles(skill_bundles)
         .with_workspace_dir(workspace.clone());
 
@@ -217,7 +217,7 @@ fn enriched_prompt_falls_back_to_default_skills_dir() {
 
     let config = AliasedAgentConfig::default();
     let tools: Vec<Box<dyn Tool>> = vec![Box::new(EchoTool)];
-    let tool = DelegateTool::new(HashMap::new(), None, test_security())
+    let tool = DelegateTool::for_test(HashMap::new(), test_security())
         .with_workspace_dir(workspace.clone());
 
     let prompt = tool
@@ -321,7 +321,7 @@ command = "echo hi"
     let config = Arc::new(config);
     let caller_policy =
         Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
-    let tool = DelegateTool::new(config.agents.clone(), None, Arc::clone(&caller_policy))
+    let tool = DelegateTool::for_test(config.agents.clone(), Arc::clone(&caller_policy))
         .with_root_config(Arc::clone(&config))
         .with_caller_alias("caller")
         .with_runtime(Arc::new(DelegateTestRuntime))
@@ -469,7 +469,7 @@ target = "spawn_subagent"
     let config = Arc::new(config);
     let caller_policy =
         Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
-    let tool = DelegateTool::new(config.agents.clone(), None, caller_policy)
+    let tool = DelegateTool::for_test(config.agents.clone(), caller_policy)
         .with_root_config(Arc::clone(&config))
         .with_caller_alias("caller")
         .with_runtime(Arc::new(DelegateTestRuntime));
@@ -607,7 +607,7 @@ target = "sessions_history"
     let config = Arc::new(config);
     let caller_policy =
         Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
-    let tool = DelegateTool::new(config.agents.clone(), None, caller_policy)
+    let tool = DelegateTool::for_test(config.agents.clone(), caller_policy)
         .with_root_config(Arc::clone(&config))
         .with_caller_alias("caller")
         .with_runtime(Arc::new(DelegateTestRuntime));
@@ -813,7 +813,7 @@ command = "rm independent-delegate-marker"
     let config = Arc::new(config);
     let caller_policy =
         Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
-    let delegate = DelegateTool::new(config.agents.clone(), None, caller_policy)
+    let delegate = DelegateTool::for_test(config.agents.clone(), caller_policy)
         .with_root_config(Arc::clone(&config))
         .with_caller_alias("caller")
         .with_runtime(Arc::new(NativeRuntime::new()))
@@ -991,7 +991,7 @@ async fn independent_delegate_alias_inherits_owner_before_nested_capture() {
     config.providers.models.custom.insert(
         "local".to_string(),
         CustomModelProviderConfig {
-            base: model_provider_config.clone(),
+            base: model_provider_config,
         },
     );
     let mut target_risk_profile = RiskProfileConfig {
@@ -1114,7 +1114,7 @@ target = "memory_recall"
     let caller_uuid = inner_memory.ensure_agent_uuid("caller").await.unwrap();
     let target_uuid = inner_memory.ensure_agent_uuid("target").await.unwrap();
     let third_uuid = inner_memory.ensure_agent_uuid("third").await.unwrap();
-    let root_config = Arc::new(config);
+    let root_config = Arc::new(zeroclaw_config::migration::admit_test_input(&config));
     let caller_security = Arc::new(SecurityPolicy::for_agent(&root_config, "caller").unwrap());
     let caller_memory = scoped_sqlite_memory(inner_memory.clone(), &caller_uuid);
 
@@ -1153,27 +1153,15 @@ target = "memory_recall"
         .collect();
     let origins = built.into_native_memory_origins_for_test();
 
-    let mut providers_models: HashMap<String, HashMap<String, ModelProviderConfig>> =
-        HashMap::new();
-    providers_models
-        .entry("custom".to_string())
-        .or_default()
-        .insert("local".to_string(), model_provider_config);
-
-    let tool = DelegateTool::new(
-        root_config.agents.clone(),
-        None,
-        Arc::clone(&caller_security),
-    )
-    .with_root_config(Arc::clone(&root_config))
-    .with_workspace_dir(workspace_dir)
-    .with_memory(Arc::clone(&caller_memory))
-    .with_owned_parent_tools_for_test(Arc::new(RwLock::new(parent_tools)), origins)
-    .with_providers_models(providers_models)
-    .with_risk_profiles(root_config.risk_profiles.clone())
-    .with_runtime_profiles(root_config.runtime_profiles.clone())
-    .with_caller_alias("caller")
-    .with_runtime(Arc::new(DelegateTestRuntime));
+    let tool = DelegateTool::for_test(root_config.agents.clone(), Arc::clone(&caller_security))
+        .with_root_config(Arc::clone(&root_config))
+        .with_workspace_dir(workspace_dir)
+        .with_memory(Arc::clone(&caller_memory))
+        .with_owned_parent_tools_for_test(Arc::new(RwLock::new(parent_tools)), origins)
+        .with_risk_profiles(root_config.risk_profiles.clone())
+        .with_runtime_profiles(root_config.runtime_profiles.clone())
+        .with_caller_alias("caller")
+        .with_runtime(Arc::new(DelegateTestRuntime));
 
     let owner = PrincipalScope::new("user:owner")
         .with_agent(Some("caller".to_string()))
