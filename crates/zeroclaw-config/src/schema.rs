@@ -1657,7 +1657,9 @@ pub struct AzureModelProviderConfig {
 
 impl AzureModelProviderConfig {
     pub fn validate_auth(&self, alias: &str) -> Result<()> {
-        self.validate_connection_auth(alias)?;
+        if let Some((field, reason)) = self.connection_auth_error() {
+            anyhow::bail!("providers.models.azure.{alias}.{field} {reason}");
+        }
         if !self.auth_method.is_api_key() {
             let prefix = format!("providers.models.azure.{alias}");
             anyhow::ensure!(
@@ -1670,34 +1672,39 @@ impl AzureModelProviderConfig {
         Ok(())
     }
 
-    pub fn validate_connection_auth(&self, alias: &str) -> Result<()> {
-        let prefix = format!("providers.models.azure.{alias}");
-        if let Some(client_id) = &self.managed_identity_client_id {
-            anyhow::ensure!(
-                self.auth_method == AzureOpenAiAuthMethod::ManagedIdentity
-                    && !client_id.trim().is_empty(),
-                "{prefix}.managed_identity_client_id requires managed_identity and a nonblank client ID"
-            );
+    // The V4 alias and V5 registry use different paths for the same fields.
+    pub(crate) fn connection_auth_error(&self) -> Option<(&'static str, &'static str)> {
+        if let Some(client_id) = &self.managed_identity_client_id
+            && (self.auth_method != AzureOpenAiAuthMethod::ManagedIdentity
+                || client_id.trim().is_empty())
+        {
+            return Some((
+                "managed_identity_client_id",
+                "requires managed_identity and a nonblank client ID",
+            ));
         }
         if !self.auth_method.is_api_key() {
-            anyhow::ensure!(
-                self.base
-                    .api_key
-                    .as_deref()
-                    .is_none_or(|key| key.trim().is_empty()),
-                "{prefix}.api_key cannot be combined with Azure identity authentication"
-            );
-            anyhow::ensure!(
-                self.resource.as_deref().is_some_and(|resource| {
-                    !resource.is_empty()
-                        && resource
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                }),
-                "{prefix}.resource must be an Azure resource name"
-            );
+            if self
+                .base
+                .api_key
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty())
+            {
+                return Some((
+                    "api_key",
+                    "cannot be combined with Azure identity authentication",
+                ));
+            }
+            if !self.resource.as_deref().is_some_and(|resource| {
+                !resource.is_empty()
+                    && resource
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }) {
+                return Some(("resource", "must be an Azure resource name"));
+            }
         }
-        Ok(())
+        None
     }
 }
 
@@ -3597,6 +3604,42 @@ pub struct AigrowModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── CommentLLM ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CommentLlmEndpoint {
+    #[default]
+    Default,
+}
+
+impl CommentLlmEndpoint {
+    /// Canonical CommentLLM endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `CommentLlmModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.commentllm.com/v1";
+}
+
+impl ModelEndpoint for CommentLlmEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.commentllm"]
+pub struct CommentLlmModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── Synap ──
 
 #[derive(
@@ -4986,6 +5029,7 @@ impl_default_family_endpoint! {
     MartllmModelProviderConfig,
     AtmorouterModelProviderConfig,
     AigrowModelProviderConfig,
+    CommentLlmModelProviderConfig,
     Synap402ModelProviderConfig,
     GmiCloudModelProviderConfig,
     OvhModelProviderConfig,
@@ -18289,7 +18333,6 @@ pub struct RuntimeProfileConfig {
     /// with the same name loads either way. Resolved through
     /// [`Config::effective_builtin_skills`].
     pub builtin_skills: Option<bool>,
-    pub strict_tool_parsing: bool,
     #[nested]
     pub thinking: crate::scattered_types::ThinkingConfig,
     #[nested]
@@ -18336,7 +18379,6 @@ impl Default for RuntimeProfileConfig {
             memory_recall_limit: None,
             prompt_injection_mode: None,
             builtin_skills: None,
-            strict_tool_parsing: false,
             thinking: crate::scattered_types::ThinkingConfig::default(),
             history_pruning: crate::scattered_types::HistoryPrunerConfig::default(),
             eval: crate::scattered_types::EvalConfig::default(),

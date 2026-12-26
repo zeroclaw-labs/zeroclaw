@@ -20,7 +20,19 @@ fn config(dir: &tempfile::TempDir, server: &MockServer) -> Config {
     };
     cfg.agents.insert("atlas".into(), Default::default());
     cfg.memory.search_mode = SearchMode::Embedding;
-    cfg.memory.embedding_provider = format!("custom:{}", server.uri());
+    cfg.memory.embedding_model_ref = Some("embedding.fixture".into());
+    cfg.providers.connections.insert(
+        "fixture".into(),
+        serde_json::from_value(json!({"kind": "openai", "uri": server.uri(),
+            "auth": {"mode": "api_key", "api_key": "fixture-key"}}))
+        .unwrap(),
+    );
+    cfg.providers.models.insert_canonical_model(
+        "embedding.fixture".into(),
+        serde_json::from_value(json!({"capability": "embedding", "provider": "fixture",
+            "model": "fixture-model", "metadata": {"dimensions": 2}}))
+        .unwrap(),
+    );
     cfg.memory.embedding_dimensions = 2;
     cfg.memory.embedding_cache_size = 0;
     cfg.memory.retrieval_stages.clear();

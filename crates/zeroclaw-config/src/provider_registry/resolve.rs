@@ -27,13 +27,17 @@ impl ProviderRegistry {
         name: &super::ProviderId,
         connection: &ProviderConnection,
     ) -> Result<(), RegistryError> {
-        if let ProviderConnection::Azure(azure) = connection {
-            azure
+        if let ProviderConnection::Azure(azure) = connection
+            && let Some((field, reason)) = azure
                 .model_provider_config(None, connection.api_key())
-                .validate_connection_auth(name.as_str())
-                .map_err(|err| {
-                    RegistryError::connection(name, "extra.auth_method", err.to_string())
-                })?;
+                .connection_auth_error()
+        {
+            let section = if field == "api_key" { "auth" } else { "extra" };
+            return Err(RegistryError::connection(
+                name,
+                &format!("{section}.{field}"),
+                reason,
+            ));
         }
         if let Some(uri) = connection.transcription_stream_uri()
             && (!connection.supports(Capability::Asr)

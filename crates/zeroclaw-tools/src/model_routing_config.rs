@@ -5395,9 +5395,21 @@ preset = "chat.shared"
                 cfg.save().await.unwrap();
                 let saved_whole = std::fs::read_to_string(&full_path).unwrap();
 
+                // A full save may materialize empty metadata and header
+                // tables. Compare the admitted provider data, and keep the
+                // exact TOML comparison for every unrelated section.
+                let normalized = |text: &str| {
+                    let mut table = text.parse::<toml::Table>().unwrap();
+                    let config = zeroclaw_config::migration::migrate_to_current(text).unwrap();
+                    table.insert(
+                        "providers".into(),
+                        toml::Value::try_from(&config.providers).unwrap(),
+                    );
+                    table
+                };
                 assert_eq!(
-                    written.parse::<toml::Table>().unwrap(),
-                    saved_whole.parse::<toml::Table>().unwrap(),
+                    normalized(&written),
+                    normalized(&saved_whole),
                     "{family}.{alias} on\n{file}\nincremental:\n{written}\nfull save:\n{saved_whole}"
                 );
             }

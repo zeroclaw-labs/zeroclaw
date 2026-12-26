@@ -1991,6 +1991,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("martllm", "MartLLM", false),
             ("atmorouter", "AtmoRouter", false),
             ("aigrow", "AIGROW", false),
+            ("commentllm", "CommentLLM", false),
             ("synap402", "Synap", false),
             ("gmicloud", "GMI Cloud", false),
             ("moonshot", "Moonshot", false),
@@ -2714,6 +2715,71 @@ model = "{MODEL}"
             )
             .is_ok(),
             "AtmoRouter should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[tokio::test]
+    async fn commentllm_provider_lists_models_without_a_key_and_sends_the_configured_one() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const MODEL: &str = "comment-deepseek-v4.1-flash";
+        assert!(list_model_providers().iter().any(|provider| {
+            provider.name == "commentllm" && provider.display_name == "CommentLLM"
+        }));
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": MODEL}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "Summary ready."},
+                    "finish_reason": "stop"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let base_url = format!("{}/v1", server.uri());
+        let keyless = create_model_provider(
+            "commentllm",
+            None,
+            &ModelProviderRuntimeOptions {
+                provider_api_url: Some(base_url.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("listing CommentLLM models must work without a key");
+        assert_eq!(keyless.list_models().await.unwrap(), vec![MODEL.to_owned()]);
+
+        let config: zeroclaw_config::schema::Config = toml::from_str(&format!(
+            r#"
+[providers.models.commentllm.default]
+uri = "{base_url}"
+api_key = "provider-test-credential"
+model = "{MODEL}"
+"#
+        ))
+        .unwrap();
+        let configured =
+            crate::model::build_raw_provider(&config, "commentllm.default", Default::default())
+                .expect("CommentLLM should construct from its configured alias");
+        assert_eq!(configured.model.as_deref(), Some(MODEL));
+        assert_eq!(
+            configured
+                .provider
+                .simple_chat("Summarize a test report.", MODEL, None)
+                .await
+                .unwrap(),
+            "Summary ready."
         );
     }
 

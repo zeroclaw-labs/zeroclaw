@@ -586,7 +586,7 @@ mod tests {
 
         let tmp = TempDir::new()?;
         let config = markdown_config(&tmp, "default");
-        let agent = zeroclaw_memory::create_memory_for_agent(&config, "default", None).await?;
+        let agent = zeroclaw_memory::create_memory_for_agent(&config, "default").await?;
         agent
             .store("plan", "agent note", MemoryCategory::Core, None)
             .await?;

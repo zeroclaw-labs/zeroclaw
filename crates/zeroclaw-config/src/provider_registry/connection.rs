@@ -784,6 +784,7 @@ provider_connections! {
     Aigrow(HttpChatConnection) = "aigrow" [Chat],
     Synap402(HttpChatConnection) = "synap402" [Chat],
     GmiCloud(HttpChatConnection) = "gmicloud" [Chat],
+    CommentLlm(HttpChatConnection) = "commentllm" [Chat],
     Llmtr(HttpChatConnection) = "llmtr" [Chat],
     AtlasCloud(HttpChatConnection) = "atlascloud" [Chat],
     Ovh(FixedChatConnection) = "ovh" [Chat],

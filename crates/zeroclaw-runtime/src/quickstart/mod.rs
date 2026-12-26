@@ -939,6 +939,27 @@ fn canonical_model_field_shape(type_key: &str) -> Vec<FieldDescriptor> {
     if let Some(descriptor) = auth_mode_descriptor(kind, codex) {
         out.push(descriptor);
     }
+    if kind == "azure" {
+        out.push(FieldDescriptor {
+            key: "extra.auth_method".into(),
+            label: "extra.auth_method".into(),
+            help: String::new(),
+            kind: zeroclaw_config::traits::PropKind::Enum,
+            is_secret: false,
+            enum_variants: Some(
+                [
+                    "api_key",
+                    "managed_identity",
+                    "workload_identity",
+                    "azure_cli",
+                ]
+                .map(String::from)
+                .to_vec(),
+            ),
+            required: false,
+            default: Some("api_key".into()),
+        });
+    }
     for (key, supported, secret, required) in [
         ("auth.api_key", document.get("auth").is_some(), true, false),
         ("uri", document.get("uri").is_some(), false, false),
@@ -947,6 +968,12 @@ fn canonical_model_field_shape(type_key: &str) -> Vec<FieldDescriptor> {
             document.pointer("/extra/resource").is_some(),
             false,
             true,
+        ),
+        (
+            "extra.managed_identity_client_id",
+            kind == "azure",
+            false,
+            false,
         ),
         ("model", true, false, true),
     ] {
@@ -1463,8 +1490,8 @@ fn apply_model_provider(
                 {
                     continue;
                 }
-                if key == "extra.resource" {
-                    connection["extra"]["resource"] = value.clone().into();
+                if let Some(field) = key.strip_prefix("extra.") {
+                    connection["extra"][field] = value.clone().into();
                 } else {
                     connection[key] = serde_json::Value::String(value.clone());
                 }
@@ -3121,6 +3148,46 @@ mod tests {
     }
 
     #[test]
+    fn quickstart_saves_keyless_azure_alias() {
+        let rows = field_shape(FieldSection::ModelProvider, "azure");
+        assert!(rows.iter().any(|row| {
+            row.key == "extra.auth_method"
+                && row
+                    .enum_variants
+                    .as_ref()
+                    .is_some_and(|modes| modes.iter().any(|mode| mode == "managed_identity"))
+        }));
+        assert!(
+            rows.iter()
+                .any(|row| row.key == "extra.managed_identity_client_id" && !row.required)
+        );
+        let (config, applied, errors) = apply_fresh_provider(ModelProviderChoice {
+            provider_type: "azure".into(),
+            alias: "work".into(),
+            model: "example-deployment".into(),
+            fields: std::collections::HashMap::from([
+                ("extra.auth_method".into(), "managed_identity".into()),
+                ("extra.resource".into(), "example-resource".into()),
+                (
+                    "extra.managed_identity_client_id".into(),
+                    "example-client".into(),
+                ),
+            ]),
+        });
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(applied.is_some());
+        let registry = config.provider_registry().unwrap();
+        let chat = registry.resolve_chat(&"azure.work".into()).unwrap();
+        assert!(chat.selection.connection.api_key().is_none());
+        let connection = serde_json::to_value(chat.selection.connection).unwrap();
+        assert_eq!(connection["extra"]["auth_method"], "managed_identity");
+        assert_eq!(
+            connection["extra"]["managed_identity_client_id"],
+            "example-client"
+        );
+    }
+
+    #[test]
     fn quickstart_azure_requires_and_materializes_the_canonical_resource() {
         let rows = field_shape(FieldSection::ModelProvider, "azure");
         assert!(
@@ -3460,9 +3527,8 @@ mod tests {
             alias: "work".into(),
             model: "gpt-4o".into(),
             fields: std::collections::HashMap::from([
-                ("auth_method".into(), "managed_identity".into()),
-                ("resource".into(), "example.resource".into()),
-                ("deployment".into(), "example-deployment".into()),
+                ("extra.auth_method".into(), "managed_identity".into()),
+                ("extra.resource".into(), "example.resource".into()),
             ]),
         });
 
@@ -3475,7 +3541,7 @@ mod tests {
                 error.step == QuickstartStep::ModelProvider
                     && error
                         .message
-                        .contains("providers.models.azure.work.resource")
+                        .contains(r#"providers.connections."azure.work".extra.resource"#)
             }),
             "{errors:?}"
         );

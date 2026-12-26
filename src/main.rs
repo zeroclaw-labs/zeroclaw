@@ -891,7 +891,7 @@ fn keyed_list_rows(config: &Config) -> usize {
             section.kind == zeroclaw_config::traits::MapKeyKind::List
                 && section.natural_key.is_some()
         })
-        .filter_map(|section| config.get_map_keys(section.path))
+        .filter_map(|section| config.get_map_keys(&section.path))
         .map(|keys| keys.len())
         .sum()
 }
@@ -11486,8 +11486,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     );
                 }
             }
-            let port = port.unwrap_or(config.gateway.port);
-            let host = host.unwrap_or_else(|| config.gateway.host.clone());
+            let (port_override, host_override) = (port, host);
+            let (port, host) = resolve_gateway_addr(&config, port_override, host_override.clone());
             if port == 0 {
                 ::zeroclaw_log::record!(
                     INFO,
@@ -11621,6 +11621,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 }));
 
                 let mut iteration_config = current_config.clone();
+                let (port, host) =
+                    resolve_gateway_addr(&iteration_config, port_override, host_override.clone());
                 iteration_config.gateway.host = host.clone();
                 if port != 0 {
                     iteration_config.gateway.port = port;
@@ -11800,6 +11802,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                 authority,
                                 sop_driver_handles,
                             )
+                            .with_pinned_port(port_override.is_some())
                             .with_session_coordination(gateway_sessions);
                             let supervision = match dashboard_ingress {
                                 Some(ingress) => supervision.with_dashboard_ingress(ingress),
