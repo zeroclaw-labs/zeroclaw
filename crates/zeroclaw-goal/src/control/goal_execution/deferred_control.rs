@@ -46,17 +46,19 @@ pub(super) struct PendingBoundary {
     handoff: Option<EpochHandoff>,
 }
 
+type WorkerTicket = Result<GoalDeferredControlTicket, GoalCheckpointRegistrationError>;
+
 struct EpochHandoff {
     task_id: String,
     execution_epoch: i64,
-    sender: oneshot::Sender<GoalDeferredControlTicket>,
+    sender: oneshot::Sender<WorkerTicket>,
 }
 
 enum WaitResource {
     Worker(GoalDeferredControlTicket),
     Boundary {
         checkpoint: GoalParentTurnCheckpoint,
-        handoff: Option<oneshot::Receiver<GoalDeferredControlTicket>>,
+        handoff: Option<oneshot::Receiver<WorkerTicket>>,
     },
     Predecessor {
         scope: GoalExecutionScope,
@@ -123,7 +125,8 @@ impl fmt::Debug for GoalDeferredCommit {
 }
 
 /// A wait ended before it could obtain live command authority. `response`
-/// returns [`GoalResponse::Stale`] without projecting durable Goal state.
+/// returns [`GoalResponse::Stale`] without projecting durable Goal state;
+/// the error source retains a registration rejection when applicable.
 #[derive(Debug)]
 pub struct GoalDeferredClosed {
     response: GoalResponse,
@@ -134,10 +137,18 @@ impl GoalDeferredClosed {
     pub fn response(&self) -> &GoalResponse {
         &self.response
     }
+
+    /// The typed registration rejection, if the deferred wait ended with one.
+    pub fn registration_error(&self) -> Option<GoalCheckpointRegistrationError> {
+        self.cause.downcast_ref().copied()
+    }
 }
 
 impl fmt::Display for GoalDeferredClosed {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(rejection) = self.registration_error() {
+            return fmt::Display::fmt(&rejection, formatter);
+        }
         formatter.write_str("Goal deferred control closed before admission")
     }
 }
@@ -145,6 +156,12 @@ impl fmt::Display for GoalDeferredClosed {
 impl std::error::Error for GoalDeferredClosed {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.cause.as_ref())
+    }
+}
+
+fn ticket_exhaustion_settlement() -> GoalControlIntentSettlement {
+    GoalControlIntentSettlement::Abandoned {
+        reason: "checkpoint_ticket_sequence_exhausted".into(),
     }
 }
 
@@ -312,27 +329,34 @@ impl GoalExecutionSupervisor {
                 task.execution_epoch,
             )?;
             if self.owns_scope(&scope).await {
-                guard = Some(
-                    self.record_intent(settings, &ingress, &command, current.as_ref())
-                        .await?,
-                );
-                if let Some(ticket) = self.register_deferred_control(&scope).await? {
-                    drop(submission);
-                    let control = GoalDeferredControl {
-                        supervisor: self.clone(),
-                        driver,
-                        ingress,
-                        command: Some(command),
-                        guard: guard
-                            .take()
-                            .context("Goal intent missing after registration")?,
-                        resource: Some(WaitResource::Worker(ticket)),
-                        custody,
-                    };
-                    return Ok(GoalControlAdmission::Queued {
-                        response: GoalResponse::Queued(kind),
-                        deferred: control,
-                    });
+                let mut worker_guard = self
+                    .record_intent(settings, &ingress, &command, current.as_ref())
+                    .await?;
+                match self.register_deferred_control(&scope).await {
+                    Ok(Some(ticket)) => {
+                        drop(submission);
+                        let control = GoalDeferredControl {
+                            supervisor: self.clone(),
+                            driver,
+                            ingress,
+                            command: Some(command),
+                            guard: worker_guard,
+                            resource: Some(WaitResource::Worker(ticket)),
+                            custody,
+                        };
+                        return Ok(GoalControlAdmission::Queued {
+                            response: GoalResponse::Queued(kind),
+                            deferred: control,
+                        });
+                    }
+                    Ok(None) => guard = Some(worker_guard),
+                    Err(rejection) => {
+                        drop(submission);
+                        return match worker_guard.settle(ticket_exhaustion_settlement()).await {
+                            Ok(()) => Err(rejection.into()),
+                            Err(cause) => Err(cause.context(rejection)),
+                        };
+                    }
                 }
             }
         }
@@ -415,7 +439,7 @@ impl GoalExecutionSupervisor {
         guard: &mut IntentGuard,
     ) -> (
         GoalParentTurnCheckpoint,
-        Option<oneshot::Receiver<GoalDeferredControlTicket>>,
+        Option<oneshot::Receiver<WorkerTicket>>,
     ) {
         let checkpoint = GoalParentTurnCheckpoint::new();
         let session = ingress.session_key().durable_id();
@@ -471,10 +495,10 @@ impl GoalExecutionSupervisor {
             });
             if matches && let Some(handoff) = entry.handoff.take() {
                 match worker.register_control() {
-                    Ok(ticket) => {
-                        let _ = handoff.sender.send(ticket);
+                    Err(GoalCheckpointRegistrationError::Closed) => entry.checkpoint.close(),
+                    result => {
+                        let _ = handoff.sender.send(result);
                     }
-                    Err(_) => entry.checkpoint.close(),
                 }
             } else {
                 retained.push(entry);
@@ -596,9 +620,12 @@ impl GoalDeferredControl {
                 boundary,
             }),
             Err(error) => {
-                let closed = error.is::<GoalCheckpointClosed>();
-                let settlement = match (&self.resource, closed) {
-                    (Some(WaitResource::Worker(_)), true) => {
+                let rejection = error
+                    .downcast_ref::<GoalCheckpointRegistrationError>()
+                    .copied();
+                let settlement = match &self.resource {
+                    _ if rejection.is_some() => ticket_exhaustion_settlement(),
+                    Some(WaitResource::Worker(_)) if error.is::<GoalCheckpointClosed>() => {
                         GoalControlIntentSettlement::Superseded {
                             reason: "checkpoint_closed".into(),
                         }
@@ -610,7 +637,10 @@ impl GoalDeferredControl {
                 if let Err(cause) = self.guard.settle(settlement).await {
                     return Err(GoalDeferredClosed {
                         response: GoalResponse::Stale,
-                        cause,
+                        cause: match rejection {
+                            Some(rejection) => cause.context(rejection),
+                            None => cause,
+                        },
                     });
                 }
                 // This error path has no fresh host settings. Do not expose
@@ -649,7 +679,7 @@ impl GoalDeferredControl {
 
         loop {
             enum Next<T> {
-                Handoff(Result<GoalDeferredControlTicket, oneshot::error::RecvError>),
+                Handoff(Result<WorkerTicket, oneshot::error::RecvError>),
                 Value(T),
             }
             let has_handoff = handoff.is_some();
@@ -662,7 +692,7 @@ impl GoalDeferredControl {
             let lease = match next {
                 Next::Value(lease) => lease,
                 Next::Handoff(Ok(ticket)) => {
-                    self.resource = Some(WaitResource::Worker(ticket));
+                    self.resource = Some(WaitResource::Worker(ticket?));
                     self.guard.cleanup = None;
                     return self.wait_for_worker().await;
                 }
@@ -684,7 +714,9 @@ impl GoalDeferredControl {
                 self.guard.cleanup = None;
                 if let Some(mut receiver) = handoff.take() {
                     receiver.close();
-                    drop(receiver.try_recv());
+                    if let Ok(ticket) = receiver.try_recv() {
+                        drop(ticket?);
+                    }
                 }
                 return Ok((lease, Some(boundary)));
             }
@@ -699,7 +731,7 @@ impl GoalDeferredControl {
             match next {
                 Next::Value(boundary) => drop(boundary),
                 Next::Handoff(Ok(ticket)) => {
-                    self.resource = Some(WaitResource::Worker(ticket));
+                    self.resource = Some(WaitResource::Worker(ticket?));
                     self.guard.cleanup = None;
                     return self.wait_for_worker().await;
                 }

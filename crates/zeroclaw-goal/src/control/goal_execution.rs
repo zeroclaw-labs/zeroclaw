@@ -26,7 +26,10 @@ use crate::{
         GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure, GoalOperationAccountingFactory,
         GoalOrdinarySpendRefusal,
     },
-    checkpoint::{GoalCheckpointClosed, GoalDeferredControlTicket, GoalParentTurnCheckpoint},
+    checkpoint::{
+        GoalCheckpointClosed, GoalCheckpointRegistrationError, GoalDeferredControlTicket,
+        GoalParentTurnCheckpoint,
+    },
     task::{
         GOAL_ACCOUNTING_INCOMPLETE_REASON, GoalAccountingState, GoalBlocker, GoalBlockerKind,
         GoalPauseReason, GoalPauseState, GoalTaskRegistry, GoalTransitionResult,
@@ -1147,11 +1150,12 @@ impl GoalExecutionSupervisor {
     /// recorded by the existing control plane. A missing, stale, or completed
     /// worker means the caller should revalidate and apply the command without
     /// waiting for a Goal parent-turn boundary.
+    /// An exhausted live checkpoint is a rejection, not a stale worker.
     /// The caller must retain admission custody through registration.
     pub async fn register_deferred_control(
         &self,
         scope: &GoalExecutionScope,
-    ) -> Result<Option<GoalDeferredControlTicket>> {
+    ) -> Result<Option<GoalDeferredControlTicket>, GoalCheckpointRegistrationError> {
         let worker = {
             let workers = self.workers.lock().await;
             workers.get(scope.session_id()).cloned()
@@ -1168,7 +1172,8 @@ impl GoalExecutionSupervisor {
         }
         match worker.checkpoint.register_control() {
             Ok(ticket) => Ok(Some(ticket)),
-            Err(GoalCheckpointClosed) => Ok(None),
+            Err(GoalCheckpointRegistrationError::Closed) => Ok(None),
+            Err(error @ GoalCheckpointRegistrationError::SequenceExhausted) => Err(error),
         }
     }
 
@@ -2840,13 +2845,46 @@ mod tests {
 
     #[tokio::test]
     async fn ready_control_removes_pending_registration_before_commit() {
-        use crate::test_support::{NoModelAccounting, Registry};
+        exercise_control_registration(ControlRegistration::Ready).await;
+    }
+
+    #[tokio::test]
+    async fn exhausted_active_worker_rejects_control_without_fencing() {
+        exercise_control_registration(ControlRegistration::ActiveWorkerExhausted).await;
+    }
+
+    #[tokio::test]
+    async fn exhausted_handoff_rejects_control_without_fencing() {
+        exercise_control_registration(ControlRegistration::HandoffExhausted).await;
+    }
+
+    #[tokio::test]
+    async fn exhausted_handoff_cannot_apply_at_a_concurrently_ready_ordinary_boundary() {
+        exercise_control_registration(ControlRegistration::RacingHandoffExhausted).await;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ControlRegistration {
+        Ready,
+        ActiveWorkerExhausted,
+        HandoffExhausted,
+        RacingHandoffExhausted,
+    }
+
+    async fn exercise_control_registration(case: ControlRegistration) {
+        use crate::task::GoalControlIntentSettlement;
+        use crate::test_support::{IntentState, NoModelAccounting, Registry};
         use crate::{GoalIngressPrincipal, GoalSessionBinding, GoalSessionKey};
 
         struct BoundaryDriver {
             key: GoalSessionKey,
             command: Arc<Mutex<()>>,
             boundary: Arc<Mutex<()>>,
+            handoff_on_boundary: Option<(
+                Arc<GoalExecutionSupervisor>,
+                GoalExecutionScope,
+                GoalParentTurnCheckpoint,
+            )>,
         }
 
         #[async_trait::async_trait]
@@ -2866,12 +2904,20 @@ mod tests {
                 &self,
                 _: &GoalIngressContext,
             ) -> Result<Option<GoalTurnBoundary>> {
-                Ok(self
+                let boundary = self
                     .boundary
                     .clone()
                     .try_lock_owned()
                     .ok()
-                    .map(GoalTurnBoundary::new))
+                    .map(GoalTurnBoundary::new);
+                if boundary.is_some()
+                    && let Some((supervisor, scope, checkpoint)) = &self.handoff_on_boundary
+                {
+                    supervisor
+                        .hand_off_pending_boundaries(scope, checkpoint)
+                        .await;
+                }
+                Ok(boundary)
             }
 
             async fn acquire_execution(
@@ -2925,33 +2971,85 @@ mod tests {
             },
         );
         let settings = GoalHostSettings::from_config(&config, 1, "fixture-boot").unwrap();
+        let scope = GoalExecutionScope::new("fixture-goal", &session, 1).unwrap();
+        let checkpoint = GoalParentTurnCheckpoint::with_next_ticket_sequence(u64::MAX);
+        let active = checkpoint.admit_operation().await.unwrap();
         let driver = Arc::new(BoundaryDriver {
             key,
             command: Arc::new(Mutex::new(())),
             boundary: Arc::new(Mutex::new(())),
+            handoff_on_boundary: (case == ControlRegistration::RacingHandoffExhausted)
+                .then(|| (supervisor.clone(), scope.clone(), checkpoint.clone())),
         });
         let ordinary = driver.boundary.clone().lock_owned().await;
-        let GoalControlAdmission::Queued { deferred, .. } = supervisor
+        let (_completion_sender, completion) = watch::channel(None);
+        if case == ControlRegistration::ActiveWorkerExhausted {
+            supervisor.workers.lock().await.insert(
+                session.clone(),
+                Arc::new(Mutex::new(GoalWorker {
+                    task_id: scope.task_id().into(),
+                    execution_epoch: scope.execution_epoch(),
+                    checkpoint: checkpoint.clone(),
+                    completion,
+                    lifecycle_finalization: Arc::default(),
+                    _handle: zeroclaw_spawn::spawn!(async {}),
+                })),
+            );
+        }
+        let admission = supervisor
             .admit_control(
                 &settings,
                 ingress,
                 driver.clone(),
                 GoalCommand::Pause { immediate: false },
             )
-            .await
-            .unwrap()
-        else {
+            .await;
+        if case == ControlRegistration::ActiveWorkerExhausted {
+            let rejected = admission.unwrap_err();
+            assert_eq!(
+                rejected.downcast_ref::<GoalCheckpointRegistrationError>(),
+                Some(&GoalCheckpointRegistrationError::SequenceExhausted)
+            );
+            assert!(supervisor.owns_scope(&scope).await);
+            assert!(!checkpoint.is_closed());
+            assert_rejected_intent(&registry);
+            return;
+        }
+        let GoalControlAdmission::Queued { deferred, .. } = admission.unwrap() else {
             panic!("held ordinary turn must queue pause");
         };
         assert_eq!(
             supervisor.pending_boundaries.lock().await[&session].len(),
             1
         );
+        if case == ControlRegistration::HandoffExhausted {
+            supervisor
+                .hand_off_pending_boundaries(&scope, &checkpoint)
+                .await;
+        }
         drop(ordinary);
-        let ready = tokio::time::timeout(std::time::Duration::from_secs(1), deferred.wait())
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), deferred.wait())
             .await
-            .unwrap()
             .unwrap();
+        if case != ControlRegistration::Ready {
+            let rejected = result.unwrap_err();
+            assert_eq!(
+                rejected.registration_error(),
+                Some(GoalCheckpointRegistrationError::SequenceExhausted)
+            );
+            assert_eq!(
+                std::error::Error::source(&rejected)
+                    .and_then(|cause| cause.downcast_ref::<GoalCheckpointRegistrationError>()),
+                Some(&GoalCheckpointRegistrationError::SequenceExhausted)
+            );
+            assert!(supervisor.pending_boundaries.lock().await.is_empty());
+            assert!(!checkpoint.is_closed());
+            assert_rejected_intent(&registry);
+            drop(active);
+            assert!(checkpoint.admit_operation().await.is_ok());
+            return;
+        }
+        let ready = result.unwrap();
 
         // Observe the real ready boundary before any commit or release can
         // hide delayed cleanup. Lifecycle state must still be unchanged.
@@ -2962,6 +3060,19 @@ mod tests {
         let committed = ready.commit(&settings).await.unwrap();
         drop(committed.release());
         assert!(supervisor.try_retire().await);
+
+        fn assert_rejected_intent(registry: &Registry) {
+            let state = registry.0.lock().unwrap();
+            assert!(state.transitions.is_empty());
+            assert_eq!(state.task.as_ref().unwrap().status, TaskStatus::Running);
+            assert_eq!(state.intents.len(), 1);
+            assert_eq!(
+                state.intents[0].1,
+                IntentState::Settled(GoalControlIntentSettlement::Abandoned {
+                    reason: "checkpoint_ticket_sequence_exhausted".into(),
+                })
+            );
+        }
     }
 
     #[test]
