@@ -245,6 +245,14 @@ impl LiveConfigHandle {
         }
     }
 
+    /// Nonblocking read for consumers such as the log writer that must
+    /// continue draining while a publisher is queued. Retry on the next event.
+    pub fn try_read(&self) -> Option<LiveConfigReadGuard<'_>> {
+        self.pair
+            .try_read()
+            .map(|guard| LiveConfigReadGuard { guard })
+    }
+
     /// Re-enter a short config read while this thread already holds an effect
     /// read guard. A queued publisher must not block this nested read behind
     /// the outer guard it is waiting for. Never retain it across an await.
@@ -307,6 +315,19 @@ impl LiveConfigReadGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_lookup_does_not_wait_on_a_publication() {
+        let live = LiveConfig::new(Config::default());
+        let handle = live.handle();
+        let write = live.pair.write();
+        assert!(handle.try_read().is_none());
+        drop(write);
+        assert_eq!(
+            handle.try_read().unwrap().revision(),
+            live.published_revision()
+        );
+    }
 
     #[test]
     fn config_application_revision_getters_project_the_published_identity() {

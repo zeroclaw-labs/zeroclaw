@@ -94,6 +94,16 @@ enum BrowserBackendKind {
     Auto,
 }
 
+/// Outcome of the bounded `agent-browser --version` probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentBrowserProbe {
+    Available,
+    /// The executable is missing, cannot start, or exits with a failure.
+    Unusable,
+    /// The executable started but did not answer before the deadline.
+    TimedOut,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResolvedBackend {
     AgentBrowser,
@@ -280,6 +290,10 @@ impl BrowserTool {
 
     /// Check if agent-browser CLI is available
     pub async fn is_agent_browser_available() -> bool {
+        Self::probe_installed_agent_browser().await == AgentBrowserProbe::Available
+    }
+
+    async fn probe_installed_agent_browser() -> AgentBrowserProbe {
         let cmd = if cfg!(target_os = "windows") {
             "agent-browser.cmd"
         } else {
@@ -289,16 +303,17 @@ impl BrowserTool {
     }
 
     /// Bounded `--version` probe: a wedged CLI must make the backend read as
-    /// unavailable instead of hanging the agent turn indefinitely.
-    async fn probe_agent_browser(mut command: Command, deadline: Duration) -> bool {
+    /// unavailable instead of hanging the agent turn indefinitely. The timeout
+    /// stays distinct from a missing CLI so backend selection can report it.
+    async fn probe_agent_browser(mut command: Command, deadline: Duration) -> AgentBrowserProbe {
         command
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
         match tokio::time::timeout(deadline, command.status()).await {
-            Ok(Ok(status)) => status.success(),
-            Ok(Err(_)) => false,
+            Ok(Ok(status)) if status.success() => AgentBrowserProbe::Available,
+            Ok(_) => AgentBrowserProbe::Unusable,
             Err(_) => {
                 ::zeroclaw_log::record!(
                     DEBUG,
@@ -306,7 +321,7 @@ impl BrowserTool {
                         .with_outcome(::zeroclaw_log::EventOutcome::Failure),
                     "agent-browser availability probe timed out; treating backend as unavailable"
                 );
-                false
+                AgentBrowserProbe::TimedOut
             }
         }
     }
@@ -393,6 +408,32 @@ impl BrowserTool {
         Ok(parsed)
     }
 
+    /// Backend selection error for an `agent-browser` that is installed but did
+    /// not answer the availability probe. `computer_use_error` is the reason the
+    /// `auto` fallback was rejected, when there is one.
+    fn probe_timeout_message(
+        configured: BrowserBackendKind,
+        computer_use_error: Option<&str>,
+    ) -> String {
+        let seconds = AGENT_BROWSER_PROBE_TIMEOUT.as_secs().to_string();
+        match (configured, computer_use_error) {
+            (BrowserBackendKind::Auto, Some(error)) => {
+                crate::i18n::get_required_tool_string_with_args(
+                    "tool-browser-error-auto-probe-timeout-computer-use",
+                    &[("seconds", &seconds), ("error", error)],
+                )
+            }
+            (BrowserBackendKind::Auto, None) => crate::i18n::get_required_tool_string_with_args(
+                "tool-browser-error-auto-probe-timeout",
+                &[("seconds", &seconds)],
+            ),
+            _ => crate::i18n::get_required_tool_string_with_args(
+                "tool-browser-error-probe-timeout",
+                &[("backend", configured.as_str()), ("seconds", &seconds)],
+            ),
+        }
+    }
+
     fn computer_use_available(&self) -> anyhow::Result<bool> {
         let endpoint = self.computer_use_endpoint_url()?;
         Ok(endpoint_reachable(&endpoint, Duration::from_millis(500)))
@@ -402,10 +443,12 @@ impl BrowserTool {
         let configured = self.configured_backend()?;
 
         match configured {
-            BrowserBackendKind::AgentBrowser => {
-                if Self::is_agent_browser_available().await {
-                    Ok(ResolvedBackend::AgentBrowser)
-                } else {
+            BrowserBackendKind::AgentBrowser => match Self::probe_installed_agent_browser().await {
+                AgentBrowserProbe::Available => Ok(ResolvedBackend::AgentBrowser),
+                AgentBrowserProbe::TimedOut => {
+                    anyhow::bail!(Self::probe_timeout_message(configured, None))
+                }
+                AgentBrowserProbe::Unusable => {
                     #[cfg(target_os = "windows")]
                     let install_hint = "Install with: npm install -g agent-browser (ensure npm global bin is in PATH)";
                     #[cfg(not(target_os = "windows"))]
@@ -416,7 +459,7 @@ impl BrowserTool {
                         install_hint
                     )
                 }
-            }
+            },
             BrowserBackendKind::RustNative => {
                 if !Self::rust_native_compiled() {
                     anyhow::bail!(
@@ -442,7 +485,8 @@ impl BrowserTool {
                 if Self::rust_native_compiled() && self.rust_native_available() {
                     return Ok(ResolvedBackend::RustNative);
                 }
-                if Self::is_agent_browser_available().await {
+                let agent_browser = Self::probe_installed_agent_browser().await;
+                if agent_browser == AgentBrowserProbe::Available {
                     return Ok(ResolvedBackend::AgentBrowser);
                 }
 
@@ -451,6 +495,13 @@ impl BrowserTool {
                     Ok(false) => None,
                     Err(err) => Some(err.to_string()),
                 };
+
+                if agent_browser == AgentBrowserProbe::TimedOut {
+                    anyhow::bail!(Self::probe_timeout_message(
+                        configured,
+                        computer_use_err.as_deref()
+                    ));
+                }
 
                 if Self::rust_native_compiled() {
                     if let Some(err) = computer_use_err {
@@ -3340,7 +3391,10 @@ mod tests {
                 let deadline = Duration::from_secs(if cancel { 60 } else { 1 });
                 let task = zeroclaw_spawn::spawn!(async move {
                     if probe {
-                        assert!(!BrowserTool::probe_agent_browser(command, deadline).await);
+                        assert_eq!(
+                            BrowserTool::probe_agent_browser(command, deadline).await,
+                            AgentBrowserProbe::TimedOut
+                        );
                     } else {
                         assert!(
                             BrowserTool::run_bounded_command(command, "snapshot", deadline)
@@ -3450,9 +3504,9 @@ mod tests {
         command.arg("-c").arg("exec sleep 60");
 
         let started = std::time::Instant::now();
-        let available = BrowserTool::probe_agent_browser(command, Duration::from_millis(20)).await;
+        let probe = BrowserTool::probe_agent_browser(command, Duration::from_millis(20)).await;
 
-        assert!(!available, "a stalled probe must read as unavailable");
+        assert_eq!(probe, AgentBrowserProbe::TimedOut);
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "probe waited too long: {:?}",
@@ -3465,13 +3519,96 @@ mod tests {
     async fn probe_reports_available_for_successful_process() {
         let mut command = Command::new("sh");
         command.arg("-c").arg("exit 0");
-        assert!(BrowserTool::probe_agent_browser(command, Duration::from_secs(5)).await);
+        assert_eq!(
+            BrowserTool::probe_agent_browser(command, Duration::from_secs(5)).await,
+            AgentBrowserProbe::Available
+        );
     }
 
     #[tokio::test]
     async fn probe_reports_unavailable_for_missing_binary() {
         let command = Command::new("zeroclaw-test-missing-agent-browser");
-        assert!(!BrowserTool::probe_agent_browser(command, Duration::from_secs(5)).await);
+        assert_eq!(
+            BrowserTool::probe_agent_browser(command, Duration::from_secs(5)).await,
+            AgentBrowserProbe::Unusable
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_error_separates_stalled_probe_from_unusable_cli() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (script, expected) in [
+            (Some("#!/bin/sh\nexec /bin/sleep 60\n"), "timed-out"),
+            (Some("#!/bin/sh\nexit 1\n"), "unusable"),
+            (None, "unusable"),
+        ] {
+            let fixture = tempfile::tempdir().unwrap();
+            if let Some(script) = script {
+                let binary = fixture.path().join("agent-browser");
+                std::fs::write(&binary, script).unwrap();
+                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            // Fresh process: PATH selects the fake CLI without touching
+            // parallel tests, and the real probe and execute path run.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "browser::tests::browser_probe_error_child",
+                    "--nocapture",
+                ])
+                .env("ZEROCLAW_BROWSER_PROBE_CHILD", expected)
+                .env("ZEROCLAW_CONFIG_DIR", fixture.path())
+                .env("PATH", fixture.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{script:?}\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_probe_error_child() {
+        let Some(expected) = std::env::var_os("ZEROCLAW_BROWSER_PROBE_CHILD") else {
+            return;
+        };
+        let tool_error = |backend: &str| {
+            let mut tool = private_host_tool(vec!["*"], vec![]);
+            tool.backend = backend.into();
+            // A zero timeout is rejected before any connection attempt, so no
+            // local sidecar can satisfy the `auto` fallback.
+            tool.computer_use.timeout_ms = 0;
+            // Likewise, a WebDriver on this host must not be selected.
+            #[cfg(feature = "browser-native")]
+            {
+                tool.native_webdriver_url = "invalid".into();
+            }
+            async move {
+                let result = tool.execute(json!({"action": "snapshot"})).await.unwrap();
+                assert!(!result.success);
+                result.error.unwrap()
+            }
+        };
+        let (direct, auto) = tokio::join!(tool_error("agent_browser"), tool_error("auto"));
+
+        let timeout = "agent-browser did not answer '--version' within 5s";
+        if expected == "timed-out" {
+            assert!(direct.contains(timeout), "{direct}");
+            assert!(!direct.contains("npm install"), "{direct}");
+            assert!(auto.contains(timeout), "{auto}");
+            assert!(auto.contains("computer-use is invalid"), "{auto}");
+        } else {
+            assert!(direct.contains("npm install -g agent-browser"), "{direct}");
+            assert!(!direct.contains(timeout), "{direct}");
+            assert!(!auto.contains(timeout), "{auto}");
+        }
     }
 
     #[cfg(unix)]
