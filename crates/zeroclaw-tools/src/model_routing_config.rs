@@ -4691,12 +4691,12 @@ mod tests {
             .await;
         });
         let (result, ()) = tokio::join!(
-            tool.execute(json!({
+            Box::pin(tool.execute(json!({
                 "action": "set_default",
                 "model_provider": format!("openai.{ALIAS}"),
                 "model": "gpt-missing"
-            })),
-            other_writer
+            }))),
+            Box::pin(other_writer)
         );
 
         let result = result.unwrap();

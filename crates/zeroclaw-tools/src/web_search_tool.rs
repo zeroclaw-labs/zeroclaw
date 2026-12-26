@@ -1,6 +1,7 @@
 mod autom;
 mod contextdev;
 mod exa;
+mod gainflow;
 mod parallel;
 mod perplexity;
 mod searchapi;
@@ -265,13 +266,13 @@ impl SerplyConfigParseFailure {
 /// (requires API key), SpecStream (requires API key), Autom (Google, Google News, Bing, Brave, DuckDuckGo
 /// or Yahoo results, requires API key), Sofya (requires API key), SearchApi
 /// (Google web results, requires API key), TinyFish (requires API key), Perplexity,
-/// DeepSeek (requires API key), and Exa (requires API key).
+/// DeepSeek (requires API key), Exa (requires API key), and Gainflow (requires API key).
 ///
 /// API keys are resolved lazily at execution time: if the boot-time key
 /// is missing or still encrypted, the tool re-reads `config.toml`, decrypts the
 /// corresponding `[web_search]` field, and uses the result. This ensures that
 /// keys set or rotated after boot, and encrypted keys, are correctly picked up.
-/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, SpecStream, Autom, Sofya, SearchApi, TinyFish, Perplexity, DeepSeek and Exa keys have no boot-time snapshot at all: they
+/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, SpecStream, Autom, Sofya, SearchApi, TinyFish, Perplexity, DeepSeek, Exa and Gainflow keys have no boot-time snapshot at all: they
 /// are always resolved from `config.toml` at use time, so their canonical
 /// `[web_search]` fields stay the single source of truth and rotation/removal
 /// takes effect without a restart. The exception is a schema-mirror env
@@ -283,7 +284,7 @@ impl SerplyConfigParseFailure {
 /// `ZEROCLAW_web_search__searchapi_api_key`,
 /// `ZEROCLAW_web_search__tinyfish_api_key`,
 /// `ZEROCLAW_web_search__perplexity_api_key`, `ZEROCLAW_web_search__deepseek_api_key`,
-/// `ZEROCLAW_web_search__exa_api_key`):
+/// `ZEROCLAW_web_search__exa_api_key`, `ZEROCLAW_web_search__gainflow_api_key`):
 /// the loader applies it to the
 /// in-memory `Config` only, so the tool uses the effective override instead of
 /// the on-disk field for the lifetime of the process.
@@ -372,6 +373,10 @@ pub struct WebSearchTool {
     /// `[web_search] exa_search_type` is resolved from `config.toml` at use
     /// time.
     exa_search_type_override: Option<Option<String>>,
+    /// Effective Gainflow credential when
+    /// `ZEROCLAW_web_search__gainflow_api_key` is applied by the config
+    /// loader, with the same states as `firecrawl_api_key_override`.
+    gainflow_api_key_override: Option<Option<String>>,
 }
 
 enum CodexConfig {
@@ -438,7 +443,8 @@ impl WebSearchTool {
         .with_tinyfish_api_key_override(Self::tinyfish_api_key_override(config))
         .with_perplexity_api_key_override(Self::perplexity_api_key_override(config))
         .with_exa_api_key_override(Self::exa_api_key_override(config))
-        .with_exa_search_type_override(Self::exa_search_type_override(config));
+        .with_exa_search_type_override(Self::exa_search_type_override(config))
+        .with_gainflow_api_key_override(Self::gainflow_api_key_override(config));
 
         tool.deepseek_api_key_override = config
             .prop_is_env_overridden("web_search.deepseek_api_key")
@@ -479,6 +485,7 @@ impl WebSearchTool {
             perplexity_api_key_override: None,
             exa_api_key_override: None,
             exa_search_type_override: None,
+            gainflow_api_key_override: None,
             deepseek_api_key_override: None,
         }
     }
@@ -526,6 +533,17 @@ impl WebSearchTool {
         config
             .prop_is_env_overridden(perplexity::API_KEY_PROP_PATH)
             .then(|| config.web_search.perplexity_api_key.clone())
+    }
+
+    /// Read the Gainflow credential override state out of a loaded `Config`,
+    /// with the same contract as [`Self::firecrawl_api_key_override`] for
+    /// `ZEROCLAW_web_search__gainflow_api_key`.
+    pub fn gainflow_api_key_override(
+        config: &zeroclaw_config::schema::Config,
+    ) -> Option<Option<String>> {
+        config
+            .prop_is_env_overridden(gainflow::API_KEY_PROP_PATH)
+            .then(|| config.web_search.gainflow_api_key.clone())
     }
 
     /// Trust an extra PEM CA bundle for the SearXNG instance (`[web_search]
@@ -580,6 +598,7 @@ impl WebSearchTool {
             perplexity_api_key_override: None,
             exa_api_key_override: None,
             exa_search_type_override: None,
+            gainflow_api_key_override: None,
             deepseek_api_key_override: None,
         }
     }
@@ -795,6 +814,15 @@ impl WebSearchTool {
         let output = serde_json::to_string(&result)?;
         record_codex_sources(query, result.source_urls());
         Ok(ToolResult::ok(output))
+    }
+
+    /// Carry the Gainflow env override into the tool, with the same contract
+    /// as [`Self::with_firecrawl_api_key_override`]. A blank value stays an
+    /// active override that means "not configured".
+    pub fn with_gainflow_api_key_override(mut self, override_key: Option<Option<String>>) -> Self {
+        self.gainflow_api_key_override =
+            override_key.map(|key| key.filter(|value| !value.is_empty()));
+        self
     }
 
     /// Resolve the Brave API key, preferring the boot-time value but falling
@@ -3444,6 +3472,7 @@ impl WebSearchTool {
             WebSearchProviderRoute::DeepSeek => {
                 self.search_deepseek(query, deepseek_origin).await?
             }
+            WebSearchProviderRoute::Gainflow => self.search_gainflow(gainflow::URL, query).await?,
         };
 
         // Result links count as seen for the fetch provenance rule; the
@@ -9345,6 +9374,7 @@ searchapi_api_key = "searchapi-from-disk"
 tinyfish_api_key = "tinyfish-from-disk"
 specstream_api_key = "specstream-from-disk"
 perplexity_api_key = "perplexity-from-disk"
+gainflow_api_key = "gainflow-from-disk"
 "#;
 
     /// Run every resolver that re-reads `config_path`, with no boot-time
@@ -9383,6 +9413,7 @@ perplexity_api_key = "perplexity-from-disk"
             ("tinyfish", required(tool.resolve_tinyfish_api_key())),
             ("specstream", required(tool.resolve_specstream_api_key())),
             ("perplexity", required(tool.resolve_perplexity_api_key())),
+            ("gainflow", required(tool.resolve_gainflow_api_key())),
         ]
     }
 
