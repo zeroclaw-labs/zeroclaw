@@ -113,6 +113,31 @@ struct PostRef {
     cid: String,
 }
 
+/// Build the reply reference for a `uri|cid` or `uri|cid|root_uri|root_cid`
+/// reply target. Without a root, the post being replied to starts the thread.
+fn parse_reply_target(target: &str) -> Option<ReplyRef> {
+    let mut parts = target.splitn(4, '|');
+    let uri = parts.next()?;
+    let cid = parts.next()?;
+    let root = match (parts.next(), parts.next()) {
+        (Some(root_uri), Some(root_cid)) => PostRef {
+            uri: root_uri.to_string(),
+            cid: root_cid.to_string(),
+        },
+        _ => PostRef {
+            uri: uri.to_string(),
+            cid: cid.to_string(),
+        },
+    };
+    Some(ReplyRef {
+        root,
+        parent: PostRef {
+            uri: uri.to_string(),
+            cid: cid.to_string(),
+        },
+    })
+}
+
 impl BlueskyChannel {
     pub fn new(
         alias: String,
@@ -306,8 +331,23 @@ impl BlueskyChannel {
             .and_then(|c| c.as_str())
             .unwrap_or(&notif.cid);
 
-        // The reply target encodes the URI and CID needed for threading
-        let reply_target = format!("{}|{}", notif.uri, cid);
+        // A post inside a thread names the thread's top post in `reply.root`.
+        // Our reply has to point at that same root, so carry it along.
+        let thread_root = notif
+            .record
+            .as_ref()
+            .and_then(|r| r.get("reply"))
+            .and_then(|r| r.get("root"))
+            .and_then(|root| Some((root.get("uri")?.as_str()?, root.get("cid")?.as_str()?)));
+
+        // The reply target encodes the URI and CID needed for threading,
+        // followed by the thread root's when the post is itself a reply.
+        let reply_target = match thread_root {
+            Some((root_uri, root_cid)) => {
+                format!("{}|{}|{}|{}", notif.uri, cid, root_uri, root_cid)
+            }
+            None => format!("{}|{}", notif.uri, cid),
+        };
 
         Some(ChannelMessage {
             id: format!("bluesky_{}", notif.cid),
@@ -449,28 +489,9 @@ impl Channel for BlueskyChannel {
 
         let now = chrono::Utc::now().to_rfc3339();
 
-        // Parse reply reference from recipient if present (format: "uri|cid")
-        let reply = if message.recipient.contains('|') {
-            let parts: Vec<&str> = message.recipient.splitn(2, '|').collect();
-            if parts.len() == 2 {
-                let uri = parts[0];
-                let cid = parts[1];
-                Some(ReplyRef {
-                    root: PostRef {
-                        uri: uri.to_string(),
-                        cid: cid.to_string(),
-                    },
-                    parent: PostRef {
-                        uri: uri.to_string(),
-                        cid: cid.to_string(),
-                    },
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        // Parse reply reference from recipient if present
+        // (format: "uri|cid" or "uri|cid|root_uri|root_cid")
+        let reply = parse_reply_target(&message.recipient);
 
         // Bluesky posts have a 300-character limit (grapheme clusters).
         // For longer content, truncate with an indicator.
@@ -1004,6 +1025,76 @@ mod tests {
         let parts: Vec<&str> = msg.reply_target.splitn(2, '|').collect();
         assert_eq!(parts.len(), 2);
         assert!(parts[0].starts_with("at://"));
+    }
+
+    fn make_thread_reply_notification() -> Notification {
+        let mut notif = make_notification(
+            "reply",
+            "user2.bsky.social",
+            "did:plc:user2",
+            "and another thing",
+            false,
+        );
+        notif.record = Some(serde_json::json!({
+            "text": "and another thing",
+            "reply": {
+                "root": {
+                    "uri": "at://did:plc:user1/app.bsky.feed.post/root1",
+                    "cid": "bafyreiroot"
+                },
+                "parent": {
+                    "uri": "at://did:plc:testbot/app.bsky.feed.post/bot1",
+                    "cid": "bafyreibot"
+                }
+            }
+        }));
+        notif
+    }
+
+    #[test]
+    fn reply_inside_a_thread_keeps_the_thread_root() {
+        let ch = make_channel();
+        let msg = ch
+            .parse_notification(&make_thread_reply_notification())
+            .unwrap();
+        let parts: Vec<&str> = msg.reply_target.split('|').collect();
+        assert_eq!(
+            parts,
+            [
+                "at://did:plc:user2/app.bsky.feed.post/abc123",
+                "bafyreitest123",
+                "at://did:plc:user1/app.bsky.feed.post/root1",
+                "bafyreiroot",
+            ]
+        );
+    }
+
+    #[test]
+    fn reply_ref_points_at_the_thread_root_and_the_direct_parent() {
+        let ch = make_channel();
+        let msg = ch
+            .parse_notification(&make_thread_reply_notification())
+            .unwrap();
+        let reply = parse_reply_target(&msg.reply_target).unwrap();
+        assert_eq!(
+            reply.parent.uri,
+            "at://did:plc:user2/app.bsky.feed.post/abc123"
+        );
+        assert_eq!(reply.parent.cid, "bafyreitest123");
+        assert_eq!(
+            reply.root.uri,
+            "at://did:plc:user1/app.bsky.feed.post/root1"
+        );
+        assert_eq!(reply.root.cid, "bafyreiroot");
+
+        let top =
+            parse_reply_target("at://did:plc:user1/app.bsky.feed.post/abc|bafyreitest").unwrap();
+        assert_eq!(top.root.uri, "at://did:plc:user1/app.bsky.feed.post/abc");
+        assert_eq!(top.root.cid, "bafyreitest");
+        assert_eq!(top.parent.uri, top.root.uri);
+        assert_eq!(top.parent.cid, top.root.cid);
+
+        assert!(parse_reply_target("at://did:plc:user1/app.bsky.feed.post/abc").is_none());
     }
 
     #[test]
