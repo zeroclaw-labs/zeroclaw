@@ -11421,8 +11421,9 @@ async fn process_channel_message_body(
             ctx.activated_tools.as_ref(),
         )
         .unwrap_or(false);
-    // A new conversation renders the workspace files and skills again; later
-    // turns reuse that text so the provider's prompt cache stays valid.
+    // A new conversation, or one whose kept prompt is gone, renders the
+    // workspace files and skills again; later turns reuse that text so the
+    // provider's prompt cache stays valid.
     let conversation_prompt = if starts_conversation {
         ctx.conversation_prompts
             .begin(&history_key, &ctx.system_prompt)
@@ -58598,10 +58599,18 @@ api_key = "other-key"
         std::fs::write(&memory_file, "memory-second-edit").unwrap();
         ctx.conversation_histories.lock().unwrap().clear();
         send("6", "restored from the session store").await;
+        for other in 0..MAX_CONVERSATION_SENDERS {
+            ctx.conversation_prompts
+                .begin(&format!("other-{other}"), &ctx.system_prompt);
+        }
+        ctx.conversation_histories.lock().unwrap().clear();
+        send("7", "restored after its prompt was evicted").await;
+        std::fs::write(&memory_file, "memory-third-edit").unwrap();
+        send("8", "next turn").await;
 
         let calls = provider.calls.lock().unwrap_or_else(|e| e.into_inner());
         let prompts: Vec<&str> = calls.iter().map(|call| call[0].1.as_str()).collect();
-        assert_eq!(prompts.len(), 5);
+        assert_eq!(prompts.len(), 7);
         assert!(prompts[0].contains("memory-at-startup"));
         assert_eq!(
             prompts[1], prompts[0],
@@ -58618,6 +58627,17 @@ api_key = "other-key"
         assert_eq!(
             prompts[4], prompts[2],
             "a restored conversation must keep the prompt it started with"
+        );
+        assert!(calls[5].len() > 2, "the transcript must be restored");
+        assert!(
+            prompts[5].contains("memory-second-edit"),
+            "an evicted prompt must be rendered from the current files"
+        );
+        assert!(!prompts[5].contains("memory-at-startup"));
+        assert!(prompts[5].contains("added-later"));
+        assert_eq!(
+            prompts[6], prompts[5],
+            "the prompt rendered after an eviction must be kept"
         );
     }
 

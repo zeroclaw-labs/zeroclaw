@@ -137,8 +137,9 @@ renders the system prompt again from the current workspace files (`SOUL.md`,
 `USER.md`, `MEMORY.md` and the others) and skills. Later turns reuse that text,
 so a workspace file edit during a conversation does not invalidate the
 provider's prompt cache. The edit takes effect after the next `/new` or restart.
-A group conversation that already holds passive context starts from the startup
-prompt until its first `/new`.
+The rendered prompts live in a bounded in-memory cache. When a conversation's
+entry was evicted, its next message renders the prompt once from the current
+files and keeps the result, so eviction is also a refresh boundary.
 Skills can refresh earlier: a conversation routed to a different model than the
 startup one reloads them on each turn.
 

@@ -1,4 +1,4 @@
-//! The base system prompt each channel conversation started with.
+//! The base system prompt each channel conversation uses.
 
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +10,8 @@ type PromptsByConversation = lru::LruCache<String, Arc<String>>;
 ///
 /// Workspace files such as `MEMORY.md` can change at any time. Holding the
 /// rendered text keeps the prompt prefix byte-stable between two resets.
-/// Entries live in memory only: after a restart the startup prompt is current.
+/// Entries live in a bounded in-memory cache. A conversation whose entry is
+/// gone, after an eviction or a restart, renders once from the current files.
 #[derive(Clone)]
 pub(super) struct ConversationPrompts {
     render: Option<Arc<Render>>,
@@ -58,15 +59,16 @@ impl ConversationPrompts {
         prompt
     }
 
-    /// The prompt `conversation` started with, or `startup` when this process
-    /// did not start it.
+    /// The prompt kept for `conversation`, rendered and kept now when there is
+    /// none.
     pub(super) fn current(&self, conversation: &str, startup: &Arc<String>) -> Arc<String> {
-        self.by_conversation
+        let kept = self
+            .by_conversation
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(conversation)
-            .unwrap_or(startup)
-            .clone()
+            .cloned();
+        kept.unwrap_or_else(|| self.begin(conversation, startup))
     }
 }
 
@@ -83,8 +85,7 @@ mod tests {
         });
         let startup = Arc::new("startup".to_string());
 
-        assert_eq!(*prompts.current("alice", &startup), "startup");
-        assert_eq!(*prompts.begin("alice", &startup), "one");
+        assert_eq!(*prompts.current("alice", &startup), "one");
         *source.lock().unwrap() = "two".to_string();
         assert_eq!(*prompts.current("alice", &startup), "one");
         assert_eq!(*prompts.begin("bob", &startup), "two");
