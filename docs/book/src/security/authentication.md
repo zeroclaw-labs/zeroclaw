@@ -78,8 +78,9 @@ dashboard's config API when the gateway runs under the daemon, and
 edit from the CLI. The RPC methods and the supervised gateway share the
 daemon generation's live configuration, config write lock, and accepted
 authorization authority. Editing `[permission_profiles]`, `[users]`,
-`[oidc]`, or `security.trust_daemon_uid` that way compiles and publishes the
-policy at save time, before the write returns success. Established
+`[oidc]`, `security.trust_daemon_uid`, or `[security.password_auth]` that
+way compiles and publishes the policy at save time, before the write
+returns success. Established
 native-token and local connections re-resolve at their next operation, with
 no reconnect or restart, and an OIDC connection must initialize again. The
 dashboard's pending-reload flag still covers daemon-owned subsystems that
@@ -87,9 +88,9 @@ need rebuilding; it does not delay this authorization publication. Edits
 made directly in `config.toml` apply at the next daemon reload or restart.
 
 For `zeroclaw config`, an authorization edit is one that writes or changes
-`[permission_profiles]`, `[users]`, `[oidc]`, or
-`security.trust_daemon_uid`. The CLI counts this configuration's daemon as
-running while its heartbeat file beside `config.toml`
+`[permission_profiles]`, `[users]`, `[oidc]`, `security.trust_daemon_uid`,
+or `[security.password_auth]`. The CLI counts this configuration's daemon
+as running while its heartbeat file beside `config.toml`
 (`state/daemon_state.json`) is recent and names a live process.
 Without such a heartbeat, the CLI checks the configuration's ownership
 lock, which a daemon takes before it loads its configuration and holds
@@ -189,9 +190,10 @@ in a patch the daemon would commit; and `internal_error` otherwise, with
 
 Revoking a gateway pairing token through the gateway's pairing controls
 invalidates connections authenticated with it before their next operation.
-Removing a token from `gateway.paired_tokens` by editing config, over RPC
-or on disk, has no effect on the running daemon, and connections using the
-token stay authorized. The removal applies at the next daemon reload or
+Removing a token from `gateway.paired_tokens` or
+`gateway.paired_token_users` by editing config, over RPC or on disk, has
+no effect on the running daemon, and connections using the token stay
+authorized. The removal applies at the next daemon reload or
 restart, unless a pairing change made through the gateway before then
 writes the live token set, that token included, back to config. Revoke
 tokens through the pairing controls.
@@ -200,8 +202,9 @@ tokens through the pairing controls.
 
 | Provider | Credential | Configured by |
 |---|---|---|
-| `native` | Gateway pairing bearer token | Gateway pairing (`/pair`); the daemon and gateway share one live token authority |
+| `native` | Gateway pairing bearer token | Gateway pairing (`/pair`); the daemon and gateway share one live token authority. An unbound token is the shared operator; a token bound to a roster user is that user (see [Binding a pairing token to a roster user](#binding-a-pairing-token-to-a-roster-user)) |
 | `peercred` | Unix peer uid on the local socket | Always on; `[users.<name>].uid` maps a uid to a named principal |
+| `password` | Roster name and password | `[security.password_auth]` and `[users.<name>].password_hash`; no surface presents a password yet (see [Passwords](#passwords)) |
 | `oidc.<alias>` | JWT or opaque bearer from your IdP | `[oidc.<alias>]` |
 
 ### Local connections
@@ -230,8 +233,8 @@ Windows named pipes carry no peer uid. With no roster, the pipe ACL is the
 credential and a local connection is the shared operator. Once a
 `[users]` roster exists, a local client there must present a token,
 `security.trust_daemon_uid` has no effect, and the daemon's own account has
-no trusted local route. A paired gateway token still authenticates as the
-shared operator while the policy compiles, so a client that sends one, over
+no trusted local route. An unbound paired gateway token still authenticates
+as the shared operator while the policy compiles, so a client that sends one, over
 WSS or over the pipe, can repair the roster live. zerocode's local pipe
 connection sends no token, so without such a client a lockout is repaired
 by editing `config.toml` and restarting. `zeroclaw config set` and
@@ -264,7 +267,7 @@ environment-free session can still be resumed after `admin` is removed.
 
 A remote authentication bypass is never offered: a remote connection always
 has to present a valid credential. While the authorization policy still
-compiles, a client holding a paired gateway token or an operator-level
+compiles, a client holding an unbound paired gateway token or an operator-level
 principal can repair a lockout from anywhere. Without such a credential,
 and always in the deny-all state, the route back runs on the host that runs
 the daemon. Which local route applies depends on whether the policy still
@@ -301,7 +304,7 @@ the repaired sections are compiled and published. The daemon ignores
 
 If `security.trust_daemon_uid` is set to `false`, the trusted-uid route is
 gone. A policy that compiles can still be repaired live by a client that
-presents a paired gateway token, or by a roster principal with admin
+presents an unbound paired gateway token, or by a roster principal with admin
 grants; otherwise both states repair the same way: edit `config.toml` as
 its owner and restart. Turn the setting off only where that is acceptable.
 
@@ -315,6 +318,118 @@ and approvals are not keyed on it yet (see
 [What this layer does not do (yet)](#what-this-layer-does-not-do-yet)), but
 they will be, so to rename an entry without orphaning its data later, set
 `principal_id` to the original id in the same edit.
+
+Each entry needs at least one credential: a `uid`, a `password_hash`, or
+both. Every credential on one entry resolves to that entry's principal, so
+a peer credential and a password on the same entry carry the same grants.
+An entry without a `uid` still makes a roster: once any entry exists, a
+local connection that presents no credential is refused, as described under
+[Local connections](#local-connections).
+
+### Passwords
+
+`[users.<name>].password_hash` holds a scrypt hash in PHC form, never a
+password: `$scrypt$ln=<log2 N>,r=8,p=<p>$<salt>$<hash>`, with all three
+parameters written out. Validation refuses any other value, including a
+hash that costs less than N times p of 81920 (the lowest cost OWASP lists
+for scrypt), one that uses less than 16 MiB or more than 128 MiB of memory
+(`ln` outside 14 to 17) or more than 16 passes, a salt shorter than 16
+bytes, or an output other than 32 bytes. The field is a secret: it is
+encrypted at rest when `[secrets] encrypt` is on and masked on every config
+read.
+
+Stored hashes are checked only while the provider is enabled:
+
+```toml
+[security.password_auth]
+enabled = true
+```
+
+The provider also needs `gateway.require_pairing = true`, the default. With
+pairing off the gateway accepts requests that carry no credential, so a
+password would protect nothing: full config validation reports the
+combination as an error, and the provider stays unregistered while the
+running daemon has pairing off. The RPC config methods do not run that full
+validation, so they save the combination without an error; the provider
+still stays unregistered. The daemon reads the pairing setting when it
+starts or reloads, so turning pairing on takes effect at the next reload.
+A change to the switch or to any `password_hash` publishes a new
+authorization policy, like any other roster edit.
+
+The login name is the `[users.<name>]` key, matched exactly. A wrong
+password, an unknown name, and an entry without a hash get the same denial.
+When there is no hash to check, the password is checked against a stand-in
+hash with the parameters most of the roster's hashes use, so the attempt
+takes as long as checking one of them. A hash with other parameters takes a
+different time to check, which can reveal that its user exists; keep every
+hash at the same parameters.
+
+No command writes these hashes yet, and no client surface presents a
+password to the provider. In particular an RPC `auth_token` sent with
+`auth_provider = "password"` is refused, never checked as a password.
+
+### Binding a pairing token to a roster user
+
+A gateway pairing token normally authenticates as the shared operator. To
+give a remote person their own principal without an identity provider,
+bind the pairing code to their roster entry when you mint it:
+
+```sh
+zeroclaw gateway get-paircode --new --user alice
+```
+
+Run it on the gateway host, as the account that runs the gateway: the
+command presents the gateway's owner-only admin token. The device that
+redeems the code at `/pair` gets a token that authenticates as
+`user:alice`, with the grants of alice's `permission_profiles`, exactly as
+a peer uid listed in `[users.alice]` does. The client redeeming the code
+cannot choose or remove the binding. A code minted without `--user` still
+pairs as the shared operator, and existing tokens are unchanged.
+
+- **Where the token works.** It is accepted where the daemon resolves
+  principals: the RPC connection zerocode uses (over WSS, over the relay,
+  or on the local socket with an `auth_token`) and the gateway's
+  configuration routes. Every other gateway route that checks a pairing
+  token, the web dashboard's included, acts with the operator's full
+  authority and answers a bound token with `401`. Pair the dashboard with an
+  unbound code. Routes that trust a loopback caller without a token, such
+  as `/admin/reload` and `/admin/shutdown`, keep doing so, and a bound
+  token changes nothing there.
+- **The roster entry.** `--user` must name an existing `[users.<name>]`
+  entry. An unknown name is refused and nothing is minted. The entry needs
+  a `uid`, a `password_hash`, or both. If you assign a uid to a person who
+  only connects remotely, choose one that no account on the daemon host
+  holds, because the local socket accepts that uid as the same user.
+- **Storage.** The gateway stores the binding in
+  `gateway.paired_token_users`, which maps the token's SHA-256 hash to the
+  entry's principal id, and never also in `gateway.paired_tokens`. It
+  writes both fields in one save. Both are gateway-managed, so do not edit
+  them by hand. The map holds hashes, not tokens, and a hash cannot be
+  presented as a credential. Unlike `gateway.paired_tokens`, it is stored
+  in plain text, and principals granted `Config:Read` can see it through
+  the configuration APIs.
+- **Revocation and rotation.** Revoking the token (the dashboard's device
+  controls, or `zeroclaw gateway get-paircode --rotate-device <id>`) drops
+  the binding with it. Rotating a bound device mints a replacement code
+  bound to the same user. If that user's roster entry is gone, or the
+  device's token was already revoked, the rotation revokes and issues no
+  code rather than an unbound one. `--rotate` revokes every token, bound
+  or not, and mints an unbound code. Removing the user's roster entry
+  denies the token at its next operation; it never falls back to the
+  shared operator.
+- **Retiring a user.** Removing a roster entry suspends that user's tokens
+  but keeps their bindings, so re-adding an entry with the same principal
+  id revives every device still bound to it, lost ones included. Revoke
+  the user's devices when you retire the user. The device list
+  (`GET /api/devices`) reports each device's `principal_id`, the principal
+  its token authenticates as (`null` once that token is revoked), so revoke
+  every device that reports `user:<id>`, with the dashboard's device
+  controls or `DELETE /api/devices/<device id>`.
+- **Downgrading.** A daemon older than this feature ignores
+  `gateway.paired_token_users`, so bound tokens stop working there instead
+  of turning into operator tokens. Entries left in the file work again
+  after a later upgrade, so delete the table when you downgrade if the
+  bound devices should stay revoked.
 
 ### OIDC
 
@@ -807,7 +922,9 @@ speaks the same principal model as the RPC path, through the same
 provider registry and resolver:
 
 - A **paired bearer** (`Authorization: Bearer zc_...`) resolves to the
-  shared operator with full access, exactly as before. Denials keep the
+  shared operator with full access, exactly as before, unless it is bound
+  to a roster user: then it resolves to that scoped user, whose `Config`
+  grants gate the request as described below. Denials keep the
   historical 401 shape.
 - An **OIDC bearer** presented with the `X-ZeroClaw-Auth-Provider:
   oidc.<alias>` header is verified by that provider and resolved to a
@@ -1102,8 +1219,9 @@ Things to know before turning it on:
   credential expires, its pairing is revoked, or its principal loses
   `Logs:Read` or administrator rights.
 - **Policy changes**: a config save that leaves `[oidc]`, `[users]`,
-  `[permission_profiles]`, and `security.trust_daemon_uid` unchanged keeps
-  every binding as it is. A change to any of them publishes a new policy.
+  `[permission_profiles]`, `security.trust_daemon_uid`, and
+  `[security.password_auth]` unchanged keeps every binding as it is. A
+  change to any of them publishes a new policy.
   Native-token and local connections re-resolve against it in place, but
   the daemon does not keep an OIDC bearer, so the next operation on an OIDC
   connection is refused until the client re-initializes.
@@ -1270,9 +1388,10 @@ caller's own sessions, and scheduled agent jobs, SOP runs, and peer turns can
 still call them unless the agent's risk profile excludes them.
 `sops/runs` and `sops/run-detail` return the run history of every
 procedure to a principal holding `Sops:Read`, whichever agents it ran as,
-unlike cron history. Gateway HTTP routes outside the configuration
-group keep their existing pairing checks, which a dashboard sign-in
-satisfies only for an administrator, and channel identities do not
+unlike cron history. Gateway HTTP routes outside the configuration group
+keep their existing pairing checks, so a pairing token bound to a roster
+user works on the configuration routes only. A dashboard sign-in satisfies
+those pairing checks only for an administrator, and channel identities do not
 resolve into this principal model.
 
 While `security.trust_daemon_uid = true` (the default) and the policy
@@ -1298,7 +1417,8 @@ Some config paths carry authority themselves, so treat a broad
 leaf settings. For example:
 
 - a principal that can write `permission_profiles`, `users`, `oidc`,
-  `security`, or `gateway.paired_tokens` can grant itself anything;
+  `security`, `gateway.paired_tokens`, or `gateway.paired_token_users`
+  can grant itself anything;
 - one that can write `agents`, `risk_profiles`, `cron`, `channels`, or
   provider settings can change which agents run, with which tools, and
   where they may read and write;

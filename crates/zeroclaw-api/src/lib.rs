@@ -11,6 +11,7 @@ pub mod decision;
 pub mod dispatch_gate;
 pub mod elicitation;
 pub mod embedding;
+pub mod goal;
 pub mod grants;
 pub mod hook;
 pub mod ingress;
