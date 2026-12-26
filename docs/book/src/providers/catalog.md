@@ -894,6 +894,21 @@ model = "claude-sonnet-5.5"
 api_key = "..."
 ```
 
+**CommentLLM**: slot `commentllm`. Prepaid API access to abliterated
+open-weight models (GLM, DeepSeek, Kimi, Qwen, and Hy4) and one security
+build, for authorized security work, coding, and research under an
+[acceptable use policy](https://commentllm.com/legal/acceptable-use).
+OpenAI-compatible endpoint `https://api.commentllm.com/v1` with bearer-token
+auth. `GET https://api.commentllm.com/v1/models` lists available model IDs
+without a key. Browse the [models](https://commentllm.com/models) for limits
+and prices.
+
+```toml
+[providers.models.commentllm.default]
+model = "comment-deepseek-v4.1-flash"
+api_key = "..."
+```
+
 **Synap**: slot `synap402`. OpenAI-compatible endpoint
 `https://synap402.com/v1` with bearer-token auth.
 `GET https://synap402.com/v1/models` lists available model IDs without a

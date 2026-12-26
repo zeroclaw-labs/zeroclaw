@@ -3391,6 +3391,42 @@ pub struct AigrowModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── CommentLLM ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CommentLlmEndpoint {
+    #[default]
+    Default,
+}
+
+impl CommentLlmEndpoint {
+    /// Canonical CommentLLM endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `CommentLlmModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.commentllm.com/v1";
+}
+
+impl ModelEndpoint for CommentLlmEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.commentllm"]
+pub struct CommentLlmModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── Synap ──
 
 #[derive(
@@ -4780,6 +4816,7 @@ impl_default_family_endpoint! {
     MartllmModelProviderConfig,
     AtmorouterModelProviderConfig,
     AigrowModelProviderConfig,
+    CommentLlmModelProviderConfig,
     Synap402ModelProviderConfig,
     GmiCloudModelProviderConfig,
     OvhModelProviderConfig,
