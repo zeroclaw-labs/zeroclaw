@@ -27,6 +27,7 @@
 use std::sync::Arc;
 
 use parking_lot::RwLock;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::schema::Config;
@@ -136,6 +137,8 @@ struct PublishedPair {
 #[derive(Clone)]
 pub struct LiveConfig {
     pair: Arc<RwLock<PublishedPair>>,
+    // Wake-only. The revision and the data always come from the same pair.
+    changes: watch::Sender<()>,
 }
 
 impl LiveConfig {
@@ -147,6 +150,7 @@ impl LiveConfig {
                 config,
                 revision: ConfigRevision::initial(ConfigEpoch::new()),
             })),
+            changes: watch::channel(()).0,
         }
     }
 
@@ -154,6 +158,7 @@ impl LiveConfig {
     pub fn handle(&self) -> LiveConfigHandle {
         LiveConfigHandle {
             pair: Arc::clone(&self.pair),
+            changes: self.changes.subscribe(),
         }
     }
 
@@ -215,6 +220,8 @@ impl LiveConfig {
         }
         pair.config = config;
         pair.revision = revision;
+        drop(pair);
+        self.changes.send_replace(());
         Ok(revision)
     }
 }
@@ -228,9 +235,27 @@ impl LiveConfig {
 #[derive(Clone)]
 pub struct LiveConfigHandle {
     pair: Arc<RwLock<PublishedPair>>,
+    changes: watch::Receiver<()>,
 }
 
 impl LiveConfigHandle {
+    /// Wait for a revision other than `observed`. Changes can coalesce. Read
+    /// the canonical pair again before acting on the wake-up. Returns `None`
+    /// when all writers have gone away and the last revision was already seen.
+    pub async fn changed_since(&self, observed: ConfigRevision) -> Option<ConfigRevision> {
+        // Subscribe before reading so even a publication between the read
+        // and the first await is seen. No read guard crosses the await.
+        let mut changes = self.changes.clone();
+        changes.mark_unchanged();
+        loop {
+            let current = self.revision();
+            if current != observed {
+                return Some(current);
+            }
+            changes.changed().await.ok()?;
+        }
+    }
+
     /// Whether two handles observe the same canonical storage (same
     /// authority generation). Diagnostics and identity tests only; it
     /// says nothing about publication recency.
@@ -307,6 +332,59 @@ impl LiveConfigReadGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Wakes(AtomicUsize);
+
+    impl std::task::Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_since_wakes_all_readers_and_coalesces_without_missing_a_publication() {
+        let live = LiveConfig::new(Config::default());
+        let reader = live.handle();
+        let initial = reader.revision();
+        let mut waiting = std::pin::pin!(reader.changed_since(initial));
+        let mut second_reader = std::pin::pin!(reader.changed_since(initial));
+        // Each reader has its own waker, because polling by hand would find a
+        // publication that woke nobody.
+        let wakes: [Arc<Wakes>; 2] = Default::default();
+        let wakers = wakes.clone().map(std::task::Waker::from);
+        let woken = || {
+            wakes
+                .each_ref()
+                .map(|count| count.0.load(Ordering::Relaxed) > 0)
+        };
+        let mut cx = std::task::Context::from_waker(&wakers[0]);
+        let mut second_cx = std::task::Context::from_waker(&wakers[1]);
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert!(second_reader.as_mut().poll(&mut second_cx).is_pending());
+        assert!(live.publish(initial, Config::default()).is_err());
+        assert_eq!(woken(), [false, false], "a refused publication is silent");
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        live.publish(live.next_revision().unwrap(), config_with_agent("alpha"))
+            .unwrap();
+        assert_eq!(woken(), [true, true]);
+        let last = live.next_revision().unwrap();
+        live.publish(last, config_with_agent("beta")).unwrap();
+        assert_eq!(
+            waiting.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Some(last))
+        );
+        assert_eq!(
+            second_reader.as_mut().poll(&mut second_cx),
+            std::task::Poll::Ready(Some(last))
+        );
+        assert_eq!(reader.changed_since(initial).await, Some(last));
+        assert!(reader.read().agents.contains_key("beta"));
+        drop(live);
+        assert_eq!(reader.changed_since(initial).await, Some(last));
+        assert_eq!(reader.changed_since(last).await, None);
+    }
 
     #[test]
     fn config_application_revision_getters_project_the_published_identity() {
