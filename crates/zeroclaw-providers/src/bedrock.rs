@@ -676,10 +676,15 @@ struct ConverseResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BedrockUsage {
+    /// Only the uncached part of the prompt when prompt caching is active.
     #[serde(default)]
     input_tokens: Option<u64>,
     #[serde(default)]
     output_tokens: Option<u64>,
+    #[serde(default)]
+    cache_read_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_write_input_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1489,11 +1494,17 @@ impl BedrockModelProvider {
         let mut thinking_parts = Vec::new();
         let mut tool_calls = Vec::new();
 
+        // Converse reports cache reads and writes outside `inputTokens`;
+        // `TokenUsage::input_tokens` is the whole prompt.
         let usage = response.usage.map(|u| TokenUsage {
-            input_tokens: u.input_tokens,
+            input_tokens: u.input_tokens.map(|uncached| {
+                uncached
+                    .saturating_add(u.cache_read_input_tokens.unwrap_or(0))
+                    .saturating_add(u.cache_write_input_tokens.unwrap_or(0))
+            }),
             output_tokens: u.output_tokens,
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
+            cached_input_tokens: u.cache_read_input_tokens,
+            cache_creation_input_tokens: u.cache_write_input_tokens,
             ..Default::default()
         });
 
@@ -2819,6 +2830,46 @@ mod tests {
         let usage = resp.usage.unwrap();
         assert_eq!(usage.input_tokens, Some(500));
         assert_eq!(usage.output_tokens, Some(100));
+    }
+
+    #[test]
+    fn converse_usage_counts_prompt_cache_reads_and_writes() {
+        // With prompt caching, Converse reports `inputTokens` as only the
+        // uncached part; cache reads and writes come in separate fields.
+        let json = r#"{
+            "output": {"message": {"role": "assistant", "content": [{"text": "Hello"}]}},
+            "usage": {
+                "inputTokens": 20,
+                "outputTokens": 100,
+                "totalTokens": 2120,
+                "cacheReadInputTokens": 1800,
+                "cacheWriteInputTokens": 200
+            }
+        }"#;
+        let resp: ConverseResponse = serde_json::from_str(json).unwrap();
+        let usage = BedrockModelProvider::parse_converse_response(resp)
+            .usage
+            .expect("usage should propagate");
+        assert_eq!(usage.input_tokens, Some(2020));
+        assert_eq!(usage.output_tokens, Some(100));
+        assert_eq!(usage.cached_input_tokens, Some(1800));
+        assert_eq!(usage.cache_creation_input_tokens, Some(200));
+    }
+
+    #[test]
+    fn converse_usage_without_cache_fields_is_unchanged() {
+        let json = r#"{
+            "output": {"message": {"role": "assistant", "content": [{"text": "Hello"}]}},
+            "usage": {"inputTokens": 500, "outputTokens": 100}
+        }"#;
+        let resp: ConverseResponse = serde_json::from_str(json).unwrap();
+        let usage = BedrockModelProvider::parse_converse_response(resp)
+            .usage
+            .expect("usage should propagate");
+        assert_eq!(usage.input_tokens, Some(500));
+        assert_eq!(usage.output_tokens, Some(100));
+        assert_eq!(usage.cached_input_tokens, None);
+        assert_eq!(usage.cache_creation_input_tokens, None);
     }
 
     #[test]
