@@ -49144,8 +49144,8 @@ azure_openai_deployment = "example-deployment"
         ] {
             let error = crate::migration::migrate_to_current(&input)
                 .and_then(|cfg| cfg.validate())
-                .unwrap_err()
-                .to_string();
+                .unwrap_err();
+            let error = format!("{error:#}");
             assert!(error.contains(field), "{error}");
             assert!(!error.contains("synthetic-identity-conflict"));
         }

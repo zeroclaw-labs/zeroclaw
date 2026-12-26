@@ -784,7 +784,49 @@ impl ModelRoutingConfigTool {
         })
     }
 
-    async fn handle_set_default(&self, args: &Value) -> anyhow::Result<ToolResult> {
+    // A legacy alias may carry extension fields that the registry cannot
+    // represent. Refuse a lossy migration before sending a probe or writing.
+    fn check_model_fields(contents: &str) -> anyhow::Result<()> {
+        let doc = contents.parse::<toml::Table>()?;
+        let Some(models) = doc.get("providers").and_then(|p| p.get("models")) else {
+            return Ok(());
+        };
+        let typed: zeroclaw_config::providers::ModelProviders = models.clone().try_into()?;
+        let supported = serde_json::to_value(typed)?;
+        let original = serde_json::to_value(models)?;
+        fn keeps_fields(raw: &Value, typed: &Value) -> bool {
+            raw.as_object().is_none_or(|entries| {
+                entries.iter().all(|(name, value)| {
+                    typed
+                        .get(name)
+                        .is_some_and(|field| keeps_fields(value, field))
+                })
+            })
+        }
+        anyhow::ensure!(
+            keeps_fields(&original, &supported),
+            crate::i18n::get_required_tool_string("tool-model-routing-config-unsupported-fields")
+        );
+        Ok(())
+    }
+
+    fn config_write_busy() -> ToolResult {
+        ToolResult {
+            success: false,
+            output: json!({"code": "config_write_in_progress", "retryable": true})
+                .to_string()
+                .into(),
+            error: Some(crate::i18n::get_required_tool_string(
+                "tool-model-routing-config-write-busy",
+            )),
+        }
+    }
+
+    async fn handle_set_default(
+        &self,
+        args: &Value,
+        save_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> anyhow::Result<ToolResult> {
         let provider_update = Self::parse_optional_string_update(args, "model_provider")?;
         let model_update = Self::parse_optional_string_update(args, "model")?;
         let temperature_update = Self::parse_optional_f64_update(args, "temperature")?;
@@ -804,8 +846,8 @@ impl ModelRoutingConfigTool {
         // the probe: holding it across a network call would stall every
         // config write for as long as the provider takes to answer.
         let config_write_lock = zeroclaw_config::write_lock::shared_config_write_lock();
-        let save_guard = config_write_lock.lock().await;
         let contents = self.read_config_text()?;
+        Self::check_model_fields(&contents)?;
         let mut cfg = self.parse_config_text(&contents)?;
 
         let provider_name = match &provider_update {
@@ -921,7 +963,9 @@ impl ModelRoutingConfigTool {
         };
 
         // Probe before publishing. A concurrent editor wins over this stale candidate.
-        let _save_guard = config_write_lock.lock().await;
+        let Ok(_save_guard) = config_write_lock.try_lock_owned() else {
+            return Ok(Self::config_write_busy());
+        };
         anyhow::ensure!(
             self.read_config_text()? == contents,
             crate::i18n::get_required_tool_string("tool-model-routing-config-probe-conflict")
@@ -1778,21 +1822,15 @@ impl Tool for ModelRoutingConfigTool {
 
                 // A running RPC turn owns its session guard. A config writer
                 // can own this gate while waiting for that turn to finish.
-                let Ok(_config_write_guard) =
+                let Ok(config_write_guard) =
                     zeroclaw_config::write_lock::shared_config_write_lock().try_lock_owned()
                 else {
-                    return Ok(ToolResult {
-                        success: false,
-                        output: json!({"code": "config_write_in_progress", "retryable": true})
-                            .to_string()
-                            .into(),
-                        error: Some(crate::i18n::get_required_tool_string(
-                            "tool-model-routing-config-write-busy",
-                        )),
-                    });
+                    return Ok(Self::config_write_busy());
                 };
                 match action.as_str() {
-                    "set_default" => Box::pin(self.handle_set_default(&args)).await,
+                    "set_default" => {
+                        Box::pin(self.handle_set_default(&args, config_write_guard)).await
+                    }
                     "upsert_scenario" => Box::pin(self.handle_upsert_scenario(&args)).await,
                     "remove_scenario" => Box::pin(self.handle_remove_scenario(&args)).await,
                     "upsert_agent" => Box::pin(self.handle_upsert_agent(&args)).await,
@@ -2005,6 +2043,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_scenario_reports_all_required_strings_without_mutation() {
+        let _test_serial = CONFIG_EDIT_TESTS.lock().await;
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp).await;
         let original = fs::read(&config.config_path).unwrap();
@@ -2352,6 +2391,7 @@ preset = "chat.shared"
 
     #[tokio::test]
     async fn set_default_updates_provider_model_and_temperature() {
+        let _test_serial = CONFIG_EDIT_TESTS.lock().await;
         let tmp = TempDir::new().unwrap();
         let cfg = test_config(&tmp).await;
         let tool = ModelRoutingConfigTool::new(cfg, test_security());
@@ -2369,6 +2409,7 @@ preset = "chat.shared"
 
     #[tokio::test]
     async fn set_default_nested_model_ref_updates_model_entry() {
+        let _test_serial = CONFIG_EDIT_TESTS.lock().await;
         let tmp = TempDir::new().unwrap();
         let cfg = test_config(&tmp).await;
         let tool = ModelRoutingConfigTool::new(cfg, test_security());
@@ -2597,6 +2638,7 @@ preset = "chat.shared"
 
     #[tokio::test]
     async fn upsert_agent_provider_only_preserves_profiles_limits_and_toml() {
+        let _test_serial = CONFIG_EDIT_TESTS.lock().await;
         let tmp = TempDir::new().unwrap();
         let cfg_path = tmp.path().join("config.toml");
         let mut config = Config {
@@ -2696,6 +2738,7 @@ preset = "chat.shared"
 
     #[tokio::test]
     async fn upsert_agent_isolation_preserves_explicit_empty_security_lists() {
+        let _test_serial = CONFIG_EDIT_TESTS.lock().await;
         let tmp = TempDir::new().unwrap();
         let cfg_path = tmp.path().join("config.toml");
         let mut config = Config {
@@ -2771,6 +2814,7 @@ preset = "chat.shared"
 
     #[tokio::test]
     async fn upsert_agent_isolates_runtime_profile_and_preserves_omitted_limits() {
+        let _test_serial = CONFIG_EDIT_TESTS.lock().await;
         let tmp = TempDir::new().unwrap();
         let cfg_path = tmp.path().join("config.toml");
         let mut config = Config {
@@ -2851,6 +2895,7 @@ preset = "chat.shared"
 
     #[tokio::test]
     async fn upsert_agent_rejects_profile_collision_or_shared_mutation_without_mutation() {
+        let _test_serial = CONFIG_EDIT_TESTS.lock().await;
         let tmp = TempDir::new().unwrap();
         let cfg_path = tmp.path().join("config.toml");
         let mut config = Config {
@@ -3032,6 +3077,7 @@ preset = "chat.shared"
 
     #[tokio::test]
     async fn upsert_agent_rejects_legacy_schema_without_mutation() {
+        let _test_serial = CONFIG_EDIT_TESTS.lock().await;
         let tmp = TempDir::new().unwrap();
         let cfg_path = tmp.path().join("config.toml");
         let mut config = Config {
@@ -3087,6 +3133,7 @@ preset = "chat.shared"
 
     #[tokio::test]
     async fn upsert_agent_explicit_null_restores_runtime_compatibility_defaults() {
+        let _test_serial = CONFIG_EDIT_TESTS.lock().await;
         let tmp = TempDir::new().unwrap();
         let cfg_path = tmp.path().join("config.toml");
         let tool = ModelRoutingConfigTool::new(Box::pin(test_config(&tmp)).await, test_security());
@@ -3697,6 +3744,7 @@ preset = "chat.shared"
     /// failed validation while reporting `Reverted to '(none)'`.
     #[tokio::test]
     async fn set_default_rejects_unknown_model_without_creating_an_entry() {
+        let _test_serial = CONFIG_EDIT_TESTS.lock().await;
         let tmp = TempDir::new().unwrap();
         let cfg = test_config(&tmp).await;
         let path = cfg.config_path.clone();
@@ -4686,24 +4734,15 @@ preset = "chat.shared"
 
         let lock = zeroclaw_config::write_lock::shared_config_write_lock();
         let held = lock.lock().await;
-        let (result, ()) = tokio::join!(
-            tool.execute(json!({
-                "action": "set_default",
-                "model_provider": "chat.fixture",
-                "model": "gpt-held"
-            })),
-            async {
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                assert_eq!(
-                    std::fs::read_to_string(&cfg_path).unwrap(),
-                    before,
-                    "set_default saved while another writer held the config write lock"
-                );
-                drop(held);
-            }
-        );
-
-        let result = result.unwrap();
+        let update = json!({
+            "action": "set_default", "model_provider": "chat.fixture", "model": "gpt-held"
+        });
+        let busy = tool.execute(update.clone()).await.unwrap();
+        assert!(!busy.success, "{busy:?}");
+        assert!(busy.output.contains("config_write_in_progress"));
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), before);
+        drop(held);
+        let result = tool.execute(update).await.unwrap();
         assert!(result.success, "{result:?}");
         assert_eq!(
             read_saved_provider_entry(&cfg_path, "chat", "fixture")
@@ -5044,6 +5083,7 @@ preset = "chat.shared"
     /// Rejecting a candidate must preserve fields added by a concurrent editor.
     #[tokio::test]
     async fn set_default_rejection_keeps_fields_another_writer_added() {
+        let _test_serial = CONFIG_EDIT_TESTS.lock().await;
         for added in ["deployment = \"operator\"\n", "review_label = \"keep\"\n"] {
             let tmp = TempDir::new().unwrap();
             let (cfg_path, tool) = tool_over_file(
@@ -5197,6 +5237,7 @@ preset = "chat.shared"
     /// Rejecting temperature edits must leave a concurrent model change intact.
     #[tokio::test]
     async fn rejected_temperature_edit_does_not_revert_a_concurrent_model_edit() {
+        let _test_serial = CONFIG_EDIT_TESTS.lock().await;
         let tmp = TempDir::new().unwrap();
         let (cfg_path, tool) = tool_over_file(
             &tmp,
@@ -5231,43 +5272,29 @@ preset = "chat.shared"
         assert_eq!(entry.temperature, Some(0.25));
     }
 
-    /// `set_default` writes only the alias values it changes. A key the
-    /// schema does not know, elsewhere in the file or inside the alias, is
-    /// still there afterwards; a full save of the typed config dropped both.
+    /// A legacy alias extension has no canonical target. Refuse the edit
+    /// without touching the alias or unrelated extension tables.
     #[tokio::test]
     async fn set_default_keeps_keys_the_schema_does_not_know() {
         let _env_guard = env_override_test_lock().await;
         let tmp = TempDir::new().unwrap();
-        let (cfg_path, tool) = tool_over_file(
-            &tmp,
-            "schema_version = 4\n\n[review_extension]\nmarker = \"keep\"\n\n\
-             [providers.models.openai.trial]\nmodel = \"old\"\nreview_label = \"keep\"\n",
-        );
+        let contents = "schema_version = 4\n\n[review_extension]\nmarker = \"keep\"\n\n[providers.models.openai.trial]\nmodel = \"old\"\nreview_label = \"keep\"\n";
+        let (cfg_path, tool) = tool_over_file(&tmp, contents);
         let result = tool
             .execute(json!({
-                "action": "set_default",
-                "model_provider": "openai.trial",
-                "model": "candidate"
+                "action":"set_default","model_provider":"openai.trial","model":"candidate"
             }))
             .await
             .unwrap();
-        assert!(result.success, "{result:?}");
-        let after = std::fs::read_to_string(&cfg_path).unwrap();
-        let table: toml::Table = toml::from_str::<toml::Table>(&after).unwrap();
-        assert_eq!(
-            table["review_extension"]["marker"].as_str(),
-            Some("keep"),
-            "{after}"
+        assert!(!result.success, "{result:?}");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("unsupported model fields")),
+            "{result:?}"
         );
-        assert_eq!(
-            table["providers"]["models"]["openai"]["trial"]["review_label"].as_str(),
-            Some("keep"),
-            "{after}"
-        );
-        assert_eq!(
-            table["providers"]["models"]["openai"]["trial"]["model"].as_str(),
-            Some("candidate")
-        );
+        assert_eq!(std::fs::read_to_string(cfg_path).unwrap(), contents);
     }
 
     /// Current-schema files in the form a full save writes them, none holding

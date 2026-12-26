@@ -533,7 +533,7 @@ async fn send_ws_session_start<S>(
     session_name: Option<&str>,
     session_generation: u64,
     handshake_guard: Option<crate::session_queue::SessionGuard>,
-    codex_usage_available: Option<bool>,
+    operator_route: Option<&OperatorRoute>,
 ) -> Result<WsStarted, serde_json::Value>
 where
     S: SinkExt<Message> + Unpin,
@@ -639,9 +639,7 @@ where
     if let Some(name) = effective_name {
         session_start["name"] = serde_json::Value::String(name);
     }
-    if let Some(available) = codex_usage_available {
-        session_start["codex_usage_available"] = serde_json::Value::Bool(available);
-    }
+    attach_operator_route(&mut session_start, operator_route);
     let _ = sender
         .send(Message::Text(session_start.to_string().into()))
         .await;
@@ -1134,17 +1132,41 @@ async fn send_codex_usage(
 /// configured route onto or off native Codex.
 const CODEX_USAGE_REFRESH: Duration = Duration::from_secs(2);
 
-/// Whether an operator's Codex usage button applies to the installed route.
-/// `None` for anyone else, so the field stays off their frames.
-fn codex_usage_available_for_operator(
+/// What an operator's usage popover is told about a chat route: whether Codex
+/// usage checks apply, and which primary route turns start on.
+type OperatorRoute = (bool, crate::codex_usage_route::ActiveRouteSummary);
+
+/// Add the operator route fields to a chat frame. `None` adds nothing.
+fn attach_operator_route(frame: &mut serde_json::Value, route: Option<&OperatorRoute>) {
+    if let Some((codex_usage_available, active_route)) = route {
+        frame["codex_usage_available"] = serde_json::Value::Bool(*codex_usage_available);
+        frame["active_route"] = serde_json::json!(active_route);
+    }
+}
+
+/// The installed route's operator fields. `None` for anyone else, so the
+/// fields stay off their frames.
+fn installed_route_for_operator(
     state: &AppState,
     auth_subject: Option<&str>,
     session: Option<&crate::dashboard_session::SessionWatch>,
     agent: &zeroclaw_runtime::agent::Agent,
-) -> Option<bool> {
+) -> Option<OperatorRoute> {
     let admin = session.is_some_and(crate::dashboard_session::SessionWatch::is_operator);
-    usage::operator(&state.pairing, auth_subject, admin)
-        .then(|| crate::codex_usage_route::supports_installed(agent))
+    usage::operator(&state.pairing, auth_subject, admin).then(|| {
+        (
+            crate::codex_usage_route::supports_installed(agent),
+            crate::codex_usage_route::active_route_installed(agent),
+        )
+    })
+}
+
+/// The configured route's operator fields, for a socket without an Agent.
+fn configured_route(config: &zeroclaw_config::schema::Config, agent_alias: &str) -> OperatorRoute {
+    (
+        crate::codex_usage_route::supports_configured(config, agent_alias),
+        crate::codex_usage_route::active_route_configured(config, agent_alias),
+    )
 }
 
 async fn handle_socket(
@@ -1289,12 +1311,12 @@ async fn handle_socket(
     let admin = session_watch
         .as_ref()
         .is_some_and(crate::dashboard_session::SessionWatch::is_operator);
-    // The value and the revision it was read from, until an Agent exists.
-    let mut cold_codex_usage = usage::operator(&state.pairing, auth_subject.as_deref(), admin)
-        .then(|| {
+    // The route and the revision it was read from, until an Agent exists.
+    let mut cold_route =
+        usage::operator(&state.pairing, auth_subject.as_deref(), admin).then(|| {
             let live_config = state.config.read();
             (
-                crate::codex_usage_route::supports_configured(&live_config, &agent_alias),
+                configured_route(&live_config, &agent_alias),
                 live_config.revision(),
             )
         });
@@ -1306,7 +1328,7 @@ async fn handle_socket(
         session_name.as_deref(),
         session_generation,
         handshake_guard,
-        cold_codex_usage.map(|(available, _)| available),
+        cold_route.as_ref().map(|(route, _)| route),
     )
     .await
     {
@@ -1328,7 +1350,7 @@ async fn handle_socket(
 
     // A warm socket reports its installed provider, which only a turn can
     // change, so only this wait for the first message needs the refresh.
-    let mut codex_usage_refresh = cold_codex_usage.map(|_| {
+    let mut codex_usage_refresh = cold_route.as_ref().map(|_| {
         let mut interval = tokio::time::interval(CODEX_USAGE_REFRESH);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval
@@ -1354,28 +1376,26 @@ async fn handle_socket(
                 continue;
             }
             _ = tick_websocket_ping(&mut codex_usage_refresh) => {
-                let Some((sent, seen)) = cold_codex_usage.as_mut() else { continue };
-                let available = {
+                let Some((sent, seen)) = cold_route.as_mut() else { continue };
+                let route = {
                     let live_config = state.config.read();
                     if live_config.revision() == *seen {
                         continue;
                     }
                     *seen = live_config.revision();
-                    crate::codex_usage_route::supports_configured(&live_config, &agent_alias)
+                    configured_route(&live_config, &agent_alias)
                 };
                 let admin = session_watch
                     .as_ref()
                     .is_some_and(crate::dashboard_session::SessionWatch::is_operator);
-                if available == *sent
+                if route == *sent
                     || !usage::operator(&state.pairing, auth_subject.as_deref(), admin)
                 {
                     continue;
                 }
-                *sent = available;
-                let frame = serde_json::json!({
-                    "type": "codex_usage_status",
-                    "codex_usage_available": available,
-                });
+                let mut frame = serde_json::json!({ "type": "codex_usage_status" });
+                attach_operator_route(&mut frame, Some(&route));
+                *sent = route;
                 match send_unless_lost(
                     &mut sender,
                     Message::Text(frame.to_string().into()),
@@ -2933,7 +2953,7 @@ fn request_session_title(
             let events = state.event_tx.clone();
             zeroclaw_spawn::spawn!(async move {
                 let config = live_config.read().clone();
-                request.run(&config, &events).await;
+                request.run(config, &events).await;
             });
         }
         crate::session_title::TitlePlan::Done => *title_settled = true,
@@ -3533,10 +3553,17 @@ async fn process_chat_message(
         // Inform the client the turn was aborted
         let mut aborted = serde_json::json!({ "type": "aborted" });
         // A model switch earlier in the turn stays installed after a stop.
-        if let Some(available) =
-            codex_usage_available_for_operator(state, auth_subject, session.as_ref(), agent)
+        if let Some(route) =
+            installed_route_for_operator(state, auth_subject, session.as_ref(), agent)
         {
-            aborted["codex_usage_available"] = serde_json::Value::Bool(available);
+            attach_operator_route(&mut aborted, Some(&route));
+            // A stopped fallback turn still shows which route served it.
+            if let Some(provider_ref) = usage_fold.last_provider_ref.as_deref() {
+                aborted["last_serving_provider_ref"] = provider_ref.into();
+            }
+            if let Some(model) = usage_fold.last_model.as_deref() {
+                aborted["last_serving_model"] = model.into();
+            }
         }
         let _ = sender.send(Message::Text(aborted.to_string().into())).await;
 
@@ -3722,11 +3749,9 @@ async fn process_chat_message(
             // The turn's id, also the `trace_id` of its log events, so a
             // client can match its own turn record to them.
             done["turn_id"] = serde_json::Value::String(turn_id.clone());
-            if let Some(available) =
-                codex_usage_available_for_operator(state, auth_subject, session.as_ref(), agent)
-            {
-                done["codex_usage_available"] = serde_json::Value::Bool(available);
-            }
+            let operator_route =
+                installed_route_for_operator(state, auth_subject, session.as_ref(), agent);
+            attach_operator_route(&mut done, operator_route.as_ref());
             for frame in success_terminal_ws_frames(safeguard_notice, done) {
                 let _ = sender.send(Message::Text(frame.to_string().into())).await;
             }
@@ -3803,13 +3828,13 @@ async fn process_chat_message(
             );
             let user_message =
                 zeroclaw_runtime::agent::terminal_completion_error_message(&e.error, None);
-            let codex_usage_available =
-                codex_usage_available_for_operator(state, auth_subject, session.as_ref(), agent);
+            let operator_route =
+                installed_route_for_operator(state, auth_subject, session.as_ref(), agent);
             let err = send_ws_turn_failure(
                 sender,
                 &e.error,
                 user_message.as_deref(),
-                codex_usage_available,
+                operator_route.as_ref(),
             )
             .await;
 
@@ -3876,15 +3901,13 @@ async fn send_ws_turn_failure<S>(
     sender: &mut S,
     error: &anyhow::Error,
     user_message: Option<&str>,
-    codex_usage_available: Option<bool>,
+    operator_route: Option<&OperatorRoute>,
 ) -> serde_json::Value
 where
     S: futures_util::Sink<Message> + Unpin,
 {
     let mut frame = ws_turn_failure_frame(&error.to_string(), user_message, user_message.is_some());
-    if let Some(available) = codex_usage_available {
-        frame["codex_usage_available"] = serde_json::Value::Bool(available);
-    }
+    attach_operator_route(&mut frame, operator_route);
     let _ = sender.send(Message::Text(frame.to_string().into())).await;
     frame
 }
@@ -5703,11 +5726,20 @@ data: {\"type\":\"message_stop\"}\n\n",
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 
+    /// `active_route` for the fixture agent's configured provider.
+    fn fixture_route() -> serde_json::Value {
+        serde_json::json!({
+            "primary_provider_ref": "anthropic.fixture",
+            "primary_model": "claude-test",
+            "prompt_routed": false,
+        })
+    }
+
     #[test]
     fn codex_usage_follows_operator_socket_admission() {
         run_ws_regression("ws-codex-usage-admission", async || {
             let idp = crate::dashboard_session::test_support::idp(&["admins", "ops"], "gw").await;
-            let fixture = ParkedTurnFixture::spawn_signed_in_with(&idp.uri(), |config| {
+            let mut fixture = ParkedTurnFixture::spawn_signed_in_with(&idp.uri(), |config| {
                 config.gateway.paired_tokens = vec!["synthetic-operator-device".into()];
             })
             .await;
@@ -5773,6 +5805,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             let paired_start = next_text_frame(&mut paired).await;
             assert_eq!(paired_start["type"], "session_start");
             assert_eq!(paired_start["codex_usage_available"], false);
+            assert_eq!(paired_start["active_route"], fixture_route());
             send_raw(&mut paired, serde_json::json!({"type": "connect"})).await;
             assert_eq!(next_text_frame(&mut paired).await["type"], "connected");
             send_raw(&mut paired, request(4)).await;
@@ -5795,6 +5828,13 @@ data: {\"type\":\"message_stop\"}\n\n",
                 fixture.request_seen.is_empty(),
                 "usage frames must never initiate inference"
             );
+            // The same socket, no longer an operator, gets no route fields.
+            send_chat(&mut paired, "after revocation").await;
+            let _ = fixture.next_provider_request().await;
+            fixture.release_next();
+            let done = next_frame_of(&mut paired, "done").await;
+            assert!(done.get("codex_usage_available").is_none());
+            assert!(done.get("active_route").is_none());
             fixture.shutdown();
         });
     }
@@ -5887,6 +5927,7 @@ data: {\"type\":\"message_stop\"}\n\n",
                 fixture.release_next();
                 let done = next_frame_of(client, "done").await;
                 assert_eq!(done["codex_usage_available"], false);
+                assert_eq!(done["active_route"], fixture_route());
                 // A subsequent frame on this same socket acts as a barrier.
                 send_chat(client, "").await;
                 assert_eq!(
@@ -6022,12 +6063,16 @@ data: {\"type\":\"message_stop\"}\n\n",
             assert_eq!(next_text_frame(&mut warm).await["type"], "connected");
             park_usage(&mut warm, &lookup, 2).await;
             fixture.state.publish_test_config(|config| {
-                let replacement = config.providers.models.anthropic["fixture"].clone();
+                let replacement = config
+                    .providers
+                    .models
+                    .canonical_model(&"anthropic.fixture".into())
+                    .unwrap()
+                    .clone();
                 config
                     .providers
                     .models
-                    .anthropic
-                    .insert("replacement".into(), replacement);
+                    .insert_canonical_model("anthropic.replacement".into(), replacement);
                 config.agents.get_mut("web").unwrap().model_provider =
                     "anthropic.replacement".into();
             });
@@ -6141,9 +6186,26 @@ data: {\"type\":\"message_stop\"}\n\n",
             let (cookie, _) = fixture.sign_in(3600).await;
             let (mut client, start) = fixture.connect_signed_in("codex-idle", &cookie).await;
             assert_eq!(start["codex_usage_available"], false);
+            assert_eq!(start["active_route"], fixture_route());
 
-            for (provider, available) in [("openai.codex", true), ("anthropic.fixture", false)] {
+            // The last step moves between two metered providers: the Codex flag
+            // is unchanged, and the new route still reaches the socket.
+            for (provider, model, available) in [
+                ("openai.codex", "codex-test", true),
+                ("anthropic.fixture", "claude-test", false),
+                ("anthropic.replacement", "claude-test", false),
+            ] {
                 fixture.state.publish_test_config(|config| {
+                    let replacement = config
+                        .providers
+                        .models
+                        .canonical_model(&"anthropic.fixture".into())
+                        .unwrap()
+                        .clone();
+                    config
+                        .providers
+                        .models
+                        .insert_canonical_model("anthropic.replacement".into(), replacement);
                     config.agents.get_mut("web").unwrap().model_provider = provider.into();
                 });
                 assert_eq!(
@@ -6151,6 +6213,11 @@ data: {\"type\":\"message_stop\"}\n\n",
                     serde_json::json!({
                         "type": "codex_usage_status",
                         "codex_usage_available": available,
+                        "active_route": {
+                            "primary_provider_ref": provider,
+                            "primary_model": model,
+                            "prompt_routed": false,
+                        },
                     })
                 );
             }
@@ -6187,6 +6254,10 @@ data: {\"type\":\"message_stop\"}\n\n",
             send_chat(&mut client, "failing turn").await;
             let error = next_frame_of(&mut client, "error").await;
             assert_eq!(error["codex_usage_available"], true);
+            assert_eq!(
+                error["active_route"]["primary_provider_ref"],
+                "openai.codex"
+            );
             fixture.shutdown();
         });
     }
@@ -6211,6 +6282,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             }
             let aborted = next_frame_of(&mut client, "aborted").await;
             assert_eq!(aborted["codex_usage_available"], false);
+            assert_eq!(aborted["active_route"], fixture_route());
             fixture.shutdown();
         });
     }
@@ -6221,6 +6293,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             let mut fixture = ParkedTurnFixture::spawn().await;
             let (mut socket, start) = fixture.connect("codex-open").await;
             assert!(start.get("codex_usage_available").is_none());
+            assert!(start.get("active_route").is_none());
             send_raw(
                 &mut socket,
                 serde_json::json!({"type": usage::REQUEST, "request_id": 1}),
@@ -6236,6 +6309,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             fixture.release_next();
             let done = next_frame_of(&mut socket, "done").await;
             assert!(done.get("codex_usage_available").is_none());
+            assert!(done.get("active_route").is_none());
             fixture.shutdown();
         });
     }
@@ -6326,6 +6400,12 @@ data: {\"type\":\"message_stop\"}\n\n",
             );
             let done = next_frame_of(&mut client, "done").await;
             assert_eq!(done["codex_usage_available"], true);
+            // The primary stays Codex while the fallback is reported as serving.
+            assert_eq!(
+                done["active_route"]["primary_provider_ref"],
+                "openai.fixture"
+            );
+            assert_eq!(done["last_serving_model"], "claude-test");
             fixture.shutdown();
             fallback_server.abort();
         });

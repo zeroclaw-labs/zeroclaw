@@ -991,7 +991,7 @@ async fn independent_delegate_alias_inherits_owner_before_nested_capture() {
     config.providers.models.custom.insert(
         "local".to_string(),
         CustomModelProviderConfig {
-            base: model_provider_config.clone(),
+            base: model_provider_config,
         },
     );
     let mut target_risk_profile = RiskProfileConfig {
@@ -1114,7 +1114,7 @@ target = "memory_recall"
     let caller_uuid = inner_memory.ensure_agent_uuid("caller").await.unwrap();
     let target_uuid = inner_memory.ensure_agent_uuid("target").await.unwrap();
     let third_uuid = inner_memory.ensure_agent_uuid("third").await.unwrap();
-    let root_config = Arc::new(config);
+    let root_config = Arc::new(zeroclaw_config::migration::admit_test_input(&config));
     let caller_security = Arc::new(SecurityPolicy::for_agent(&root_config, "caller").unwrap());
     let caller_memory = scoped_sqlite_memory(inner_memory.clone(), &caller_uuid);
 
@@ -1153,19 +1153,11 @@ target = "memory_recall"
         .collect();
     let origins = built.into_native_memory_origins_for_test();
 
-    let mut providers_models: HashMap<String, HashMap<String, ModelProviderConfig>> =
-        HashMap::new();
-    providers_models
-        .entry("custom".to_string())
-        .or_default()
-        .insert("local".to_string(), model_provider_config);
-
     let tool = DelegateTool::for_test(root_config.agents.clone(), Arc::clone(&caller_security))
         .with_root_config(Arc::clone(&root_config))
         .with_workspace_dir(workspace_dir)
         .with_memory(Arc::clone(&caller_memory))
         .with_owned_parent_tools_for_test(Arc::new(RwLock::new(parent_tools)), origins)
-        .with_providers_models(providers_models)
         .with_risk_profiles(root_config.risk_profiles.clone())
         .with_runtime_profiles(root_config.runtime_profiles.clone())
         .with_caller_alias("caller")

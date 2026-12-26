@@ -242,6 +242,7 @@ tool-model-switch-param-model-provider = Exact configured model reference (for e
 tool-model-switch-param-model = Optional provider-local model override. Usually omit this when the model reference already selects a model.
 tool-model-routing-config-write-busy = Another configuration update is in progress. Retry this change after it finishes.
 tool-model-routing-config-probe-failed = Model '{$model}' is not available: {$error}. No changes were saved.
+tool-model-routing-config-unsupported-fields = This edit would discard unsupported model fields. No changes were saved.
 tool-model-routing-config-probe-conflict = Configuration changed during the model probe. Retry with the current configuration.
 tool-model-routing-config-removed-new-alias = Removed the newly created alias.
 tool-model-routing-config-error-no-update = set_default requires at least one of: model_provider, model, temperature

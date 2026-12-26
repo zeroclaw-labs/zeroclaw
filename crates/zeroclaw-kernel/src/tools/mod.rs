@@ -7792,11 +7792,13 @@ permissions = ["http_client"]
             OpenAIModelProviderConfig {
                 base: ModelProviderConfig {
                     requires_openai_auth: true,
+                    model: Some("gpt-5.4".into()),
                     ..ModelProviderConfig::default()
                 },
             },
         );
 
+        let config = zeroclaw_config::migration::admit_test_input(&config);
         let security = Arc::new(SecurityPolicy::default());
         let mem_cfg = MemoryConfig {
             backend: "markdown".into(),

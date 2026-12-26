@@ -229,13 +229,21 @@ enum ConfigSource {
     Live(zeroclaw_config::live::LiveConfigHandle),
 }
 
-/// Whether a live session's installed route supports Codex usage checks.
-/// `None` keeps the field off the result, for callers who may not check usage.
-pub type CodexUsageProbe = Arc<dyn Fn(&Agent) -> Option<bool> + Send + Sync>;
+/// Operator-only facts about a live session's installed route.
+pub struct OperatorRouteMeta {
+    /// Whether Codex usage checks apply to the route.
+    pub codex_usage_available: bool,
+    /// The primary route, already in its `_meta.zeroclaw` JSON shape.
+    pub active_route: Value,
+}
+
+/// Describe a live session's installed route. `None` keeps the fields off the
+/// result, for callers who may not see them.
+pub type OperatorRouteProbe = Arc<dyn Fn(&Agent) -> Option<OperatorRouteMeta> + Send + Sync>;
 
 pub struct AcpServer {
-    /// Set by a transport whose client shows a Codex usage control.
-    codex_usage_probe: Option<CodexUsageProbe>,
+    /// Set by a transport whose client shows a usage control.
+    operator_route_probe: Option<OperatorRouteProbe>,
     /// The sole authority for `Config`-backed settings. Managed stdio and
     /// gateway ACP resolve their shared authority's config.
     config_source: ConfigSource,
@@ -448,7 +456,7 @@ impl AcpServer {
             principal_id: None,
             scoped_grants: None,
             connection_default_agent: None,
-            codex_usage_probe: None,
+            operator_route_probe: None,
             client_elicitation_caps: std::sync::RwLock::new(ElicitationCapabilities::default()),
         }
     }
@@ -711,10 +719,11 @@ impl AcpServer {
         self
     }
 
-    /// Report `_meta.zeroclaw.codexUsageAvailable` on session creation,
-    /// resume and prompt results, and in the `data` of prompt errors.
-    pub fn with_codex_usage_probe(mut self, probe: Option<CodexUsageProbe>) -> Self {
-        self.codex_usage_probe = probe;
+    /// Report `_meta.zeroclaw.codexUsageAvailable` and
+    /// `_meta.zeroclaw.activeRoute` on session creation, resume and prompt
+    /// results, and in the `data` of prompt errors.
+    pub fn with_operator_route_probe(mut self, probe: Option<OperatorRouteProbe>) -> Self {
+        self.operator_route_probe = probe;
         self
     }
 
@@ -981,7 +990,7 @@ impl AcpServer {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         {
-            self.stamp_codex_usage(&session_id, value).await;
+            self.stamp_operator_route(&session_id, value).await;
         }
 
         // Only send response for requests (with id), not notifications
@@ -2462,18 +2471,28 @@ impl AcpServer {
         ))
     }
 
-    /// Stamp `_meta.zeroclaw.codexUsageAvailable` from this server's installed
-    /// route for `session_id` when the configured probe returns `Some`.
-    pub async fn stamp_codex_usage(&self, session_id: &str, result: &mut Value) {
-        let Some(probe) = &self.codex_usage_probe else {
+    /// Replace the operator route fields of `result` with this server's view
+    /// of `session_id`. Fields already there are always removed, so a stored
+    /// result cannot carry another socket's or an earlier route's values; they
+    /// come back only when the configured probe returns `Some`.
+    pub async fn stamp_operator_route(&self, session_id: &str, result: &mut Value) {
+        if let Some(meta) = result
+            .pointer_mut("/_meta/zeroclaw")
+            .and_then(Value::as_object_mut)
+        {
+            meta.remove("codexUsageAvailable");
+            meta.remove("activeRoute");
+        }
+        let Some(probe) = &self.operator_route_probe else {
             return;
         };
-        if let Some(available) = self
+        if let Some(route) = self
             .inspect_idle_gateway_session(session_id, |agent, _, _, _| probe(agent))
             .await
             .flatten()
         {
-            result["_meta"]["zeroclaw"]["codexUsageAvailable"] = available.into();
+            result["_meta"]["zeroclaw"]["codexUsageAvailable"] = route.codex_usage_available.into();
+            result["_meta"]["zeroclaw"]["activeRoute"] = route.active_route;
         }
     }
 
@@ -2505,7 +2524,7 @@ impl AcpServer {
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                 {
-                    self.stamp_codex_usage(&session_id, &mut value).await;
+                    self.stamp_operator_route(&session_id, &mut value).await;
                 }
                 self.write_result(id, value).await;
             }
@@ -2514,7 +2533,7 @@ impl AcpServer {
     }
 
     /// A failed turn can leave a switched provider installed, so its error
-    /// carries the availability too, in `error.data._meta.zeroclaw`.
+    /// carries the route fields too, in `error.data._meta.zeroclaw`.
     async fn write_prompt_error(&self, id: Value, params: &Value, error: RpcError) {
         let mut data = error.wire_data().unwrap_or_else(|| serde_json::json!({}));
         if let Some(session_id) = params
@@ -2522,7 +2541,7 @@ impl AcpServer {
             .or_else(|| params.get("session_id"))
             .and_then(Value::as_str)
         {
-            self.stamp_codex_usage(session_id, &mut data).await;
+            self.stamp_operator_route(session_id, &mut data).await;
         }
         let data = Some(data).filter(|data| data.as_object().is_none_or(|d| !d.is_empty()));
         self.write_error_with_data(id, error.code, &error.message, data)
