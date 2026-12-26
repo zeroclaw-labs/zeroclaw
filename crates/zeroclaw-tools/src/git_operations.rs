@@ -1747,9 +1747,10 @@ impl GitOperationsTool {
                 let paths_raw = match args.get("paths") {
                     None | Some(serde_json::Value::Null) => String::new(),
                     Some(serde_json::Value::String(s)) => s.trim().to_string(),
-                    Some(other) => anyhow::bail!(
-                        "'paths' must be a space-separated string of paths, got: {other}"
-                    ),
+                    Some(other) => anyhow::bail!(crate::i18n::get_required_tool_string_with_args(
+                        "tool-git-operations-error-stash-paths",
+                        &[("value", &other.to_string())],
+                    )),
                 };
                 let mut cmd: Vec<String> =
                     vec!["stash".into(), "push".into(), "-m".into(), message];
@@ -1778,8 +1779,9 @@ impl GitOperationsTool {
                 let index_raw = match args.get("index") {
                     None | Some(serde_json::Value::Null) => 0,
                     Some(v) => v.as_u64().ok_or_else(|| {
-                        anyhow::Error::msg(format!(
-                            "stash index must be a non-negative integer, got: {v}"
+                        anyhow::Error::msg(crate::i18n::get_required_tool_string_with_args(
+                            "tool-git-operations-error-stash-index",
+                            &[("value", &v.to_string())],
                         ))
                     })?,
                 };

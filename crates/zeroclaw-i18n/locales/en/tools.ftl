@@ -153,6 +153,8 @@ tool-git-operations-error-not-in-repo = Not in a Git repository at '{ $path }'. 
 tool-git-operations-error-repository-outside-authorized-roots = No Git repository is reachable within the authorized roots for '{ $path }'. Choose a path inside a repository covered by the applicable allowed root, or initialize a repository before running git_operations.
 tool-git-operations-error-repository-not-authorized = Git repository metadata at '{ $path }' is not authorized for this operation. Choose a repository covered by the applicable allowed root.
 tool-git-operations-error-path-not-authorized = Git path '{ $path }' is not authorized for this operation. Choose a path covered by the applicable allowed root.
+tool-git-operations-error-stash-paths = 'paths' must be a space-separated string of paths, got: { $value }
+tool-git-operations-error-stash-index = stash index must be a non-negative integer, got: { $value }
 
 tool-git-forge-error-requires-field = { $resource }.{ $action } requires '{ $field }'.
 tool-git-forge-error-requires-number = { $resource }.{ $action } requires 'number'.
