@@ -665,6 +665,7 @@ mod tests {
             crate::wrappers::PathGuardedTool::new(
                 GlobSearchTool::new(security.clone()),
                 security.clone(),
+                crate::wrappers::PathAccessMode::Legacy,
             ),
             security.clone(),
         )
