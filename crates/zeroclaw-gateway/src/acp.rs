@@ -824,6 +824,7 @@ async fn handle_socket(
                 output_tx,
                 store,
             )
+            .with_lifecycle_domain(Arc::clone(&state.acp_lifecycle))
             .with_canvas_store(canvas_store)
             .with_sop_engine(state.sop_engine.clone(), state.sop_audit.clone())
             .with_cost_tracker(state.cost_tracker.clone())
@@ -841,6 +842,7 @@ async fn handle_socket(
                 acp_config,
                 output_tx,
             )
+            .with_lifecycle_domain(Arc::clone(&state.acp_lifecycle))
             .with_canvas_store(canvas_store)
             .with_sop_engine(state.sop_engine.clone(), state.sop_audit.clone())
             .with_cost_tracker(state.cost_tracker.clone())
@@ -851,6 +853,7 @@ async fn handle_socket(
             .with_connection_default_agent(default_agent),
         )
     };
+    server.arm_live_holder();
 
     let server_for_run = Arc::clone(&server);
     let server_task = zeroclaw_spawn::spawn!(server_for_run.run_messages(input_rx));
@@ -960,12 +963,10 @@ async fn handle_socket(
     let mut attached_sessions = HashMap::<String, Option<tokio::task::JoinHandle<()>>>::new();
     let mut pending_codex_usage: Option<PendingCodexUsage> = None;
 
-    let mut revoked = false;
     loop {
         tokio::select! {
             code = session_lost(&mut session_watch, &state) => {
                 pending_codex_usage = None;
-                revoked = true;
                 revoked_token.cancel();
                 server.cancel_active_turns();
                 *close_code.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -992,7 +993,6 @@ async fn handle_socket(
                 let Some((req_id, _)) = pending_codex_usage.take() else { continue; };
                 let (sid, mut reply) = usage_done;
                 if let Err(code) = crate::dashboard_session::session_admits_now(&mut session_watch, &state).await {
-                    revoked = true;
                     revoked_token.cancel();
                     server.cancel_active_turns();
                     *close_code.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -1088,7 +1088,6 @@ async fn handle_socket(
                 };
 
                 if let Err(code) = crate::dashboard_session::session_admits_now(&mut session_watch, &state).await {
-                    revoked = true;
                     revoked_token.cancel();
                     server.cancel_active_turns();
                     *close_code.lock().unwrap_or_else(|e|e.into_inner()) = Some((code,"access revoked"));
@@ -1119,6 +1118,27 @@ async fn handle_socket(
                                 "jsonrpc":"2.0","id":id,
                                 "error":{"code":FORBIDDEN,"message":"This connection reserved the conversation it is restoring"}
                             }).to_string()).await;
+                        }
+                        continue;
+                    }
+                    if matches!(method, "session/load" | "session/resume")
+                        && parsed["jsonrpc"] == "2.0"
+                        && let Some(sid) = parsed
+                            .get("params")
+                            .and_then(|p| p.get("sessionId").or_else(|| p.get("session_id")))
+                            .and_then(serde_json::Value::as_str)
+                        && let Some(origin) =
+                            turn_hub.running_server(sid, principal_id.as_deref())
+                        && !Arc::ptr_eq(&origin, &server)
+                        && let Some(result) = server
+                            .try_adopt_disconnected_session(&origin, sid)
+                            .await
+                    {
+                        if method == "session/load" {
+                            server.replay_loaded_session_history(sid).await;
+                        }
+                        if let Some(id) = parsed.get("id") {
+                            server.write_rpc_result(id.clone(), result).await;
                         }
                         continue;
                     }
@@ -1398,7 +1418,9 @@ async fn handle_socket(
                             .insert(req_id.to_string(),sid.to_owned());
                         let params = parsed["params"].clone();
                         let server = Arc::clone(&server);
+                        let accepted = server.accept_gateway_request();
                         zeroclaw_spawn::spawn!(async move {
+                            let _accepted = accepted;
                             server.gateway_prompt(req_id,&params,turn_cancel,stale).await;
                         });
                         continue;
@@ -1417,6 +1439,7 @@ async fn handle_socket(
         reader.abort();
     }
     close_signal.notify_one();
+    server.mark_disconnected();
     drop(input_tx);
     drop(server);
     drop(wire_tx);
@@ -1425,23 +1448,14 @@ async fn handle_socket(
     zeroclaw_spawn::spawn!(async move {
         // A detached turn still holds its sign-in and account budget.
         let _place = detached_place;
-        let _ = server_task.await;
-        let mut bridge = output_bridge;
-        if revoked {
-            let _ = bridge.await;
-        } else {
-            tokio::select! {
-                _ = &mut bridge => (),
-                _ = session_lost(&mut session_watch,&state) => {
-                    revoked_token.cancel();
-                    let _ = bridge.await;
-                }
-                _ = shutdown_rx.changed() => {
-                    revoked_token.cancel();
-                    let _ = bridge.await;
-                }
-            }
-        }
+        drain_detached_acp(
+            server_task,
+            output_bridge,
+            session_lost(&mut session_watch, &state),
+            shutdown_rx,
+            revoked_token,
+        )
+        .await;
     });
     let _ = output_task.await;
     ::zeroclaw_log::record!(
@@ -1449,6 +1463,30 @@ async fn handle_socket(
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
         "ACP WebSocket disconnected"
     );
+}
+
+/// Both the server and its output bridge may outlive the socket. The server
+/// waits for accepted prompts, so watch for revocation throughout both waits.
+async fn drain_detached_acp(
+    server_task: impl Future,
+    output_bridge: impl Future,
+    access_lost: impl Future<Output = u16>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    revoked_token: CancellationToken,
+) {
+    let drain = async {
+        let _ = server_task.await;
+        let _ = output_bridge.await;
+    };
+    tokio::pin!(drain);
+    if !revoked_token.is_cancelled() {
+        tokio::select! {
+            _ = &mut drain => return,
+            _ = access_lost => revoked_token.cancel(),
+            _ = shutdown_rx.wait_for(|shutdown| *shutdown) => revoked_token.cancel(),
+        }
+    }
+    drain.await;
 }
 
 fn turn_metadata(sid: &str, turn_id: uuid::Uuid, seq: u64) -> serde_json::Value {
@@ -1564,6 +1602,45 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use std::sync::Arc;
     use tokio_tungstenite::tungstenite::Message;
+
+    #[tokio::test]
+    async fn detached_prompt_is_cancelled_on_session_loss_or_shutdown_before_server_exit() {
+        for shutdown in [false, true] {
+            let revoked = super::CancellationToken::new();
+            let prompt = revoked.child_token();
+            let (sign_out, lost) = tokio::sync::oneshot::channel();
+            let (stop, shutdown_rx) = tokio::sync::watch::channel(false);
+            let (finish, bridge) = tokio::sync::oneshot::channel();
+            let drain = super::drain_detached_acp(
+                prompt.cancelled(),
+                bridge,
+                async { lost.await.unwrap() },
+                shutdown_rx,
+                revoked,
+            );
+            tokio::pin!(drain);
+            assert!(futures_util::poll!(&mut drain).is_pending());
+            assert!(
+                !prompt.is_cancelled(),
+                "disconnect alone should allow reattachment"
+            );
+            if shutdown {
+                stop.send(true).unwrap();
+            } else {
+                sign_out.send(super::WS_CLOSE_SESSION_ENDED).unwrap();
+            }
+            assert!(
+                futures_util::poll!(&mut drain).is_pending(),
+                "must drain the bridge"
+            );
+            assert!(
+                prompt.is_cancelled(),
+                "server is still waiting on the prompt"
+            );
+            finish.send(()).unwrap();
+            drain.await;
+        }
+    }
 
     /// On-disk-equivalent of the channels-crate `make_test_config`: a fake
     /// `anthropic.default` provider (model name only, no key — agent

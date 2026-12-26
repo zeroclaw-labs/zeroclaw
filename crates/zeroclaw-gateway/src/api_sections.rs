@@ -1616,6 +1616,9 @@ mod tests {
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: std::sync::Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider: std::sync::Arc::new(crate::UnconfiguredModelProvider),
             model: "test-model".to_string(),
             temperature: None,

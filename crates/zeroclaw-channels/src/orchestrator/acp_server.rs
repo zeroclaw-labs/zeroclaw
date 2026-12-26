@@ -5,10 +5,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use uuid::Uuid;
 use zeroclaw_api::agent::ToolArtifact;
 use zeroclaw_api::elicitation::ElicitationCapabilities;
@@ -112,6 +113,64 @@ impl Default for AcpServerConfig {
     }
 }
 
+/// Daemon-scoped ACP session lifecycle. Gateway connections share one domain
+/// so finalization gates and exclusive live-session leases survive reconnects.
+/// Standalone servers keep a private domain.
+pub struct AcpLifecycleDomain {
+    session_gates: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    live_owners: std::sync::Mutex<HashMap<String, u64>>,
+    /// Current connection that holds each live session. Reconnect adoption
+    /// follows this holder so a second disconnect can still find the session
+    /// after the original turn server has released its map entry.
+    live_holders: std::sync::Mutex<HashMap<String, Weak<AcpServer>>>,
+    next_owner: AtomicU64,
+    /// Test-only pause immediately before a connection releases a live-session
+    /// claim. Lets a regression park close/stop in the claim-release window.
+    #[cfg(test)]
+    claim_release_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+}
+
+impl Default for AcpLifecycleDomain {
+    fn default() -> Self {
+        Self {
+            session_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            live_owners: std::sync::Mutex::new(HashMap::new()),
+            live_holders: std::sync::Mutex::new(HashMap::new()),
+            next_owner: AtomicU64::new(1),
+            #[cfg(test)]
+            claim_release_barrier: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl AcpLifecycleDomain {
+    fn allocate_owner(&self) -> u64 {
+        self.next_owner.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn set_claim_release_barrier(&self, barrier: Arc<tokio::sync::Barrier>) {
+        *self.claim_release_barrier.lock().expect(
+            "claim_release_barrier lock poisoned — invariant: test-only pause install is a short assignment",
+        ) = Some(barrier);
+    }
+
+    #[cfg(test)]
+    async fn wait_claim_release_barrier(&self) {
+        let barrier = self
+            .claim_release_barrier
+            .lock()
+            .expect(
+                "claim_release_barrier lock poisoned — invariant: test-only pause lookup is a short clone",
+            )
+            .clone();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+    }
+}
+
 /// Per-session runtime policy controlling long-term memory, MCP initialization,
 /// external channel seeding, and persisted `interaction_surface`.
 ///
@@ -185,8 +244,6 @@ struct Session {
     /// Lifecycle alias generation reserved when `agent` was constructed.
     alias_generation: u64,
     last_active: Instant,
-    /// Agent alias (e.g. `"clamps"`) for attributable span logs.
-    agent_alias: String,
     /// Model-provider ref (e.g. `"anthropic.default"`) for attributable span logs.
     model_provider: String,
     /// Model identifier (e.g. `"claude-sonnet-4-6"`) for attributable span logs.
@@ -210,6 +267,24 @@ impl Session {
             self.plan_write_failure_notified = true;
             true
         }
+    }
+}
+
+/// Live session handle. `agent_alias` is the canonical immutable alias for
+/// this session and is readable without taking `session`'s mutex, including
+/// while a prompt holds that lock.
+#[derive(Clone)]
+struct LiveSession {
+    agent_alias: Arc<str>,
+    session: Arc<Mutex<Session>>,
+}
+
+impl LiveSession {
+    fn new(agent_alias: impl Into<Arc<str>>, session: Session) -> Arc<Self> {
+        Arc::new(Self {
+            agent_alias: agent_alias.into(),
+            session: Arc::new(Mutex::new(session)),
+        })
     }
 }
 
@@ -240,7 +315,7 @@ pub struct AcpServer {
     config_source: ConfigSource,
     agent_lifecycle: zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator,
     acp_config: AcpServerConfig,
-    sessions: Arc<Mutex<HashMap<String, Arc<Mutex<Session>>>>>,
+    sessions: Arc<Mutex<HashMap<String, Arc<LiveSession>>>>,
     rpc: Arc<RpcOutbound>,
     /// Receiver for the writer task. Pulled out (replaced with `None`) the
     /// first time `run()` starts the writer loop.
@@ -260,9 +335,25 @@ pub struct AcpServer {
     /// store. This keeps a session non-loadable while a prompt is starting or
     /// persisting — even in the window after `session/close`/`session/stop` have
     /// removed the live map entry — so a concurrent restore cannot seed a
-    /// replacement agent from pre-append rows. Keyed by session id; entries are
-    /// tiny and bounded by the distinct sessions seen.
+    /// replacement agent from pre-append rows. Keyed by session id. Close, stop,
+    /// rejected restore, idle reaping, and connection release reclaim entries
+    /// the map solely owns. Gateway connections share this map through
+    /// [`AcpLifecycleDomain`].
     session_gates: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Shared lifecycle owner for gates and exclusive live-session leases.
+    lifecycle: Arc<AcpLifecycleDomain>,
+    /// Connection identity inside [`Self::lifecycle`]. A live session may be
+    /// restored on another connection only after this owner releases it.
+    owner_id: u64,
+    /// In-flight JSON-RPC request tasks spawned by [`Self::process_line`] and
+    /// gateway prompts accepted before their task starts.
+    inflight_requests: Arc<AtomicUsize>,
+    requests_idle: Arc<Notify>,
+    /// False after this connection's input loop ends. A same-principal
+    /// reconnect may adopt a still-live session only after this flips.
+    connection_live: AtomicBool,
+    /// Weak handle used to publish this server as the live holder of a session.
+    holder_self: OnceLock<Weak<AcpServer>>,
     store: Option<Arc<AcpSessionStore>>,
     /// Shared canvas store from the gateway / daemon supervisor.  When set,
     /// agents created by this server write canvas frames to the same store
@@ -426,6 +517,8 @@ impl AcpServer {
         writer_rx: Option<mpsc::Receiver<String>>,
         store: Option<Arc<AcpSessionStore>>,
     ) -> Self {
+        let lifecycle = Arc::new(AcpLifecycleDomain::default());
+        let owner_id = lifecycle.allocate_owner();
         Self {
             config_source,
             agent_lifecycle,
@@ -436,7 +529,13 @@ impl AcpServer {
             cancel_tokens: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering_senders: Arc::new(std::sync::Mutex::new(HashMap::new())),
             loading_sessions: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
-            session_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_gates: Arc::clone(&lifecycle.session_gates),
+            lifecycle,
+            owner_id,
+            inflight_requests: Arc::new(AtomicUsize::new(0)),
+            requests_idle: Arc::new(Notify::new()),
+            connection_live: AtomicBool::new(true),
+            holder_self: OnceLock::new(),
             store,
             canvas_store: None,
             sop_engine: None,
@@ -699,6 +798,16 @@ impl AcpServer {
         self
     }
 
+    /// Share a daemon-scoped lifecycle domain with this connection. Call
+    /// before the server handles requests so gates and live-session leases
+    /// are visible to every connection on the same domain.
+    pub fn with_lifecycle_domain(mut self, domain: Arc<AcpLifecycleDomain>) -> Self {
+        self.owner_id = domain.allocate_owner();
+        self.session_gates = Arc::clone(&domain.session_gates);
+        self.lifecycle = domain;
+        self
+    }
+
     /// Scope all session creation, listing, renaming, and restoration on this
     /// server instance to an authenticated principal (`None` = operator/unscoped).
     pub fn with_principal_id(mut self, principal_id: Option<String>) -> Self {
@@ -775,57 +884,7 @@ impl AcpServer {
             })?;
         zeroclaw_spawn::spawn!(writer_task(writer_rx));
 
-        // Spawn session reaper
-        let sessions = Arc::clone(&self.sessions);
-        let timeout = Duration::from_secs(self.acp_config.session_timeout_secs);
-        zeroclaw_spawn::spawn!(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
-            loop {
-                interval.tick().await;
-                let mut sessions = sessions.lock().await;
-                let before = sessions.len();
-                sessions.retain(|id, session_arc| {
-                    // Never reap a session whose inner lock is held — it has an
-                    // active prompt turn in flight and is by definition not idle.
-                    match session_arc.try_lock() {
-                        Ok(session) => {
-                            let expired = session.last_active.elapsed() > timeout;
-                            if expired {
-                                ::zeroclaw_log::record!(
-                                    DEBUG,
-                                    ::zeroclaw_log::Event::new(
-                                        module_path!(),
-                                        ::zeroclaw_log::Action::Note
-                                    )
-                                    .with_category(::zeroclaw_log::EventCategory::Channel)
-                                    .with_attrs(
-                                        ::serde_json::json!({
-                                            "id": id,
-                                            "agent_alias": session.agent_alias,
-                                            "model_provider": session.model_provider,
-                                            "model": session.model,
-                                        })
-                                    ),
-                                    "Session expired after inactivity"
-                                );
-                            }
-                            !expired
-                        }
-                        Err(_) => true,
-                    }
-                });
-                let reaped = before - sessions.len();
-                if reaped > 0 {
-                    ::zeroclaw_log::record!(
-                        DEBUG,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_category(::zeroclaw_log::EventCategory::Channel)
-                            .with_attrs(::serde_json::json!({"reaped": reaped})),
-                        "Reaped expired session(s)"
-                    );
-                }
-            }
-        });
+        self.spawn_session_reaper();
 
         // Read newline-delimited JSON-RPC from the process's real stdin.
         // Factored into `serve_reader` so tests can drive the exact same
@@ -840,6 +899,22 @@ impl AcpServer {
         );
 
         Ok(())
+    }
+
+    /// Keep idle sessions reaped without pinning `AcpServer` after `run`
+    /// returns and the caller drops its last handle.
+    fn spawn_session_reaper(self: &Arc<Self>) {
+        let reaper = Arc::downgrade(self);
+        zeroclaw_spawn::spawn!(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                let Some(reaper) = reaper.upgrade() else {
+                    break;
+                };
+                reaper.reap_expired_sessions().await;
+            }
+        });
     }
 
     /// Read newline-delimited JSON-RPC requests from `reader`, dispatching each
@@ -883,6 +958,15 @@ impl AcpServer {
             self.process_line(trimmed).await;
         }
 
+        // Mark the socket gone before waiting so a same-principal reconnect
+        // can adopt a live session that is still answering a tool approval.
+        self.mark_disconnected();
+        // Disconnect must wait out in-flight prompts so a reconnecting client
+        // cannot restore from pre-append rows, then drop this connection's
+        // live sessions and release their exclusive leases.
+        self.wait_for_inflight_requests().await;
+        self.release_connection().await;
+
         Ok(())
     }
 
@@ -917,8 +1001,10 @@ impl AcpServer {
                     return;
                 }
                 let server = Arc::clone(self);
+                server.begin_inflight_request();
                 ::zeroclaw_spawn::spawn!(async move {
                     server.handle_request(request).await;
+                    server.end_inflight_request();
                 });
             }
             Err(e) => {
@@ -1303,7 +1389,10 @@ impl AcpServer {
         {
             let sessions = self.sessions.lock().await;
             let mut loading = self.loading_sessions.lock().await;
-            if sessions.contains_key(&session_id) || loading.contains(&session_id) {
+            if sessions.contains_key(&session_id)
+                || loading.contains(&session_id)
+                || self.session_owned_by_other(&session_id)
+            {
                 return Err(RpcError {
                     code: INVALID_PARAMS,
                     message: format!("Session already active: {session_id}"),
@@ -1332,6 +1421,13 @@ impl AcpServer {
                     data: None,
                 });
             }
+            if !self.claim_session(&session_id) {
+                return Err(RpcError {
+                    code: INVALID_PARAMS,
+                    message: format!("Session already active: {session_id}"),
+                    data: None,
+                });
+            }
             loading.insert(session_id.clone());
         }
 
@@ -1354,7 +1450,7 @@ impl AcpServer {
         {
             Ok(agent) => agent,
             Err(e) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 let model_provider = config
                     .agent(&agent_alias)
                     .map(|a| a.model_provider.to_string())
@@ -1466,7 +1562,7 @@ impl AcpServer {
                 }),
             };
             if let Some(error) = error {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(error);
             }
         }
@@ -1474,7 +1570,7 @@ impl AcpServer {
         let lifecycle_lease = match admission.publish() {
             Ok(lease) => lease,
             Err(error) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 if let Some(store) = &self.store {
                     let store = Arc::clone(store);
                     let sid = session_id.clone();
@@ -1491,25 +1587,27 @@ impl AcpServer {
             loading.remove(&session_id);
             sessions.insert(
                 session_id.clone(),
-                Arc::new(Mutex::new(Session {
-                    agent,
-                    consolidation_memory,
-                    _lifecycle_lease: lifecycle_lease,
-                    config_revision,
-                    alias_generation,
-                    last_active: now,
-                    agent_alias: agent_alias.clone(),
-                    model_provider: config
-                        .agent(&agent_alias)
-                        .map(|a| a.model_provider.to_string())
-                        .unwrap_or_default(),
-                    model: config
-                        .model_provider_for_agent(&agent_alias)
-                        .and_then(|mp| mp.model.clone())
-                        .unwrap_or_default(),
-                    workspace_dir: workspace_dir.clone(),
-                    plan_write_failure_notified: false,
-                })),
+                LiveSession::new(
+                    agent_alias.clone(),
+                    Session {
+                        agent,
+                        consolidation_memory,
+                        _lifecycle_lease: lifecycle_lease,
+                        config_revision,
+                        alias_generation,
+                        last_active: now,
+                        model_provider: config
+                            .agent(&agent_alias)
+                            .map(|a| a.model_provider.to_string())
+                            .unwrap_or_default(),
+                        model: config
+                            .model_provider_for_agent(&agent_alias)
+                            .and_then(|mp| mp.model.clone())
+                            .unwrap_or_default(),
+                        workspace_dir: workspace_dir.clone(),
+                        plan_write_failure_notified: false,
+                    },
+                ),
             );
         }
 
@@ -1685,6 +1783,10 @@ impl AcpServer {
             data: None,
         })?;
 
+        // Authorize before the live-owner check so another principal cannot
+        // learn that a session is active.
+        self.load_session_for_restore(store, &session_id)?;
+
         // Wait out any in-flight prompt on this session before reading the store,
         // so a restore cannot seed a replacement agent from pre-append rows while
         // a terminal transcript is still being committed — including the window
@@ -1723,7 +1825,10 @@ impl AcpServer {
                     data: None,
                 });
             }
-            if sessions.contains_key(&session_id) || loading.contains(&session_id) {
+            if sessions.contains_key(&session_id)
+                || loading.contains(&session_id)
+                || self.session_owned_by_other(&session_id)
+            {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -1732,6 +1837,15 @@ impl AcpServer {
                         .with_attrs(::serde_json::json!({"session_id": session_id})),
                     "ACP session/load rejected: session already active"
                 );
+                return Err(RpcError {
+                    code: INVALID_PARAMS,
+                    message: format!(
+                        "Session already active: {session_id}. Call session/close first."
+                    ),
+                    data: None,
+                });
+            }
+            if !self.claim_session(&session_id) {
                 return Err(RpcError {
                     code: INVALID_PARAMS,
                     message: format!(
@@ -1749,7 +1863,7 @@ impl AcpServer {
         let data = match data {
             Ok(d) => d,
             Err(e) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(e);
             }
         };
@@ -1768,7 +1882,7 @@ impl AcpServer {
         {
             Ok(admission) => admission,
             Err(error) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(Self::agent_admission_error(error));
             }
         };
@@ -1791,7 +1905,7 @@ impl AcpServer {
         let (mut agent, consolidation_memory) = match agent_result {
             Ok(a) => a,
             Err(e) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(e);
             }
         };
@@ -1849,7 +1963,7 @@ impl AcpServer {
             )
             .await
             {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(RpcError {
                     code: INTERNAL_ERROR,
                     message: format!("Failed to persist restored history trim: {e}"),
@@ -1912,7 +2026,7 @@ impl AcpServer {
         let lifecycle_lease = match admission.publish() {
             Ok(lease) => lease,
             Err(error) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(Self::agent_admission_error(error));
             }
         };
@@ -1927,25 +2041,27 @@ impl AcpServer {
             loading.remove(&session_id);
             sessions.insert(
                 session_id.clone(),
-                Arc::new(Mutex::new(Session {
-                    agent,
-                    consolidation_memory,
-                    _lifecycle_lease: lifecycle_lease,
-                    config_revision,
-                    alias_generation,
-                    last_active: now,
-                    agent_alias: restore_alias.clone(),
-                    model_provider: config
-                        .agent(&restore_alias)
-                        .map(|a| a.model_provider.to_string())
-                        .unwrap_or_default(),
-                    model: config
-                        .model_provider_for_agent(&restore_alias)
-                        .and_then(|mp| mp.model.clone())
-                        .unwrap_or_default(),
-                    workspace_dir: workspace_dir.to_string_lossy().into_owned(),
-                    plan_write_failure_notified: false,
-                })),
+                LiveSession::new(
+                    restore_alias.clone(),
+                    Session {
+                        agent,
+                        consolidation_memory,
+                        _lifecycle_lease: lifecycle_lease,
+                        config_revision,
+                        alias_generation,
+                        last_active: now,
+                        model_provider: config
+                            .agent(&restore_alias)
+                            .map(|a| a.model_provider.to_string())
+                            .unwrap_or_default(),
+                        model: config
+                            .model_provider_for_agent(&restore_alias)
+                            .and_then(|mp| mp.model.clone())
+                            .unwrap_or_default(),
+                        workspace_dir: workspace_dir.to_string_lossy().into_owned(),
+                        plan_write_failure_notified: false,
+                    },
+                ),
             );
         }
 
@@ -2026,6 +2142,10 @@ impl AcpServer {
             data: None,
         })?;
 
+        // Authorize before the live-owner check so another principal cannot
+        // learn that a session is active.
+        self.load_session_for_restore(store, &session_id)?;
+
         // Wait out any in-flight prompt on this session before reading the store
         // (same finalization barrier as `session/load`; see `session_gates`).
         let mut restore_gate = self.restore_gate(&session_id);
@@ -2059,7 +2179,10 @@ impl AcpServer {
                     data: None,
                 });
             }
-            if sessions.contains_key(&session_id) || loading.contains(&session_id) {
+            if sessions.contains_key(&session_id)
+                || loading.contains(&session_id)
+                || self.session_owned_by_other(&session_id)
+            {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -2068,6 +2191,15 @@ impl AcpServer {
                         .with_attrs(::serde_json::json!({"session_id": session_id})),
                     "ACP session/resume rejected: session already active"
                 );
+                return Err(RpcError {
+                    code: INVALID_PARAMS,
+                    message: format!(
+                        "Session already active: {session_id}. Call session/close first."
+                    ),
+                    data: None,
+                });
+            }
+            if !self.claim_session(&session_id) {
                 return Err(RpcError {
                     code: INVALID_PARAMS,
                     message: format!(
@@ -2085,7 +2217,7 @@ impl AcpServer {
         let data = match data {
             Ok(d) => d,
             Err(e) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(e);
             }
         };
@@ -2104,7 +2236,7 @@ impl AcpServer {
         {
             Ok(admission) => admission,
             Err(error) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(Self::agent_admission_error(error));
             }
         };
@@ -2127,7 +2259,7 @@ impl AcpServer {
         let (mut agent, consolidation_memory) = match agent_result {
             Ok(a) => a,
             Err(e) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(e);
             }
         };
@@ -2179,7 +2311,7 @@ impl AcpServer {
             )
             .await
             {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(RpcError {
                     code: INTERNAL_ERROR,
                     message: format!("Failed to persist restored history trim: {e}"),
@@ -2208,7 +2340,7 @@ impl AcpServer {
         let lifecycle_lease = match admission.publish() {
             Ok(lease) => lease,
             Err(error) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(Self::agent_admission_error(error));
             }
         };
@@ -2223,25 +2355,27 @@ impl AcpServer {
             loading.remove(&session_id);
             sessions.insert(
                 session_id.clone(),
-                Arc::new(Mutex::new(Session {
-                    agent,
-                    consolidation_memory,
-                    _lifecycle_lease: lifecycle_lease,
-                    config_revision,
-                    alias_generation,
-                    last_active: now,
-                    agent_alias: restore_alias.clone(),
-                    model_provider: config
-                        .agent(&restore_alias)
-                        .map(|a| a.model_provider.to_string())
-                        .unwrap_or_default(),
-                    model: config
-                        .model_provider_for_agent(&restore_alias)
-                        .and_then(|mp| mp.model.clone())
-                        .unwrap_or_default(),
-                    workspace_dir: workspace_dir.to_string_lossy().into_owned(),
-                    plan_write_failure_notified: false,
-                })),
+                LiveSession::new(
+                    restore_alias.clone(),
+                    Session {
+                        agent,
+                        consolidation_memory,
+                        _lifecycle_lease: lifecycle_lease,
+                        config_revision,
+                        alias_generation,
+                        last_active: now,
+                        model_provider: config
+                            .agent(&restore_alias)
+                            .map(|a| a.model_provider.to_string())
+                            .unwrap_or_default(),
+                        model: config
+                            .model_provider_for_agent(&restore_alias)
+                            .and_then(|mp| mp.model.clone())
+                            .unwrap_or_default(),
+                        workspace_dir: workspace_dir.to_string_lossy().into_owned(),
+                        plan_write_failure_notified: false,
+                    },
+                ),
             );
         }
 
@@ -2364,8 +2498,8 @@ impl AcpServer {
         };
 
         // Wait for any in-flight turn to finish (the cancel token may have already stopped it).
-        let session = session_arc.lock().await;
-        let agent_alias = session.agent_alias.clone();
+        let session = session_arc.session.lock().await;
+        let agent_alias = session_arc.agent_alias.to_string();
         let model_provider = session.model_provider.clone();
         let model = session.model.clone();
         session.agent.channel_handles().unregister_channel("acp");
@@ -2384,6 +2518,14 @@ impl AcpServer {
         );
 
         drop(session);
+        // Release the exclusive lease before unlocking the finalization gate.
+        // `claim_session` is reentrant for this connection, so a waiting
+        // `session/load` could otherwise restore, reuse the claim, and then
+        // lose it when close finally released. Another connection could then
+        // restore the same session while this one still holds it live.
+        #[cfg(test)]
+        self.lifecycle.wait_claim_release_barrier().await;
+        self.release_session_claim(session_id);
         // Both owners we added (guard + Arc clone) must be gone before
         // reclamation: `reclaim_session_gate` only removes entries the map
         // solely owns.
@@ -2439,6 +2581,205 @@ impl AcpServer {
         self.sessions.lock().await.contains_key(id)
     }
 
+    /// Count a gateway prompt before its task starts so disconnect cannot
+    /// release the session out from under an accepted turn.
+    pub fn accept_gateway_request(self: &Arc<Self>) -> AcceptedAcpRequest {
+        self.begin_inflight_request();
+        AcceptedAcpRequest {
+            server: Arc::clone(self),
+        }
+    }
+
+    /// Record that this connection's socket is gone. Same-principal reconnect
+    /// uses this to adopt a live session without waiting for the prompt gate.
+    pub fn mark_disconnected(&self) {
+        self.connection_live.store(false, Ordering::SeqCst);
+    }
+
+    /// Publish this `Arc` so later reconnects can find the connection that
+    /// currently holds a live session.
+    pub fn arm_live_holder(self: &Arc<Self>) {
+        let _ = self.holder_self.set(Arc::downgrade(self));
+    }
+
+    /// Attach this connection to a live session owned by a disconnected
+    /// same-principal peer. Copies the existing agent instead of restoring a
+    /// second one, and does not wait for the finalization gate the in-flight
+    /// prompt still holds.
+    pub async fn try_adopt_disconnected_session(
+        self: &Arc<Self>,
+        origin: &Arc<AcpServer>,
+        session_id: &str,
+    ) -> Option<Value> {
+        if !self.adopted_session_is_authorized(origin, session_id).await {
+            return None;
+        }
+        if self.sessions.lock().await.contains_key(session_id) {
+            return Some(serde_json::json!({}));
+        }
+        let holder = self.disconnected_session_holder(origin, session_id)?;
+        if Arc::ptr_eq(self, &holder)
+            || self.principal_id != holder.principal_id
+            || holder.connection_live.load(Ordering::SeqCst)
+            || !Arc::ptr_eq(&self.lifecycle, &holder.lifecycle)
+        {
+            return None;
+        }
+        {
+            let sessions = self.sessions.lock().await;
+            let loading = self.loading_sessions.lock().await;
+            if sessions.len() + loading.len() >= self.acp_config.max_sessions {
+                return None;
+            }
+        }
+        // Serialize the handoff with release_connection using the holder's
+        // map, without waiting for the running prompt's gate or session lock.
+        let session_arc = {
+            let sessions = holder.sessions.lock().await;
+            let live = sessions.get(session_id)?;
+            if !self.transfer_session_claim(session_id, holder.owner_id) {
+                return None;
+            }
+            Arc::clone(live)
+        };
+        self.sessions
+            .lock()
+            .await
+            .insert(session_id.to_string(), Arc::clone(&session_arc));
+        self.remember_live_holder(session_id);
+        self.follow_adopted_inflight(&holder);
+        self.bind_adopted_session_channel(session_id, session_arc)
+            .await;
+        Some(serde_json::json!({}))
+    }
+
+    /// Write a JSON-RPC result on this connection's ordered outbound queue.
+    /// Gateway adoption uses this so a `session/load` reply cannot overtake
+    /// history notifications already queued on the same writer.
+    pub async fn write_rpc_result(&self, id: Value, result: Value) {
+        self.write_result(id, result).await;
+    }
+
+    /// Replay the saved conversation that a normal `session/load` would send.
+    /// Adoption reuses the live agent, so this writes history without restoring
+    /// a second one or waiting for the in-flight prompt gate.
+    pub async fn replay_loaded_session_history(&self, session_id: &str) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let Ok(data) = self.load_session_for_restore(store, session_id) else {
+            return;
+        };
+        let (stored_messages, _, _) = Self::sanitize_restored_history(data.messages);
+        let mut tool_titles: HashMap<String, String> = HashMap::new();
+        for msg in &stored_messages {
+            if Self::is_cancellation_event(msg) {
+                self.write_notification(&Self::turn_cancelled_notification(session_id))
+                    .await;
+                continue;
+            }
+            for notification in history_notifications_for_message(session_id, msg, &mut tool_titles)
+            {
+                self.write_notification(&notification).await;
+            }
+        }
+    }
+
+    async fn adopted_session_is_authorized(
+        &self,
+        origin: &Arc<AcpServer>,
+        session_id: &str,
+    ) -> bool {
+        if let Some(store) = self.store.as_ref() {
+            return match self.load_session_for_restore(store, session_id) {
+                Ok(data) => self.scoped_grants.as_ref().is_none_or(|resolve| {
+                    resolve().is_some_and(|grants| grants.may_use_agent(&data.agent_alias))
+                }),
+                Err(_) => false,
+            };
+        }
+        if self.scoped_grants.is_none() {
+            return true;
+        }
+        let Some(agent_alias) = self.live_session_agent_alias(origin, session_id).await else {
+            return false;
+        };
+        self.connection_default_agent.as_deref() == Some(agent_alias.as_ref())
+            && self.scoped_grants.as_ref().is_none_or(|resolve| {
+                resolve().is_some_and(|grants| grants.may_use_agent(&agent_alias))
+            })
+    }
+
+    fn disconnected_session_holder(
+        &self,
+        origin: &Arc<AcpServer>,
+        session_id: &str,
+    ) -> Option<Arc<AcpServer>> {
+        self.live_holder(session_id)
+            .or_else(|| Some(Arc::clone(origin)))
+    }
+
+    fn live_holder(&self, session_id: &str) -> Option<Arc<AcpServer>> {
+        let holders = self.lifecycle.live_holders.lock().expect(
+            "live_holders lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
+        );
+        holders.get(session_id).and_then(Weak::upgrade)
+    }
+
+    async fn live_session_agent_alias(
+        &self,
+        origin: &Arc<AcpServer>,
+        session_id: &str,
+    ) -> Option<Arc<str>> {
+        let holder = self
+            .disconnected_session_holder(origin, session_id)
+            .unwrap_or_else(|| Arc::clone(origin));
+        holder
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .map(|live| Arc::clone(&live.agent_alias))
+    }
+
+    fn remember_live_holder(&self, session_id: &str) {
+        let Some(holder) = self.holder_self.get().cloned() else {
+            return;
+        };
+        self.lifecycle
+            .live_holders
+            .lock()
+            .expect(
+                "live_holders lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
+            )
+            .insert(session_id.to_string(), holder);
+    }
+
+    fn forget_live_holder(&self, session_id: &str) {
+        let mut holders = self.lifecycle.live_holders.lock().expect(
+            "live_holders lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
+        );
+        match holders.get(session_id).and_then(Weak::upgrade) {
+            Some(holder) if holder.owner_id != self.owner_id => {}
+            Some(_) | None => {
+                holders.remove(session_id);
+            }
+        }
+    }
+
+    fn follow_adopted_inflight(self: &Arc<Self>, holder: &Arc<AcpServer>) {
+        if holder.inflight_requests.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        self.begin_inflight_request();
+        let adopter = Arc::clone(self);
+        let holder = Arc::clone(holder);
+        zeroclaw_spawn::spawn!(async move {
+            holder.wait_for_inflight_requests().await;
+            adopter.end_inflight_request();
+        });
+    }
+
     /// Observe an idle session's live `Agent` and construction provenance
     /// without reading persisted storage or blocking an in-flight turn.
     pub async fn inspect_idle_gateway_session<R>(
@@ -2446,11 +2787,11 @@ impl AcpServer {
         id: &str,
         f: impl FnOnce(&Agent, &str, Option<zeroclaw_config::live::ConfigRevision>, u64) -> R,
     ) -> Option<R> {
-        let session_arc = self.sessions.lock().await.get(id).cloned()?;
-        let session = session_arc.try_lock().ok()?;
+        let live = self.sessions.lock().await.get(id).cloned()?;
+        let session = live.session.try_lock().ok()?;
         Some(f(
             &session.agent,
-            &session.agent_alias,
+            live.agent_alias.as_ref(),
             session.config_revision,
             session.alias_generation,
         ))
@@ -2578,15 +2919,20 @@ impl AcpServer {
             // Try-lock: if the inner lock is held by an active turn, we'll
             // reject below via register_cancel_token anyway. Use a brief
             // non-blocking peek so we can log the alias even on the error path.
-            if let Ok(s) = session_arc.try_lock() {
+            if let Ok(s) = session_arc.session.try_lock() {
                 (
-                    s.agent_alias.clone(),
+                    session_arc.agent_alias.to_string(),
                     s.model_provider.clone(),
                     s.model.clone(),
                     s.workspace_dir.clone(),
                 )
             } else {
-                (String::new(), String::new(), String::new(), String::new())
+                (
+                    session_arc.agent_alias.to_string(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                )
             }
         };
 
@@ -2636,8 +2982,11 @@ impl AcpServer {
         }
 
         let (turn_lifecycle_alias, turn_lifecycle_generation) = {
-            let session = session_arc.lock().await;
-            (session.agent_alias.clone(), session.alias_generation)
+            let session = session_arc.session.lock().await;
+            (
+                session_arc.agent_alias.to_string(),
+                session.alias_generation,
+            )
         };
         let lifecycle_turn = match self
             .agent_lifecycle
@@ -2716,7 +3065,7 @@ impl AcpServer {
         let session_arc_for_plan = Arc::clone(&session_arc);
         let turn_handle = zeroclaw_spawn::spawn!(async move {
             let _lifecycle_turn = lifecycle_turn;
-            let mut session = session_arc.lock().await;
+            let mut session = session_arc.session.lock().await;
             let (turn_alias, turn_provider, turn_model) = session.agent.attribution_fields();
             let history_trim_generation_before_turn = session.agent.history_trim_generation();
             // Stamp the resolved per-turn alias so `/api/cost?agent=<alias>`
@@ -3354,14 +3703,291 @@ impl AcpServer {
             .clone()
     }
 
+    /// Drop idle live sessions whose inactivity timeout has elapsed, then
+    /// reclaim each reaped session's finalization gate. Close and stop already
+    /// drop their gate references before reclaiming; the idle path must do the
+    /// same or `session_gates` grows with every expired session that is never
+    /// explicitly closed.
+    ///
+    /// Reaping holds the sessions lock only while removing expired entries.
+    /// Gate reclamation runs afterwards so a concurrent restore can take the
+    /// same gate: `reclaim_session_gate` leaves a still-referenced entry in
+    /// place, and a later close/stop/reap retries once the last borrower
+    /// leaves.
+    async fn reap_expired_sessions(&self) {
+        let timeout = Duration::from_secs(self.acp_config.session_timeout_secs);
+        let reaped_ids = {
+            let mut sessions = self.sessions.lock().await;
+            let before = sessions.len();
+            let mut reaped_ids = Vec::new();
+            sessions.retain(|id, live| {
+                // Never reap a session whose inner lock is held — it has an
+                // active prompt turn in flight and is by definition not idle.
+                match live.session.try_lock() {
+                    Ok(session) => {
+                        let expired = session.last_active.elapsed() > timeout;
+                        if expired {
+                            ::zeroclaw_log::record!(
+                                DEBUG,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Note
+                                )
+                                .with_category(::zeroclaw_log::EventCategory::Channel)
+                                .with_attrs(::serde_json::json!({
+                                    "id": id,
+                                    "agent_alias": live.agent_alias.as_ref(),
+                                    "model_provider": session.model_provider,
+                                    "model": session.model,
+                                })),
+                                "Session expired after inactivity"
+                            );
+                            reaped_ids.push(id.clone());
+                        }
+                        !expired
+                    }
+                    Err(_) => true,
+                }
+            });
+            let reaped = before - sessions.len();
+            if reaped > 0 {
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_category(::zeroclaw_log::EventCategory::Channel)
+                        .with_attrs(::serde_json::json!({"reaped": reaped})),
+                    "Reaped expired session(s)"
+                );
+            }
+            reaped_ids
+        };
+        for session_id in reaped_ids {
+            // Hold the finalization gate across claim release, matching
+            // close/stop. Reap removes the live entry first, so a restore
+            // can otherwise reuse this connection's claim and then lose it
+            // when the reaper finally drops the lease.
+            let finalize_gate = self.session_gate(&session_id);
+            let finalize_guard = finalize_gate.lock().await;
+            let restored = {
+                let sessions = self.sessions.lock().await;
+                let loading = self.loading_sessions.lock().await;
+                sessions.contains_key(&session_id) || loading.contains(&session_id)
+            };
+            if !restored {
+                self.release_session_claim(&session_id);
+            }
+            drop(finalize_guard);
+            drop(finalize_gate);
+            self.reclaim_session_gate(&session_id);
+        }
+    }
+
+    fn begin_inflight_request(&self) {
+        self.inflight_requests.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn end_inflight_request(&self) {
+        if self.inflight_requests.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.requests_idle.notify_waiters();
+        }
+    }
+
+    async fn wait_for_inflight_requests(&self) {
+        loop {
+            let notified = self.requests_idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inflight_requests.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            notified.await;
+        }
+    }
+
+    async fn bind_adopted_session_channel(
+        self: &Arc<Self>,
+        session_id: &str,
+        live: Arc<LiveSession>,
+    ) {
+        if let Ok(mut session) = live.session.try_lock() {
+            self.register_session_channel(session_id, &live, &mut session.agent)
+                .await;
+            return;
+        }
+        let server = Arc::clone(self);
+        let session_id = session_id.to_string();
+        zeroclaw_spawn::spawn!(async move {
+            let mut session = live.session.lock().await;
+            server
+                .register_session_channel(&session_id, &live, &mut session.agent)
+                .await;
+        });
+    }
+
+    async fn register_session_channel(
+        &self,
+        session_id: &str,
+        live: &Arc<LiveSession>,
+        agent: &mut Agent,
+    ) {
+        // A previous holder can retain its map entry until the prompt drains.
+        // Handoff takes this same map lock before transferring the claim.
+        let sessions = self.sessions.lock().await;
+        if sessions
+            .get(session_id)
+            .is_none_or(|entry| !Arc::ptr_eq(entry, live))
+            || self.session_owner(session_id) != Some(self.owner_id)
+        {
+            return;
+        }
+        let acp_channel = Arc::new(AcpChannel::new(
+            "acp",
+            session_id.to_string(),
+            Arc::clone(&self.rpc),
+            Duration::from_secs(self.acp_config.session_timeout_secs),
+            self.client_elicitation_capabilities(),
+        ));
+        agent.set_channel_name("acp".to_string());
+        agent.channel_handles().register_channel("acp", acp_channel);
+    }
+
+    /// Drop this connection's live sessions after in-flight work has finished
+    /// and release their exclusive leases so another connection can restore.
+    async fn release_connection(&self) {
+        let session_ids: Vec<String> = {
+            let sessions = self.sessions.lock().await;
+            sessions.keys().cloned().collect()
+        };
+        for session_id in session_ids {
+            let finalize_gate = self.session_gate(&session_id);
+            let finalize_guard = finalize_gate.lock().await;
+            // Adoption transfers the claim before releasing this map lock.
+            // Once removed, the entry cannot be adopted from this connection.
+            let (session_arc, adopted) = {
+                let mut sessions = self.sessions.lock().await;
+                let live = sessions.remove(&session_id);
+                (live, self.session_owned_by_other(&session_id))
+            };
+            if let Some(session_arc) = session_arc
+                && !adopted
+            {
+                let session = session_arc.session.lock().await;
+                session.agent.channel_handles().unregister_channel("acp");
+                drop(session);
+            }
+            self.remove_cancel_token(&session_id);
+            self.remove_steering_sender(&session_id);
+            // Same claim-release ordering as `session/close`: keep the gate
+            // until the lease is gone so a restore cannot reuse it.
+            if !adopted {
+                self.release_session_claim(&session_id);
+            }
+            drop(finalize_guard);
+            drop(finalize_gate);
+            self.reclaim_session_gate(&session_id);
+        }
+        for session_id in self.release_owner_claims() {
+            self.reclaim_session_gate(&session_id);
+        }
+    }
+
+    async fn release_loading_reservation(&self, session_id: &str) {
+        self.loading_sessions.lock().await.remove(session_id);
+        self.release_session_claim(session_id);
+    }
+
+    fn session_owned_by_other(&self, session_id: &str) -> bool {
+        self.session_owner(session_id)
+            .is_some_and(|owner| owner != self.owner_id)
+    }
+
+    fn session_owner(&self, session_id: &str) -> Option<u64> {
+        let owners = self.lifecycle.live_owners.lock().expect(
+            "live_owners lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
+        );
+        owners.get(session_id).copied()
+    }
+
+    fn claim_session(&self, session_id: &str) -> bool {
+        let mut owners = self.lifecycle.live_owners.lock().expect(
+            "live_owners lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
+        );
+        match owners.get(session_id) {
+            Some(owner) if *owner != self.owner_id => false,
+            Some(_) => true,
+            None => {
+                owners.insert(session_id.to_string(), self.owner_id);
+                drop(owners);
+                self.remember_live_holder(session_id);
+                true
+            }
+        }
+    }
+
+    fn transfer_session_claim(&self, session_id: &str, from_owner: u64) -> bool {
+        let mut owners = self.lifecycle.live_owners.lock().expect(
+            "live_owners lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
+        );
+        match owners.get(session_id) {
+            Some(owner) if *owner == from_owner => {
+                owners.insert(session_id.to_string(), self.owner_id);
+                drop(owners);
+                self.remember_live_holder(session_id);
+                true
+            }
+            Some(owner) if *owner == self.owner_id => {
+                drop(owners);
+                self.remember_live_holder(session_id);
+                true
+            }
+            None => {
+                owners.insert(session_id.to_string(), self.owner_id);
+                drop(owners);
+                self.remember_live_holder(session_id);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    fn release_session_claim(&self, session_id: &str) {
+        let mut owners = self.lifecycle.live_owners.lock().expect(
+            "live_owners lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
+        );
+        if owners.get(session_id) == Some(&self.owner_id) {
+            owners.remove(session_id);
+            drop(owners);
+            self.forget_live_holder(session_id);
+        }
+    }
+
+    fn release_owner_claims(&self) -> Vec<String> {
+        let mut owners = self.lifecycle.live_owners.lock().expect(
+            "live_owners lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
+        );
+        let ids: Vec<String> = owners
+            .iter()
+            .filter(|(_, owner)| **owner == self.owner_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            owners.remove(id);
+        }
+        drop(owners);
+        for id in &ids {
+            self.forget_live_holder(id);
+        }
+        ids
+    }
+
     /// Reclaim a session's finalization gate so `session_gates` does not grow for
-    /// the process lifetime as sessions are closed and re-loaded. The entry is
-    /// dropped only when the map is its sole owner (`strong_count == 1`): if a
-    /// prompt or restore still holds (or is parked on) the gate, it is left in
-    /// place and reclaimed by a later `session/close`/`session/stop`. Because a
-    /// concurrent `session_gate()` create-on-miss serialises on the same
-    /// `session_gates` lock, a still-referenced gate is never split into two
-    /// independent locks.
+    /// the process lifetime as sessions are closed, stopped, or idle-reaped.
+    /// The entry is dropped only when the map is its sole owner
+    /// (`strong_count == 1`): if a prompt or restore still holds (or is parked
+    /// on) the gate, it is left in place and reclaimed by a later
+    /// `session/close`/`session/stop`/idle reap. Because a concurrent
+    /// `session_gate()` create-on-miss serialises on the same `session_gates`
+    /// lock, a still-referenced gate is never split into two independent locks.
     fn reclaim_session_gate(&self, session_id: &str) {
         let mut gates = self
             .session_gates
@@ -3990,8 +4616,8 @@ impl AcpServer {
 
         // Wait for any in-flight prompt turn to finish before cleaning up.
         // The inner lock is held by the turn task; this blocks until it drops.
-        let session = session_arc.lock().await;
-        let agent_alias = session.agent_alias.clone();
+        let session = session_arc.session.lock().await;
+        let agent_alias = session_arc.agent_alias.to_string();
         let model_provider = session.model_provider.clone();
         let model = session.model.clone();
         // Drop the ACP back-channel from each tool's channel map so the
@@ -4011,8 +4637,15 @@ impl AcpServer {
             "ACP session stopped"
         );
         drop(session);
-        // Same reclaim ordering as `session/close`: both owners we added
-        // (guard + Arc clone) must be gone before reclamation.
+        // Same claim-release ordering as `session/close`: drop the lease
+        // before unlocking the gate so a same-connection restore cannot
+        // reuse the claim and then lose it.
+        #[cfg(test)]
+        self.lifecycle.wait_claim_release_barrier().await;
+        self.release_session_claim(session_id);
+        // Both owners we added (guard + Arc clone) must be gone before
+        // reclamation: `reclaim_session_gate` only removes entries the map
+        // solely owns.
         drop(finalize_guard);
         drop(finalize_gate);
         self.reclaim_session_gate(session_id);
@@ -4091,7 +4724,7 @@ impl AcpServer {
         if let Some(session_arc) = session_arc {
             // Best-effort last_active update. If the inner lock is held by an
             // active turn, skip it — the turn itself updates last_active on completion.
-            if let Ok(mut session) = session_arc.try_lock() {
+            if let Ok(mut session) = session_arc.session.try_lock() {
                 session.last_active = Instant::now();
             }
             Ok(serde_json::json!({
@@ -4248,7 +4881,7 @@ impl AcpServer {
     async fn persist_turn_plan(
         &self,
         session_id: &str,
-        session_arc: &Arc<Mutex<Session>>,
+        session_arc: &LiveSession,
         entries: Vec<PlanEntry>,
     ) {
         let Some(store) = &self.store else {
@@ -4257,7 +4890,7 @@ impl AcpServer {
         let write_result =
             write_plan_to_acp_store(store.clone(), session_id.to_string(), entries).await;
         let should_notify = {
-            let mut session = session_arc.lock().await;
+            let mut session = session_arc.session.lock().await;
             session.record_plan_write_result(write_result.is_ok())
         };
         if let Err(failure) = write_result {
@@ -5039,6 +5672,30 @@ impl Drop for RestoreGate<'_> {
     }
 }
 
+/// In-flight count held from gateway prompt admission until the spawned task
+/// finishes. Disconnect waits on this count, so an accepted prompt cannot lose
+/// its session before `gateway_prompt` starts.
+pub struct AcceptedAcpRequest {
+    server: Arc<AcpServer>,
+}
+
+impl Drop for AcceptedAcpRequest {
+    fn drop(&mut self) {
+        self.server.end_inflight_request();
+    }
+}
+
+impl Drop for AcpServer {
+    fn drop(&mut self) {
+        // Connection release is async and waits for in-flight prompts. Drop is
+        // the safety net for tests and abandoned handles: leftover leases from
+        // this owner must not pin a session after the last server Arc is gone.
+        for session_id in self.release_owner_claims() {
+            self.reclaim_session_gate(&session_id);
+        }
+    }
+}
+
 type RpcResult = std::result::Result<Value, RpcError>;
 
 #[cfg(test)]
@@ -5386,7 +6043,7 @@ mod tests {
             .get(&session_id)
             .cloned()
             .expect("session must be registered");
-        session.lock().await.agent = acp_test_agent(cwd.path().to_path_buf());
+        session.session.lock().await.agent = acp_test_agent(cwd.path().to_path_buf());
 
         let error = server
             .handle_session_prompt(
@@ -5434,7 +6091,7 @@ mod tests {
             .get(&session_id)
             .cloned()
             .expect("session must be registered");
-        session.lock().await.agent = acp_test_agent(cwd.path().to_path_buf());
+        session.session.lock().await.agent = acp_test_agent(cwd.path().to_path_buf());
 
         server
             .process_line(
@@ -6398,9 +7055,11 @@ mod tests {
 
     async fn session_agent_alias(server: &AcpServer, session_id: &str) -> String {
         let sessions = server.sessions.lock().await;
-        let session = sessions.get(session_id).expect("session must exist");
-        let session = session.lock().await;
-        session.agent_alias.clone()
+        sessions
+            .get(session_id)
+            .expect("session must exist")
+            .agent_alias
+            .to_string()
     }
 
     #[tokio::test]
@@ -6966,7 +7625,7 @@ mod tests {
             .cloned()
             .expect("session/new must register the session");
         {
-            let mut session = session.lock().await;
+            let mut session = session.session.lock().await;
             session
                 .agent
                 .set_model_provider(Box::new(ScriptedDeliverFileProvider {
@@ -8008,7 +8667,7 @@ mod tests {
             let sessions = server.sessions.lock().await;
             sessions.get(&session_id).cloned().unwrap()
         };
-        let _guard = session_arc.lock().await;
+        let _guard = session_arc.session.lock().await;
 
         // session/stop should find the session in the outer map.  With the
         // inner lock held it blocks — confirm it does NOT immediately return
@@ -8935,6 +9594,7 @@ mod tests {
             .cloned()
             .expect("loaded session must be active");
         session
+            .session
             .lock()
             .await
             .agent
@@ -9042,6 +9702,7 @@ mod tests {
                 .cloned()
                 .expect("new session must be active");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -9170,6 +9831,7 @@ mod tests {
             .unwrap();
         let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
         session
+            .session
             .lock()
             .await
             .agent
@@ -9181,7 +9843,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let session = session.lock().await;
+        let session = session.session.lock().await;
         assert_eq!(session.agent.history().len(), before.len() + 1);
         assert!(!session.agent.history().iter().any(|message| matches!(
             message, ConversationMessage::Chat(chat) if chat.content == "old request"
@@ -9609,6 +10271,7 @@ mod tests {
                 .cloned()
                 .expect("new session must be active");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -9652,6 +10315,7 @@ mod tests {
                 .cloned()
                 .expect("session must still be active after cancel");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -9761,6 +10425,7 @@ mod tests {
             .cloned()
             .expect("resumed session must be active");
         session
+            .session
             .lock()
             .await
             .agent
@@ -9860,6 +10525,7 @@ mod tests {
             .cloned()
             .expect("loaded session must be active");
         session
+            .session
             .lock()
             .await
             .agent
@@ -9949,6 +10615,7 @@ mod tests {
             .cloned()
             .expect("loaded session must be active");
         session
+            .session
             .lock()
             .await
             .agent
@@ -10087,6 +10754,7 @@ mod tests {
             .cloned()
             .expect("loaded session must be active");
         session
+            .session
             .lock()
             .await
             .agent
@@ -10229,6 +10897,7 @@ mod tests {
                 .cloned()
                 .expect("new session must be active");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -10382,6 +11051,7 @@ mod tests {
                 .cloned()
                 .expect("loaded session must be active");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -10527,6 +11197,7 @@ mod tests {
                 .cloned()
                 .expect("new session must be active");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -10724,6 +11395,7 @@ mod tests {
             .cloned()
             .expect("loaded session must be active");
         session
+            .session
             .lock()
             .await
             .agent
@@ -10799,6 +11471,1066 @@ mod tests {
                 .keys()
                 .collect::<Vec<_>>()
         );
+    }
+
+    async fn live_session_with_prompt_gate(server: &AcpServer, cwd: &std::path::Path) -> String {
+        let session_id = server
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        let session = server
+            .sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .expect("session must be registered");
+        session.session.lock().await.agent = acp_test_agent(cwd.to_path_buf());
+        let _ = server
+            .handle_session_prompt(
+                &serde_json::json!({ "sessionId": session_id, "prompt": "hello" }),
+                &serde_json::json!(1),
+            )
+            .await;
+        session_id
+    }
+
+    #[tokio::test]
+    async fn idle_reaper_reclaims_finalization_gate() {
+        // Close and stop already reclaim a session's gate. An idle timeout
+        // used to drop only the live map entry, leaving the gate behind for
+        // every expired session that was never explicitly closed.
+        let cwd = tempfile::tempdir().unwrap();
+        let server = Arc::new(AcpServer::new(
+            make_test_config(cwd.path()),
+            AcpServerConfig {
+                session_timeout_secs: 0,
+                ..Default::default()
+            },
+        ));
+        let session_id = live_session_with_prompt_gate(&server, cwd.path()).await;
+        assert!(
+            server
+                .session_gates
+                .lock()
+                .unwrap()
+                .contains_key(&session_id),
+            "a completed prompt must leave a finalization gate for the live session"
+        );
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        server.reap_expired_sessions().await;
+
+        assert!(
+            !server.sessions.lock().await.contains_key(&session_id),
+            "idle timeout must remove the expired live session"
+        );
+        assert!(
+            server.session_gates.lock().unwrap().is_empty(),
+            "idle reap must reclaim the finalization gate: {:?}",
+            server
+                .session_gates
+                .lock()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_reaper_keeps_gate_for_unexpired_session() {
+        let cwd = tempfile::tempdir().unwrap();
+        let server = Arc::new(AcpServer::new(
+            make_test_config(cwd.path()),
+            AcpServerConfig::default(),
+        ));
+        let session_id = live_session_with_prompt_gate(&server, cwd.path()).await;
+
+        server.reap_expired_sessions().await;
+
+        assert!(
+            server.sessions.lock().await.contains_key(&session_id),
+            "a recently active session must survive idle reaping"
+        );
+        assert!(
+            server
+                .session_gates
+                .lock()
+                .unwrap()
+                .contains_key(&session_id),
+            "reaping must not drop the gate of a session that is still live"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_reaper_skips_session_with_in_flight_lock() {
+        let cwd = tempfile::tempdir().unwrap();
+        let server = Arc::new(AcpServer::new(
+            make_test_config(cwd.path()),
+            AcpServerConfig {
+                session_timeout_secs: 0,
+                ..Default::default()
+            },
+        ));
+        let session_id = live_session_with_prompt_gate(&server, cwd.path()).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let session_arc = server
+            .sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .expect("session must be active");
+        let _session_guard = session_arc.session.lock().await;
+        server.reap_expired_sessions().await;
+
+        assert!(
+            server.sessions.lock().await.contains_key(&session_id),
+            "a session whose inner lock is held is not idle and must not be reaped"
+        );
+        assert!(
+            server
+                .session_gates
+                .lock()
+                .unwrap()
+                .contains_key(&session_id),
+            "skipping a busy session must leave its finalization gate in place"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_reaped_session_can_reload_and_close_reclaims_gate() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let server = Arc::new(AcpServer::new_with_store(
+            make_test_config(cwd.path()),
+            AcpServerConfig {
+                session_timeout_secs: 0,
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        let session_id = live_session_with_prompt_gate(&server, cwd.path()).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        server.reap_expired_sessions().await;
+        assert!(
+            server.session_gates.lock().unwrap().is_empty(),
+            "idle reap must reclaim the gate before a later restore"
+        );
+
+        server
+            .handle_session_load(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect("a reaped session must still restore from the durable store");
+        server
+            .handle_session_close(&serde_json::json!({ "sessionId": session_id }))
+            .await
+            .expect("close after restore must succeed");
+        assert!(
+            server.session_gates.lock().unwrap().is_empty(),
+            "close after an idle-reaped restore must reclaim the replacement gate"
+        );
+    }
+
+    fn shared_lifecycle_server(
+        config: Config,
+        store: Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
+        domain: Arc<AcpLifecycleDomain>,
+    ) -> Arc<AcpServer> {
+        let (writer_tx, _rx) = tokio::sync::mpsc::channel::<String>(8);
+        let server = Arc::new(
+            AcpServer::new_with_writer_and_store(
+                config,
+                AcpServerConfig::default(),
+                writer_tx,
+                store,
+            )
+            .with_lifecycle_domain(domain),
+        );
+        server.arm_live_holder();
+        server
+    }
+
+    #[tokio::test]
+    async fn shared_lifecycle_rejects_load_while_another_connection_owns_session() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let other = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let err = other
+            .handle_session_load(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect_err("a second connection must not restore a live session");
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert!(
+            err.message.contains("already active"),
+            "cross-connection restore must use the already-active rejection: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_lifecycle_allows_load_after_owner_closes() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let other = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        owner
+            .handle_session_close(&serde_json::json!({ "sessionId": session_id }))
+            .await
+            .expect("owner close must succeed");
+
+        other
+            .handle_session_load(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect("another connection must restore after the owner closes");
+    }
+
+    #[tokio::test]
+    async fn shared_lifecycle_load_waits_for_other_connection_prompt_commit() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let other = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        {
+            let session = owner
+                .sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .cloned()
+                .expect("session must be active");
+            session.session.lock().await.agent = acp_test_agent(cwd.path().to_path_buf());
+        }
+
+        let before = store
+            .load_session(&session_id)
+            .unwrap()
+            .expect("session record exists")
+            .messages
+            .len();
+
+        let session_arc = owner
+            .sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .expect("session must be active");
+        let session_guard = session_arc.session.lock().await;
+
+        let prompt_server = Arc::clone(&owner);
+        let prompt_sid = session_id.clone();
+        let prompt = zeroclaw_spawn::spawn!(async move {
+            prompt_server
+                .handle_session_prompt(
+                    &serde_json::json!({ "sessionId": prompt_sid, "prompt": "hi" }),
+                    &serde_json::json!(1),
+                )
+                .await
+        });
+
+        let gate = owner.session_gate(&session_id);
+        loop {
+            if gate.try_lock().is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        drop(gate);
+
+        let load_server = Arc::clone(&other);
+        let load_sid = session_id.clone();
+        let load_cwd = cwd.path().to_string_lossy().to_string();
+        let load = zeroclaw_spawn::spawn!(async move {
+            load_server
+                .handle_session_load(&serde_json::json!({
+                    "sessionId": load_sid,
+                    "cwd": load_cwd
+                }))
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !load.is_finished(),
+            "restore on another connection must wait for the in-flight prompt gate"
+        );
+
+        drop(session_guard);
+        prompt
+            .await
+            .unwrap()
+            .expect_err("empty terminal provider must fail the prompt after persistence");
+        let err = load
+            .await
+            .unwrap()
+            .expect_err("restore must still reject while the owner connection holds the session");
+        assert_eq!(err.code, INVALID_PARAMS);
+
+        let after_prompt = store
+            .load_session(&session_id)
+            .unwrap()
+            .expect("session record exists")
+            .messages
+            .len();
+        assert!(
+            after_prompt > before,
+            "the waiting restore must observe the committed prompt transcript"
+        );
+
+        owner
+            .handle_session_close(&serde_json::json!({ "sessionId": session_id }))
+            .await
+            .expect("owner close must succeed");
+        other
+            .handle_session_load(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect("restore after close must succeed");
+    }
+
+    #[tokio::test]
+    async fn connection_release_lets_another_connection_restore() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let other = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        owner.release_connection().await;
+
+        other
+            .handle_session_load(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect("disconnect release must let another connection restore");
+    }
+
+    #[tokio::test]
+    async fn disconnect_waits_for_accepted_gateway_prompt() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        {
+            let session = owner
+                .sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .cloned()
+                .expect("session must be active");
+            session.session.lock().await.agent = acp_test_agent(cwd.path().to_path_buf());
+        }
+
+        let (input_tx, input_rx) = tokio::sync::mpsc::channel::<String>(4);
+        let runner = Arc::clone(&owner);
+        let run = zeroclaw_spawn::spawn!(async move { runner.run_messages(input_rx).await });
+        let accepted = owner.accept_gateway_request();
+        drop(input_tx);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while owner.connection_live.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("disconnect must mark the connection gone");
+        assert!(
+            owner.has_gateway_session(&session_id).await,
+            "disconnect must keep the session while an accepted gateway prompt is outstanding"
+        );
+
+        let prompt = owner
+            .handle_session_prompt(
+                &serde_json::json!({ "sessionId": session_id, "prompt": "hi" }),
+                &serde_json::json!(1),
+            )
+            .await;
+        let err = prompt.expect_err("empty terminal provider must fail after the session is found");
+        assert_ne!(
+            err.code, SESSION_NOT_FOUND,
+            "accepted prompt must still see its session after disconnect: {}",
+            err.message
+        );
+
+        drop(accepted);
+        run.await
+            .expect("run_messages join")
+            .expect("run_messages must finish after the accepted prompt");
+        assert!(
+            !owner.has_gateway_session(&session_id).await,
+            "connection release must run after the accepted prompt finishes"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnect_keeps_replacement_channel_during_disconnect() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let replacement = shared_lifecycle_server(make_test_config(cwd.path()), store, domain);
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        owner.mark_disconnected();
+
+        // Let cleanup snapshot its sessions, then park it behind the prompt gate.
+        let gate = owner.session_gate(&session_id);
+        let prompt = gate.lock().await;
+        let mut cleanup = std::pin::pin!(owner.release_connection());
+        assert!(futures_util::poll!(&mut cleanup).is_pending());
+
+        // Queue adoption first on the holder's map. Cleanup can now pass the
+        // gate, but cannot remove the entry until adoption has seen it.
+        let sessions = owner.sessions.lock().await;
+        let live = Arc::clone(&sessions[&session_id]);
+        let mut adopt =
+            std::pin::pin!(replacement.try_adopt_disconnected_session(&owner, &session_id));
+        assert!(futures_util::poll!(&mut adopt).is_pending());
+        drop(prompt);
+        assert!(futures_util::poll!(&mut cleanup).is_pending());
+        drop(sessions);
+
+        tokio::time::timeout(Duration::from_secs(5), adopt)
+            .await
+            .expect("adoption must not wait for the gate held by cleanup")
+            .expect("the reconnect wins the handoff");
+        let handles = live.session.lock().await.agent.channel_handles().clone();
+        let adopted = handles.get_channel("acp").expect("replacement channel");
+        cleanup.await;
+        let remaining = handles
+            .get_channel("acp")
+            .expect("cleanup removed the replacement channel");
+        assert!(Arc::ptr_eq(&adopted, &remaining));
+    }
+
+    #[tokio::test]
+    async fn same_principal_reconnect_adopts_live_session_without_waiting_for_gate() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let replacement = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let stranger = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let gate = owner.session_gate(&session_id);
+        let held = gate.lock().await;
+        owner.mark_disconnected();
+
+        let adopted = tokio::time::timeout(
+            Duration::from_millis(200),
+            replacement.try_adopt_disconnected_session(&owner, &session_id),
+        )
+        .await
+        .expect("same-principal adopt must not wait for the prompt gate");
+        assert!(
+            adopted.is_some(),
+            "same-principal reconnect must adopt the live session"
+        );
+        assert!(
+            replacement.has_gateway_session(&session_id).await,
+            "adopted reconnect must expose the live session for reattach"
+        );
+        assert!(
+            stranger
+                .try_adopt_disconnected_session(&owner, &session_id)
+                .await
+                .is_none(),
+            "a later connection must not adopt a session already transferred"
+        );
+
+        let load_params = serde_json::json!({
+            "sessionId": session_id,
+            "cwd": cwd.path().to_string_lossy().into_owned()
+        });
+        let load = stranger.handle_session_load(&load_params);
+        tokio::pin!(load);
+        tokio::select! {
+            result = &mut load => {
+                panic!("restore must still wait for the held prompt gate: {result:?}");
+            }
+            () = tokio::time::sleep(Duration::from_millis(30)) => {}
+        }
+
+        drop(held);
+        drop(gate);
+        let err = load
+            .await
+            .expect_err("another connection must not restore an adopted live session");
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert!(
+            replacement.has_gateway_session(&session_id).await,
+            "the adopted session must stay live after the original gate frees"
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_adopt_rejects_a_different_connection_agent() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let (writer_tx, _rx) = tokio::sync::mpsc::channel::<String>(8);
+        let other_agent = Arc::new(
+            AcpServer::new_with_writer_and_store(
+                make_test_config(cwd.path()),
+                AcpServerConfig::default(),
+                writer_tx,
+                Arc::clone(&store),
+            )
+            .with_lifecycle_domain(Arc::clone(&domain))
+            .with_principal_id(None)
+            .with_connection_default_agent(Some("other-agent".to_string()))
+            .with_scoped_grants(Some(Arc::new(|| {
+                Some(zeroclaw_api::grants::ResolvedGrants::none())
+            }))),
+        );
+        other_agent.arm_live_holder();
+
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        owner.mark_disconnected();
+
+        assert!(
+            other_agent
+                .try_adopt_disconnected_session(&owner, &session_id)
+                .await
+                .is_none(),
+            "a scoped socket for another agent must not adopt this session"
+        );
+        assert!(
+            !other_agent.has_gateway_session(&session_id).await,
+            "rejected adoption must not publish the live session"
+        );
+    }
+
+    #[tokio::test]
+    async fn adopted_session_load_replays_saved_history() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel::<String>(64);
+        let replacement = Arc::new(
+            AcpServer::new_with_writer_and_store(
+                make_test_config(cwd.path()),
+                AcpServerConfig::default(),
+                writer_tx,
+                Arc::clone(&store),
+            )
+            .with_lifecycle_domain(Arc::clone(&domain)),
+        );
+        replacement.arm_live_holder();
+
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        store
+            .append_turn(
+                &session_id,
+                &[
+                    ConversationMessage::Chat(ChatMessage::user("hello")),
+                    ConversationMessage::Chat(ChatMessage::assistant("hi there")),
+                ],
+            )
+            .unwrap();
+        owner.mark_disconnected();
+
+        replacement
+            .try_adopt_disconnected_session(&owner, &session_id)
+            .await
+            .expect("same-principal adopt must succeed");
+        replacement.replay_loaded_session_history(&session_id).await;
+
+        let mut notifications = Vec::new();
+        while let Ok(msg) = writer_rx.try_recv() {
+            notifications.push(msg);
+        }
+        assert_eq!(
+            notifications.len(),
+            2,
+            "adopted session/load must replay saved history: {notifications:?}"
+        );
+        let first: serde_json::Value = serde_json::from_str(&notifications[0]).unwrap();
+        assert_eq!(first["params"]["update"]["content"]["text"], "hello");
+        let second: serde_json::Value = serde_json::from_str(&notifications[1]).unwrap();
+        assert_eq!(second["params"]["update"]["content"]["text"], "hi there");
+        replacement
+            .write_rpc_result(serde_json::json!(7), serde_json::json!({}))
+            .await;
+        let reply = writer_rx
+            .try_recv()
+            .expect("adopted session/load reply must follow history on the same writer");
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["id"], 7);
+        assert!(reply["result"].is_object(), "{reply}");
+        assert!(
+            writer_rx.try_recv().is_err(),
+            "history and the load reply must share one ordered writer"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_store_adopt_authorizes_while_the_session_lock_is_held() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let (writer_tx, _rx) = tokio::sync::mpsc::channel::<String>(8);
+        let replacement = Arc::new(
+            AcpServer::new_with_writer(
+                make_test_config(cwd.path()),
+                AcpServerConfig::default(),
+                writer_tx,
+            )
+            .with_lifecycle_domain(Arc::clone(&domain))
+            .with_connection_default_agent(Some("test-agent".to_string()))
+            .with_scoped_grants(Some(Arc::new(|| {
+                Some(zeroclaw_api::grants::ResolvedGrants::all())
+            }))),
+        );
+        replacement.arm_live_holder();
+        let (other_tx, _other_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let other_agent = Arc::new(
+            AcpServer::new_with_writer(
+                make_test_config(cwd.path()),
+                AcpServerConfig::default(),
+                other_tx,
+            )
+            .with_lifecycle_domain(Arc::clone(&domain))
+            .with_connection_default_agent(Some("other-agent".to_string()))
+            .with_scoped_grants(Some(Arc::new(|| {
+                Some(zeroclaw_api::grants::ResolvedGrants::all())
+            }))),
+        );
+        other_agent.arm_live_holder();
+
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let session_arc = owner
+            .sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .expect("session must be active");
+        let _session_guard = session_arc.session.lock().await;
+        owner.mark_disconnected();
+
+        assert_eq!(
+            session_arc.agent_alias.as_ref(),
+            "test-agent",
+            "the canonical alias must stay readable while the turn holds the session lock"
+        );
+        assert!(
+            other_agent
+                .try_adopt_disconnected_session(&owner, &session_id)
+                .await
+                .is_none(),
+            "a no-store socket for another agent must not adopt this session"
+        );
+        replacement
+            .try_adopt_disconnected_session(&owner, &session_id)
+            .await
+            .expect("no-store reconnect must adopt while the turn holds the session lock");
+        assert!(
+            replacement.has_gateway_session(&session_id).await,
+            "adopted no-store reconnect must expose the live session"
+        );
+        assert_eq!(
+            replacement
+                .sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .expect("adopted session must be live")
+                .agent_alias
+                .as_ref(),
+            "test-agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn second_reconnect_adopts_from_the_current_live_holder() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let first = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let second = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        owner.mark_disconnected();
+        first
+            .try_adopt_disconnected_session(&owner, &session_id)
+            .await
+            .expect("first reconnect must adopt");
+        let live = Arc::clone(&first.sessions.lock().await[&session_id]);
+        let handles = live.session.lock().await.agent.channel_handles().clone();
+        let previous = handles.get_channel("acp").expect("first reconnect channel");
+        first.mark_disconnected();
+
+        let adopted = tokio::time::timeout(
+            Duration::from_millis(200),
+            second.try_adopt_disconnected_session(&owner, &session_id),
+        )
+        .await
+        .expect("second reconnect must not wait for the prompt gate");
+        assert!(
+            adopted.is_some(),
+            "second reconnect must adopt from the current live holder"
+        );
+        assert!(second.has_gateway_session(&session_id).await);
+
+        // Resume the first reconnect's delayed registration after the second
+        // has bound its channel, but before the first has released its map.
+        let mut session = live.session.lock().await;
+        let current = handles
+            .get_channel("acp")
+            .expect("second reconnect channel");
+        assert!(!Arc::ptr_eq(&previous, &current));
+        first
+            .register_session_channel(&session_id, &live, &mut session.agent)
+            .await;
+        let remaining = handles.get_channel("acp").expect("current channel");
+        assert!(
+            Arc::ptr_eq(&current, &remaining),
+            "stale reconnect replaced the current channel"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_reaper_does_not_keep_stopped_server_alive() {
+        let cwd = tempfile::tempdir().unwrap();
+        let server = Arc::new(AcpServer::new(
+            make_test_config(cwd.path()),
+            AcpServerConfig::default(),
+        ));
+        let weak = Arc::downgrade(&server);
+        server.spawn_session_reaper();
+        drop(server);
+        tokio::task::yield_now().await;
+        assert!(
+            weak.upgrade().is_none(),
+            "dropping the last server handle must drop the server while the reaper task is still scheduled"
+        );
+    }
+
+    async fn assert_same_connection_restore_keeps_claim_after_release(stop: bool) {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let other = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        domain.set_claim_release_barrier(Arc::clone(&barrier));
+
+        let release_server = Arc::clone(&owner);
+        let release_sid = session_id.clone();
+        let release = zeroclaw_spawn::spawn!(async move {
+            if stop {
+                release_server
+                    .handle_session_stop(&serde_json::json!({ "sessionId": release_sid }))
+                    .await
+            } else {
+                release_server
+                    .handle_session_close(&serde_json::json!({ "sessionId": release_sid }))
+                    .await
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+            .await
+            .expect("close/stop must reach the claim-release pause");
+
+        let load_server = Arc::clone(&owner);
+        let load_sid = session_id.clone();
+        let load_cwd = cwd.path().to_string_lossy().to_string();
+        let load = zeroclaw_spawn::spawn!(async move {
+            load_server
+                .handle_session_load(&serde_json::json!({
+                    "sessionId": load_sid,
+                    "cwd": load_cwd
+                }))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+            .await
+            .expect("close/stop must resume after the claim-release pause");
+        release
+            .await
+            .unwrap()
+            .expect("close/stop must succeed after the claim-release pause");
+        tokio::time::timeout(Duration::from_secs(5), load)
+            .await
+            .expect("same-connection restore must finish after close/stop releases the gate")
+            .unwrap()
+            .expect("same-connection restore must succeed after close/stop");
+
+        let err = other
+            .handle_session_load(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect_err("another connection must not restore a session the owner just reloaded");
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert!(
+            err.message.contains("already active"),
+            "cross-connection restore must still see the reloaded owner claim: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_releases_claim_before_same_connection_restore_can_reuse_it() {
+        assert_same_connection_restore_keeps_claim_after_release(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_releases_claim_before_same_connection_restore_can_reuse_it() {
+        assert_same_connection_restore_keeps_claim_after_release(true).await;
     }
 
     #[test]
@@ -11084,6 +12816,7 @@ mod tests {
             .cloned()
             .expect("loaded session must be active");
         session
+            .session
             .lock()
             .await
             .agent
@@ -11203,6 +12936,7 @@ mod tests {
                 .cloned()
                 .expect("new session must be active");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -11344,6 +13078,7 @@ mod tests {
                 .cloned()
                 .expect("new session must be active");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -11470,6 +13205,7 @@ mod tests {
                 .cloned()
                 .expect("new session must be active");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -11494,7 +13230,7 @@ mod tests {
             .get(&session_id)
             .cloned()
             .expect("session must be active");
-        let session_guard = session_arc.lock().await;
+        let session_guard = session_arc.session.lock().await;
 
         let prompt_server = StdArc::clone(&server);
         let prompt_sid = session_id.clone();
@@ -11613,7 +13349,7 @@ mod tests {
             .get(&session_id)
             .cloned()
             .expect("session must be active");
-        let session_guard = session_arc.lock().await;
+        let session_guard = session_arc.session.lock().await;
 
         let prompt_server = StdArc::clone(&server);
         let prompt_sid = session_id.clone();
@@ -12669,6 +14405,7 @@ mod tests {
             let session = sessions
                 .get(created["sessionId"].as_str().unwrap())
                 .unwrap()
+                .session
                 .lock()
                 .await;
             let channels = session.agent.channel_handles();
@@ -12710,7 +14447,7 @@ mod tests {
         let ide_sid = ide_res["sessionId"].as_str().unwrap().to_string();
         {
             let sessions = server.sessions.lock().await;
-            let session = sessions.get(&ide_sid).unwrap().lock().await;
+            let session = sessions.get(&ide_sid).unwrap().session.lock().await;
             assert_eq!(
                 session
                     .consolidation_memory
@@ -12741,7 +14478,7 @@ mod tests {
         let web_sid = web_res["sessionId"].as_str().unwrap().to_string();
         {
             let sessions = server.sessions.lock().await;
-            let session = sessions.get(&web_sid).unwrap().lock().await;
+            let session = sessions.get(&web_sid).unwrap().session.lock().await;
             assert_ne!(
                 session
                     .consolidation_memory
@@ -12772,7 +14509,7 @@ mod tests {
             .unwrap();
         {
             let sessions = server.sessions.lock().await;
-            let session = sessions.get(&web_sid).unwrap().lock().await;
+            let session = sessions.get(&web_sid).unwrap().session.lock().await;
             assert_ne!(
                 session
                     .consolidation_memory
