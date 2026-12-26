@@ -70,6 +70,9 @@ impl DispatchPolicy {
             || installed.firejail_args != published.firejail_args
             || installed.file_read_allowed_patterns != published.file_read_allowed_patterns
             || installed.allowlist_has_wildcard() != published.allowlist_has_wildcard()
+            // The same denied path can mean less when it is a default.
+            || installed.sandbox_inputs.deny_read_is_canonical
+                != published.sandbox_inputs.deny_read_is_canonical
         {
             return Err(DispatchPolicyError::BindingChanged);
         }
@@ -78,7 +81,7 @@ impl DispatchPolicy {
             agent: Arc::from(agent),
             effective: Arc::clone(installed),
         };
-        scope.restrict(&profile.allowed_commands, &profile.forbidden_paths);
+        scope.restrict(&published.allowed_commands, &published.forbidden_paths);
         scope
             .effective
             .ensure_no_escalation_beyond(&published)
@@ -237,6 +240,120 @@ mod tests {
                 "{change}"
             );
         }
+    }
+
+    /// A profile whose deny list comes from `sandbox_policy.deny_read`, next
+    /// to the default list the legacy field still carries.
+    fn canonical_fixture() -> (tempfile::TempDir, LiveConfig, Arc<SecurityPolicy>, Config) {
+        let (tmp, live, _) = fixture();
+        let mut config = live.handle().snapshot();
+        let profile = config.risk_profiles.get_mut("bounded").unwrap();
+        profile.forbidden_paths = RiskProfileConfig::default().forbidden_paths;
+        profile.sandbox_policy.deny_read = Some(vec!["private".into()]);
+        let live_config = config.clone();
+        live.publish(live.next_revision().unwrap(), live_config)
+            .unwrap();
+        let installed = Arc::new(SecurityPolicy::for_agent(&config, "worker").unwrap());
+        (tmp, live, installed, config)
+    }
+
+    #[test]
+    fn the_overlay_reads_the_deny_list_that_is_in_force() {
+        let (_tmp, live, installed, mut config) = canonical_fixture();
+        let handle = live.handle();
+        let first = DispatchPolicy::pin(&handle, "worker", &installed).unwrap();
+        assert!(
+            Arc::ptr_eq(&first.effective, &installed),
+            "an unchanged profile adds no restriction"
+        );
+
+        let workspace = installed.workspace_dir.clone();
+        let denied = workspace.join("second/notes.txt");
+        assert!(first.effective.is_resolved_path_readable(&denied));
+        let profile = config.risk_profiles.get_mut("bounded").unwrap();
+        profile.sandbox_policy.deny_read = Some(vec!["private".into(), "second".into()]);
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        let second = DispatchPolicy::pin(&handle, "worker", &installed).unwrap();
+        assert!(!second.effective.is_resolved_path_readable(&denied));
+
+        // The legacy list is not in force while the other one is set.
+        let profile = config.risk_profiles.get_mut("bounded").unwrap();
+        profile.sandbox_policy.deny_read = Some(vec!["private".into()]);
+        profile.forbidden_paths.push("second".into());
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        let third = DispatchPolicy::pin(&handle, "worker", &installed).unwrap();
+        assert!(Arc::ptr_eq(&third.effective, &installed));
+
+        // The same entries deny more once an operator wrote them.
+        let profile = config.risk_profiles.get_mut("bounded").unwrap();
+        profile.forbidden_paths = vec!["private".into()];
+        profile.sandbox_policy.deny_read = None;
+        live.publish(live.next_revision().unwrap(), config).unwrap();
+        assert!(matches!(
+            DispatchPolicy::pin(&handle, "worker", &installed),
+            Err(Refusal::BindingChanged)
+        ));
+    }
+
+    #[test]
+    fn a_tighter_sandbox_policy_requires_reconstruction_and_a_looser_one_waits() {
+        type Edit = (&'static str, fn(&mut RiskProfileConfig));
+        let edits: [Edit; 4] = [
+            ("deny_write", |p| {
+                p.sandbox_policy.deny_write = Some(vec!["locked".into()]);
+            }),
+            ("allow_write", |p| {
+                p.sandbox_policy.allow_write = Some(Vec::new());
+            }),
+            ("allow_read", |p| {
+                p.sandbox_policy.allow_read = Some(Vec::new());
+            }),
+            ("guardrail_exceptions", |p| {
+                p.sandbox_policy.guardrail_exceptions.clear();
+            }),
+        ];
+        for (name, tighten) in edits {
+            let (tmp, live, _) = fixture();
+            let mut loose = live.handle().snapshot();
+            let profile = loose.risk_profiles.get_mut("bounded").unwrap();
+            profile.sandbox_policy.allow_read =
+                Some(vec![tmp.path().join("shared").display().to_string()]);
+            profile.sandbox_policy.guardrail_exceptions = vec![".env".into()];
+            let mut tight = loose.clone();
+            tighten(tight.risk_profiles.get_mut("bounded").unwrap());
+            for (registered, published, refused) in
+                [(&loose, &tight, true), (&tight, &loose, false)]
+            {
+                let installed = Arc::new(SecurityPolicy::for_agent(registered, "worker").unwrap());
+                live.publish(live.next_revision().unwrap(), published.clone())
+                    .unwrap();
+                match DispatchPolicy::pin(&live.handle(), "worker", &installed) {
+                    Ok(scope) => {
+                        assert!(!refused, "tighter: {name}");
+                        assert!(Arc::ptr_eq(&scope.effective, &installed), "looser: {name}");
+                    }
+                    Err(refusal) => {
+                        assert_eq!(refusal, Refusal::BindingChanged, "{name}");
+                        assert!(refused, "looser: {name}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dispatch_leaves_no_upgrade_marker_behind() {
+        let (_tmp, live, installed) = fixture();
+        let mut config = live.handle().snapshot();
+        let profile = config.risk_profiles.get_mut("bounded").unwrap();
+        profile.workspace_only = false;
+        profile.allowed_roots = vec!["shared".into()];
+        let data_dir = config.data_dir.clone();
+        live.publish(live.next_revision().unwrap(), config).unwrap();
+        DispatchPolicy::pin(&live.handle(), "worker", &installed).unwrap();
+        assert!(!data_dir.exists());
     }
 
     #[test]

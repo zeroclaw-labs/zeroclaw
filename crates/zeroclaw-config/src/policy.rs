@@ -8278,6 +8278,17 @@ impl SecurityPolicy {
         runtime_profile: Option<&crate::schema::RuntimeProfileConfig>,
         workspace_dir: &Path,
     ) -> Self {
+        let policy = Self::project_profiles(risk_profile, runtime_profile, workspace_dir);
+        policy.sandbox_inputs.warn_relaxed_guardrails();
+        policy
+    }
+
+    /// [`Self::from_profiles`] without its warning.
+    fn project_profiles(
+        risk_profile: &crate::schema::RiskProfileConfig,
+        runtime_profile: Option<&crate::schema::RuntimeProfileConfig>,
+        workspace_dir: &Path,
+    ) -> Self {
         let runtime_default = crate::schema::RuntimeProfileConfig::default();
         let runtime = runtime_profile.unwrap_or(&runtime_default);
 
@@ -8297,8 +8308,7 @@ impl SecurityPolicy {
         // `effective_workspace_only` (the Full-autonomy ⇒ `false` rule) is
         // decided INSIDE the resolver, not re-derived here, so both surfaces
         // consume the same decision (RFC 6996 single-resolver contract).
-        let sandbox_inputs =
-            crate::sandbox_policy::EffectiveSandboxInputs::from_profile(risk_profile);
+        let sandbox_inputs = crate::sandbox_policy::EffectiveSandboxInputs::resolve(risk_profile);
         let effective_workspace_only = sandbox_inputs.effective_workspace_only;
         let tiers = sandbox_derived_tiers(&sandbox_inputs, workspace_dir);
 
@@ -8415,11 +8425,13 @@ impl SecurityPolicy {
         // across restarts by a marker under `data_dir` — naming the profile
         // and the restoring edit, so the narrowing is never silent.
         warn_once_compat_allowlist_narrowing(&policy);
+        policy.sandbox_inputs.warn_relaxed_guardrails();
         Ok(policy)
     }
 
     // Pure projection shared with dispatch admission. Never create a
-    // workspace while holding the live configuration read guard.
+    // workspace, write a marker or repeat a warning while holding the live
+    // configuration read guard.
     fn project_agent_policy(
         config: &crate::schema::Config,
         agent_alias: &str,
@@ -8427,7 +8439,7 @@ impl SecurityPolicy {
         agent_workspace: &std::path::Path,
     ) -> Self {
         let runtime_profile = config.runtime_profile_for_agent(agent_alias);
-        let mut policy = Self::from_profiles(risk_profile, runtime_profile, agent_workspace);
+        let mut policy = Self::project_profiles(risk_profile, runtime_profile, agent_workspace);
         if let Some(agent_cfg) = config.agents.get(agent_alias) {
             policy.risk_profile_name = agent_cfg.risk_profile.trim().to_string();
         }
