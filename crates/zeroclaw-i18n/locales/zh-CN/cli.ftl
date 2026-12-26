@@ -1363,6 +1363,7 @@ cli-daemon-started-socket = Socket:   {$path}
 cli-daemon-started-pairing = 配对：已启用（当前状态请查看上方 gateway 输出）
 cli-daemon-started-stop = 按 Ctrl+C 或发送 SIGTERM 停止
 gateway-port-unavailable = gateway 无法切换到端口 {$port}，因此未保存任何内容。原因已记录在 daemon 日志中。
+channel-update-refused = 渠道 {$channel} 无法应用此更改，因此未保存任何内容。原因已记录在 daemon 日志中。
 cli-approval-prompt-yesno = { "   " }[Y] 是 / [N] 否：{ " " }
 channel-runtime-session-prompt-budget-exceeded = ⚠️ 持久会话上下文超出了系统提示词预算，因此此请求未发送给模型。
 channel-runtime-session-prompt-load-failed = ⚠️ 无法加载持久会话上下文，因此此请求未发送给模型。

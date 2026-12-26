@@ -3572,7 +3572,7 @@ impl RpcDispatcher {
         &self,
         mut commit: crate::live_config_authority::ConfigCommit,
         snapshot: zeroclaw_config::schema::Config,
-        effects: RpcConfigCommitEffects,
+        mut effects: RpcConfigCommitEffects,
     ) -> Result<zeroclaw_config::live::ConfigRevision, JsonRpcError> {
         // Generic RPC config writes must not bypass the operator credential
         // API, its explicit grants or mutation audit. Compare canonical maps
@@ -3603,6 +3603,22 @@ impl RpcDispatcher {
         let revision = commit
             .next_revision()
             .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config revision unavailable: {e}")))?;
+        // Both set and set-many reach this point. Preparing a drain only
+        // captures handles. An eligible single semantic change can replace it.
+        let telegram_rotation = if effects.channel_generation.is_some() {
+            // Boxed, so that the await doesn't add a whole `Config` to the
+            // future of every config write.
+            let current = Box::new(commit.current_config());
+            commit
+                .prepare_telegram_rotation(&current, &snapshot)
+                .await
+                .map_err(|refused| rpc_err(INVALID_PARAMS, refused.to_string()))?
+        } else {
+            None
+        };
+        if telegram_rotation.is_some() {
+            effects.channel_generation = None;
+        }
         for refresh in &effects.prepared_sessions {
             commit.register_application(
                 crate::config_application::ConfigApplicationTarget::Session {
@@ -3625,6 +3641,9 @@ impl RpcDispatcher {
                     .await;
             match result {
                 Ok(fence) => {
+                    if let Some(activate) = telegram_rotation {
+                        activate();
+                    }
                     let accepted = Arc::new(commit.current_config());
                     if publish_accepted_config_policy(&ctx.auth, &accepted) {
                         finalize_device_refresh_fence(&ctx.auth, fence, &accepted);
@@ -46750,6 +46769,126 @@ mod tests {
                 "{prop} must retire the fixed inbound AgentRouter generation"
             );
         }
+    }
+
+    /// Stands in for a running Telegram listener that is asked to take over a
+    /// new token.
+    struct TokenListener {
+        confirms: std::sync::atomic::AtomicBool,
+        installed: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::live_config_authority::TelegramRotation for TokenListener {
+        fn eligible(
+            &self,
+            _: &zeroclaw_config::schema::TelegramConfig,
+            _: &zeroclaw_config::schema::TelegramConfig,
+        ) -> bool {
+            true
+        }
+
+        async fn prepare(
+            self: Arc<Self>,
+            _: &zeroclaw_config::schema::TelegramConfig,
+            _: &zeroclaw_config::schema::TelegramConfig,
+        ) -> Option<crate::live_config_authority::PreparedTelegramRotation> {
+            if !self.confirms.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+            Some(Box::new(move || {
+                self.installed
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }))
+        }
+    }
+
+    /// A confirmed token needs no reload, so the daemon keeps its connections.
+    /// A refused one leaves the file and the published config as they were.
+    #[tokio::test]
+    async fn telegram_token_writes_are_applied_live_or_refused_before_saving() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const PROP: &str = "channels.telegram.news.bot_token";
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_secret_test_config(&tmp);
+        config.channels.telegram.insert(
+            "news".into(),
+            zeroclaw_config::schema::TelegramConfig {
+                enabled: true,
+                bot_token: "41:BEFORE-TEST-TOKEN".into(),
+                ..Default::default()
+            },
+        );
+        config.save().await.unwrap();
+        let path = config.config_path.clone();
+        let (dispatcher, clears) = make_supervised_generation_dispatcher(config);
+        let mut reload = dispatcher.ctx.reload_tx.as_ref().unwrap().subscribe();
+        let authority = &dispatcher.ctx.config_authority;
+        let listener = Arc::new(TokenListener {
+            confirms: false.into(),
+            installed: 0.into(),
+        });
+        authority.register_telegram_rotation("news", listener.clone());
+        let set = |token: &str| json!({"prop": PROP, "value": token});
+        let set_many = |token: &str| json!({"sets": [set(token)]});
+
+        let saved = std::fs::read(&path).unwrap();
+        let revision = authority.published_revision();
+        let refusal = crate::i18n::get_required_cli_string_with_args(
+            "channel-update-refused",
+            &[("channel", "telegram.news")],
+        );
+        for refused in [
+            dispatcher
+                .handle_config_set(&set("41:REFUSED-TEST-TOKEN"))
+                .await,
+            dispatcher
+                .handle_config_set_many(&set_many("41:REFUSED-TEST-TOKEN"))
+                .await,
+        ] {
+            let refused = refused.unwrap_err();
+            assert_eq!(refused.code, INVALID_PARAMS);
+            assert_eq!(refused.message, refusal);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert_eq!(authority.published_revision(), revision);
+
+        listener.confirms.store(true, SeqCst);
+        dispatcher
+            .handle_config_set(&set("41:FIRST-TEST-TOKEN"))
+            .await
+            .unwrap();
+        dispatcher
+            .handle_config_set_many(&set_many("41:SECOND-TEST-TOKEN"))
+            .await
+            .unwrap();
+        assert_eq!(listener.installed.load(SeqCst), 2);
+        assert_ne!(std::fs::read(&path).unwrap(), saved);
+        let status = dispatcher.handle_config_status().await.unwrap();
+        let record = &status["application"]["records"][0];
+        assert_eq!(record["path"], json!(PROP.split('.').collect::<Vec<_>>()));
+        assert_eq!(record["outcome"], "applied_live");
+        assert!(!status.to_string().contains("TEST-TOKEN"), "{status}");
+        assert_eq!(clears.load(SeqCst), 0);
+        assert!(
+            tokio::time::timeout(RPC_RELOAD_REPLY_FLUSH_DELAY * 2, reload.changed())
+                .await
+                .is_err(),
+            "a reload would close every open connection"
+        );
+
+        // Without that listener the same edit still retires the channels.
+        drop(listener);
+        dispatcher
+            .handle_config_set(&set("41:THIRD-TEST-TOKEN"))
+            .await
+            .unwrap();
+        assert_eq!(clears.load(SeqCst), 1);
+        tokio::time::timeout(std::time::Duration::from_secs(5), reload.changed())
+            .await
+            .expect("the retirement schedules a reload")
+            .unwrap();
     }
 
     #[tokio::test]

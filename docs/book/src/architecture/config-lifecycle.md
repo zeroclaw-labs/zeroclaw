@@ -143,8 +143,8 @@ This preflight does not change cold-start recovery or other reload triggers.
 Gateway config writes call `persist_and_swap()`: validate the staged authorization
 policy, save to disk inside an admitted, serialized config commit, publish that
 policy, publish the saved config and its revision as the new pair, and set
-`pending_reload`, except for a new port that the running gateway takes at once
-(see [Application status](#application-status)).
+`pending_reload`, except for a change that the running daemon takes without a
+reload (see [Application status](#application-status)).
 In a supervised run, the gateway and RPC context share the
 daemon generation's config, accepted authorization authority, and process-wide
 config write lock. A policy edit through either surface therefore reaches both
@@ -185,13 +185,15 @@ Other boundaries worth naming:
 - A committed publication is not rolled back when a later side effect fails. Quickstart publishes the committed config even when installing personality files subsequently fails. The CLI reports the saved alias and directs workspace-file recovery instead of rerunning Quickstart. Web and RPC still return the same error outcome used for refusal, without a distinct committed outcome, even though they signal reload after this partial success.
 - The config migrate endpoint prepares a fully hydrated candidate (secrets decrypted, env overrides applied, strict validation) *before* replacing the file, so a candidate that cannot hydrate or validate is refused with the original file untouched.
 - The `model_routing_config` and `proxy_config` tools still save independently loaded disk snapshots without config-commit admission or publication. `model_routing_config upsert_agent` uses dirty-path persistence so unrelated values and comments survive, but its other actions and `proxy_config` still write full typed snapshots. These non-participating writers can lose same-path concurrent edits or leave published readers stale. Migrating them into the participating writer contract remains separate work.
-- Publication does not itself apply config to running subsystems. The application ledger records acknowledgements from existing RPC model-provider refreshes and from the gateway when it takes a new `gateway.port` without a reload. The daemon's cost tracker takes a `[cost]` edit made over RPC at once, without an acknowledgement. Most other daemon-owned components still require `/admin/reload`. New security overlays and channel handover behavior remain gated by [ADR-012](./decisions/ADR-012-generation-scoped-live-config-apply.md).
+- Publication does not itself apply config to running subsystems. The application ledger records acknowledgements from existing RPC model-provider refreshes, from the gateway when it takes a new `gateway.port` without a reload, and from a Telegram listener when it takes over a new token for the same bot. The daemon's cost tracker takes a `[cost]` edit made over RPC at once, without an acknowledgement. Most other daemon-owned components still require `/admin/reload`. New security overlays and other channel handover behavior remain gated by [ADR-012](./decisions/ADR-012-generation-scoped-live-config-apply.md).
 
 ## Application status
 
 `GET /api/config/reload-status` preserves `pending_reload` and adds an `application` view from the live config authority. RPC `config/status` preserves onboarding readiness and adds the same view. The published revision contains an opaque epoch and sequence. Each record identifies the revision actually processed, a semantic path as field/key components, and the target instance. A dotted map key remains one component.
 
-The daemon target reports `queued_for_reload` with `daemon_reload_required`, except for some edits to `gateway.port`. A daemon's gateway can take a new port without a reload if it listens on a loopback address with a fixed port, neither `--port` nor the environment sets that port, and it uses no TLS, tunnel, WebAuthn, dashboard OIDC sign-in or Claude Code runner. That has to be true of both the config it started with and the saved one, with the same `gateway.host` and `gateway.path_prefix` in both. If an edit then changes only the port, the gateway binds the new one before anything is saved:
+The daemon target reports `queued_for_reload` with `daemon_reload_required`, except for some edits to `gateway.port` and to the `bot_token` of a Telegram channel.
+
+A daemon's gateway can take a new port without a reload if it listens on a loopback address with a fixed port, neither `--port` nor the environment sets that port, and it uses no TLS, tunnel, WebAuthn, dashboard OIDC sign-in or Claude Code runner. That has to be true of both the config it started with and the saved one, with the same `gateway.host` and `gateway.path_prefix` in both. If an edit then changes only the port, the gateway binds the new one before anything is saved:
 
 | The gateway | Result |
 | --- | --- |
@@ -202,7 +204,9 @@ The daemon target reports `queued_for_reload` with `daemon_reload_required`, exc
 
 A daemon whose gateway couldn't bind its port keeps trying. If edits through the daemon have changed only the port since it started or last reloaded, the next attempt uses the new one within the same limits, and the record stays `queued_for_reload`.
 
-Apart from that port, only an existing, selected RPC model-provider refresh can report `applied_live`, for its captured session incarnation. Its record is `pending` until the owning consumer acknowledges, and a refused instance update is `rejected`. Schema application metadata identifies potential existing refresh capability, not evidence that a running instance adopted a value. Unknown paths require reload. If changed-path extraction is unavailable, an empty path denotes a whole-config reload requirement with `change_scope_unavailable`.
+A running Telegram listener takes a new `bot_token` if the edit changes nothing else, and reports `applied_live` once it uses the new token. It continues from the same update. Before the edit is saved, Telegram must confirm that the token belongs to the bot this listener already serves. If it doesn't, the edit is refused and nothing is saved. A token whose number names another bot still retires the channels and reloads the daemon.
+
+Apart from these, only an existing, selected RPC model-provider refresh can report `applied_live`, for its captured session incarnation. Its record is `pending` until the owning consumer acknowledges, and a refused instance update is `rejected`. Schema application metadata identifies potential existing refresh capability, not evidence that a running instance adopted a value. Unknown paths require reload. If changed-path extraction is unavailable, an empty path denotes a whole-config reload requirement with `change_scope_unavailable`.
 
 The HTTP view contains daemon records only. RPC session records additionally require current session-read grants, the agent selector, authenticated principal ownership, connection ownership and the current live incarnation. Administrators and the shared operator retain the existing principal-ownership bypass. No config values, credentials, transcripts or provider error text enter these records. Removing or replacing a session retires its record at the guarded status-read boundary; an old callback cannot recreate it or acknowledge its successor.
 

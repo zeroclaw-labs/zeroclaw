@@ -2415,27 +2415,39 @@ mod tests {
         }
     }
 
-    /// Every client shows this refusal, so no locale may drop the port or fall
-    /// back to English.
+    /// Every client shows these refusals, so no locale may drop the setting they
+    /// name or fall back to English.
     #[test]
-    fn gateway_port_refusal_is_translated_in_every_locale() {
-        let key = "gateway-port-unavailable";
-        let args = [("port", "42618")];
-        let english = get_english_cli_string_with_args(key, &args);
-        assert_eq!(
-            english,
-            "The gateway could not move to port 42618, so nothing was saved. The daemon log has the cause."
-        );
-        for locale in available_locales() {
-            if locale.code == "en" {
-                continue;
+    fn refused_config_changes_are_translated_in_every_locale() {
+        for (key, name, value, expected) in [
+            (
+                "gateway-port-unavailable",
+                "port",
+                "42618",
+                "The gateway could not move to port 42618, so nothing was saved. The daemon log has the cause.",
+            ),
+            (
+                "channel-update-refused",
+                "channel",
+                "telegram.news",
+                "Channel telegram.news could not take over this change, so nothing was saved. The daemon log has the cause.",
+            ),
+        ] {
+            let args = [(name, value)];
+            let english = get_english_cli_string_with_args(key, &args);
+            assert_eq!(english, expected);
+            for locale in available_locales() {
+                if locale.code == "en" {
+                    continue;
+                }
+                let source = builtin_cli_ftl_source(&locale.code).unwrap_or_else(|| {
+                    panic!("missing built-in CLI catalogue for {}", locale.code)
+                });
+                let refusal = format_ftl_message(source, &locale.code, key, &args)
+                    .unwrap_or_else(|| panic!("{key} should format in {}", locale.code));
+                assert!(refusal.contains(value), "{}: {refusal}", locale.code);
+                assert_ne!(refusal, english, "{}", locale.code);
             }
-            let source = builtin_cli_ftl_source(&locale.code)
-                .unwrap_or_else(|| panic!("missing built-in CLI catalogue for {}", locale.code));
-            let refusal = format_ftl_message(source, &locale.code, key, &args)
-                .unwrap_or_else(|| panic!("{key} should format in {}", locale.code));
-            assert!(refusal.contains("42618"), "{}: {refusal}", locale.code);
-            assert_ne!(refusal, english, "{}", locale.code);
         }
     }
 

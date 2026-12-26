@@ -2070,25 +2070,78 @@ const REDACTED_BOT_TOKEN: &str = "[REDACTED_BOT_TOKEN]";
 trait BodyWithoutToken {
     fn text_without_token(
         self,
-        bot_token: &str,
+        bot_token: &(impl RedactBotToken + ?Sized),
     ) -> impl std::future::Future<Output = reqwest::Result<String>> + Send;
 
     fn json_without_token(
         self,
-        bot_token: &str,
+        bot_token: &(impl RedactBotToken + ?Sized),
     ) -> impl std::future::Future<Output = reqwest::Result<serde_json::Value>> + Send;
 }
 
 impl BodyWithoutToken for reqwest::Response {
-    async fn text_without_token(self, bot_token: &str) -> reqwest::Result<String> {
+    async fn text_without_token(
+        self,
+        bot_token: &(impl RedactBotToken + ?Sized),
+    ) -> reqwest::Result<String> {
         let text = reqwest::Response::text(self).await?;
-        Ok(redact_bot_token(text, bot_token))
+        Ok(bot_token.redact(text))
     }
 
-    async fn json_without_token(self, bot_token: &str) -> reqwest::Result<serde_json::Value> {
+    async fn json_without_token(
+        self,
+        bot_token: &(impl RedactBotToken + ?Sized),
+    ) -> reqwest::Result<serde_json::Value> {
         let mut value = reqwest::Response::json::<serde_json::Value>(self).await?;
         redact_bot_token_in_json(&mut value, bot_token);
         Ok(value)
+    }
+}
+
+/// The token requests are sent with, and the ones it replaced while the
+/// channel ran. An answer can quote the URL of a request sent before a
+/// rotation, so none of them may be left in it.
+struct BotToken {
+    current: String,
+    replaced: Vec<String>,
+}
+
+impl BotToken {
+    fn new(current: String) -> Self {
+        Self {
+            current,
+            replaced: Vec::new(),
+        }
+    }
+
+    fn rotate(&mut self, next: String) {
+        let previous = std::mem::replace(&mut self.current, next);
+        if !self.replaced.contains(&previous) {
+            self.replaced.push(previous);
+        }
+    }
+}
+
+/// What a reader removes: one request's own token, or every token the channel
+/// has used, looked up once the body has arrived.
+trait RedactBotToken: Sync {
+    fn redact(&self, text: String) -> String;
+}
+
+impl RedactBotToken for str {
+    fn redact(&self, text: String) -> String {
+        redact_bot_token(text, self)
+    }
+}
+
+impl RedactBotToken for tokio::sync::watch::Sender<BotToken> {
+    fn redact(&self, text: String) -> String {
+        let token = self.borrow();
+        let mut text = redact_bot_token(text, &token.current);
+        for replaced in &token.replaced {
+            text = redact_bot_token(text, replaced);
+        }
+        text
     }
 }
 
@@ -2115,10 +2168,13 @@ fn redact_bot_token(text: String, bot_token: &str) -> String {
 }
 
 /// Apply [`redact_bot_token`] to every string value in a parsed response.
-fn redact_bot_token_in_json(value: &mut serde_json::Value, bot_token: &str) {
+fn redact_bot_token_in_json(
+    value: &mut serde_json::Value,
+    bot_token: &(impl RedactBotToken + ?Sized),
+) {
     match value {
         serde_json::Value::String(text) => {
-            *text = redact_bot_token(std::mem::take(text), bot_token);
+            *text = bot_token.redact(std::mem::take(text));
         }
         serde_json::Value::Array(items) => {
             for item in items {
@@ -2535,7 +2591,7 @@ const TELEGRAM_REASONING_DRAFT_MAX_CHARS: usize = 600;
 
 /// Telegram channel — long-polls the Bot API for updates
 pub struct TelegramChannel {
-    bot_token: String,
+    bot_token: tokio::sync::watch::Sender<BotToken>,
     /// The alias key under `[channels.telegram.<alias>]` this handle is
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
@@ -2570,7 +2626,7 @@ pub struct TelegramChannel {
     per_user_session: bool,
     passive_group_context: bool,
     bot_username: Mutex<Option<String>>,
-    bot_id: Mutex<Option<i64>>,
+    bot_id: Arc<Mutex<Option<i64>>>,
     /// Outcome of the most recent `getUpdates` exchange and when it completed,
     /// or `None` before the first one. Read by `listener_health` so a
     /// supervisor can tell a connected channel from one that is long-polling a
@@ -4278,7 +4334,7 @@ impl TelegramChannel {
         };
 
         Self {
-            bot_token,
+            bot_token: tokio::sync::watch::channel(BotToken::new(bot_token)).0,
             alias,
             peer_resolver,
             trusted_group_resolver: Arc::new(Vec::new)
@@ -4298,7 +4354,7 @@ impl TelegramChannel {
             per_user_session: true,
             passive_group_context: false,
             bot_username: Mutex::new(None),
-            bot_id: Mutex::new(None),
+            bot_id: Arc::new(Mutex::new(None)),
             poll_health: Mutex::new(None),
             api_base: TELEGRAM_OFFICIAL_API_BASE_URL.to_string(),
             transcription: None,
@@ -5612,8 +5668,8 @@ impl TelegramChannel {
 
     fn try_add_ack_reaction_nonblocking(&self, chat_id: String, message_id: i64) {
         let client = self.http_client();
-        let url = self.api_url("setMessageReaction");
-        let bot_token = self.bot_token.clone();
+        let bot_token = self.bot_token.borrow().current.clone();
+        let url = format!("{}/bot{bot_token}/setMessageReaction", self.api_base);
         let emoji = random_telegram_ack_reaction().to_string();
         let body = build_telegram_ack_reaction_request(&chat_id, message_id, &emoji);
         let clear_timeout = self.reaction_clear_timeout;
@@ -5634,7 +5690,7 @@ impl TelegramChannel {
                     if !response.status().is_success() {
                         let status = response.status();
                         let err_body = response
-                            .text_without_token(&bot_token)
+                            .text_without_token(bot_token.as_str())
                             .await
                             .unwrap_or_default();
                         ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"chat_id": chat_id, "message_id": message_id, "status": status.to_string(), "err_body": err_body})), "add ACK reaction failed for chat_id=, message_id=: status=, body=");
@@ -5899,7 +5955,11 @@ impl TelegramChannel {
     }
 
     fn api_url(&self, method: &str) -> String {
-        format!("{}/bot{}/{method}", self.api_base, self.bot_token)
+        format!(
+            "{}/bot{}/{method}",
+            self.api_base,
+            self.bot_token.borrow().current
+        )
     }
 
     /// Register the bot's slash commands with Telegram via `setMyCommands`.
@@ -6135,7 +6195,7 @@ impl TelegramChannel {
         let voice_chats = self.voice_chats.clone();
         let voice_peer_resolver = self.voice_peer_resolver.clone();
         let api_base = self.api_base.clone();
-        let bot_token = self.bot_token.clone();
+        let bot_token = self.bot_token.borrow().current.clone();
         let proxy_url = self.proxy_url.clone();
         zeroclaw_spawn::spawn!(async move {
             let mut result = job.finish(&text).await;
@@ -6292,7 +6352,7 @@ impl TelegramChannel {
 
     async fn classify_edit_message_response(
         resp: reqwest::Response,
-        bot_token: &str,
+        bot_token: &(impl RedactBotToken + ?Sized),
     ) -> EditMessageResult {
         let status = resp.status();
         if status.is_success() {
@@ -7295,7 +7355,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
 
     /// Download a file from the Telegram CDN.
     async fn download_file(&self, file_path: &str) -> anyhow::Result<Vec<u8>> {
-        let url = format!("{}/file/bot{}/{file_path}", self.api_base, self.bot_token);
+        let url = format!(
+            "{}/file/bot{}/{file_path}",
+            self.api_base,
+            self.bot_token.borrow().current
+        );
         let resp = self
             .http_client()
             .get(&url)
@@ -11748,6 +11812,10 @@ impl Channel for TelegramChannel {
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
+        // Only the lifetime of this receive loop grants an in-place rotation.
+        // Detached senders cannot keep this listener registration alive.
+        let _rotation = self.register_live_rotation().await;
+        let mut rotation = self.bot_token.subscribe();
         let mut offset: i64 = 0;
         let mut poll_generation: u64 = 0;
         let mut pending_media_groups: std::collections::HashMap<MediaGroupKey, PendingMediaGroup> =
@@ -11777,6 +11845,7 @@ impl Channel for TelegramChannel {
         );
 
         loop {
+            rotation.mark_unchanged();
             let url = self.api_url("getUpdates");
             let probe = serde_json::json!({
                 "offset": offset,
@@ -11784,14 +11853,18 @@ impl Channel for TelegramChannel {
                 "timeout": 0,
                 "allowed_updates": ["message", "callback_query"]
             });
-            match self
+            let probe_request = self
                 .http_client()
                 .post(&url)
                 .json(&probe)
                 .timeout(self.poll_request_timeout)
-                .send_without_url()
-                .await
-            {
+                .send_without_url();
+            let response = tokio::select! {
+                biased;
+                _ = rotation.changed() => continue,
+                result = probe_request => result,
+            };
+            match response {
                 Err(e) if e.is_timeout() => {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -11804,7 +11877,10 @@ impl Channel for TelegramChannel {
                         "startup probe timeout; retrying in 5s"
                     );
                     self.record_poll_health(false);
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    tokio::select! {
+                        _ = rotation.changed() => continue,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                    }
                 }
                 Err(e) => {
                     ::zeroclaw_log::record!(
@@ -11817,7 +11893,10 @@ impl Channel for TelegramChannel {
                         "startup probe error; retrying in 5s"
                     );
                     self.record_poll_health(false);
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    tokio::select! {
+                        _ = rotation.changed() => continue,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                    }
                 }
                 Ok(resp) => {
                     match resp.json_without_token(&self.bot_token).await {
@@ -11836,7 +11915,10 @@ impl Channel for TelegramChannel {
                                 "startup probe timeout; retrying in 5s"
                             );
                             self.record_poll_health(false);
-                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            tokio::select! {
+                                _ = rotation.changed() => continue,
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                            }
                         }
                         Err(e) => {
                             ::zeroclaw_log::record!(
@@ -11850,7 +11932,10 @@ impl Channel for TelegramChannel {
                                 "startup probe parse error: ; retrying in 5s"
                             );
                             self.record_poll_health(false);
-                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            tokio::select! {
+                                _ = rotation.changed() => continue,
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                            }
                         }
                         Ok(data) => {
                             let ok = data
@@ -11919,7 +12004,10 @@ impl Channel for TelegramChannel {
                                     .unwrap_or("unknown");
                                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"error_code": error_code, "desc": desc})), "Startup probe: API error : ; retrying in 5s");
                             }
-                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            tokio::select! {
+                                _ = rotation.changed() => continue,
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                            }
                         }
                     }
                 }
@@ -11942,8 +12030,15 @@ impl Channel for TelegramChannel {
                 }
             }
 
+            rotation.mark_unchanged();
             let url = self.api_url("getUpdates");
-            let poll_timeout_secs = Self::media_group_poll_timeout_secs(&pending_media_groups);
+            // After a rejected poll, refresh health without waiting through
+            // another long poll. Keep the existing offset and retry backoff.
+            let poll_timeout_secs = if self.listener_health() == Some(ListenerHealth::Unhealthy) {
+                0
+            } else {
+                Self::media_group_poll_timeout_secs(&pending_media_groups)
+            };
             let body = serde_json::json!({
                 "offset": offset,
                 "limit": TELEGRAM_POLL_LIMIT,
@@ -11951,14 +12046,18 @@ impl Channel for TelegramChannel {
                 "allowed_updates": ["message", "callback_query"]
             });
 
-            let resp = match self
+            let request = self
                 .http_client()
                 .post(&url)
                 .json(&body)
                 .timeout(self.poll_request_timeout)
-                .send_without_url()
-                .await
-            {
+                .send_without_url();
+            let response = tokio::select! {
+                biased;
+                _ = rotation.changed() => continue,
+                result = request => result,
+            };
+            let resp = match response {
                 Ok(r) => r,
                 Err(e) if e.is_timeout() => {
                     ::zeroclaw_log::record!(
@@ -11972,7 +12071,10 @@ impl Channel for TelegramChannel {
                         "poll timeout: getUpdates request exceeded its deadline; retrying in 5s"
                     );
                     self.record_poll_health(false);
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    tokio::select! {
+                        _ = rotation.changed() => continue,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -11986,7 +12088,10 @@ impl Channel for TelegramChannel {
                         "poll error"
                     );
                     self.record_poll_health(false);
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    tokio::select! {
+                        _ = rotation.changed() => continue,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                    }
                     continue;
                 }
             };
@@ -12005,7 +12110,10 @@ impl Channel for TelegramChannel {
                         "poll timeout: getUpdates response body exceeded its deadline; retrying in 5s"
                     );
                     self.record_poll_health(false);
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    tokio::select! {
+                        _ = rotation.changed() => continue,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -12019,7 +12127,10 @@ impl Channel for TelegramChannel {
                         "parse error"
                     );
                     self.record_poll_health(false);
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    tokio::select! {
+                        _ = rotation.changed() => continue,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                    }
                     continue;
                 }
             };
@@ -12051,7 +12162,10 @@ Ensure only one `zeroclaw` process is using this bot token."
                     // Back off for 35 seconds — longer than Telegram's 30-second poll
                     // timeout — so any competing session (e.g. a stale connection from
                     // a previous daemon) has time to expire before we retry.
-                    tokio::time::sleep(std::time::Duration::from_secs(35)).await;
+                    tokio::select! {
+                        _ = rotation.changed() => continue,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(35)) => {}
+                    }
                 } else {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -12062,7 +12176,10 @@ Ensure only one `zeroclaw` process is using this bot token."
                             error_code
                         )
                     );
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    tokio::select! {
+                        _ = rotation.changed() => continue,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                    }
                 }
                 continue;
             }
@@ -12246,10 +12363,11 @@ Ensure only one `zeroclaw` process is using this bot token."
             }
         }
 
+        let bot_token = self.bot_token.borrow().current.clone();
         clear_telegram_reaction(
             &self.http_client(),
-            &self.api_url("setMessageReaction"),
-            &self.bot_token,
+            &format!("{}/bot{bot_token}/setMessageReaction", self.api_base),
+            &bot_token,
             &chat_id,
             numeric_message_id,
             self.reaction_clear_timeout,
@@ -12607,6 +12725,132 @@ impl UpdateDisposition {
     }
 }
 
+struct ListeningBot {
+    bot_token: tokio::sync::watch::Sender<BotToken>,
+    api_base: String,
+    proxy_url: Option<String>,
+    known_id: Arc<Mutex<Option<i64>>>,
+}
+
+impl TelegramChannel {
+    async fn register_live_rotation(&self) -> Option<Arc<ListeningBot>> {
+        let authority = self.persist.as_ref()?;
+        let _writer = authority.lock_config_writer().await;
+        let bot = Arc::new(ListeningBot {
+            bot_token: self.bot_token.clone(),
+            api_base: self.api_base.clone(),
+            proxy_url: self.proxy_url.clone(),
+            known_id: self.bot_id.clone(),
+        });
+        authority.register_telegram_rotation(&self.alias, bot.clone());
+        Some(bot)
+    }
+}
+
+impl ListeningBot {
+    fn matching_id(
+        &self,
+        previous: &zeroclaw_config::schema::TelegramConfig,
+        next: &zeroclaw_config::schema::TelegramConfig,
+    ) -> Option<i64> {
+        // Keep the existing listener, update offset, approvals and delivery
+        // handles. A different identity or endpoint requires a new listener.
+        if self.bot_token.borrow().current != previous.bot_token
+            || self.api_base != normalize_telegram_api_base(&previous.api_base_url)
+            || self.proxy_url != previous.proxy_url
+            || previous.api_base_url != next.api_base_url
+            || previous.proxy_url != next.proxy_url
+        {
+            return None;
+        }
+        let bot_id = |token: &str| {
+            let (id, value) = token.split_once(':')?;
+            if !id.bytes().all(|b| b.is_ascii_digit())
+                || value.is_empty()
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return None;
+            }
+            id.parse::<i64>().ok().filter(|id| *id > 0)
+        };
+        let expected = bot_id(&previous.bot_token)?;
+        if bot_id(&next.bot_token)? != expected
+            || self.known_id.lock().is_some_and(|id| id != expected)
+        {
+            return None;
+        }
+        let base = reqwest::Url::parse(&self.api_base).ok()?;
+        if base.scheme() != "https"
+            && !(base.scheme() == "http"
+                && base.host_str().is_some_and(|host| {
+                    host.trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+                }))
+        {
+            return None;
+        }
+        Some(expected)
+    }
+}
+
+#[async_trait]
+impl zeroclaw_runtime::live_config_authority::TelegramRotation for ListeningBot {
+    fn eligible(
+        &self,
+        previous: &zeroclaw_config::schema::TelegramConfig,
+        next: &zeroclaw_config::schema::TelegramConfig,
+    ) -> bool {
+        self.matching_id(previous, next).is_some()
+    }
+
+    async fn prepare(
+        self: Arc<Self>,
+        previous: &zeroclaw_config::schema::TelegramConfig,
+        next: &zeroclaw_config::schema::TelegramConfig,
+    ) -> Option<zeroclaw_runtime::live_config_authority::PreparedTelegramRotation> {
+        let expected = self.matching_id(previous, next)?;
+        // The probe uses the installed route, never follows redirects and
+        // never includes provider errors or the credential in diagnostics.
+        let client = zeroclaw_config::schema::apply_channel_proxy_to_builder(
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
+            "channel.telegram",
+            self.proxy_url.as_deref(),
+        )
+        .build()
+        .ok()?;
+        let mut response = client
+            .get(format!("{}/bot{}/getMe", self.api_base, next.bot_token))
+            .send_without_url()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let reply: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        if reply["ok"] != true
+            || reply["result"]["is_bot"] != true
+            || reply["result"]["id"].as_i64() != Some(expected)
+        {
+            return None;
+        }
+        let token = next.bot_token.clone();
+        let slot = self.bot_token.clone();
+        Some(Box::new(move || {
+            slot.send_modify(|slot| slot.rotate(token));
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12798,6 +13042,550 @@ mod tests {
     }
 
     const TELEGRAM_MOCK_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn credential_refresh_wakes_a_held_poll_without_resetting_the_offset() {
+        assert_poll_continues(false).await;
+    }
+
+    #[tokio::test]
+    async fn credential_refresh_wakes_a_rejected_poll_without_resetting_the_offset() {
+        assert_poll_continues(true).await;
+    }
+
+    async fn assert_poll_continues(rejected: bool) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+        let server = MockServer::start().await;
+        let old_poll = "/bot41:initial/getUpdates";
+        let next_poll = "/bot41:candidate/getUpdates";
+        Mock::given(method("POST"))
+            .and(path(old_poll))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok":true,"result":[{"update_id":77,"unrecognized":true}]
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        // Refuse the old token only once the new one is checked. The pause after
+        // the refusal has then just begun when the token changes.
+        let revoked = Arc::new(AtomicBool::new(false));
+        if rejected {
+            let revoked = revoked.clone();
+            Mock::given(method("POST"))
+                .and(path(old_poll))
+                .respond_with(move |_: &Request| {
+                    if revoked.load(Ordering::Relaxed) {
+                        ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                            "ok": false, "error_code": 401, "description": "Unauthorized"
+                        }))
+                    } else {
+                        ResponseTemplate::new(200)
+                            .set_delay(Duration::from_millis(20))
+                            .set_body_json(serde_json::json!({"ok": true, "result": []}))
+                    }
+                })
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path(next_poll))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "result": []
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        for uri in [old_poll, next_poll] {
+            Mock::given(method("POST"))
+                .and(path(uri))
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/bot41:candidate/getMe"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok":true,"result":{"is_bot":true,"id":41}
+            })))
+            .mount(&server)
+            .await;
+        let mut config = Config::default();
+        config.channels.telegram.insert(
+            "fixture".into(),
+            TelegramConfig {
+                enabled: true,
+                bot_token: "41:initial".into(),
+                api_base_url: server.uri(),
+                ..TelegramConfig::default()
+            },
+        );
+        let authority = LiveConfigAuthority::for_tests(config.clone());
+        let channel =
+            TelegramChannel::new("41:initial".into(), "fixture", Arc::new(Vec::new), false)
+                .with_mock_api_base(server.uri())
+                .with_persistence_authority(authority.clone());
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut rotated = None;
+        let observe = async {
+            for path in [old_poll, next_poll] {
+                loop {
+                    let requests = server.received_requests().await.unwrap();
+                    if requests.iter().any(|req| {
+                        req.url.path() == path
+                            && req.body_json::<serde_json::Value>().unwrap()["offset"] == 78
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                if path == old_poll {
+                    let mut next = config.clone();
+                    next.channels.telegram.get_mut("fixture").unwrap().bot_token =
+                        "41:candidate".into();
+                    let commit = authority.begin_config_commit().await.unwrap();
+                    let ready = commit
+                        .prepare_telegram_rotation(&config, &next)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    revoked.store(true, Ordering::Relaxed);
+                    while rejected && channel.listener_health() != Some(ListenerHealth::Unhealthy) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    commit
+                        .publish(commit.next_revision().unwrap(), next)
+                        .unwrap();
+                    ready();
+                    rotated = Some(Instant::now());
+                    let status = authority.application_status();
+                    let record = status
+                        .records
+                        .iter()
+                        .find(|record| {
+                            record.path == ["channels", "telegram", "fixture", "bot_token"]
+                        })
+                        .expect("published token change");
+                    assert_eq!(record.revision, status.published_revision);
+                    assert_eq!(
+                        serde_json::to_value(record.outcome).unwrap(),
+                        "applied_live"
+                    );
+                } else {
+                    // Time only this step. Those before it can take seconds on a
+                    // busy machine.
+                    let waited = rotated.expect("the token has changed").elapsed();
+                    assert!(
+                        waited < Duration::from_secs(4),
+                        "waited {waited:?} of the 5s pause or the 30s poll"
+                    );
+                    while channel.listener_health() != Some(ListenerHealth::Healthy) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    if rejected {
+                        let requests = server.received_requests().await.unwrap();
+                        let request = requests.iter().find(|r| r.url.path() == next_poll).unwrap();
+                        assert_eq!(
+                            request.body_json::<serde_json::Value>().unwrap()["timeout"],
+                            0
+                        );
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            _ = channel.listen(tx) => panic!("listener ended during handover"),
+            outcome = tokio::time::timeout(TELEGRAM_MOCK_TEST_TIMEOUT, observe) => outcome.unwrap(),
+        }
+        // A surviving sender does not make the stopped listener eligible.
+        let commit = authority.begin_config_commit().await.unwrap();
+        assert!(
+            commit
+                .prepare_telegram_rotation(&commit.current_config(), &config)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn credential_refresh_preserves_listener_identity_and_requires_publication() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        for (key, id) in [("candidate", 41), ("other", 42)] {
+            Mock::given(method("GET"))
+                .and(path(format!("/bot41:{key}/getMe")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": true, "result": {"id": id, "is_bot": true}
+                })))
+                .mount(&server)
+                .await;
+        }
+        let mut old = Config::default();
+        old.channels.telegram.insert(
+            "fixture".into(),
+            TelegramConfig {
+                enabled: true,
+                bot_token: "41:initial".into(),
+                api_base_url: server.uri(),
+                ..TelegramConfig::default()
+            },
+        );
+        let live = LiveConfigAuthority::for_tests(old.clone());
+        let listener = Arc::new(
+            TelegramChannel::new("41:initial".into(), "fixture", Arc::new(Vec::new), false)
+                .with_mock_api_base(server.uri())
+                .with_persistence_authority(live.clone()),
+        );
+        let _registration = listener.register_live_rotation().await.unwrap();
+        let commit = live.begin_config_commit().await.unwrap();
+        let first = commit.published_revision();
+        let old_url = listener.api_url("getUpdates");
+        let mut drift = old.clone();
+        drift
+            .channels
+            .telegram
+            .get_mut("fixture")
+            .unwrap()
+            .proxy_url = Some("http://127.0.0.1:10000".into());
+        let mut replacement = drift.clone();
+        replacement
+            .channels
+            .telegram
+            .get_mut("fixture")
+            .unwrap()
+            .bot_token = "41:candidate".into();
+        assert!(
+            commit
+                .prepare_telegram_rotation(&drift, &replacement)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let change = |key: &str| {
+            let mut next = old.clone();
+            next.channels.telegram.get_mut("fixture").unwrap().bot_token = key.into();
+            next
+        };
+        for ineligible in ["42:elsewhere", "+41:candidate"] {
+            let next = change(ineligible);
+            assert!(
+                commit
+                    .prepare_telegram_rotation(&old, &next)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        *listener.bot_id.lock() = Some(42);
+        assert!(
+            commit
+                .prepare_telegram_rotation(&old, &change("41:candidate"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        *listener.bot_id.lock() = Some(41);
+        for rejected in ["41:other", "41:invalid"] {
+            let next = change(rejected);
+            assert!(commit.prepare_telegram_rotation(&old, &next).await.is_err());
+            assert_eq!(listener.api_url("getUpdates"), old_url);
+            assert_eq!(commit.published_revision(), first);
+        }
+        let mut mixed = change("41:candidate");
+        mixed
+            .channels
+            .telegram
+            .get_mut("fixture")
+            .unwrap()
+            .mention_only = true;
+        assert!(
+            commit
+                .prepare_telegram_rotation(&old, &mixed)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let next = change("41:candidate");
+        let ready = commit
+            .prepare_telegram_rotation(&old, &next)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(ready);
+        assert_eq!(listener.api_url("getUpdates"), old_url);
+        let ready = commit
+            .prepare_telegram_rotation(&old, &next)
+            .await
+            .unwrap()
+            .unwrap();
+        let revision = commit.next_revision().unwrap();
+        commit.publish(revision, next).unwrap();
+        ready();
+        assert!(
+            listener
+                .api_url("getUpdates")
+                .ends_with("/bot41:candidate/getUpdates")
+        );
+        assert!(
+            listener
+                .api_url("sendMessage")
+                .ends_with("/bot41:candidate/sendMessage")
+        );
+        assert_eq!(commit.published_revision(), revision);
+    }
+
+    /// A poll that timed out is retried after a pause. A rotation ends that
+    /// pause at once, wherever the poll stalled, and keeps the offset.
+    #[tokio::test]
+    async fn credential_refresh_wakes_a_timed_out_poll_without_resetting_the_offset() {
+        for (startup, body) in [(true, false), (true, true), (false, false), (false, true)] {
+            let server = spawn_raw_telegram_server(move |index, request| {
+                let old = request.path == "/bot41:initial/getUpdates";
+                let result = match request.path.rsplit('/').next() {
+                    Some("getMe") => serde_json::json!({"id": 41, "is_bot": true}),
+                    Some("getUpdates") if old && index == 0 && !startup => {
+                        serde_json::json!([{"update_id": 77, "unrecognized": true}])
+                    }
+                    Some("getUpdates") if old && body => {
+                        return RawTelegramReply::StalledBody {
+                            prefix: "{\"ok\":true,",
+                            content_length: 512,
+                        };
+                    }
+                    Some("getUpdates") if old => return RawTelegramReply::StalledHeaders,
+                    Some("getUpdates") => serde_json::json!([]),
+                    _ => serde_json::json!(true),
+                };
+                RawTelegramReply::Json(serde_json::json!({"ok": true, "result": result}))
+            })
+            .await;
+            let (authority, channel) = rotating_channel(server.api_base.clone(), "41:initial");
+            let channel = channel.with_poll_request_timeout(Duration::from_millis(100));
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let rotate = async {
+                while channel.listener_health() != Some(ListenerHealth::Unhealthy) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                // Count from the start of the pause. The new token is checked
+                // during it, which can take a second or more on a busy machine.
+                let paused = Instant::now();
+                let (_commit, install) =
+                    publish_rotation(&authority, "41:candidate").await.unwrap();
+                install();
+                loop {
+                    let requests = server.requests();
+                    if let Some(poll) = requests
+                        .iter()
+                        .find(|request| request.path == "/bot41:candidate/getUpdates")
+                    {
+                        return (paused.elapsed(), poll.body["offset"].clone());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let (waited, offset) = tokio::select! {
+                _ = channel.listen(tx) => panic!("the listener ended"),
+                polled = tokio::time::timeout(TELEGRAM_MOCK_TEST_TIMEOUT, rotate) => {
+                    polled.expect("the new token was never used")
+                }
+            };
+            assert!(
+                waited < Duration::from_millis(4500),
+                "startup={startup} body={body}: waited {waited:?} of the 5s pause"
+            );
+            assert_eq!(offset, if startup { 0 } else { 78 });
+        }
+    }
+
+    /// Follow one bot through a refused and an accepted rotation while messages
+    /// arrive. Each message is handled once. No token reaches the log, the
+    /// refusal or the status, although the stand-in quotes the URL of every
+    /// request it refuses.
+    #[tokio::test]
+    async fn a_rotation_handles_each_message_once_and_discloses_no_token() {
+        use wiremock::matchers::{any, method, path, path_regex};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        const OLD: &str = "41:ROTATED-OUT";
+        const UNCONFIRMED: &str = "41:ROTATED-WRONG";
+        const NEW: &str = "41:ROTATED-IN";
+
+        let deadline = Instant::now() + TELEGRAM_MOCK_TEST_TIMEOUT;
+        let _writer_guard = zeroclaw_log::__private_test_try_writer_lock_until(deadline)
+            .expect("log writer lock acquisition timed out");
+        let _hook_guard = zeroclaw_log::__private_test_try_hook_lock_until(deadline)
+            .expect("log hook lock acquisition timed out");
+        let _hook_cleanup = BroadcastHookGuard;
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut events = zeroclaw_log::subscribe_or_install();
+
+        let message = |id: i64, text: &str| {
+            serde_json::json!({
+                "update_id": id,
+                "message": {
+                    "message_id": id,
+                    "from": {"id": 7, "username": "alice"},
+                    "chat": {"id": 7, "type": "private"},
+                    "text": text,
+                }
+            })
+        };
+        let server = MockServer::start().await;
+        for (token, id) in [(NEW, 41), (UNCONFIRMED, 42)] {
+            Mock::given(method("GET"))
+                .and(path(format!("/bot{token}/getMe")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": true, "result": {"id": id, "is_bot": true}
+                })))
+                .mount(&server)
+                .await;
+        }
+        // Telegram returns every update the offset has not confirmed yet, and
+        // holds a poll that has none. Nothing is forgotten here, so a poll that
+        // went back would show as a repeated message.
+        let updates = Arc::new(Mutex::new(vec![message(100, "before")]));
+        let polls = Arc::new(Mutex::new(Vec::new()));
+        let (pending, seen) = (updates.clone(), polls.clone());
+        Mock::given(method("POST"))
+            .and(path_regex("/getUpdates$"))
+            .respond_with(move |request: &Request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                let offset = body["offset"].as_i64().unwrap();
+                let old = request.url.path().contains(OLD);
+                seen.lock().push((old, offset));
+                let due: Vec<_> = pending
+                    .lock()
+                    .iter()
+                    .filter(|update| update["update_id"].as_i64() >= Some(offset))
+                    .cloned()
+                    .collect();
+                let hold = match (due.is_empty(), old) {
+                    (false, _) => Duration::ZERO,
+                    (true, true) => Duration::from_secs(30),
+                    (true, false) => Duration::from_millis(50),
+                };
+                ResponseTemplate::new(200)
+                    .set_delay(hold)
+                    .set_body_json(serde_json::json!({"ok": true, "result": due}))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(any())
+            .respond_with(|request: &Request| {
+                ResponseTemplate::new(403)
+                    .set_body_string(format!("the request to {} was refused", request.url))
+            })
+            .mount(&server)
+            .await;
+
+        let (authority, channel) = rotating_channel(server.uri(), OLD);
+        let (tx, mut messages) = tokio::sync::mpsc::channel::<ChannelMessage>(8);
+        let polled = async |poll: (bool, i64)| {
+            while !polls.lock().contains(&poll) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let follow = async {
+            let mut handled = vec![messages.recv().await.unwrap().content];
+            polled((true, 101)).await;
+            let Err(refusal) = publish_rotation(&authority, UNCONFIRMED).await else {
+                panic!("another bot answers for that token");
+            };
+            // This message is waiting at Telegram when the token changes.
+            updates.lock().push(message(101, "during"));
+            let (_commit, install) = publish_rotation(&authority, NEW).await.unwrap();
+            install();
+            handled.push(messages.recv().await.unwrap().content);
+            updates.lock().push(message(102, "after"));
+            handled.push(messages.recv().await.unwrap().content);
+            // The poll after the last message is sent once all are processed.
+            polled((false, 103)).await;
+            assert!(messages.try_recv().is_err());
+            (handled, refusal)
+        };
+        let (handled, refusal) = tokio::select! {
+            _ = channel.listen(tx) => panic!("the listener ended"),
+            followed = tokio::time::timeout(TELEGRAM_MOCK_TEST_TIMEOUT, follow) => {
+                followed.expect("the rotation stalled")
+            }
+        };
+
+        assert_eq!(handled, ["before", "during", "after"]);
+        let polls = polls.lock();
+        let rotated = polls.iter().position(|(old, _)| !old).unwrap();
+        assert!(
+            polls[rotated..]
+                .iter()
+                .all(|&(old, offset)| !old && offset >= 101),
+            "{polls:?}"
+        );
+        let logged: Vec<serde_json::Value> = (0..events.len())
+            .filter_map(|_| events.try_recv().ok())
+            .collect();
+        let logged = serde_json::to_string(&logged).unwrap();
+        let status = serde_json::to_string(&authority.application_status()).unwrap();
+        assert!(logged.contains(REDACTED_BOT_TOKEN), "{logged}");
+        assert!(logged.contains("did not confirm"), "{logged}");
+        assert!(status.contains("applied_live"), "{status}");
+        for text in [logged, status, refusal] {
+            assert!(!text.contains("ROTATED-"), "{text}");
+        }
+    }
+
+    /// A channel at `api_base`, and the authority whose writer can rotate its
+    /// token once the channel is registered.
+    fn rotating_channel(api_base: String, token: &str) -> (LiveConfigAuthority, TelegramChannel) {
+        let mut config = Config::default();
+        config.channels.telegram.insert(
+            "fixture".into(),
+            TelegramConfig {
+                enabled: true,
+                bot_token: token.into(),
+                api_base_url: api_base.clone(),
+                ..TelegramConfig::default()
+            },
+        );
+        let authority = LiveConfigAuthority::for_tests(config);
+        let channel = TelegramChannel::new(
+            token.into(),
+            "fixture",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(api_base)
+        .with_persistence_authority(authority.clone());
+        (authority, channel)
+    }
+
+    /// Publish `token` as a config writer does. The writer installs it before
+    /// it lets the commit go. A refusal publishes nothing.
+    async fn publish_rotation(
+        authority: &LiveConfigAuthority,
+        token: &str,
+    ) -> Result<
+        (
+            zeroclaw_runtime::live_config_authority::ConfigCommit,
+            zeroclaw_runtime::live_config_authority::PreparedTelegramRotation,
+        ),
+        String,
+    > {
+        let commit = authority.begin_config_commit().await.unwrap();
+        let current = commit.current_config();
+        let mut next = current.clone();
+        next.channels.telegram.get_mut("fixture").unwrap().bot_token = token.into();
+        let install = commit
+            .prepare_telegram_rotation(&current, &next)
+            .await
+            .map_err(|refused| refused.to_string())?
+            .expect("only the token changed");
+        commit
+            .publish(commit.next_revision().unwrap(), next)
+            .unwrap();
+        Ok((commit, install))
+    }
 
     async fn await_telegram_mock<T>(
         deadline: Instant,
@@ -14514,6 +15302,64 @@ mod tests {
             !serialized.contains(QUOTED_URL_TEST_TOKEN),
             "a log record carries the bot token: {serialized}"
         );
+    }
+
+    /// A rotation can be installed while a request is on the wire. The answer
+    /// then quotes the token that request was sent with, not the channel's
+    /// current one, and it still must not reach an error or the log.
+    #[tokio::test]
+    async fn an_answer_read_after_a_rotation_carries_neither_bot_token() {
+        use wiremock::matchers::{any, method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        const REPLACED: &str = "41:REPLACED-TEST-TOKEN";
+        const CURRENT: &str = "41:CURRENT-TEST-TOKEN";
+
+        for envelope in [false, true] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(format!("/bot{CURRENT}/getMe")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": true, "result": {"id": 41, "is_bot": true}
+                })))
+                .mount(&server)
+                .await;
+            let (authority, channel) = rotating_channel(server.uri(), REPLACED);
+            let _registration = channel.register_live_rotation().await.unwrap();
+            let (_commit, install) = publish_rotation(&authority, CURRENT).await.unwrap();
+
+            // The stand-in holds a request sent with the replaced token when
+            // the rotation is installed, then quotes the URL it was asked for.
+            let install = Mutex::new(Some(install));
+            Mock::given(any())
+                .respond_with(move |request: &Request| {
+                    let quoted = format!("the request to {} was refused", request.url);
+                    assert!(quoted.contains(REPLACED), "{quoted}");
+                    (install.lock().take().expect("one request"))();
+                    if envelope {
+                        ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                            "ok": false, "error_code": 400, "description": quoted,
+                        }))
+                    } else {
+                        ResponseTemplate::new(403).set_body_string(quoted)
+                    }
+                })
+                .mount(&server)
+                .await;
+            let rendered = if envelope {
+                let err = channel.get_file_path("file-1").await.unwrap_err();
+                format!("{err} {err:?}")
+            } else {
+                let err = channel
+                    .send_document_by_url("123", None, "https://example.com/a.pdf", None)
+                    .await
+                    .unwrap_err();
+                format!("{err:#} {err:?}")
+            };
+            assert!(channel.api_url("getMe").contains(CURRENT));
+            assert!(!rendered.contains("TEST-TOKEN"), "{rendered}");
+            assert!(rendered.contains(REDACTED_BOT_TOKEN), "{rendered}");
+        }
     }
 
     #[test]

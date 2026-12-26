@@ -736,9 +736,24 @@ async fn persist_and_swap_prepared(
             format!("authorization policy would not compile: {e}"),
         )));
     }
-    let channel_generation_changed = {
+    let (channel_generation_changed, telegram_rotation) = {
         let current = commit.current_config();
-        channel_generation_projection(&current) != channel_generation_projection(&new_config)
+        let changed =
+            channel_generation_projection(&current) != channel_generation_projection(&new_config);
+        let rotation = if changed && reload_controls.is_some() {
+            commit
+                .prepare_telegram_rotation(&current, &new_config)
+                .await
+                .map_err(|refused| {
+                    error_response(ConfigApiError::new(
+                        ConfigApiCode::ValidationFailed,
+                        refused.to_string(),
+                    ))
+                })?
+        } else {
+            None
+        };
+        (changed && rotation.is_none(), rotation)
     };
     let prepared_channel_generation = if channel_generation_changed {
         match reload_controls {
@@ -865,7 +880,9 @@ async fn persist_and_swap_prepared(
     let port_applied = commit
         .publish_with_gateway_port(revision, new_config, port)
         .map_err(|e| error_response(config_commit_publish_error(e)))?;
-    if !port_applied {
+    if let Some(activate) = telegram_rotation {
+        activate();
+    } else if !port_applied {
         pending_reload.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(prepared_channel_generation)
@@ -4692,6 +4709,107 @@ mod tests {
             .expect("reload must be signalled after the response flush delay")
             .unwrap();
         assert!(*reload_rx.borrow());
+    }
+
+    /// Stands in for a running Telegram listener that is asked to take over a
+    /// new token.
+    struct TokenListener {
+        confirms: std::sync::atomic::AtomicBool,
+        installed: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl zeroclaw_runtime::live_config_authority::TelegramRotation for TokenListener {
+        fn eligible(
+            &self,
+            _: &zeroclaw_config::schema::TelegramConfig,
+            _: &zeroclaw_config::schema::TelegramConfig,
+        ) -> bool {
+            true
+        }
+
+        async fn prepare(
+            self: Arc<Self>,
+            _: &zeroclaw_config::schema::TelegramConfig,
+            _: &zeroclaw_config::schema::TelegramConfig,
+        ) -> Option<zeroclaw_runtime::live_config_authority::PreparedTelegramRotation> {
+            if !self.confirms.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+            Some(Box::new(move || {
+                self.installed
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn telegram_token_writes_are_applied_live_or_refused_before_saving() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const PROP: &str = "channels.telegram.news.bot_token";
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.channels.telegram.insert(
+            "news".into(),
+            zeroclaw_config::schema::TelegramConfig {
+                enabled: true,
+                bot_token: "41:BEFORE-TEST-TOKEN".into(),
+                ..Default::default()
+            },
+        );
+        config.save().await.unwrap();
+        let path = config.config_path.clone();
+        let mut state = test_state(config);
+        let reload = install_channel_generation_controls(
+            &mut state,
+            Arc::new(|| panic!("a token change must not retire the channels")),
+        );
+        let listener = Arc::new(TokenListener {
+            confirms: false.into(),
+            installed: 0.into(),
+        });
+        state
+            .config_authority
+            .register_telegram_rotation("news", listener.clone());
+        let put = |token: &str| {
+            handle_prop_put(
+                State(state.clone()),
+                None,
+                axum::Json(PropPutBody {
+                    path: PROP.into(),
+                    value: serde_json::json!(token),
+                    comment: None,
+                }),
+            )
+        };
+
+        let saved = std::fs::read(&path).unwrap();
+        let revision = state.config_authority.published_revision();
+        let (status, refused) = response_json(put("41:REFUSED-TEST-TOKEN").await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(
+            refused["message"],
+            zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+                "channel-update-refused",
+                &[("channel", "telegram.news")],
+            )
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert_eq!(state.config_authority.published_revision(), revision);
+        assert_eq!(listener.installed.load(SeqCst), 0);
+
+        listener.confirms.store(true, SeqCst);
+        let (status, accepted) = response_json(put("41:AFTER-TEST-TOKEN").await).await;
+        assert_eq!(status, StatusCode::OK, "{accepted}");
+        assert!(!accepted.to_string().contains("TEST-TOKEN"), "{accepted}");
+        assert_eq!(listener.installed.load(SeqCst), 1);
+        assert_ne!(std::fs::read(&path).unwrap(), saved);
+        let applied = serde_json::to_value(state.config_authority.application_status()).unwrap();
+        assert_eq!(applied["records"][0]["outcome"], "applied_live");
+        assert!(!applied.to_string().contains("TEST-TOKEN"), "{applied}");
+        assert!(!state.pending_reload.load(SeqCst));
+        assert!(!*reload.borrow());
     }
 
     async fn response_json(response: Response) -> (StatusCode, serde_json::Value) {

@@ -150,6 +150,21 @@ impl ConfigApplicationLedger {
             truncated: self.truncated,
         }
     }
+
+    /// Only a successful handover of the daemon's installed resource may
+    /// replace its default reload outcome. Never recreate an evicted record.
+    pub(crate) fn confirm_daemon_handover(&mut self, revision: ConfigRevision, path: Vec<String>) {
+        if let Some(result) = self
+            .records
+            .get_mut(&(path, ConfigApplicationTarget::Daemon))
+            && result.revision == revision
+            && result.outcome == ConfigApplicationOutcome::QueuedForReload
+            && result.reason == Some(ConfigApplicationReason::DaemonReloadRequired)
+        {
+            result.outcome = ConfigApplicationOutcome::AppliedLive;
+            result.reason = None;
+        }
+    }
 }
 
 #[cfg(test)]

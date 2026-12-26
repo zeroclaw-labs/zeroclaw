@@ -1364,6 +1364,7 @@ cli-daemon-started-socket = Socket:   {$path}
 cli-daemon-started-pairing = Emparejamiento: activado (consulta arriba el estado actual del gateway)
 cli-daemon-started-stop = Ctrl+C o SIGTERM para detener
 gateway-port-unavailable = El gateway no pudo pasar al puerto {$port}, así que no se guardó nada. La causa está en los registros del daemon.
+channel-update-refused = El canal {$channel} no pudo adoptar este cambio, así que no se guardó nada. La causa está en los registros del daemon.
 cli-approval-prompt-yesno = { "   " }[Y] Sí / [N] No:{ " " }
 channel-runtime-session-prompt-budget-exceeded = ⚠️ El contexto persistente de la sesión supera el límite del prompt del sistema, por lo que esta solicitud no se envió al modelo.
 channel-runtime-session-prompt-load-failed = ⚠️ No pude cargar el contexto persistente de la sesión, por lo que esta solicitud no se envió al modelo.

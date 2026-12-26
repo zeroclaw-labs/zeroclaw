@@ -43,7 +43,7 @@ mini-orchestrator.
 | Turn processing | Shared runtime/channel lifecycle | Hooks, self-loop guard, passive context, media/link enrichment, runtime commands, model routing, autosave, memory recall, reply intent, tool execution, receipts, cost, and delivery should live in one path. |
 | Gateway webhook acknowledgement | Gateway handler | Fast-ack transports may return HTTP 200 before the model finishes, but the background work should still enter the shared channel lifecycle. |
 | Channel health and reconnect | Listener supervisor | Retryable listener failures use bounded exponential backoff and cancellation-aware shutdown. Non-retryable failures should stop or surface clearly. |
-| Runtime reload | Daemon reload and channel restart path | A config save is not enough. Long-running listeners adopt channel/provider/scheduler changes only when the daemon reloads or the process restarts. |
+| Runtime reload | Daemon reload and channel restart path | A config save is not enough. Long-running listeners adopt channel/provider/scheduler changes only when the daemon reloads or the process restarts, except for the changes listed in [Application status](./config-lifecycle.md#application-status). |
 
 ## Inbound shape
 
@@ -214,6 +214,10 @@ Channel config can be saved before the running listener sees it. The daemon
 owns the long-lived subsystem graph, so channel listener changes apply when
 the daemon reloads or restarts the relevant subsystem. Standalone gateway
 starts may require process restart for channel listener changes.
+
+A running Telegram listener takes over a new token for the bot it already
+serves without a reload. It keeps its update offset, so no message is skipped
+or read twice.
 
 Review reload-sensitive changes by checking:
 
