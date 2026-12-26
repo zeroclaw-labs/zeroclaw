@@ -2458,15 +2458,19 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("opper", "Opper", false),
             ("standardcompute", "Standard Compute", false),
             ("cheaperinference", "Cheaper Inference", false),
+            ("trustedrouter", "TrustedRouter", false),
             ("bf16", "bf16.ai", false),
             ("lowrefusal", "LowRefusal", false),
             ("hopscotch", "Hopscotch", false),
             ("obscurify", "Obscurify.ai", false),
             ("inference_net", "Inference.net", false),
+            ("sidehop", "Sidehop", false),
             ("martllm", "MartLLM", false),
             ("atmorouter", "AtmoRouter", false),
             ("aigrow", "AIGROW", false),
+            ("commentllm", "CommentLLM", false),
             ("synap402", "Synap", false),
+            ("gmicloud", "GMI Cloud", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
             ("opencode", "OpenCode", false),
@@ -3143,6 +3147,63 @@ model = "{MODEL}"
         );
     }
 
+    #[tokio::test]
+    async fn commentllm_provider_lists_models_without_a_key_and_sends_the_configured_one() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const MODEL: &str = "comment-deepseek-v4.1-flash";
+        assert!(list_model_providers().iter().any(|provider| {
+            provider.name == "commentllm" && provider.display_name == "CommentLLM"
+        }));
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": MODEL}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "Summary ready."},
+                    "finish_reason": "stop"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let base_url = format!("{}/v1", server.uri());
+        let keyless = create_model_provider_with_url("commentllm", None, Some(&base_url))
+            .expect("listing CommentLLM models must work without a key");
+        assert_eq!(keyless.list_models().await.unwrap(), vec![MODEL.to_owned()]);
+
+        let config: zeroclaw_config::schema::Config = toml::from_str(&format!(
+            r#"
+[providers.models.commentllm.default]
+uri = "{base_url}"
+api_key = "provider-test-credential"
+model = "{MODEL}"
+"#
+        ))
+        .unwrap();
+        let configured = create_model_provider_from_ref_with_model(&config, "commentllm.default")
+            .expect("CommentLLM should construct from its configured alias");
+        assert_eq!(configured.model.as_deref(), Some(MODEL));
+        assert_eq!(
+            configured
+                .provider
+                .simple_chat("Summarize a test report.", MODEL, None)
+                .await
+                .unwrap(),
+            "Summary ready."
+        );
+    }
+
     #[test]
     fn aigrow_provider_is_listed_and_constructible() {
         let providers = list_model_providers();
@@ -3155,6 +3216,36 @@ model = "{MODEL}"
         assert!(
             create_model_provider("aigrow", Some("provider-test-credential")).is_ok(),
             "AIGROW should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn gmicloud_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let gmicloud = providers
+            .iter()
+            .find(|provider| provider.name == "gmicloud")
+            .expect("GMI Cloud provider should be listed");
+        assert_eq!(gmicloud.display_name, "GMI Cloud");
+        assert_eq!(canonicalize_v2_model_provider_name("gmicloud"), "gmicloud");
+        assert!(
+            create_model_provider("gmicloud", Some("provider-test-credential")).is_ok(),
+            "GMI Cloud should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn sidehop_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let sidehop = providers
+            .iter()
+            .find(|provider| provider.name == "sidehop")
+            .expect("Sidehop provider should be listed");
+        assert_eq!(sidehop.display_name, "Sidehop");
+        assert_eq!(canonicalize_v2_model_provider_name("sidehop"), "sidehop");
+        assert!(
+            create_model_provider("sidehop", Some("provider-test-credential")).is_ok(),
+            "Sidehop should construct through the OpenAI-compatible family factory"
         );
     }
 
@@ -3207,6 +3298,42 @@ model = "{MODEL}"
         assert!(
             create_model_provider("cheaperinference", Some("provider-test-credential")).is_ok(),
             "Cheaper Inference should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn resolve_trustedrouter_credential_stays_on_typed_alias_boundary() {
+        let _env_lock = env_lock();
+        let _guard = EnvGuard::set("TRUSTEDROUTER_API_KEY", Some("  trustedrouter-env-key  "));
+        assert!(resolve_model_provider_credential("trustedrouter", None).is_none());
+        assert_eq!(
+            resolve_model_provider_credential("trustedrouter", Some("  explicit-key  ")).as_deref(),
+            Some("explicit-key")
+        );
+    }
+
+    #[test]
+    fn trustedrouter_uses_canonical_provider_id_only() {
+        assert_eq!(
+            canonicalize_v2_model_provider_name("trustedrouter"),
+            "trustedrouter"
+        );
+        for alias in ["trusted-router", "trusted_router"] {
+            assert_eq!(canonicalize_v2_model_provider_name(alias), alias);
+        }
+    }
+
+    #[test]
+    fn trustedrouter_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let trustedrouter = providers
+            .iter()
+            .find(|provider| provider.name == "trustedrouter")
+            .expect("TrustedRouter provider should be listed");
+        assert_eq!(trustedrouter.display_name, "TrustedRouter");
+        assert!(
+            create_model_provider("trustedrouter", Some("provider-test-credential")).is_ok(),
+            "TrustedRouter should construct through the OpenAI-compatible family factory"
         );
     }
 
@@ -4891,6 +5018,10 @@ model = "{MODEL}"
         assert_eq!(
             default_model_provider_url("cheaperinference"),
             Some("https://api.cheaperinference.com/v1")
+        );
+        assert_eq!(
+            default_model_provider_url("trustedrouter"),
+            Some("https://api.trustedrouter.com/v1")
         );
         assert_eq!(
             default_model_provider_url("bf16"),

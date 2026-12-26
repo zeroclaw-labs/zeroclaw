@@ -165,10 +165,23 @@ impl Tool for AskUserTool {
             })
         });
 
-        let timeout_secs = args
-            .get("timeout_secs")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(DEFAULT_TIMEOUT_SECS);
+        // A value like "60" must not fall back to the default wait, or the
+        // tool blocks for minutes longer than the caller asked for.
+        let timeout_secs = match args.get("timeout_secs") {
+            None | Some(serde_json::Value::Null) => DEFAULT_TIMEOUT_SECS,
+            Some(raw) => match raw.as_u64() {
+                Some(value) => value,
+                None => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(crate::i18n::get_required_tool_string(
+                            "tool-ask-user-timeout-secs-argument",
+                        )),
+                    });
+                }
+            },
+        };
 
         let requested_channel = args
             .get("channel")
@@ -973,6 +986,32 @@ mod tests {
             result.output,
             "DISMISSED: the question was closed without a choice."
         );
+    }
+
+    #[tokio::test]
+    async fn non_integer_timeout_is_rejected_before_asking() {
+        for timeout in [json!("7"), json!(7.5), json!(-1)] {
+            let (result, calls) = ask_through_stub(
+                answer_stub::Script::Answer("blue"),
+                json!({"question": "Colour?", "timeout_secs": timeout}),
+            )
+            .await;
+
+            assert!(!result.success, "timeout_secs {timeout} was accepted");
+            assert_eq!(
+                result.error.as_deref(),
+                Some("'timeout_secs' must be a non-negative whole number of seconds")
+            );
+            assert!(calls.is_empty(), "nothing is asked: {calls:?}");
+        }
+
+        let (result, calls) = ask_through_stub(
+            answer_stub::Script::Answer("blue"),
+            json!({"question": "Colour?", "timeout_secs": null}),
+        )
+        .await;
+        assert!(result.success, "error: {:?}", result.error);
+        assert_eq!(calls, ["wss:ask[Colour?][][300]"]);
     }
 
     #[tokio::test]
