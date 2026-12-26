@@ -187,7 +187,7 @@ impl PollCursor {
     fn new(watermark: chrono::DateTime<chrono::Utc>) -> Self {
         Self {
             watermark,
-            since: watermark - chrono::Duration::from_std(POLL_OVERLAP).unwrap_or_default(),
+            since: watermark,
             offset: 0,
             previous_handles: HashSet::new(),
             current_handles: HashSet::new(),
@@ -205,10 +205,12 @@ impl PollCursor {
     }
 
     fn finish_window(&mut self, newest: chrono::DateTime<chrono::Utc>) {
-        *self = Self {
-            previous_handles: std::mem::take(&mut self.current_handles),
-            ..Self::new(newest)
-        };
+        // Overlap may revisit this listener's messages, never a previous run's.
+        let overlap = chrono::Duration::from_std(POLL_OVERLAP).unwrap_or_default();
+        self.since = self.since.max(newest - overlap);
+        self.watermark = newest;
+        self.offset = 0;
+        self.previous_handles = std::mem::take(&mut self.current_handles);
     }
 }
 
@@ -1560,6 +1562,22 @@ mod tests {
         contents
     }
 
+    #[test]
+    fn polling_never_overlaps_before_listener_start() {
+        let start = chrono::Utc::now();
+        let mut cursor = PollCursor::new(start);
+        assert_eq!(cursor.since, start);
+
+        cursor.finish_window(start);
+        assert_eq!(cursor.since, start);
+        let first = start + chrono::Duration::seconds(1);
+        cursor.finish_window(first);
+        assert_eq!(cursor.since, start);
+
+        cursor.finish_window(first + chrono::Duration::from_std(POLL_OVERLAP).unwrap());
+        assert_eq!(cursor.since, first);
+    }
+
     #[tokio::test]
     async fn polling_drains_every_page_in_order_without_duplicates() {
         use wiremock::matchers::{method, path, query_param};
@@ -1572,13 +1590,13 @@ mod tests {
         // Two further windows revisit it, with one new arrival in the first.
         let cap = POLL_PAGE_LIMIT * POLL_MAX_PAGES;
         let burst_len = SEEN_HANDLE_CAP + 1;
-        let burst = start + chrono::Duration::seconds(1);
+        let overlap = chrono::Duration::from_std(POLL_OVERLAP).unwrap();
+        let burst = start + overlap + chrono::Duration::seconds(1);
         let later = burst + chrono::Duration::seconds(1);
         let mut records: Vec<_> = (0..burst_len).map(|i| page_record(i, burst)).collect();
         records.push(page_record(burst_len, later));
-        let overlap = chrono::Duration::from_std(POLL_OVERLAP).unwrap();
         for (since, count) in [
-            (start - overlap, burst_len),
+            (start, burst_len),
             (burst - overlap, records.len()),
             (later - overlap, records.len()),
         ] {
