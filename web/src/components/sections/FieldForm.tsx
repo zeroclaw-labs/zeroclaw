@@ -86,6 +86,7 @@ import {
 import { isOptionTypeHint, parseNumberDraft } from "./numberInput.logic";
 import { isLocalModelProviderName, primeModelProviderCatalog } from "../../lib/modelProviders";
 import EntityEnabledToggle from "../EntityEnabledToggle";
+import AgentAvatarField from "./AgentAvatarField";
 
 function entryValue(entry: ListResponseEntry): unknown {
   return entry.populated ? entry.value : undefined;
@@ -2395,6 +2396,8 @@ function FieldRow({
             onChange={optionalNumber ? undefined : (e) => onChange(e.target.value)}
             className="input-electric w-full px-3 py-2 text-sm"
           />
+        ) : agentField === "avatar" ? (
+          <AgentAvatarField id={entry.path} value={value} onChange={onChange} />
         ) : showPicker ? (
           <div className="relative">
             <div className="flex items-center gap-2">

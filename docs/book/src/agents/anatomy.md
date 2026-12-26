@@ -35,6 +35,22 @@ overrides a global default: the workspace, memory, and identity. Those are the
 on-disk side of the join, covered in
 [Filesystem components](./filesystem.md).
 
+## Dashboard avatar
+
+Set `avatar = "avatar.png"` in an existing `[agents.<alias>]` block to use
+an image in that agent's workspace. Use a relative path with forward slashes
+and a PNG, JPEG or WebP file up to 256 KiB. The dashboard never fetches a
+remote image. Only operators can read workspace files. Chat-only accounts,
+agents without an avatar and images that cannot be loaded keep the robot icon.
+
+In the dashboard, open **Config > Agents**, choose the agent and look for
+**Avatar** under **General**. Enter a path or choose a local image (up to
+8 MiB). Choosing an image immediately uploads a center-cropped 128 by 128 PNG
+thumbnail to `webui_uploads/` in that workspace. Save the setting to use it.
+Clearing the field restores the robot. Discarding a draft or changing the
+path does not delete uploaded files. Reload an open chat after replacing a
+file in place. This setting does not change prompts or messaging channels.
+
 ## Validation
 
 `Config::validate()` fails loud at startup if `model_provider` does not resolve

@@ -61,24 +61,24 @@ pub const MIN_BUDGET_TOKENS: u32 = 1_024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeThinkingParams {
     pub budget_tokens: u32,
-    /// Requests Anthropic's `thinking.display` beta
-    /// (`thinking-display-updates-2026-08-18`), which controls whether
-    /// thinking blocks come back omitted, as progress updates, or
-    /// summarized. `None` leaves the field out of the request entirely,
+    /// Requests Anthropic's `thinking.display` field, which controls whether
+    /// thinking blocks come back omitted, as progress updates, summarized, or
+    /// as short titles. `None` leaves the field out of the request entirely,
     /// matching pre-beta behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<ThinkingDisplay>,
 }
 
-/// Anthropic's `thinking.display` request field (beta
-/// `thinking-display-updates-2026-08-18`), controlling whether thinking
-/// blocks come back omitted, as progress updates, or summarized.
+/// Anthropic's `thinking.display` request field, controlling whether thinking
+/// blocks come back omitted, as progress updates, summarized, or as short
+/// titles. The provider picks the beta header each value needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThinkingDisplay {
     Omitted,
     Updates,
     Summarized,
+    Titles,
 }
 
 impl ThinkingDisplay {
@@ -87,6 +87,7 @@ impl ThinkingDisplay {
             Self::Omitted => "omitted",
             Self::Updates => "updates",
             Self::Summarized => "summarized",
+            Self::Titles => "titles",
         }
     }
 }
@@ -2069,6 +2070,15 @@ mod thinking_display_tests {
     #[test]
     fn as_str_maps_updates_variant() {
         assert_eq!(ThinkingDisplay::Updates.as_str(), "updates");
+    }
+
+    #[test]
+    fn titles_variant_matches_its_serialized_form() {
+        assert_eq!(ThinkingDisplay::Titles.as_str(), "titles");
+        assert_eq!(
+            serde_json::to_value(ThinkingDisplay::Titles).expect("serialize"),
+            serde_json::json!("titles")
+        );
     }
 
     #[test]

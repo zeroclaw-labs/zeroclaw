@@ -17,10 +17,31 @@ use tokio_stream::StreamExt;
 
 #[cfg(not(target_os = "windows"))]
 use crate::coding_cli::SAFE_ENV_VARS as STDIO_ENV_VARS;
+use crate::mcp_oauth::TransportOAuth;
+use crate::mcp_oauth::challenge::pick_bearer_challenge;
 use crate::mcp_protocol::{JsonRpcRequest, JsonRpcResponse};
 use zeroclaw_config::schema::{McpServerConfig, McpTransport};
 
 /// Maximum bytes for a single JSON-RPC response.
+/// MCP methods whose calls are read-only by protocol contract, so an OAuth
+/// 401 may be retried exactly once after a token refresh. Everything else
+/// (tools/call above all) is state-changing and NEVER auto-replayed: a 401
+/// there surfaces as an error with the grant refreshed for the next call.
+const OAUTH_SAFE_RETRY_METHODS: &[&str] = &[
+    "initialize",
+    "notifications/initialized",
+    "tools/list",
+    "resources/list",
+    "resources/templates/list",
+    "resources/read",
+    "prompts/list",
+    "prompts/get",
+];
+
+fn oauth_retry_is_safe(method: &str) -> bool {
+    OAUTH_SAFE_RETRY_METHODS.contains(&method)
+}
+
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024; // 4 MB
 
 /// How often the stdio child-exit watcher polls the direct child process for
@@ -86,7 +107,7 @@ fn apply_request_timeout(
     }
 }
 
-fn require_https_url(server_name: &str, url: &str, target: &str) -> Result<()> {
+pub(crate) fn require_https_url(server_name: &str, url: &str, target: &str) -> Result<()> {
     let parsed = reqwest::Url::parse(url)
         .with_context(|| format!("MCP server `{server_name}`: invalid {target} URL"))?;
     if parsed.scheme() != "https" {
@@ -449,6 +470,20 @@ pub(crate) trait SharedMcpTransportConn: Send + Sync {
     /// Reset per-connection session state so the next operation re-establishes
     /// a fresh session. Default is a no-op for stateless transports (stdio).
     async fn reset(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Ensure the request credential is ready BEFORE any JSON-RPC I/O
+    /// timeout budget applies. OAuth-enabled transports use this to run
+    /// the interactive browser sign-in outside the handshake's receive
+    /// timeout: the sign-in wait is a human-paced loopback wait, not a
+    /// network receive, and must not be cut short by the 30s initialize
+    /// budget (a canceled wait drops the loopback listener mid-flow and
+    /// the browser callback then hits a dead port). The returned token is
+    /// intentionally not retained: the manager caches the live grant, so
+    /// the subsequent `send_and_recv` bearer lookup is an instant hit.
+    /// Default: no-op (non-OAuth and stdio transports).
+    async fn prepare_auth(&self) -> Result<()> {
         Ok(())
     }
 
@@ -927,7 +962,10 @@ fn resolve_max_response_bytes(config: &McpServerConfig) -> u64 {
 /// reads at most `limit + 1` bytes via tokio's own `Take` adapter, so a body
 /// over the cap is detected by length without ever buffering past it and without
 /// a hand-rolled `AsyncRead` that could violate the `read_to_end` contract.
-async fn read_body_bounded_to_string(resp: reqwest::Response, limit: u64) -> Result<String> {
+pub(crate) async fn read_body_bounded_to_string(
+    resp: reqwest::Response,
+    limit: u64,
+) -> Result<String> {
     if let Some(len) = resp.content_length()
         && len > limit
     {
@@ -1193,6 +1231,10 @@ pub struct HttpTransport {
     client: reqwest::Client,
     headers: std::collections::HashMap<String, String>,
     session_id: ParkingMutex<Option<String>>,
+    /// Opt-in OAuth handle (see `crate::mcp_oauth`): bearer injection per
+    /// request and 401 handling. `None` keeps the pre-OAuth behavior
+    /// byte-for-byte.
+    oauth: Option<TransportOAuth>,
 }
 
 impl HttpTransport {
@@ -1200,8 +1242,20 @@ impl HttpTransport {
         Self::with_builder(config, reqwest::Client::builder())
     }
 
+    pub fn new_with_oauth(config: &McpServerConfig, oauth: Option<TransportOAuth>) -> Result<Self> {
+        Self::with_oauth_and_builder(config, oauth, reqwest::Client::builder())
+    }
+
     pub(crate) fn with_builder(
         config: &McpServerConfig,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self> {
+        Self::with_oauth_and_builder(config, None, builder)
+    }
+
+    fn with_oauth_and_builder(
+        config: &McpServerConfig,
+        oauth: Option<TransportOAuth>,
         builder: reqwest::ClientBuilder,
     ) -> Result<Self> {
         let url = config
@@ -1225,6 +1279,11 @@ impl HttpTransport {
         if config.tls_ca_cert_path.is_some() {
             require_https_url(&config.name, &url, "configured remote URL")?;
         }
+        if config.oauth {
+            reqwest::Url::parse(&url).context("invalid configured MCP HTTP URL")?;
+        }
+        // The HTTP transport sends POSTs only. Never follow redirects: the
+        // server may already have executed the request, even on this origin.
         let client = build_remote_http_client(config, builder, None)?;
 
         Ok(Self {
@@ -1234,6 +1293,7 @@ impl HttpTransport {
             client,
             headers: config.headers.clone(),
             session_id: ParkingMutex::new(None),
+            oauth,
         })
     }
 
@@ -1275,6 +1335,13 @@ fn finish_response(
 
 #[async_trait::async_trait]
 impl SharedMcpTransportConn for HttpTransport {
+    async fn prepare_auth(&self) -> Result<()> {
+        if let Some(oauth) = &self.oauth {
+            oauth.bearer(None).await?;
+        }
+        Ok(())
+    }
+
     async fn send_and_recv(
         &self,
         request: &JsonRpcRequest,
@@ -1291,35 +1358,84 @@ impl SharedMcpTransportConn for HttpTransport {
             .keys()
             .any(|k| k.eq_ignore_ascii_case("Content-Type"));
 
-        let mut req = apply_request_timeout(
-            self.client.post(&self.url).body(body),
-            http_request_timeout_secs(request, self.tool_timeout_secs),
-        );
-        if !has_content_type {
-            req = req.header("Content-Type", MCP_JSON_CONTENT_TYPE);
-        }
-        for (key, value) in &self.headers {
-            req = req.header(key, value);
-        }
-        if !has_accept {
-            req = req.header("Accept", MCP_STREAMABLE_ACCEPT);
-        }
+        // A fresh `Authorization` value per attempt: first use (or near
+        // expiry) may trigger discovery/authorization/refresh, so it is
+        // fetched before the write gate opens, never inside it.
+        let mut oauth_bearer: Option<String> = None;
+        let mut oauth_retried = false;
+        let resp = 'oauth: loop {
+            let mut req = apply_request_timeout(
+                self.client.post(&self.url).body(body.clone()),
+                http_request_timeout_secs(request, self.tool_timeout_secs),
+            );
+            if !has_content_type {
+                req = req.header("Content-Type", MCP_JSON_CONTENT_TYPE);
+            }
+            for (key, value) in &self.headers {
+                req = req.header(key, value);
+            }
+            if !has_accept {
+                req = req.header("Accept", MCP_STREAMABLE_ACCEPT);
+            }
+            if let Some(oauth) = &self.oauth {
+                if oauth_bearer.is_none() {
+                    oauth_bearer = Some(oauth.bearer(None).await?);
+                }
+                req = req.header(
+                    reqwest::header::AUTHORIZATION,
+                    oauth_bearer.as_deref().unwrap_or_default(),
+                );
+            }
 
-        let epoch_guard = lifecycle.begin_write().await;
-        req = self.apply_session_header(req);
-        lifecycle.mark_outcome_unknown(epoch_guard.epoch());
-        let resp = req.send().await.map_err(|error| {
-            let connect_failed = error.is_connect();
-            let error = anyhow::Error::new(error);
-            let error = if connect_failed {
-                lifecycle.mark_connect_failed();
-                error.context(McpTransportError::TransportClosed)
-            } else {
-                error
-            };
-            error.context("HTTP request to MCP server failed")
-        })?;
-        drop(epoch_guard);
+            let epoch_guard = lifecycle.begin_write().await;
+            req = self.apply_session_header(req);
+            lifecycle.mark_outcome_unknown(epoch_guard.epoch());
+            let resp = req.send().await.map_err(|error| {
+                let connect_failed = error.is_connect();
+                let error = anyhow::Error::new(error);
+                let error = if connect_failed {
+                    lifecycle.mark_connect_failed();
+                    error.context(McpTransportError::TransportClosed)
+                } else {
+                    error
+                };
+                error.context("HTTP request to MCP server failed")
+            })?;
+            drop(epoch_guard);
+
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+                && let Some(oauth) = &self.oauth
+            {
+                let used = oauth_bearer.take().unwrap_or_default();
+                let challenge = pick_bearer_challenge(resp.headers());
+                // A 401 proves this attempt completed: the server
+                // rejected the bearer before executing anything.
+                lifecycle.mark_completed();
+                if !oauth_retried && oauth_retry_is_safe(&request.method) {
+                    oauth_retried = true;
+                    oauth_bearer = Some(oauth.on_unauthorized(challenge.as_deref(), &used).await?);
+                    continue 'oauth;
+                }
+                // Not safe to replay: refresh the grant for FUTURE calls
+                // and surface this error to the caller. Two consecutive
+                // 401s are terminal.
+                if !oauth_retried
+                    && let Err(err) = oauth.on_unauthorized(challenge.as_deref(), &used).await
+                {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_attrs(::serde_json::json!({"mcp_oauth": "401-refresh"})),
+                        &format!("MCP OAuth refresh after 401 failed: {err:#}")
+                    );
+                }
+                // Greptile C10: the replay already carried the freshly
+                // rotated token, so its 401 spends the call's single
+                // refresh budget; do not burn a second exchange on the
+                // known-failing path - the next call gets its own budget.
+            }
+            break resp;
+        };
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -1428,6 +1544,8 @@ pub struct SseTransport {
     shared: std::sync::Arc<Mutex<SseSharedState>>,
     pending: SsePendingMap,
     notify: std::sync::Arc<Notify>,
+    /// Opt-in OAuth handle; semantics identical to [`HttpTransport::oauth`].
+    oauth: Option<TransportOAuth>,
 }
 
 struct SseConnState {
@@ -1438,6 +1556,10 @@ struct SseConnState {
 
 impl SseTransport {
     pub fn new(config: &McpServerConfig) -> Result<Self> {
+        Self::new_with_oauth(config, None)
+    }
+
+    pub fn new_with_oauth(config: &McpServerConfig, oauth: Option<TransportOAuth>) -> Result<Self> {
         let sse_url = config
             .url
             .as_ref()
@@ -1462,6 +1584,14 @@ impl SseTransport {
         }
         let origin = reqwest::Url::parse(&sse_url).context("invalid configured MCP SSE URL")?;
         require_sse_origin(&origin, &origin)?;
+        // With OAuth configured, the bearer must not ride plaintext: https,
+        // or http on an exact loopback host (local IdP/mock pair) matching
+        // the policy module's rule for every OAuth-touched URL. Origin
+        // equality above then forces advertised endpoints onto that same
+        // scheme.
+        if oauth.is_some() {
+            crate::mcp_oauth::ensure_oauth_url(&origin, "OAuth SSE")?;
+        }
         let sse_get_client =
             build_remote_http_client(config, reqwest::Client::builder(), Some(origin))?;
         let post_client = build_remote_http_client(config, reqwest::Client::builder(), None)?;
@@ -1483,6 +1613,7 @@ impl SseTransport {
             shared: std::sync::Arc::new(Mutex::new(SseSharedState::default())),
             pending: Arc::new(ParkingMutex::new(HashMap::new())),
             notify: std::sync::Arc::new(Notify::new()),
+            oauth,
         })
     }
 
@@ -1513,12 +1644,43 @@ impl SseTransport {
         if !has_accept {
             req = req.header("Accept", MCP_STREAMABLE_ACCEPT);
         }
+        // The stream is long-lived and restartable, so its bearer is
+        // fetched fresh at every (re)start; a 401 here fails the connect
+        // (fail-open at the registry) after the grant was already refreshed
+        // for the next attempt.
+        let mut oauth_bearer: Option<String> = None;
+        if let Some(oauth) = &self.oauth {
+            oauth_bearer = Some(oauth.bearer(None).await?);
+            req = req.header(
+                reqwest::header::AUTHORIZATION,
+                oauth_bearer.as_deref().unwrap_or_default(),
+            );
+        }
 
         let resp = req
             .send()
             .await
             .map_err(reqwest::Error::without_url)
             .context("SSE GET to MCP server failed")?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+            && let Some(oauth) = &self.oauth
+        {
+            let challenge = pick_bearer_challenge(resp.headers());
+            if let Err(err) = oauth
+                .on_unauthorized(
+                    challenge.as_deref(),
+                    oauth_bearer.as_deref().unwrap_or_default(),
+                )
+                .await
+            {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({"mcp_oauth": "401-refresh-sse-get"})),
+                    &format!("MCP OAuth refresh after SSE stream 401 failed: {err:#}")
+                );
+            }
+        }
         if resp.status() == reqwest::StatusCode::NOT_FOUND
             || resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED
         {
@@ -1746,6 +1908,18 @@ impl SseTransport {
 struct SseSharedState {
     message_url: Option<String>,
     message_url_from_endpoint: bool,
+}
+
+#[cfg(test)]
+impl SseTransport {
+    /// Pre-seed the endpoint-event bookkeeping so cross-module tests can
+    /// exercise the advertised-endpoint origin gate deterministically,
+    /// without racing a live (or wiremock-EOF) stream reader.
+    pub(crate) async fn set_advertised_endpoint_for_test(&self, url: &str) {
+        let mut guard = self.shared.lock().await;
+        guard.message_url = Some(url.to_string());
+        guard.message_url_from_endpoint = true;
+    }
 }
 
 type SsePendingMap = Arc<ParkingMutex<HashMap<u64, oneshot::Sender<JsonRpcResponse>>>>;
@@ -2065,6 +2239,13 @@ async fn read_first_jsonrpc_from_sse_response(
 
 #[async_trait::async_trait]
 impl SharedMcpTransportConn for SseTransport {
+    async fn prepare_auth(&self) -> Result<()> {
+        if let Some(oauth) = &self.oauth {
+            oauth.bearer(None).await?;
+        }
+        Ok(())
+    }
+
     async fn send_and_recv(
         &self,
         request: &JsonRpcRequest,
@@ -2103,6 +2284,9 @@ impl SharedMcpTransportConn for SseTransport {
         // The message endpoint can be supplied by the server via the SSE
         // `endpoint` event, so re-check it here: a custom CA must never be
         // downgraded to plaintext by a server-controlled redirect target.
+        // This runs FIRST (reviewer A): its message ("requires an HTTPS SSE
+        // message endpoint") is the more specific diagnosis for the
+        // custom-CA shape, and both gates reject anyway.
         if self.require_https {
             require_https_url(&self.server_name, &message_url, "SSE message endpoint")?;
         }
@@ -2112,6 +2296,30 @@ impl SharedMcpTransportConn for SseTransport {
             &reqwest::Url::parse(&self.sse_url).context("invalid configured MCP SSE URL")?,
             &reqwest::Url::parse(&message_url).context("invalid MCP SSE message endpoint")?,
         )?;
+
+        // An advertised message endpoint is untrusted server output: it may
+        // name another host entirely (`endpoint: https://evil.example/x`),
+        // and headers/bearer below would ride there. The `require_sse_origin`
+        // gate above (the confined-SSE-endpoints change) confines every final
+        // destination to the configured origin with no URL userinfo; for
+        // OAuth servers the plaintext guarantee comes from the construction-
+        // time scheme rule plus this origin equality - the advertised
+        // endpoint inherits the configured scheme. Between the two, an
+        // advertised off-origin or http-with-OAuth endpoint is refused here,
+        // BEFORE the bearer fetch and before headers are attached. Derived
+        // endpoints trivially pass - they are the configured URL itself.
+
+        // Bearer fetched BEFORE the write permit is taken (review S3-3,
+        // mirroring the HTTP path): `bearer()` may hit the token endpoint
+        // (seconds) or run an interactive sign-in (minutes), and holding
+        // `epoch_guard` plus a registered response waiter across that stops
+        // every other request and recovery barrier on this transport.
+        // A 401 on the SSE POST is still NOT auto-replayed — the request is
+        // bound to the stream bookkeeping; the grant is rotated for the next.
+        let mut oauth_bearer: Option<String> = None;
+        if let Some(oauth) = &self.oauth {
+            oauth_bearer = Some(oauth.bearer(None).await?);
+        }
 
         // Acquire the epoch permit before registering a response waiter.
         // Cancellation while waiting for the permit is provably pre-write and
@@ -2160,6 +2368,9 @@ impl SharedMcpTransportConn for SseTransport {
         if !has_accept {
             req = req.header("Accept", MCP_STREAMABLE_ACCEPT);
         }
+        if let Some(bearer) = oauth_bearer.as_deref() {
+            req = req.header(reqwest::header::AUTHORIZATION, bearer);
+        }
 
         lifecycle.mark_outcome_unknown(epoch_guard.epoch());
         let resp = req.send().await.map_err(|error| {
@@ -2174,6 +2385,9 @@ impl SharedMcpTransportConn for SseTransport {
             error.context("SSE POST to MCP server failed")
         })?;
         let status = resp.status();
+        // Capture before `resp` is consumed by a successful body read below;
+        // the 401 branch may need it after that move.
+        let www_authenticate = pick_bearer_challenge(resp.headers());
         let mut got_direct = None;
 
         if status.is_success() {
@@ -2231,7 +2445,28 @@ impl SharedMcpTransportConn for SseTransport {
         }
 
         if !status.is_success() {
-            if status.is_redirection() {
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                // A 401 is terminal for this write. Refresh for future
+                // calls without replaying this SSE POST. Redirect responses
+                // also remain terminal; other ambiguous non-success statuses
+                // retain the unknown-outcome classification.
+                lifecycle.mark_completed();
+                if let Some(oauth) = &self.oauth
+                    && let Err(err) = oauth
+                        .on_unauthorized(
+                            www_authenticate.as_deref(),
+                            oauth_bearer.as_deref().unwrap_or_default(),
+                        )
+                        .await
+                {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_attrs(::serde_json::json!({"mcp_oauth": "401-refresh-sse-post"})),
+                        &format!("MCP OAuth refresh after SSE POST 401 failed: {err:#}")
+                    );
+                }
+            } else if status.is_redirection() {
                 lifecycle.mark_completed();
             }
             if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
@@ -2307,13 +2542,15 @@ pub fn create_transport(config: &McpServerConfig) -> Result<Box<dyn McpTransport
     }
 }
 
-pub(crate) fn create_shared_transport(
+pub(crate) fn create_shared_transport_with_oauth(
     config: &McpServerConfig,
+    oauth: Option<TransportOAuth>,
 ) -> Result<Box<dyn SharedMcpTransportConn>> {
     match config.transport {
+        // Stdio is a local child process: no HTTP surface to authorize.
         McpTransport::Stdio => Ok(Box::new(StdioTransport::new(config)?)),
-        McpTransport::Http => Ok(Box::new(HttpTransport::new(config)?)),
-        McpTransport::Sse => Ok(Box::new(SseTransport::new(config)?)),
+        McpTransport::Http => Ok(Box::new(HttpTransport::new_with_oauth(config, oauth)?)),
+        McpTransport::Sse => Ok(Box::new(SseTransport::new_with_oauth(config, oauth)?)),
     }
 }
 
@@ -2928,6 +3165,54 @@ mod tests {
         assert!(message.contains("internal"));
         assert!(message.contains("requires an HTTPS SSE message endpoint"));
         assert!(message.contains("refusing plaintext transport"));
+    }
+
+    #[tokio::test]
+    async fn non_oauth_plain_http_sse_accepts_same_origin_advertised_endpoint() {
+        // Review A1: a pre-existing plain-http private-network SSE server
+        // WITHOUT OAuth must keep working when the stream advertises its own
+        // origin — the https requirement applies only when a bearer rides.
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(
+                {"jsonrpc": "2.0", "id": 1, "result": {}}
+            )))
+            .mount(&server)
+            .await;
+
+        let config = McpServerConfig {
+            name: "sse-plain-http".into(),
+            transport: McpTransport::Sse,
+            url: Some(format!("{}/sse", server.uri())),
+            ..Default::default()
+        };
+        let transport = SseTransport::new(&config).expect("build transport");
+        transport
+            .set_advertised_endpoint_for_test(&format!("{}/messages", server.uri()))
+            .await;
+        transport.conn.lock().await.stream_state = SseStreamState::Unsupported;
+
+        let request = JsonRpcRequest::new(1, "initialize", serde_json::json!({}));
+        let lifecycle = McpRequestLifecycle::uncoordinated(0);
+        let response = SharedMcpTransportConn::send_and_recv(&transport, &request, &lifecycle)
+            .await
+            .expect("plain-http same-origin advertised endpoint must work without OAuth");
+        assert_eq!(response.id, Some(serde_json::json!(1)));
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .expect("received")
+                .iter()
+                .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/messages")
+                .count(),
+            1,
+            "the message POST went to the advertised same-origin endpoint"
+        );
     }
 
     #[test]
@@ -5119,5 +5404,128 @@ Connection: keep-alive\r\n\
         SharedMcpTransportConn::close(transport.as_ref())
             .await
             .expect("close transport");
+    }
+    #[tokio::test]
+    async fn oauth_http_post_redirect_is_not_followed_or_replayed() {
+        // Redirects must never resend an authenticated POST, even to the
+        // same origin. A foreign destination must receive no bearer either.
+        let server = wiremock::MockServer::start().await;
+        let as_ = wiremock::MockServer::start().await;
+        let destination = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/.well-known/oauth-protected-resource/mcp",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "resource": format!("{}/mcp", server.uri()),
+                    "authorization_servers": [as_.uri()],
+                    "bearer_methods_supported": ["header"],
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/.well-known/oauth-authorization-server",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issuer": as_.uri(),
+                    "authorization_endpoint": format!("{}/authorize", as_.uri()),
+                    "token_endpoint": format!("{}/token", as_.uri()),
+                    "grant_types_supported": ["authorization_code", "refresh_token"],
+                    "response_types_supported": ["code"],
+                    "code_challenge_methods_supported": ["S256"],
+                    "token_endpoint_auth_methods_supported": ["none"],
+                })),
+            )
+            .mount(&as_)
+            .await;
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let manager = std::sync::Arc::new(
+            crate::mcp_oauth::McpOAuthManager::with_launcher(
+                tmp.path(),
+                true,
+                std::sync::Arc::new(crate::mcp_oauth::browser::SystemBrowserLauncher),
+            )
+            .expect("manager"),
+        );
+        manager
+            .seed_authorization(
+                &crate::mcp_oauth::CanonicalResource::from_configured(
+                    &reqwest::Url::parse(&format!("{}/mcp", server.uri())).expect("url"),
+                )
+                .expect("canonical"),
+                "cid",
+                &reqwest::Url::parse(&as_.uri()).expect("issuer"),
+                zeroclaw_providers::auth::profiles::TokenSet {
+                    access_token: "at-confine".to_string(),
+                    refresh_token: Some("rt-confine".to_string()),
+                    id_token: None,
+                    expires_at: None,
+                    token_type: Some("Bearer".to_string()),
+                    scope: None,
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
+                },
+            )
+            .await
+            .expect("seed grant");
+
+        let config = McpServerConfig {
+            name: "confine-test".to_string(),
+            transport: zeroclaw_config::schema::McpTransport::Http,
+            url: Some(format!("{}/mcp", server.uri())),
+            oauth: true,
+            ..Default::default()
+        };
+        let oauth = crate::mcp_oauth::TransportOAuth::new(
+            std::sync::Arc::clone(&manager),
+            config.clone(),
+            false,
+        );
+        let transport = HttpTransport::new_with_oauth(&config, Some(oauth)).expect("transport");
+        for location in [
+            format!("{}/moved", server.uri()),
+            format!("{}/moved", destination.uri()),
+        ] {
+            let redirect = wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/mcp"))
+                .and(wiremock::matchers::header(
+                    "Authorization",
+                    "Bearer at-confine",
+                ))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(307).insert_header("location", location),
+                )
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let request = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
+            let lifecycle = McpRequestLifecycle::uncoordinated(0);
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                SharedMcpTransportConn::send_and_recv(&transport, &request, &lifecycle),
+            )
+            .await
+            .expect("must not hang");
+            let err = result.expect_err("redirected POST must fail the request");
+            assert_eq!(
+                err.downcast_ref::<McpHttpStatus>().map(|status| status.0),
+                Some(reqwest::StatusCode::TEMPORARY_REDIRECT)
+            );
+            drop(redirect);
+        }
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|request| request.url.path() != "/moved")
+        );
+        assert!(destination.received_requests().await.unwrap().is_empty());
     }
 }

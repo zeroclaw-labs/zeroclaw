@@ -48,6 +48,7 @@ enum SlashCommandId {
     Browse,
     Help,
     LoadSession,
+    RenameSession,
     Model,
     ModelProvider,
     ReloadContext,
@@ -104,6 +105,11 @@ const LOCAL_COMMANDS: &[LocalCommandDescriptor] = &[
     LocalCommandDescriptor {
         id: SlashCommandId::ModelProvider,
         name: "model-provider",
+        aliases: &[],
+    },
+    LocalCommandDescriptor {
+        id: SlashCommandId::RenameSession,
+        name: "rename-session",
         aliases: &[],
     },
     LocalCommandDescriptor {
@@ -209,6 +215,9 @@ impl SlashCommandRegistry {
             (SlashCommandId::ModelProvider, Some(name)) => SlashCommand::ModelProvider(name),
             (SlashCommandId::Model, None | Some("")) => SlashCommand::ModelPicker,
             (SlashCommandId::Model, Some(name)) => SlashCommand::Model(name),
+            (SlashCommandId::RenameSession, name) => {
+                SlashCommand::RenameSession(name.unwrap_or_default())
+            }
             (SlashCommandId::LoadSession, None | Some("")) => SlashCommand::LoadSessionPicker,
             (SlashCommandId::LoadSession, Some(query)) => SlashCommand::LoadSession(query),
             _ => SlashCommand::NotACommand,
@@ -219,7 +228,10 @@ impl SlashCommandRegistry {
 /// Commands whose completion fills `"<command> "` and waits for an argument
 /// instead of submitting.
 fn command_takes_argument(choice: &str) -> bool {
-    matches!(choice, "/model" | "/model-provider" | "/load-session")
+    matches!(
+        choice,
+        "/model" | "/model-provider" | "/load-session" | "/rename-session"
+    )
 }
 
 fn shared_command_id(id: &str) -> Option<SlashCommandId> {
@@ -269,6 +281,7 @@ pub(crate) enum InputBarAction {
     OpenSessionPicker,
     /// `/load-session <query>` — resolve and resume a saved session.
     LoadSession(String),
+    RenameSession(String),
     /// User typed `/clear-queue [N]`. The input bar doesn't own the queue, so
     /// it hands removal up to the parent. None = clear all; Some(N) = the
     /// 1-based queue position (Some(0) is an invalid-index sentinel).
@@ -325,6 +338,7 @@ enum SlashCommand<'a> {
     OpenHelp,
     /// `/load-session <query>` — resume a saved session by name or id.
     LoadSession(&'a str),
+    RenameSession(&'a str),
     /// `/load-session` (no arg) — open the session picker.
     LoadSessionPicker,
     NotACommand,
@@ -2081,6 +2095,9 @@ impl InputBarState {
                 SlashCommand::RestartSession => InputBarAction::RestartSession,
                 SlashCommand::ReloadContext => InputBarAction::ReloadContext,
                 SlashCommand::ChangeDirectory => InputBarAction::ChangeDirectory,
+                SlashCommand::RenameSession(name) => {
+                    InputBarAction::RenameSession(name.to_string())
+                }
                 SlashCommand::LoadSession(query) => InputBarAction::LoadSession(query.to_string()),
                 SlashCommand::LoadSessionPicker => InputBarAction::OpenSessionPicker,
                 SlashCommand::ToggleThinking => InputBarAction::ToggleThinking,
@@ -4066,6 +4083,7 @@ mod tests {
             "/new",
             "/new-session",
             "/reload-context",
+            "/rename-session",
             "/restart-session",
             "/toggle-thinking",
         ];
