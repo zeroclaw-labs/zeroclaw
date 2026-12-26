@@ -510,6 +510,15 @@ struct MediaCollectionOptions {
     max_audio_bytes: Option<usize>,
 }
 
+/// How an inbound attachment is persisted to the workspace, resolved once
+/// from the provider-loadability contract and media-kind classification.
+#[cfg(feature = "whatsapp-web")]
+#[derive(Debug, Clone, Copy)]
+enum InboundAttachmentPersistKind {
+    Image(&'static str),
+    Document,
+}
+
 #[cfg(feature = "whatsapp-web")]
 #[derive(Clone)]
 struct WhatsAppInboundContext {
@@ -1383,7 +1392,7 @@ impl WhatsAppWebChannel {
             &mut attachments,
         )
         .await;
-        content = Self::persist_inbound_images(
+        content = Self::persist_inbound_attachments(
             context,
             &sender_jid,
             sender_alt.as_ref(),
@@ -1917,13 +1926,82 @@ impl WhatsAppWebChannel {
         format!("{phone_digits}_{id}")
     }
 
-    /// The step after download that keeps a message's images: picks the
-    /// sender's phone number, names the files, saves them and puts their
-    /// markers in the content. Without a workspace, or when the sender has no
-    /// known phone number (a LID only), nothing is written and the content is
-    /// returned unchanged.
+    /// Resolve how an inbound attachment is persisted to the workspace.
+    ///
+    /// Provider-loadable images keep the existing `[IMAGE:<path>]` marker and
+    /// `Image` disposition. Audio and video stay on the transcription /
+    /// media-pipeline path, so they are not persisted here. Everything else
+    /// is saved as `Document`; the provider loader's loadability contract
+    /// (`MediaAttachment::provider_loadable_image_mime`) decides whether an
+    /// image payload belongs in the image path or stays a document, which
+    /// keeps the saved path reachable and tells the media pipeline not to
+    /// re-classify the attachment as an image.
     #[cfg(feature = "whatsapp-web")]
-    async fn persist_inbound_images(
+    fn inbound_attachment_persist_kind(
+        attachment: &MediaAttachment,
+    ) -> Option<InboundAttachmentPersistKind> {
+        if let Some(mime) = attachment.provider_loadable_image_mime() {
+            return Some(InboundAttachmentPersistKind::Image(mime));
+        }
+        match attachment.kind() {
+            zeroclaw_api::media::MediaKind::Audio | zeroclaw_api::media::MediaKind::Video => None,
+            _ => Some(InboundAttachmentPersistKind::Document),
+        }
+    }
+
+    /// Upper bound on a generated document filename inside `whatsapp_files/`,
+    /// including the message-scoped prefix.
+    #[cfg(feature = "whatsapp-web")]
+    const WHATSAPP_SAVED_FILE_NAME_MAX_BYTES: usize = 200;
+
+    /// Sanitize a sender-supplied filename for `whatsapp_files/` and for the
+    /// `[Document: <name>]` marker with an allowlist of alphanumerics, `.`,
+    /// `_`, `-`, and spaces. Everything else is replaced with `_`, leading
+    /// dots are removed, and over-long names are truncated while keeping a
+    /// short extension.
+    #[cfg(feature = "whatsapp-web")]
+    fn sanitize_persisted_document_filename(raw: &str, max_bytes: usize) -> String {
+        let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+        let cleaned: String = base
+            .chars()
+            .map(|ch| {
+                if ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-' | ' ') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let cleaned = cleaned.trim().trim_start_matches('.');
+        if cleaned.is_empty() {
+            return "document".to_string();
+        }
+        if cleaned.len() <= max_bytes {
+            return cleaned.to_string();
+        }
+
+        let ext = Path::new(cleaned)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .filter(|ext| !ext.is_empty() && ext.len() <= 10 && ext.len() < max_bytes)
+            .map(|ext| format!(".{ext}"))
+            .unwrap_or_default();
+        let keep = cleaned.floor_char_boundary(max_bytes.saturating_sub(ext.len()));
+        let truncated = cleaned.get(..keep).unwrap_or_default().trim_end();
+        if truncated.is_empty() {
+            format!("document{ext}")
+        } else {
+            format!("{truncated}{ext}")
+        }
+    }
+
+    /// The step after download that keeps a message's attachments: picks the
+    /// sender's phone number, names the files, saves images and documents and
+    /// puts their markers in the content. Without a workspace, or when the
+    /// sender has no known phone number (a LID only), nothing is written and
+    /// the content is returned unchanged.
+    #[cfg(feature = "whatsapp-web")]
+    async fn persist_inbound_attachments(
         context: &WhatsAppInboundContext,
         sender: &wacore_binary::jid::Jid,
         sender_alt: Option<&wacore_binary::jid::Jid>,
@@ -1940,19 +2018,22 @@ impl WhatsAppWebChannel {
             return content;
         };
         let stem = Self::inbound_file_stem(&phone, message_id);
-        let markers = Self::save_inbound_images(workspace_dir, &stem, attachments).await;
-        Self::content_with_image_markers(content, &markers, content_is_placeholder)
+        let markers = Self::save_inbound_attachments(workspace_dir, &stem, attachments).await;
+        Self::content_with_attachment_markers(content, &markers, content_is_placeholder)
     }
 
     /// Saves every provider-loadable image in `attachments` as
-    /// `<workspace>/whatsapp_files/<stem>_<n>.<ext>` and marks it, the way
+    /// `<workspace>/whatsapp_files/<stem>_<n>.<ext>` and every non-audio/video
+    /// document as `<workspace>/whatsapp_files/<stem>_<n>_<safe-name>`, the way
     /// Telegram saves to `telegram_files/`, so the agent keeps a path to the
-    /// original after the turn. Returns the rendered `[IMAGE:<path>]` markers.
+    /// original after the turn. Returns the rendered markers in attachment
+    /// order: `[IMAGE:<path>]` for images and `[Document: <name>] <path>` for
+    /// documents.
     ///
     /// Best effort: an attachment that cannot be written keeps `marker: None`
     /// and reaches the agent exactly as it did before files were saved.
     #[cfg(feature = "whatsapp-web")]
-    async fn save_inbound_images(
+    async fn save_inbound_attachments(
         workspace_dir: &Path,
         stem: &str,
         attachments: &mut [MediaAttachment],
@@ -1971,7 +2052,7 @@ impl WhatsAppWebChannel {
 
         if !attachments
             .iter()
-            .any(|a| a.provider_loadable_image_mime().is_some())
+            .any(|a| Self::inbound_attachment_persist_kind(a).is_some())
         {
             return Vec::new();
         }
@@ -2000,38 +2081,67 @@ impl WhatsAppWebChannel {
         if !inside {
             warn(
                 &std::io::Error::other("whatsapp_files resolves outside the workspace"),
-                "refusing to save WhatsApp images outside the workspace",
+                "refusing to save WhatsApp attachments outside the workspace",
             );
             return Vec::new();
         }
 
         let mut markers = Vec::new();
         for (n, attachment) in attachments.iter_mut().enumerate() {
-            let Some(mime) = attachment.provider_loadable_image_mime() else {
+            let Some(persistence) = Self::inbound_attachment_persist_kind(attachment) else {
                 continue;
             };
-            let ext = Self::mime_extension(mime, "jpg");
-            let path = save_dir.join(format!("{stem}_{n}.{ext}"));
+            let (path, marker, marker_kind) = match persistence {
+                InboundAttachmentPersistKind::Image(mime) => {
+                    let ext = Self::mime_extension(mime, "jpg");
+                    let path = save_dir.join(format!("{stem}_{n}.{ext}"));
+                    let marker = format!("[IMAGE:{}]", path.display());
+                    (path, marker, zeroclaw_api::media::MarkerKind::Image)
+                }
+                InboundAttachmentPersistKind::Document => {
+                    let prefix = format!("{stem}_{n}_");
+                    let max_name_bytes =
+                        Self::WHATSAPP_SAVED_FILE_NAME_MAX_BYTES.saturating_sub(prefix.len());
+                    let safe_name = Self::sanitize_persisted_document_filename(
+                        &attachment.file_name,
+                        max_name_bytes,
+                    );
+                    let path = save_dir.join(format!("{prefix}{safe_name}"));
+                    let marker = format!("[Document: {safe_name}] {}", path.display());
+                    (path, marker, zeroclaw_api::media::MarkerKind::Document)
+                }
+            };
+            let target = path.display().to_string();
             if let Err(e) = tokio::fs::write(&path, &attachment.data).await {
-                warn(&e, "failed to save WhatsApp image attachment");
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "index": n,
+                            "kind": format!("{marker_kind:?}"),
+                            "file": zeroclaw_runtime::security::scrub(&attachment.file_name),
+                            "error": zeroclaw_runtime::security::scrub(&e.to_string()),
+                        })),
+                    "failed to save WhatsApp attachment"
+                );
                 continue;
             }
-            let target = path.display().to_string();
-            markers.push(format!("[IMAGE:{target}]"));
+            markers.push(marker);
             attachment.marker = Some(zeroclaw_api::media::RenderedMarker {
                 target,
-                kind: zeroclaw_api::media::MarkerKind::Image,
+                kind: marker_kind,
             });
         }
         markers
     }
 
-    /// Puts the saved images' markers in front of the text. A placeholder the
-    /// channel inserted for a media-only message (`[Image]`, `[Sticker]`) is
-    /// replaced, since the marker now says what it said; a caption is kept,
-    /// even one that reads like a placeholder.
+    /// Puts the saved attachments' markers in front of the text. A placeholder
+    /// the channel inserted for a media-only message (`[Image]`, `[Sticker]`,
+    /// `[Document]`) is replaced, since the marker now says what it said; a
+    /// caption is kept, even one that reads like a placeholder.
     #[cfg(feature = "whatsapp-web")]
-    fn content_with_image_markers(
+    fn content_with_attachment_markers(
         content: String,
         markers: &[String],
         content_is_placeholder: bool,
@@ -9357,55 +9467,134 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "whatsapp-web")]
+    fn inbound_document(file_name: &str, mime: &str) -> MediaAttachment {
+        MediaAttachment {
+            file_name: file_name.to_string(),
+            data: vec![b'P', b'D', b'F', b'-', 1, 2, 3, 4],
+            mime_type: Some(mime.to_string()),
+            marker: None,
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn sanitize_persisted_document_filename_strips_marker_and_path_syntax() {
+        assert_eq!(
+            WhatsAppWebChannel::sanitize_persisted_document_filename(
+                "../../nested/report.pdf",
+                200
+            ),
+            "report.pdf"
+        );
+        assert_eq!(
+            WhatsAppWebChannel::sanitize_persisted_document_filename("...[evil]`name`\n.pdf", 200),
+            "_evil__name__.pdf"
+        );
+        assert_eq!(
+            WhatsAppWebChannel::sanitize_persisted_document_filename("report;rm.txt", 200),
+            "report_rm.txt"
+        );
+        assert_eq!(
+            WhatsAppWebChannel::sanitize_persisted_document_filename("a$b|c<d>e:f\"g.txt", 200),
+            "a_b_c_d_e_f_g.txt"
+        );
+        assert_eq!(
+            WhatsAppWebChannel::sanitize_persisted_document_filename("手写 报告.pdf", 200),
+            "手写 报告.pdf"
+        );
+        assert_eq!(
+            WhatsAppWebChannel::sanitize_persisted_document_filename("..", 200),
+            "document"
+        );
+
+        let long = format!("{}.pdf", "a".repeat(250));
+        let safe = WhatsAppWebChannel::sanitize_persisted_document_filename(&long, 40);
+        assert!(safe.len() <= 40, "length cap must hold: {safe}");
+        assert!(safe.ends_with(".pdf"), "extension must survive: {safe}");
+    }
+
     #[tokio::test]
     #[cfg(feature = "whatsapp-web")]
-    async fn save_inbound_images_writes_and_marks_loadable_images() {
+    async fn save_inbound_attachments_writes_and_marks_images_and_documents() {
         let workspace = tempfile::tempdir().unwrap();
         let mut attachments = vec![
             inbound_image("whatsapp-image.jpg", "image/jpeg"),
+            inbound_document("report.pdf", "application/pdf"),
+            inbound_document("scan.heic", "image/heic"),
             MediaAttachment {
                 file_name: "whatsapp-video.mp4".to_string(),
                 data: vec![0, 0, 0, 0x18],
                 mime_type: Some("video/mp4".to_string()),
                 marker: None,
             },
+            MediaAttachment {
+                file_name: "voice.ogg".to_string(),
+                data: vec![b'O', b'g', b'g', b'S'],
+                mime_type: Some("audio/ogg".to_string()),
+                marker: None,
+            },
         ];
 
-        let markers = WhatsAppWebChannel::save_inbound_images(
+        let markers = WhatsAppWebChannel::save_inbound_attachments(
             workspace.path(),
             "15551234567_3EB0",
             &mut attachments,
         )
         .await;
 
-        let expected = workspace
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join("whatsapp_files/15551234567_3EB0_0.jpg");
-        assert_eq!(std::fs::read(&expected).unwrap(), attachments[0].data);
-        assert_eq!(markers, vec![format!("[IMAGE:{}]", expected.display())]);
-        let marker = attachments[0].marker.as_ref().expect("image is marked");
-        assert_eq!(marker.target, expected.display().to_string());
-        assert_eq!(marker.kind, zeroclaw_api::media::MarkerKind::Image);
-        assert!(attachments[1].marker.is_none(), "video stays in memory");
+        let canonical = workspace.path().canonicalize().unwrap();
+        let image_path = canonical.join("whatsapp_files/15551234567_3EB0_0.jpg");
+        let document_path = canonical.join("whatsapp_files/15551234567_3EB0_1_report.pdf");
+        let heic_path = canonical.join("whatsapp_files/15551234567_3EB0_2_scan.heic");
+        assert_eq!(std::fs::read(&image_path).unwrap(), attachments[0].data);
+        assert_eq!(std::fs::read(&document_path).unwrap(), attachments[1].data);
+        assert_eq!(std::fs::read(&heic_path).unwrap(), attachments[2].data);
+        assert_eq!(
+            markers,
+            vec![
+                format!("[IMAGE:{}]", image_path.display()),
+                format!("[Document: report.pdf] {}", document_path.display()),
+                format!("[Document: scan.heic] {}", heic_path.display()),
+            ]
+        );
+
+        let image_marker = attachments[0].marker.as_ref().expect("image is marked");
+        assert_eq!(image_marker.target, image_path.display().to_string());
+        assert_eq!(image_marker.kind, zeroclaw_api::media::MarkerKind::Image);
+        let document_marker = attachments[1].marker.as_ref().expect("document is marked");
+        assert_eq!(document_marker.target, document_path.display().to_string());
+        assert_eq!(
+            document_marker.kind,
+            zeroclaw_api::media::MarkerKind::Document
+        );
+        let heic_marker = attachments[2]
+            .marker
+            .as_ref()
+            .expect("non-loadable image document is marked");
+        assert_eq!(heic_marker.kind, zeroclaw_api::media::MarkerKind::Document);
+        assert!(attachments[3].marker.is_none(), "video stays in memory");
+        assert!(attachments[4].marker.is_none(), "audio stays in memory");
         assert_eq!(
             std::fs::read_dir(workspace.path().join("whatsapp_files"))
                 .unwrap()
                 .count(),
-            1
+            3
         );
     }
 
     #[tokio::test]
     #[cfg(feature = "whatsapp-web")]
-    async fn save_inbound_images_failure_leaves_the_attachment_in_memory() {
+    async fn save_inbound_attachments_failure_leaves_the_attachment_in_memory() {
         let workspace = tempfile::tempdir().unwrap();
         // A file where the directory should be makes create_dir_all fail.
         std::fs::write(workspace.path().join("whatsapp_files"), b"").unwrap();
-        let mut attachments = vec![inbound_image("whatsapp-image.jpg", "image/jpeg")];
+        let mut attachments = vec![
+            inbound_image("whatsapp-image.jpg", "image/jpeg"),
+            inbound_document("report.pdf", "application/pdf"),
+        ];
 
-        let markers = WhatsAppWebChannel::save_inbound_images(
+        let markers = WhatsAppWebChannel::save_inbound_attachments(
             workspace.path(),
             "15551234567_X",
             &mut attachments,
@@ -9414,25 +9603,54 @@ mod tests {
 
         assert!(markers.is_empty());
         assert!(attachments[0].marker.is_none());
-        assert_eq!(attachments[0].data.len(), 8, "bytes are still delivered");
+        assert!(attachments[1].marker.is_none());
+        assert_eq!(
+            attachments[0].data.len(),
+            8,
+            "image bytes are still delivered"
+        );
+        assert_eq!(
+            attachments[1].data.len(),
+            8,
+            "document bytes are still delivered"
+        );
     }
 
     #[test]
     #[cfg(feature = "whatsapp-web")]
-    fn content_with_image_markers_replaces_only_the_placeholder() {
+    fn content_with_attachment_markers_replaces_only_the_placeholder() {
         let markers = vec!["[IMAGE:/ws/whatsapp_files/1_a_0.jpg]".to_string()];
 
         assert_eq!(
-            WhatsAppWebChannel::content_with_image_markers("[Image]".to_string(), &markers, true),
+            WhatsAppWebChannel::content_with_attachment_markers(
+                "[Image]".to_string(),
+                &markers,
+                true
+            ),
             "[IMAGE:/ws/whatsapp_files/1_a_0.jpg]"
         );
         assert_eq!(
-            WhatsAppWebChannel::content_with_image_markers("log this".to_string(), &markers, false),
+            WhatsAppWebChannel::content_with_attachment_markers(
+                "log this".to_string(),
+                &markers,
+                false
+            ),
             "[IMAGE:/ws/whatsapp_files/1_a_0.jpg]\n\nlog this"
         );
         assert_eq!(
-            WhatsAppWebChannel::content_with_image_markers("[Image]".to_string(), &[], true),
+            WhatsAppWebChannel::content_with_attachment_markers("[Image]".to_string(), &[], true),
             "[Image]"
+        );
+
+        let document_marker =
+            vec!["[Document: report.pdf] /ws/whatsapp_files/1_a_0_report.pdf".to_string()];
+        assert_eq!(
+            WhatsAppWebChannel::content_with_attachment_markers(
+                "[Document]".to_string(),
+                &document_marker,
+                true
+            ),
+            "[Document: report.pdf] /ws/whatsapp_files/1_a_0_report.pdf"
         );
     }
 
@@ -9444,7 +9662,11 @@ mod tests {
         let markers = vec!["[IMAGE:/ws/whatsapp_files/1_a_0.jpg]".to_string()];
 
         assert_eq!(
-            WhatsAppWebChannel::content_with_image_markers("[Image]".to_string(), &markers, false),
+            WhatsAppWebChannel::content_with_attachment_markers(
+                "[Image]".to_string(),
+                &markers,
+                false
+            ),
             "[IMAGE:/ws/whatsapp_files/1_a_0.jpg]\n\n[Image]"
         );
     }
@@ -9480,12 +9702,12 @@ mod tests {
     /// the handler stops saving images or stops rewriting the content.
     #[tokio::test]
     #[cfg(feature = "whatsapp-web")]
-    async fn persist_inbound_images_saves_for_a_phone_number_sender() {
+    async fn persist_inbound_attachments_saves_for_a_phone_number_sender() {
         let workspace = tempfile::tempdir().unwrap();
         let context = image_context(Some(workspace.path().to_path_buf()));
         let mut attachments = vec![inbound_image("whatsapp-image.jpg", "image/jpeg")];
 
-        let content = WhatsAppWebChannel::persist_inbound_images(
+        let content = WhatsAppWebChannel::persist_inbound_attachments(
             &context,
             &Jid::pn("15551234567"),
             None,
@@ -9507,14 +9729,58 @@ mod tests {
         assert!(attachments[0].marker.is_some());
     }
 
+    /// A document-only message gets its placeholder replaced by the saved
+    /// `[Document: name] path` marker so the model can reach the bytes.
     #[tokio::test]
     #[cfg(feature = "whatsapp-web")]
-    async fn persist_inbound_images_writes_nothing_for_a_lid_only_sender() {
+    async fn persist_inbound_attachments_saves_and_marks_a_document() {
         let workspace = tempfile::tempdir().unwrap();
         let context = image_context(Some(workspace.path().to_path_buf()));
-        let mut attachments = vec![inbound_image("whatsapp-image.jpg", "image/jpeg")];
+        let mut attachments = vec![inbound_document("report.pdf", "application/pdf")];
+        let placeholder = inbound_content(&captioned_media("document", None));
+        assert_eq!(
+            placeholder, "[Document]",
+            "the handler's placeholder is what the marker replaces"
+        );
 
-        let content = WhatsAppWebChannel::persist_inbound_images(
+        let content = WhatsAppWebChannel::persist_inbound_attachments(
+            &context,
+            &Jid::pn("15551234567"),
+            None,
+            None,
+            "3EB0.A1",
+            placeholder,
+            true,
+            &mut attachments,
+        )
+        .await;
+
+        let saved = workspace
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("whatsapp_files/15551234567_3EB0A1_0_report.pdf");
+        assert_eq!(std::fs::read(&saved).unwrap(), attachments[0].data);
+        assert_eq!(
+            content,
+            format!("[Document: report.pdf] {}", saved.display())
+        );
+        let marker = attachments[0].marker.as_ref().expect("document is marked");
+        assert_eq!(marker.target, saved.display().to_string());
+        assert_eq!(marker.kind, zeroclaw_api::media::MarkerKind::Document);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn persist_inbound_attachments_writes_nothing_for_a_lid_only_sender() {
+        let workspace = tempfile::tempdir().unwrap();
+        let context = image_context(Some(workspace.path().to_path_buf()));
+        let mut attachments = vec![
+            inbound_image("whatsapp-image.jpg", "image/jpeg"),
+            inbound_document("report.pdf", "application/pdf"),
+        ];
+
+        let content = WhatsAppWebChannel::persist_inbound_attachments(
             &context,
             &Jid::lid("999"),
             None,
@@ -9528,16 +9794,17 @@ mod tests {
 
         assert_eq!(content, "[Image]");
         assert!(attachments[0].marker.is_none());
+        assert!(attachments[1].marker.is_none());
         assert!(!workspace.path().join("whatsapp_files").exists());
     }
 
     #[tokio::test]
     #[cfg(feature = "whatsapp-web")]
-    async fn persist_inbound_images_without_a_workspace_changes_nothing() {
+    async fn persist_inbound_attachments_without_a_workspace_changes_nothing() {
         let context = image_context(None);
         let mut attachments = vec![inbound_image("whatsapp-image.jpg", "image/jpeg")];
 
-        let content = WhatsAppWebChannel::persist_inbound_images(
+        let content = WhatsAppWebChannel::persist_inbound_attachments(
             &context,
             &Jid::pn("15551234567"),
             None,
@@ -9554,17 +9821,20 @@ mod tests {
     }
 
     /// A symlink planted at `whatsapp_files` is not followed out of the
-    /// workspace; the image stays in memory instead.
+    /// workspace; the attachment stays in memory instead.
     #[cfg(all(unix, feature = "whatsapp-web"))]
     #[tokio::test]
-    async fn save_inbound_images_refuses_a_directory_outside_the_workspace() {
+    async fn save_inbound_attachments_refuses_a_directory_outside_the_workspace() {
         let workspace = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), workspace.path().join("whatsapp_files"))
             .unwrap();
-        let mut attachments = vec![inbound_image("whatsapp-image.jpg", "image/jpeg")];
+        let mut attachments = vec![
+            inbound_image("whatsapp-image.jpg", "image/jpeg"),
+            inbound_document("report.pdf", "application/pdf"),
+        ];
 
-        let markers = WhatsAppWebChannel::save_inbound_images(
+        let markers = WhatsAppWebChannel::save_inbound_attachments(
             workspace.path(),
             "15551234567_X",
             &mut attachments,
@@ -9573,6 +9843,7 @@ mod tests {
 
         assert!(markers.is_empty());
         assert!(attachments[0].marker.is_none());
+        assert!(attachments[1].marker.is_none());
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
