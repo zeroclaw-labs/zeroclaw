@@ -10842,7 +10842,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), "exa" (requires API key), or "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "tinyfish" (requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), "exa" (requires API key), or "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Subscription model to use only for the explicit "codex" search backend.
@@ -10927,6 +10927,12 @@ pub struct WebSearchConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub searchapi_api_key: Option<String>,
+    /// TinyFish Search API key (required if search_provider is `"tinyfish"`). Obtain at <https://agent.tinyfish.ai/api-keys>.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub tinyfish_api_key: Option<String>,
     /// Perplexity Search API key (required if search_provider is `"perplexity"`). Obtain at <https://console.perplexity.ai>.
     #[serde(default)]
     #[secret]
@@ -11001,6 +11007,7 @@ impl Default for WebSearchConfig {
             autom_engine: None,
             sofya_api_key: None,
             searchapi_api_key: None,
+            tinyfish_api_key: None,
             perplexity_api_key: None,
             deepseek_api_key: None,
             exa_api_key: None,
@@ -38927,6 +38934,7 @@ enabled = true
             "",
             "sofya",
             "searchapi",
+            "tinyfish",
         ] {
             config.web_search.search_provider = name.into();
             config

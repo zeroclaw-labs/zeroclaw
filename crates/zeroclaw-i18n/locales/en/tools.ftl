@@ -413,6 +413,13 @@ tool-web-search-tool-error-searchapi-config-parse-line = , line={ $line }
 tool-web-search-tool-error-searchapi-invalid-response = Invalid SearchApi API response
 tool-web-search-tool-error-searchapi-api = SearchApi returned an error: { $message }
 tool-web-search-tool-searchapi-no-title = No title
+tool-web-search-tool-error-tinyfish-api-key-not-configured = TinyFish API key not configured. Set [web_search] tinyfish_api_key in config.toml (or ZEROCLAW_web_search__tinyfish_api_key). Obtain one at https://agent.tinyfish.ai/api-keys
+tool-web-search-tool-error-tinyfish-api-key-decrypted-empty = TinyFish API key not configured (decrypted value is empty)
+tool-web-search-tool-error-tinyfish-config-read = Failed to read config file { $path } for TinyFish API key: { $error }
+tool-web-search-tool-error-tinyfish-config-parse = Failed to parse config file { $path } for TinyFish API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-tinyfish-config-parse-line = , line={ $line }
+tool-web-search-tool-error-tinyfish-invalid-response = Invalid TinyFish API response
+tool-web-search-tool-tinyfish-no-title = No title
 tool-web-search-tool-error-perplexity-api-key-not-configured = Perplexity API key not configured. Set [web_search] perplexity_api_key in config.toml (or ZEROCLAW_web_search__perplexity_api_key). Obtain one at https://console.perplexity.ai
 tool-web-search-tool-error-perplexity-api-key-decrypted-empty = Perplexity API key not configured (decrypted value is empty)
 tool-web-search-tool-error-perplexity-config-read = Failed to read config file { $path } for Perplexity API key: { $error }
