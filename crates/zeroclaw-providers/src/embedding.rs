@@ -1,5 +1,10 @@
+use std::num::NonZeroU64;
+
 use async_trait::async_trait;
 use zeroclaw_api::embedding::EmbeddingProvider;
+use zeroclaw_config::provider_registry::Override;
+
+use crate::transport::HttpTransportConfig;
 
 /// The text embedded for a search query: `prefix` followed by the query, or
 /// the query unchanged when no prefix is configured. The prefixed text is also
@@ -34,71 +39,39 @@ impl EmbeddingProvider for NoopEmbedding {
 // ── OpenAI-compatible embedding model_provider ─────────────────────
 
 pub struct OpenAiEmbedding {
-    base_url: String,
-    api_key: String,
+    transport: HttpTransportConfig,
     model: String,
     dims: usize,
-    request_timeout_secs: u64,
 }
 
 /// Upper bound on one embedding request. Recall waits for the query
 /// embedding before a turn starts, so an embedder that never answers has to
 /// fail rather than hold the turn indefinitely.
 const EMBEDDING_REQUEST_TIMEOUT_SECS: u64 = 60;
-const EMBEDDING_CONNECT_TIMEOUT_SECS: u64 = 10;
 
 impl OpenAiEmbedding {
     pub fn new(base_url: &str, api_key: &str, model: &str, dims: usize) -> Self {
+        let mut transport = HttpTransportConfig::with_base_url(
+            base_url.trim_end_matches('/'),
+            Some(api_key.to_string()),
+        );
+        transport.request_timeout_secs =
+            NonZeroU64::new(EMBEDDING_REQUEST_TIMEOUT_SECS).map(Override::Set);
         Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
-            api_key: api_key.to_string(),
+            transport,
             model: model.to_string(),
             dims,
-            request_timeout_secs: EMBEDDING_REQUEST_TIMEOUT_SECS,
         }
     }
 
     #[cfg(test)]
     fn with_request_timeout_secs(mut self, secs: u64) -> Self {
-        self.request_timeout_secs = secs;
+        self.transport.request_timeout_secs = NonZeroU64::new(secs).map(Override::Set);
         self
     }
 
-    fn http_client(&self) -> reqwest::Client {
-        zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
-            "memory.embeddings",
-            self.request_timeout_secs,
-            EMBEDDING_CONNECT_TIMEOUT_SECS,
-        )
-    }
-
-    fn has_explicit_api_path(&self) -> bool {
-        let Ok(url) = reqwest::Url::parse(&self.base_url) else {
-            return false;
-        };
-
-        let path = url.path().trim_end_matches('/');
-        !path.is_empty() && path != "/"
-    }
-
-    fn has_embeddings_endpoint(&self) -> bool {
-        let Ok(url) = reqwest::Url::parse(&self.base_url) else {
-            return false;
-        };
-
-        url.path().trim_end_matches('/').ends_with("/embeddings")
-    }
-
-    fn embeddings_url(&self) -> String {
-        if self.has_embeddings_endpoint() {
-            return self.base_url.clone();
-        }
-
-        if self.has_explicit_api_path() {
-            format!("{}/embeddings", self.base_url)
-        } else {
-            format!("{}/v1/embeddings", self.base_url)
-        }
+    fn embeddings_url(&self) -> anyhow::Result<String> {
+        self.transport.endpoint("embeddings")
     }
 }
 
@@ -117,61 +90,24 @@ impl EmbeddingProvider for OpenAiEmbedding {
             return Ok(Vec::new());
         }
 
-        let body = serde_json::json!({
-            "model": self.model,
-            "input": texts,
-        });
+        let body = crate::protocols::openai::embedding::EmbeddingRequest {
+            model: &self.model,
+            input: texts,
+        };
 
+        let client = self.transport.client(
+            std::time::Duration::from_secs(EMBEDDING_REQUEST_TIMEOUT_SECS),
+            "memory.embeddings",
+        )?;
         let resp = self
-            .http_client()
-            .post(self.embeddings_url())
-            .header("Authorization", format!("Bearer {}", self.api_key))
+            .transport
+            .bearer(client.post(self.embeddings_url()?))
             .header("Content-Type", "application/json")
             .json(&body)
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Embedding API error {status}: {text}");
-        }
-
-        let json: serde_json::Value = resp.json().await?;
-        let data = json.get("data").and_then(|d| d.as_array()).ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                "embedding response missing 'data' field"
-            );
-            anyhow::Error::msg("Invalid embedding response: missing 'data'")
-        })?;
-
-        let mut embeddings = Vec::with_capacity(data.len());
-        for item in data {
-            let embedding = item
-                .get("embedding")
-                .and_then(|e| e.as_array())
-                .ok_or_else(|| {
-                    ::zeroclaw_log::record!(
-                        ERROR,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                        "embedding response item missing 'embedding' array"
-                    );
-                    anyhow::Error::msg("Invalid embedding item")
-                })?;
-
-            let vec: Vec<f32> = embedding
-                .iter()
-                .filter_map(|v| v.as_f64().map(|f| f as f32))
-                .collect();
-
-            embeddings.push(vec);
-        }
-
-        Ok(embeddings)
+        crate::protocols::openai::embedding::vectors(resp, texts.len(), None).await
     }
 }
 
@@ -351,7 +287,7 @@ mod tests {
     #[test]
     fn openai_trailing_slash_stripped() {
         let p = OpenAiEmbedding::new("https://api.openai.com/", "key", "model", 1536);
-        assert_eq!(p.base_url, "https://api.openai.com");
+        assert_eq!(p.transport.base_url, "https://api.openai.com");
     }
 
     #[test]
@@ -369,7 +305,7 @@ mod tests {
             1536,
         );
         assert_eq!(
-            p.embeddings_url(),
+            p.embeddings_url().unwrap(),
             "https://openrouter.ai/api/v1/embeddings"
         );
     }
@@ -377,13 +313,19 @@ mod tests {
     #[test]
     fn embeddings_url_standard_openai() {
         let p = OpenAiEmbedding::new("https://api.openai.com", "key", "model", 1536);
-        assert_eq!(p.embeddings_url(), "https://api.openai.com/v1/embeddings");
+        assert_eq!(
+            p.embeddings_url().unwrap(),
+            "https://api.openai.com/v1/embeddings"
+        );
     }
 
     #[test]
     fn embeddings_url_base_with_v1_no_duplicate() {
         let p = OpenAiEmbedding::new("https://api.example.com/v1", "key", "model", 1536);
-        assert_eq!(p.embeddings_url(), "https://api.example.com/v1/embeddings");
+        assert_eq!(
+            p.embeddings_url().unwrap(),
+            "https://api.example.com/v1/embeddings"
+        );
     }
 
     #[test]
@@ -395,7 +337,7 @@ mod tests {
             1536,
         );
         assert_eq!(
-            p.embeddings_url(),
+            p.embeddings_url().unwrap(),
             "https://api.example.com/api/coding/v3/embeddings"
         );
     }
@@ -409,7 +351,7 @@ mod tests {
             1536,
         );
         assert_eq!(
-            p.embeddings_url(),
+            p.embeddings_url().unwrap(),
             "https://my-api.example.com/api/v2/embeddings"
         );
     }
