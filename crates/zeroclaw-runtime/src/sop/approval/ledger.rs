@@ -1,4 +1,4 @@
-//! The append-only approval ledger entry, mapped onto EPIC B's `SopEventRecord`.
+//! The append-only approval ledger entry, mapped onto the run store's `SopEventRecord`.
 
 use serde::{Deserialize, Serialize};
 
@@ -48,7 +48,7 @@ pub struct GateLedgerEntry {
 }
 
 impl GateLedgerEntry {
-    /// Map onto EPIC B's append-only `SopEventRecord`. `seq` is assigned by the
+    /// Map onto the run store's append-only `SopEventRecord`. `seq` is assigned by the
     /// store at `append_event` time (left 0 here). `actor` is the principal's
     /// best-effort identity (falling back to the source label); `reason` carries a
     /// deny reason when present; `payload` records source/channel/step/decision.

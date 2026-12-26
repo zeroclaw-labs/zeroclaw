@@ -1,3 +1,34 @@
+/// Preview cleanup is optional and bounded. It must not turn a dropped final
+/// into an error that the orchestrator could retry through another modality.
+pub(crate) async fn cancel_draft_best_effort(
+    channel: &dyn zeroclaw_api::channel::Channel,
+    recipient: &str,
+    message_id: &str,
+) {
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        channel.cancel_draft(recipient, message_id),
+    )
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            ::zeroclaw_log::record!(WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&error.to_string())})),
+                "Draft preview cleanup failed"
+            );
+        }
+        Err(_) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                "Draft preview cleanup timed out"
+            );
+        }
+    }
+}
+
 #[cfg(any(
     test,
     feature = "channel-discord",
@@ -108,13 +139,11 @@ pub(crate) fn localized_lifecycle_progress(event: ProgressEvent) -> String {
 
 /// Truncate a string to `max_chars` Unicode characters, appending "..." if truncated.
 pub fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
-    match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => {
-            let truncated = &s[..idx];
-            format!("{}...", truncated.trim_end())
-        }
-        None => s.to_string(),
+    if s.chars().nth(max_chars).is_none() {
+        return s.to_string();
     }
+    let truncated: String = s.chars().take(max_chars).collect();
+    format!("{}...", truncated.trim_end())
 }
 
 /// Returns the largest UTF-8 character boundary at or before `max_bytes`.
@@ -125,6 +154,85 @@ pub fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
 pub fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     // Keep downstream callers source-compatible without retaining duplicate boundary logic.
     s.floor_char_boundary(max_bytes)
+}
+
+/// Check a marker path before resolving it on disk. Returns the candidate and
+/// its lexically normalized path relative to the workspace. Callers resolving
+/// the candidate must also check canonical containment for symlinks.
+#[cfg(any(
+    test,
+    feature = "channel-discord",
+    feature = "channel-lark",
+    feature = "channel-matrix",
+    feature = "channel-qq",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-telegram",
+    feature = "whatsapp-web"
+))]
+pub(crate) fn check_workspace_attachment_path(
+    target: &std::path::Path,
+    workspace: &std::path::Path,
+    workspace_canon: &std::path::Path,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    use std::path::{Component, Path, Prefix};
+    use zeroclaw_config::paths::normalize_lexical;
+
+    // Reject Windows network and device spellings even where Path treats
+    // backslashes as filename characters. Allow verbatim disk paths.
+    let raw = target.as_os_str().as_encoded_bytes();
+    let has_namespace_prefix = matches!(raw, [b'\\' | b'/', b'\\' | b'/', ..]);
+    let is_verbatim_disk = matches!(
+        raw,
+        [b'\\', b'\\', b'?', b'\\', drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()
+    );
+    if has_namespace_prefix && !is_verbatim_disk {
+        return None;
+    }
+
+    let has_local_prefix = |path: &Path| {
+        !matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    };
+    if !has_local_prefix(target) {
+        return None;
+    }
+    let candidate = workspace_canon.join(target);
+    if !has_local_prefix(&candidate) {
+        return None;
+    }
+
+    let normalized = normalize_lexical(&candidate);
+    let workspace_norm = normalize_lexical(workspace);
+    let relative = [workspace_canon, &workspace_norm]
+        .into_iter()
+        .filter(|root| root.is_absolute())
+        .find_map(|root| {
+            if let Ok(relative) = normalized.strip_prefix(root) {
+                return Some(relative);
+            }
+            #[cfg(windows)]
+            {
+                // Canonical paths use a verbatim drive prefix. Compare the
+                // drive and remaining components to accept either spelling.
+                let drive = |component| match component {
+                    Some(Component::Prefix(prefix)) => match prefix.kind() {
+                        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let mut target = normalized.components();
+                let mut root = root.components();
+                if drive(target.next())? == drive(root.next())?
+                    && root.all(|component| target.next() == Some(component))
+                {
+                    return Some(target.as_path());
+                }
+            }
+            None
+        })?;
+    Some((candidate, relative.to_path_buf()))
 }
 
 #[cfg(any(test, feature = "channel-qq", feature = "channel-telegram"))]
@@ -148,95 +256,29 @@ pub(crate) fn read_workspace_attachment_limited(
     use cap_std::ambient_authority;
     use cap_std::fs::Dir;
     use std::io::Read;
-    use std::path::{Component, Path, PathBuf};
-
-    fn normalize_lexical(path: &Path) -> PathBuf {
-        let mut normalized = PathBuf::new();
-        for comp in path.components() {
-            match comp {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    normalized.pop();
-                }
-                other => normalized.push(other.as_os_str()),
-            }
-        }
-        normalized
-    }
+    use std::path::Path;
 
     let workspace_dir = workspace_dir.ok_or_else(|| {
         anyhow::Error::msg(
             "workspace directory is not configured; cannot send local attachment path",
         )
     })?;
-    let workspace_norm = normalize_lexical(workspace_dir);
     let workspace_canon = std::fs::canonicalize(workspace_dir).with_context(|| {
         format!(
             "workspace_dir {} could not be canonicalized",
             workspace_dir.display()
         )
     })?;
-    let root_dir =
-        Dir::open_ambient_dir(&workspace_canon, ambient_authority()).with_context(|| {
+    let target = raw_target.trim();
+    let target = target.strip_prefix("file://").unwrap_or(target);
+    let target = Path::new(target.strip_prefix("/workspace/").unwrap_or(target));
+    let (_, rel_path) = check_workspace_attachment_path(target, workspace_dir, &workspace_canon)
+        .with_context(|| {
             format!(
-                "workspace_dir {} could not be opened",
+                "attachment path {raw_target} resolves outside workspace {}",
                 workspace_canon.display()
             )
         })?;
-
-    let target = raw_target.trim();
-    let target = target.strip_prefix("file://").unwrap_or(target);
-
-    let rel_path: PathBuf = if let Some(rel) = target.strip_prefix("/workspace/") {
-        let candidate = normalize_lexical(&workspace_canon.join(rel));
-        candidate
-            .strip_prefix(&workspace_canon)
-            .map(Path::to_path_buf)
-            .map_err(|_| {
-                anyhow::Error::msg(format!(
-                    "attachment path {raw_target} resolves outside workspace {}",
-                    workspace_canon.display()
-                ))
-            })?
-    } else {
-        let raw_path = Path::new(target);
-        if raw_path.is_absolute() {
-            // Try matching against both the canonical workspace prefix and the
-            // lexically normalized configured workspace prefix so symlinked
-            // workspaces (e.g. macOS `/var` -> `/private/var`, bind mounts) and
-            // Windows `\\?\C:\...` vs `C:\...` paths resolve cleanly before
-            // `cap-std` enforces strict handle confinement.
-            let norm_abs = normalize_lexical(raw_path);
-            norm_abs
-                .strip_prefix(&workspace_canon)
-                .or_else(|_| norm_abs.strip_prefix(&workspace_norm))
-                .map(Path::to_path_buf)
-                .or_else(|_| {
-                    let canon = std::fs::canonicalize(&norm_abs)?;
-                    canon
-                        .strip_prefix(&workspace_canon)
-                        .map(Path::to_path_buf)
-                        .map_err(anyhow::Error::from)
-                })
-                .map_err(|_| {
-                    anyhow::Error::msg(format!(
-                        "attachment path {raw_target} resolves outside workspace {}",
-                        workspace_canon.display()
-                    ))
-                })?
-        } else {
-            let candidate = normalize_lexical(&workspace_canon.join(raw_path));
-            candidate
-                .strip_prefix(&workspace_canon)
-                .map(Path::to_path_buf)
-                .map_err(|_| {
-                    anyhow::Error::msg(format!(
-                        "attachment path {raw_target} resolves outside workspace {}",
-                        workspace_canon.display()
-                    ))
-                })?
-        }
-    };
 
     if rel_path.as_os_str().is_empty() {
         anyhow::bail!("attachment path is not a regular file: {raw_target}");
@@ -247,6 +289,13 @@ pub(crate) fn read_workspace_attachment_limited(
     // a pre-existing or concurrently swapped FIFO/special file always returns
     // promptly without blocking a worker thread, then verify `is_file()` and
     // read bounded bytes directly from that exact file handle.
+    let root_dir =
+        Dir::open_ambient_dir(&workspace_canon, ambient_authority()).with_context(|| {
+            format!(
+                "workspace_dir {} could not be opened",
+                workspace_canon.display()
+            )
+        })?;
     let mut open_opts = cap_std::fs::OpenOptions::new();
     open_opts.read(true);
     #[cfg(unix)]
@@ -293,11 +342,56 @@ pub(crate) fn read_workspace_attachment_limited(
     Ok(OpenedWorkspaceAttachment { file_name, bytes })
 }
 
-#[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
-pub(crate) async fn read_response_body_limited(
+/// Pull at most `max_bytes` of the response body, returning what was read and
+/// whether the body continued past the limit.
+///
+/// The limit is applied while reading, so a server that keeps streaming cannot
+/// grow the buffer past `max_bytes`; callers that want the rest of the body
+/// rejected must use [`read_response_body_limited`].
+pub(crate) async fn read_response_body_capped(
     mut response: reqwest::Response,
     max_bytes: u64,
+) -> anyhow::Result<(Vec<u8>, bool)> {
+    let mut body = Vec::new();
+
+    while let Some(chunk) = response.chunk().await? {
+        let remaining = max_bytes.saturating_sub(u64::try_from(body.len()).unwrap_or(u64::MAX));
+        let room = usize::try_from(remaining).unwrap_or(usize::MAX);
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    Ok((body, false))
+}
+
+/// Read at most `max_bytes` of the response body, dropping anything past the limit.
+pub(crate) async fn read_response_body_truncated(
+    response: reqwest::Response,
+    max_bytes: u64,
 ) -> anyhow::Result<Vec<u8>> {
+    let (body, _truncated) = read_response_body_capped(response, max_bytes).await?;
+    Ok(body)
+}
+
+#[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
+pub(crate) async fn read_response_body_limited(
+    response: reqwest::Response,
+    mut max_bytes: u64,
+) -> anyhow::Result<Vec<u8>> {
+    read_response_body_with_budget(response, &mut max_bytes).await
+}
+
+/// A declared oversize costs nothing. Once streaming starts, reserve the
+/// remaining budget and refund unused bytes only after a complete read.
+#[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
+pub(crate) async fn read_response_body_with_budget(
+    response: reqwest::Response,
+    budget: &mut u64,
+) -> anyhow::Result<Vec<u8>> {
+    let max_bytes = *budget;
     if let Some(content_length) = response.content_length()
         && content_length > max_bytes
     {
@@ -306,23 +400,17 @@ pub(crate) async fn read_response_body_limited(
         );
     }
 
-    let mut body = Vec::new();
-
-    while let Some(chunk) = response.chunk().await? {
-        let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-        let next_len = u64::try_from(body.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(chunk_len);
-        if next_len > max_bytes {
-            anyhow::bail!("response body exceeds {max_bytes}-byte limit");
-        }
-        body.extend_from_slice(&chunk);
+    *budget = 0;
+    let (body, truncated) = read_response_body_capped(response, max_bytes).await?;
+    if truncated {
+        anyhow::bail!("response body exceeds {max_bytes}-byte limit");
     }
 
+    *budget = max_bytes - body.len() as u64;
     Ok(body)
 }
 
-#[cfg(all(test, any(feature = "channel-mattermost", feature = "channel-qq")))]
+#[cfg(test)]
 pub(crate) async fn spawn_raw_http_response(
     raw_response: Vec<u8>,
     hold_open: bool,
@@ -347,178 +435,10 @@ pub(crate) async fn spawn_raw_http_response(
 
 pub const BLOCK_KIT_PREFIX: &str = "__ZEROCLAW_BLOCK_KIT__";
 
+/// Strip tool-call envelopes (`<tool_call>`, `<function_calls>` and the other
+/// dialects the orchestrator recognises) from text before a channel delivers it.
 pub fn strip_tool_call_tags(message: &str) -> String {
-    const TOOL_CALL_OPEN_TAGS: [&str; 7] = [
-        "<function_calls>",
-        "<function_call>",
-        "<tool_call>",
-        "<toolcall>",
-        "<tool-call>",
-        "<tool>",
-        "<invoke>",
-    ];
-
-    fn find_first_tag<'a>(haystack: &str, tags: &'a [&'a str]) -> Option<(usize, &'a str)> {
-        tags.iter()
-            .filter_map(|tag| haystack.find(tag).map(|idx| (idx, *tag)))
-            .min_by_key(|(idx, _)| *idx)
-    }
-
-    fn matching_close_tag(open_tag: &str) -> Option<&'static str> {
-        match open_tag {
-            "<function_calls>" => Some("</function_calls>"),
-            "<function_call>" => Some("</function_call>"),
-            "<tool_call>" => Some("</tool_call>"),
-            "<toolcall>" => Some("</toolcall>"),
-            "<tool-call>" => Some("</tool-call>"),
-            "<tool>" => Some("</tool>"),
-            "<invoke>" => Some("</invoke>"),
-            _ => None,
-        }
-    }
-
-    fn extract_first_json_end(input: &str) -> Option<usize> {
-        let trimmed = input.trim_start();
-        let trim_offset = input.len().saturating_sub(trimmed.len());
-
-        for (byte_idx, ch) in trimmed.char_indices() {
-            if ch != '{' && ch != '[' {
-                continue;
-            }
-
-            let slice = &trimmed[byte_idx..];
-            let mut stream =
-                serde_json::Deserializer::from_str(slice).into_iter::<serde_json::Value>();
-            if let Some(Ok(_value)) = stream.next() {
-                let consumed = stream.byte_offset();
-                if consumed > 0 {
-                    return Some(trim_offset + byte_idx + consumed);
-                }
-            }
-        }
-
-        None
-    }
-
-    fn strip_leading_close_tags(mut input: &str) -> &str {
-        loop {
-            let trimmed = input.trim_start();
-            if !trimmed.starts_with("</") {
-                return trimmed;
-            }
-
-            let Some(close_end) = trimmed.find('>') else {
-                return "";
-            };
-            input = &trimmed[close_end + 1..];
-        }
-    }
-
-    fn tool_structure_runs_to_end(inner: &str) -> bool {
-        let mut rest = inner.trim_start();
-        // Consume a run of `<...>` tags (and whitespace between them).
-        while rest.starts_with('<') {
-            match rest.find('>') {
-                Some(gt) => rest = rest[gt + 1..].trim_start(),
-                // Cut off mid-tag (no closing '>') — a classic truncation.
-                None => return true,
-            }
-        }
-        let tail = rest.trim();
-        if tail.is_empty() {
-            // Tags ran cleanly to the end → truncation.
-            return true;
-        }
-        // Non-empty tail: prose ⇒ inline example (keep); otherwise it's a
-        // truncated tag/param value (drop).
-        !looks_like_prose(tail)
-    }
-
-    // Heuristic: does `text` read like resumed natural-language prose (as opposed
-    // to a cut-off parameter value)? True on an internal sentence boundary
-    // (". " / "! " / "? " + a letter) or a multi-word string that ends like a
-    // sentence. Deliberately lenient so ambiguous tails are kept, not dropped.
-    fn looks_like_prose(text: &str) -> bool {
-        let bytes = text.as_bytes();
-        for i in 0..bytes.len().saturating_sub(1) {
-            if matches!(bytes[i], b'.' | b'!' | b'?')
-                && matches!(bytes[i + 1], b' ' | b'\n' | b'\t')
-                && text[i + 1..]
-                    .trim_start()
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphabetic())
-            {
-                return true;
-            }
-        }
-        let trimmed = text.trim_end();
-        let ends_like_sentence = trimmed
-            .chars()
-            .last()
-            .is_some_and(|c| matches!(c, '.' | '!' | '?'))
-            && trimmed
-                .chars()
-                .rev()
-                .nth(1)
-                .is_some_and(|c| c.is_alphabetic());
-        ends_like_sentence && text.trim().contains(' ')
-    }
-
-    let mut kept_segments = Vec::new();
-    let mut remaining = message;
-
-    while let Some((start, open_tag)) = find_first_tag(remaining, &TOOL_CALL_OPEN_TAGS) {
-        let before = &remaining[..start];
-        if !before.is_empty() {
-            kept_segments.push(before.to_string());
-        }
-
-        let Some(close_tag) = matching_close_tag(open_tag) else {
-            break;
-        };
-        let after_open = &remaining[start + open_tag.len()..];
-
-        if let Some(close_idx) = after_open.find(close_tag) {
-            remaining = &after_open[close_idx + close_tag.len()..];
-            continue;
-        }
-
-        if let Some(consumed_end) = extract_first_json_end(after_open) {
-            remaining = strip_leading_close_tags(&after_open[consumed_end..]);
-            continue;
-        }
-
-        let inner = after_open.trim_start();
-        let inner_lower = inner.to_ascii_lowercase();
-        let looks_like_tool_structure = inner_lower.starts_with("<invoke")
-            || inner_lower.starts_with("<parameter")
-            || inner_lower.starts_with("<tool")
-            || inner_lower.starts_with("<function")
-            || inner.starts_with('{')
-            || inner.starts_with('[');
-        if looks_like_tool_structure && tool_structure_runs_to_end(inner) {
-            remaining = "";
-            break;
-        }
-
-        kept_segments.push(remaining[start..].to_string());
-        remaining = "";
-        break;
-    }
-
-    if !remaining.is_empty() {
-        kept_segments.push(remaining.to_string());
-    }
-
-    let mut result = kept_segments.concat();
-
-    // Clean up any resulting blank lines (but preserve paragraphs)
-    while result.contains("\n\n\n") {
-        result = result.replace("\n\n\n", "\n\n");
-    }
-
-    result.trim().to_string()
+    crate::orchestrator::strip_tool_call_tags(message)
 }
 
 /// Recognized attachment marker kinds (e.g. `[IMAGE:/path]`, `[DOCUMENT:url]`).
@@ -538,19 +458,17 @@ pub(crate) fn parse_attachment_markers_of_kinds(
 ) -> (String, Vec<(String, String)>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0usize;
+    let mut rest = message;
 
-    while let Some(rel_start) = message[cursor..].find('[') {
-        let start = cursor + rel_start;
-        cleaned.push_str(&message[cursor..start]);
+    while let Some((before, after_open)) = rest.split_once('[') {
+        cleaned.push_str(before);
 
-        let Some(rel_end) = message[start..].find(']') else {
-            cleaned.push_str(&message[start..]);
-            cursor = message.len();
+        let Some((marker_text, after_close)) = after_open.split_once(']') else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
+            rest = "";
             break;
         };
-        let end = start + rel_end;
-        let marker_text = &message[start + 1..end];
 
         let parsed = marker_text.split_once(':').and_then(|(kind, target)| {
             let kind_upper = kind.trim().to_ascii_uppercase();
@@ -564,17 +482,42 @@ pub(crate) fn parse_attachment_markers_of_kinds(
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&message[start..=end]);
+            cleaned.push('[');
+            cleaned.push_str(marker_text);
+            cleaned.push(']');
         }
 
-        cursor = end + 1;
+        rest = after_close;
     }
 
-    if cursor < message.len() {
-        cleaned.push_str(&message[cursor..]);
-    }
+    cleaned.push_str(rest);
 
     (cleaned.trim().to_string(), attachments)
+}
+
+/// Longest caption WhatsApp and Telegram accept on an outbound media message.
+/// Both APIs reject a longer caption rather than truncating it, so a message
+/// above the limit keeps its text in a separate message instead of losing the
+/// media message to a rejection.
+#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web"))]
+pub(crate) const MAX_MEDIA_CAPTION_CHARS: usize = 1024;
+
+/// The caption `text` can be sent as on a media message, or `None` when it
+/// cannot ride as one.
+///
+/// Surrounding blank lines belong to the message layout rather than to the
+/// caption the recipient reads, so the returned caption is trimmed.
+///
+/// The limit is measured in UTF-16 code units: Telegram counts astral
+/// characters (emoji) as two units, so a scalar-value count would let a
+/// caption just under the limit be rejected after upload. Markdown formatting
+/// is stripped by Telegram's entity parsing, so the raw text is an upper bound
+/// on the caption Telegram actually counts.
+#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web"))]
+pub(crate) fn media_caption(text: &str) -> Option<&str> {
+    let caption = text.trim();
+    (!caption.is_empty() && caption.encode_utf16().count() <= MAX_MEDIA_CAPTION_CHARS)
+        .then_some(caption)
 }
 
 /// Minimum reply size, in bytes, that earns a voice note. Byte-measured, so a
@@ -604,11 +547,9 @@ fn leading_bracket_skip_reason(content: &str) -> Option<&'static str> {
     }
 
     // No closing bracket at all, so nothing identifies this as a tag.
-    let Some(close) = after_open.find(']') else {
+    let Some((inner, tail)) = after_open.split_once(']') else {
         return Some("unclosed_bracket");
     };
-    let inner = &after_open[..close];
-    let tail = &after_open[close + 1..];
 
     // Attachment markers always carry `:` (`[IMAGE:/path]`), because both
     // parsers key on `split_once(':')`. Audio tags never do, so the colon is
@@ -682,10 +623,9 @@ impl WhatsAppLocation {
         fn next_field(s: &str) -> (&str, &str) {
             let s = s.trim();
             if let Some(inner) = s.strip_prefix('"') {
-                if let Some(end) = inner.find('"') {
+                if let Some((field, after_quote)) = inner.split_once('"') {
                     // Quoted field: grab everything up to the closing quote.
-                    let field = &inner[..end];
-                    let rest = inner[end + 1..].trim();
+                    let rest = after_quote.trim();
                     let rest = match rest.strip_prefix(',') {
                         Some(s) => s.trim(),
                         None => "",
@@ -696,8 +636,8 @@ impl WhatsAppLocation {
                 return (inner, "");
             }
             // Plain field: split on the first comma.
-            match s.find(',') {
-                Some(pos) => (s[..pos].trim(), s[pos + 1..].trim()),
+            match s.split_once(',') {
+                Some((field, rest)) => (field.trim(), rest.trim()),
                 None => (s, ""),
             }
         }
@@ -738,6 +678,7 @@ pub(crate) fn format_location_content(lat: f64, lng: f64, name: Option<&str>) ->
 #[cfg(any(
     feature = "channel-discord",
     feature = "channel-mattermost",
+    feature = "channel-zulip",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-whatsapp-cloud",
@@ -785,20 +726,14 @@ pub fn parse_approval_reply(
     Some((token, response))
 }
 
-/// Localized text-reply approval prompt using yes/no/always reply keywords:
-/// Discord's plaintext fallback, Signal, WhatsApp, and Slack's polling-mode
-/// fallback all send this exact shape. The heading/labels/instruction come
-/// from the runtime Fluent catalogue; `token`/`tool_name`/`arguments_summary`
-/// are protocol-exact values echoed verbatim — never localized — so a locale
-/// switch cannot desync the prompt from [`parse_approval_reply`].
+/// Ordinary approval prompt used by adapters that refuse strict requests.
 #[cfg(any(
+    test,
     feature = "channel-discord",
     feature = "channel-mattermost",
-    feature = "channel-signal",
-    feature = "channel-slack",
+    feature = "channel-zulip",
     feature = "channel-whatsapp-cloud",
-    feature = "whatsapp-web",
-    test
+    feature = "whatsapp-web"
 ))]
 pub(crate) fn build_yesno_approval_prompt(
     token: &str,
@@ -806,24 +741,81 @@ pub(crate) fn build_yesno_approval_prompt(
     arguments_summary: &str,
     position: Option<(u32, u32)>,
 ) -> String {
+    build_yesno_approval_prompt_with_policy(token, tool_name, arguments_summary, position, false)
+}
+
+/// Localized text-reply approval prompt using yes/no/always reply keywords:
+/// Discord's plaintext fallback, Signal, WhatsApp, and Slack's polling-mode
+/// fallback all send this exact shape. The heading/labels/instruction come
+/// from the runtime Fluent catalogue; `token`/`tool_name`/`arguments_summary`
+/// are protocol-exact values echoed verbatim — never localized — so a locale
+/// switch cannot desync the prompt from [`parse_approval_reply`]. The
+/// daemon-owned policy marker is the only input that can suppress the
+/// persistent-action `always` reply.
+#[cfg(any(
+    feature = "channel-discord",
+    feature = "channel-mattermost",
+    feature = "channel-zulip",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
+    test
+))]
+pub(crate) fn build_yesno_approval_prompt_with_policy(
+    token: &str,
+    tool_name: &str,
+    arguments_summary: &str,
+    position: Option<(u32, u32)>,
+    strict_session_prompt_approval: bool,
+) -> String {
     let position_line = approval_position_line(position);
     let heading = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-heading-shout");
     let tool_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-tool-label");
     let args_label = zeroclaw_runtime::i18n::get_required_cli_string("channel-approval-args-label");
     let yes_command = format!("{token} {APPROVAL_REPLY_YES}");
     let no_command = format!("{token} {APPROVAL_REPLY_NO}");
-    let always_command = format!("{token} {APPROVAL_REPLY_ALWAYS}");
-    let reply = zeroclaw_runtime::i18n::get_required_cli_string_with_args(
-        "channel-approval-reply-instruction-yesno",
-        &[
-            ("yes_command", yes_command.as_str()),
-            ("no_command", no_command.as_str()),
-            ("always_command", always_command.as_str()),
-        ],
-    );
+    let reply = if strict_session_prompt_approval {
+        zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+            "channel-approval-reply-instruction-yesno-once",
+            &[
+                ("yes_command", yes_command.as_str()),
+                ("no_command", no_command.as_str()),
+            ],
+        )
+    } else {
+        let always_command = format!("{token} {APPROVAL_REPLY_ALWAYS}");
+        zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+            "channel-approval-reply-instruction-yesno",
+            &[
+                ("yes_command", yes_command.as_str()),
+                ("no_command", no_command.as_str()),
+                ("always_command", always_command.as_str()),
+            ],
+        )
+    };
     format!(
         "{heading} [{token}]\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}\n\n{reply}"
     )
+}
+
+/// The outbound message for a text approval prompt sent through the
+/// channel's own `send`. Inline attachments are off: the prompt quotes the
+/// tool's arguments, and a file or media marker in them must be shown to the
+/// operator as written, never uploaded or fetched before the call is decided.
+#[cfg(any(
+    feature = "channel-discord",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
+    test
+))]
+pub(crate) fn approval_prompt_message(
+    prompt: String,
+    recipient: &str,
+) -> zeroclaw_api::channel::SendMessage {
+    zeroclaw_api::channel::SendMessage::new(prompt, recipient).with_inline_attachments(false)
 }
 
 /// Localized `Tool call 2 of 3` line for an approval prompt, already
@@ -834,6 +826,7 @@ pub(crate) fn build_yesno_approval_prompt(
 #[cfg(any(
     feature = "channel-discord",
     feature = "channel-mattermost",
+    feature = "channel-zulip",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-whatsapp-cloud",
@@ -874,6 +867,33 @@ pub(crate) fn build_approve_deny_approval_prompt(
 ) -> String {
     let header = build_approval_prompt_header(token, tool_name, arguments_summary, position);
     let reply = build_approve_deny_reply_instruction(token);
+    format!("{header}\n\n{reply}")
+}
+
+#[cfg(any(feature = "channel-matrix", test))]
+pub(crate) fn build_approve_deny_approval_prompt_with_policy(
+    token: &str,
+    tool_name: &str,
+    arguments_summary: &str,
+    position: Option<(u32, u32)>,
+    strict_session_prompt_approval: bool,
+) -> String {
+    let header = build_approval_prompt_header(token, tool_name, arguments_summary, position);
+    if !strict_session_prompt_approval {
+        return format!(
+            "{header}\n\n{}",
+            build_approve_deny_reply_instruction(token)
+        );
+    }
+    let approve_command = format!("{token} {APPROVAL_REPLY_APPROVE}");
+    let deny_command = format!("{token} {APPROVAL_REPLY_DENY}");
+    let reply = zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+        "channel-approval-reply-instruction-approve-deny-once",
+        &[
+            ("approve_command", approve_command.as_str()),
+            ("deny_command", deny_command.as_str()),
+        ],
+    );
     format!("{header}\n\n{reply}")
 }
 
@@ -923,6 +943,11 @@ pub(crate) struct PendingApproval {
     pub(crate) sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ChannelApprovalResponse>,
     pub(crate) destination: String,
     pub(crate) tool_name: String,
+    /// Actions this card actually presented; `None` means the channel does not
+    /// enforce the offered-set check yet. When `Some`, a callback whose action
+    /// is absent from the list is rejected as though it was never offered.
+    pub(crate) offered_actions: Option<Vec<zeroclaw_api::channel::ChannelApprovalResponse>>,
+    pub(crate) strict_session_prompt_approval: bool,
 }
 
 #[cfg(any(
@@ -999,6 +1024,23 @@ pub(crate) async fn resolve_pending_approval_with_tool(
         return (PendingApprovalResolution::NotFound, None);
     };
     if !responder_allowed || destination.is_empty() || pending.destination != destination {
+        return (PendingApprovalResolution::Rejected, None);
+    }
+
+    if let Some(offered) = &pending.offered_actions
+        && !offered.contains(&response)
+    {
+        return (PendingApprovalResolution::Rejected, None);
+    }
+
+    // Required session-prompt approval is single-use. Keep the request parked
+    // when an old client or stale button submits `always`; consuming it here
+    // would prevent the operator from answering with the valid one-time action.
+    if matches!(
+        response,
+        zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove
+    ) && pending.strict_session_prompt_approval
+    {
         return (PendingApprovalResolution::Rejected, None);
     }
 
@@ -1088,7 +1130,10 @@ mod tests {
     }
 
     /// Verifies the exported compatibility wrapper retains the legacy UTF-8 boundary contract.
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "tests the deprecated floor_char_boundary wrapper the crate still exports"
+    )]
     #[test]
     fn floor_char_boundary_compatibility_wrapper_delegates_to_std() {
         let text = "abc😀def";
@@ -1097,7 +1142,6 @@ mod tests {
         assert_eq!(floor_char_boundary(text, usize::MAX), text.len());
     }
 
-    #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
     async fn response_from_raw_http(
         raw_response: Vec<u8>,
         hold_open: bool,
@@ -1147,6 +1191,47 @@ mod tests {
         assert_eq!(body, b"abcde");
     }
 
+    #[tokio::test]
+    async fn truncated_response_body_stops_at_the_limit_of_an_unterminated_body() {
+        let (response, server) = response_from_raw_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n".to_vec(),
+            true,
+        )
+        .await;
+
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_response_body_truncated(response, 5),
+        )
+        .await
+        .expect("a body without an end must be cut at the limit")
+        .unwrap();
+        server.abort();
+
+        assert_eq!(body, b"abcde");
+    }
+
+    #[tokio::test]
+    async fn capped_response_body_reports_a_truncated_body() {
+        let (response, server) = response_from_raw_http(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n".to_vec(),
+            true,
+        )
+        .await;
+
+        let (body, truncated) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_response_body_capped(response, 5),
+        )
+        .await
+        .expect("a body without an end must be cut at the limit")
+        .unwrap();
+        server.abort();
+
+        assert_eq!(body, b"abcde");
+        assert!(truncated);
+    }
+
     #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
     #[tokio::test]
     async fn bounded_response_body_rejects_chunked_body_over_limit() {
@@ -1156,9 +1241,10 @@ mod tests {
         )
         .await;
 
+        let mut budget = 5;
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            read_response_body_limited(response, 5),
+            read_response_body_with_budget(response, &mut budget),
         )
         .await
         .expect("chunked oversize must be rejected before the response ends")
@@ -1166,6 +1252,7 @@ mod tests {
         server.abort();
 
         assert!(error.to_string().contains("exceeds 5-byte limit"));
+        assert_eq!(budget, 0, "a second file cannot reuse the streamed bytes");
     }
 
     #[cfg(any(feature = "channel-slack", feature = "channel-telegram"))]
@@ -1238,6 +1325,24 @@ mod tests {
         // Cut off mid-tag (no closing '>') is also a truncation.
         let mid_tag = "Working on it <function_calls><invoke name=\"sh";
         assert_eq!(strip_tool_call_tags(mid_tag), "Working on it");
+    }
+
+    #[test]
+    fn strip_removes_every_tool_call_dialect() {
+        for name in [
+            "function_calls",
+            "function_call",
+            "tool_call",
+            "tool-call",
+            "toolcall",
+            "invoke",
+            "tool",
+        ] {
+            let closed = format!("A <{name}>{{\"name\":\"shell\"}}</{name}> B");
+            assert_eq!(strip_tool_call_tags(&closed), "A  B", "{name}");
+            let unclosed = format!("A <{name}>{{\"name\":\"shell\"}}");
+            assert_eq!(strip_tool_call_tags(&unclosed), "A", "{name}");
+        }
     }
 
     #[test]
@@ -1555,6 +1660,90 @@ mod tests {
         );
     }
 
+    // Multi-byte text around every split point of the helpers below, pinned
+    // against the byte-indexed implementations they replaced.
+
+    #[test]
+    fn truncate_with_ellipsis_counts_characters_in_multibyte_text() {
+        assert_eq!(truncate_with_ellipsis("日本語テキスト", 3), "日本語...");
+        assert_eq!(truncate_with_ellipsis("日本語", 3), "日本語");
+        assert_eq!(truncate_with_ellipsis("ab 日本", 3), "ab...");
+        assert_eq!(truncate_with_ellipsis("🌍🌍🌍", 2), "🌍🌍...");
+        assert_eq!(truncate_with_ellipsis("日", 0), "...");
+        assert_eq!(truncate_with_ellipsis("", 0), "");
+    }
+
+    #[test]
+    fn parse_attachment_markers_handles_multibyte_text_around_markers() {
+        assert_eq!(
+            parse_attachment_markers("前[IMAGE:/tmp/写真.png]後[注意]終"),
+            (
+                "前後[注意]終".to_string(),
+                vec![("IMAGE".to_string(), "/tmp/写真.png".to_string())]
+            )
+        );
+        assert_eq!(
+            parse_attachment_markers("前[IMAGE:写真"),
+            ("前[IMAGE:写真".to_string(), Vec::new())
+        );
+        assert_eq!(
+            parse_attachment_markers("[[IMAGE:写]真]"),
+            ("[[IMAGE:写]真]".to_string(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn leading_bracket_classifier_handles_multibyte_tags() {
+        assert_eq!(leading_bracket_skip_reason("[ささやき]こんにちは"), None);
+        assert_eq!(
+            leading_bracket_skip_reason("[長い長い長い長い長い長]本文"),
+            Some("bracketed_prefix")
+        );
+        assert_eq!(
+            leading_bracket_skip_reason("[画像:/tmp/写真]"),
+            Some("attachment_marker")
+        );
+        assert_eq!(
+            leading_bracket_skip_reason("[リンク](https://example.com)"),
+            Some("markdown_link")
+        );
+        assert_eq!(
+            leading_bracket_skip_reason("[未完"),
+            Some("unclosed_bracket")
+        );
+    }
+
+    #[test]
+    fn location_marker_parses_multibyte_name_and_address() {
+        assert_eq!(
+            WhatsAppLocation::parse("35.6, 139.7, \"東京, タワー\", 住所 日本"),
+            Some(WhatsAppLocation {
+                lat: 35.6,
+                lng: 139.7,
+                name: Some("東京, タワー".to_string()),
+                address: Some("住所 日本".to_string()),
+            })
+        );
+        assert_eq!(
+            WhatsAppLocation::parse("1,2,名前,住所, 二"),
+            Some(WhatsAppLocation {
+                lat: 1.0,
+                lng: 2.0,
+                name: Some("名前".to_string()),
+                address: Some("住所, 二".to_string()),
+            })
+        );
+        assert_eq!(
+            WhatsAppLocation::parse("1,2,\"未完の名前"),
+            Some(WhatsAppLocation {
+                lat: 1.0,
+                lng: 2.0,
+                name: Some("未完の名前".to_string()),
+                address: None,
+            })
+        );
+    }
+
     #[test]
     fn new_approval_token_is_6_char_alphanumeric() {
         let token = super::new_approval_token();
@@ -1695,6 +1884,34 @@ mod tests {
     }
 
     #[test]
+    fn session_prompt_text_approval_prompt_hides_persistent_action() {
+        let prompt = super::build_yesno_approval_prompt_with_policy(
+            "ab12cd",
+            "session_prompt_set",
+            "action: set",
+            None,
+            true,
+        );
+        assert!(prompt.contains("ab12cd yes"));
+        assert!(prompt.contains("ab12cd no"));
+        assert!(
+            !prompt.contains("ab12cd always"),
+            "strict session-prompt approval must not advertise always: {prompt:?}"
+        );
+
+        let ordinary =
+            super::build_yesno_approval_prompt_with_policy("ab12cd", "shell", "ls", None, false);
+        assert!(ordinary.contains("ab12cd always"));
+
+        let explicit_strict =
+            super::build_yesno_approval_prompt_with_policy("ab12cd", "shell", "ls", None, true);
+        assert!(
+            !explicit_strict.contains("ab12cd always"),
+            "the explicit policy marker must be the only strictness input: {explicit_strict:?}"
+        );
+    }
+
+    #[test]
     fn approval_prompt_shows_batch_position_when_batch_has_several_calls() {
         // Back-to-back cards from one message are indistinguishable before the
         // operator taps, so a multi-call batch must say which call it is.
@@ -1713,6 +1930,19 @@ mod tests {
         assert!(
             counter_at < tool_at,
             "counter should precede the tool line; got {prompt:?}"
+        );
+    }
+
+    #[test]
+    fn approval_prompt_message_turns_inline_attachments_off() {
+        let prompt =
+            super::build_yesno_approval_prompt("ab12cd", "send_via", "body: [FILE:/ws/a]", None);
+        let message = super::approval_prompt_message(prompt.clone(), "C123");
+        assert_eq!(message.content, prompt);
+        assert_eq!(message.recipient, "C123");
+        assert!(
+            !message.inline_attachments,
+            "an approval prompt must not upload files named in its arguments"
         );
     }
 
@@ -1741,6 +1971,8 @@ mod tests {
             arguments_summary: "action: deactivate".to_string(),
             raw_arguments: None,
             position: Some(ApprovalPosition { index: 2, total: 3 }),
+            thread_ts: None,
+            strict_session_prompt_approval: false,
         };
 
         assert_eq!(request.position_counter(), Some((2, 3)));
@@ -1755,6 +1987,8 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: false,
         };
 
         assert_eq!(request.position_counter(), None);
@@ -1775,6 +2009,25 @@ mod tests {
                 "prompt should show the exact reply {reply:?}; got {prompt:?}"
             );
         }
+    }
+
+    #[test]
+    fn session_prompt_matrix_approval_prompt_hides_persistent_action() {
+        let prompt = super::build_approve_deny_approval_prompt_with_policy(
+            "AB12CD34",
+            "session_prompt_delete",
+            "action: delete",
+            None,
+            true,
+        );
+        assert!(prompt.contains("AB12CD34 approve"));
+        assert!(prompt.contains("AB12CD34 deny"));
+        assert!(!prompt.contains("AB12CD34 always"));
+
+        let explicit_strict = super::build_approve_deny_approval_prompt_with_policy(
+            "AB12CD34", "shell", "ls", None, true,
+        );
+        assert!(!explicit_strict.contains("AB12CD34 always"));
     }
 
     #[test]
@@ -1862,6 +2115,8 @@ mod tests {
                 sender: tx,
                 destination: "room-a".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
 
@@ -1936,6 +2191,8 @@ mod tests {
                 sender: tx,
                 destination: "room-a".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
+                strict_session_prompt_approval: false,
             },
         );
 
@@ -1953,6 +2210,197 @@ mod tests {
             "a consumed approval must not fall through after its receiver closes"
         );
         assert!(pending.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn approval_resolution_rejects_unoffered_action() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+
+        let pending = tokio::sync::Mutex::new(std::collections::HashMap::new());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        pending.lock().await.insert(
+            "approval-id".to_string(),
+            PendingApproval {
+                sender: tx,
+                destination: "room-a".to_string(),
+                tool_name: "tool".to_string(),
+                offered_actions: Some(vec![
+                    ChannelApprovalResponse::Approve,
+                    ChannelApprovalResponse::Deny,
+                ]),
+                strict_session_prompt_approval: false,
+            },
+        );
+
+        // A callback action that the card never offered must not consume the
+        // pending approval or reach the receiver.
+        let forged = resolve_pending_approval(
+            &pending,
+            "approval-id",
+            ChannelApprovalResponse::AlwaysApprove,
+            true,
+            "room-a",
+        )
+        .await;
+        assert_eq!(forged, PendingApprovalResolution::Rejected);
+        assert!(pending.lock().await.contains_key("approval-id"));
+
+        // An action the card did offer still resolves normally.
+        let offered = resolve_pending_approval(
+            &pending,
+            "approval-id",
+            ChannelApprovalResponse::Approve,
+            true,
+            "room-a",
+        )
+        .await;
+        assert_eq!(offered, PendingApprovalResolution::Resolved);
+        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert!(pending.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_always_does_not_consume_session_prompt_approval() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+
+        let pending = tokio::sync::Mutex::new(std::collections::HashMap::new());
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        pending.lock().await.insert(
+            "approval-id".to_string(),
+            PendingApproval {
+                sender: tx,
+                destination: "room-a".to_string(),
+                tool_name: "session_prompt_set".to_string(),
+                offered_actions: None,
+                strict_session_prompt_approval: true,
+            },
+        );
+
+        let resolution = resolve_pending_approval(
+            &pending,
+            "approval-id",
+            ChannelApprovalResponse::AlwaysApprove,
+            true,
+            "room-a",
+        )
+        .await;
+        assert_eq!(resolution, PendingApprovalResolution::Rejected);
+        assert!(pending.lock().await.contains_key("approval-id"));
+        assert!(rx.try_recv().is_err());
+
+        let resolution = resolve_pending_approval(
+            &pending,
+            "approval-id",
+            ChannelApprovalResponse::Approve,
+            true,
+            "room-a",
+        )
+        .await;
+        assert_eq!(resolution, PendingApprovalResolution::Resolved);
+        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
+    }
+
+    #[test]
+    fn check_workspace_attachment_path_refuses_network_and_device_prefixes() {
+        use std::path::Path;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace_canon = workspace.path().canonicalize().unwrap();
+        for target in [
+            r"\\server.invalid\share\image.png",
+            r"\\server.invalid@80\share\image.png",
+            r"\\?\UNC\server.invalid\share\image.png",
+            r"\\.\pipe\example",
+            "//server.invalid/share/image.png",
+        ] {
+            assert!(
+                check_workspace_attachment_path(
+                    Path::new(target),
+                    workspace.path(),
+                    &workspace_canon
+                )
+                .is_none(),
+                "accepted {target}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn check_workspace_attachment_path_accepts_both_windows_disk_prefixes() {
+        use std::path::Path;
+
+        let workspace = Path::new(r"C:\workspace-alias");
+        let workspace_canon = Path::new(r"\\?\C:\workspace");
+        for target in [
+            r"C:\workspace-alias\file.txt",
+            r"\\?\C:\workspace-alias\file.txt",
+            r"C:\workspace\file.txt",
+            r"\\?\C:\workspace\file.txt",
+            r"file.txt",
+        ] {
+            let (_, relative) =
+                check_workspace_attachment_path(Path::new(target), workspace, workspace_canon)
+                    .unwrap_or_else(|| panic!("refused {target}"));
+            assert_eq!(relative, Path::new("file.txt"), "{target}");
+        }
+
+        for target in [r"D:\workspace\file.txt", r"C:workspace\file.txt"] {
+            assert!(
+                check_workspace_attachment_path(Path::new(target), workspace, workspace_canon)
+                    .is_none(),
+                "accepted {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_workspace_attachment_limited_rejects_paths_before_opening() {
+        use std::io::{Error, ErrorKind};
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let outside = workspace.join("..").join("missing.txt");
+        for target in [
+            outside.to_str().unwrap(),
+            r"file://\\server.invalid\share\image.png",
+            r"/workspace/\\server.invalid@80\share\image.png",
+        ] {
+            let result = read_workspace_attachment_limited(Some(&workspace), target, 64);
+            let err = result.err().expect("target must be refused");
+            assert!(
+                err.to_string().contains("resolves outside workspace"),
+                "{err}"
+            );
+        }
+
+        let result = read_workspace_attachment_limited(Some(&workspace), "missing.txt", 64);
+        let err = result.err().expect("file should be missing");
+        assert_eq!(
+            err.downcast_ref::<Error>().unwrap().kind(),
+            ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_workspace_attachment_limited_refuses_an_alias_outside_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("file.txt"), b"inside").unwrap();
+        let alias = root.path().join("outside-alias");
+        std::os::unix::fs::symlink(&workspace, &alias).unwrap();
+        let target = alias.join("file.txt");
+
+        let result =
+            read_workspace_attachment_limited(Some(&workspace), target.to_str().unwrap(), 64);
+        let err = result.err().expect("external alias must be refused");
+        assert!(
+            err.to_string().contains("resolves outside workspace"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2018,6 +2466,9 @@ mod tests {
             let ws_alias = root.path().join("ws-symlink");
             std::os::unix::fs::symlink(&ws, &ws_alias).unwrap();
             let aliased_abs = ws_alias.join("sub/report.txt");
+            // On macOS the temporary root may itself use /var -> /private/var.
+            // Exercise the promised canonical spelling, not a third alias.
+            let canonical_inside = std::fs::canonicalize(&inside).unwrap();
             assert_eq!(
                 read_workspace_attachment_limited(
                     Some(&ws_alias),
@@ -2029,9 +2480,13 @@ mod tests {
                 b"hello"
             );
             assert_eq!(
-                read_workspace_attachment_limited(Some(&ws_alias), inside.to_str().unwrap(), 64)
-                    .unwrap()
-                    .bytes,
+                read_workspace_attachment_limited(
+                    Some(&ws_alias),
+                    canonical_inside.to_str().unwrap(),
+                    64
+                )
+                .unwrap()
+                .bytes,
                 b"hello"
             );
 

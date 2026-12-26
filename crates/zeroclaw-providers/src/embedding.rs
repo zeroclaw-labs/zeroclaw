@@ -73,6 +73,13 @@ impl OpenAiEmbedding {
         }
     }
 
+    #[cfg(test)]
+    fn with_request_timeout_secs(mut self, secs: u64) -> Self {
+        self.transport.request_timeout_secs =
+            std::num::NonZeroU64::new(secs).map(zeroclaw_config::provider_registry::Override::Set);
+        self
+    }
+
     fn embeddings_url(&self) -> anyhow::Result<String> {
         self.transport.endpoint("embeddings")
     }
@@ -117,9 +124,11 @@ impl EmbeddingProvider for OpenAiEmbedding {
             input: texts,
         };
 
-        let client = self
-            .transport
-            .client(EMBEDDING_HTTP_TIMEOUT, "memory.embeddings")?;
+        let client = self.transport.client_with_connect_timeout(
+            EMBEDDING_HTTP_TIMEOUT,
+            "memory.embeddings",
+            Some(std::time::Duration::from_secs(10)),
+        )?;
         let resp = self
             .transport
             .bearer(client.post(self.embeddings_url()?))
@@ -213,6 +222,29 @@ pub fn create_embedding_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_embedder_that_never_answers_fails_instead_of_hanging() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        // Accept the connection and hold it open without ever replying.
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = done_rx.recv();
+        });
+
+        let p = OpenAiEmbedding::new(&base_url, "key", "model", 4).with_request_timeout_secs(1);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), p.embed_one("hello"))
+            .await
+            .expect("the embedding request must time out on its own");
+        assert!(result.is_err());
+
+        done_tx.send(()).unwrap();
+        server.join().unwrap();
+    }
 
     #[test]
     fn factory_none() {

@@ -6,6 +6,7 @@ import {
   errorEndsTurn,
   initialTurnStreamState,
   reduceTurnFrame,
+  visibleStreamText,
   type CompletionOutcome,
   type TurnStreamFrame,
 } from './turnStream.logic.ts';
@@ -23,11 +24,11 @@ function runFrames(frames: TurnStreamFrame[]) {
   return { state, completions };
 }
 
-// ── The reasoning-only bug this PR fixes ────────────────────────────────────
+// ── Reasoning-only turn → commit with captured thinking ─────────────────────
 
 test('reasoning-only turn commits with empty content and captured thinking', () => {
   // GLM/Qwen/DeepSeek: whole answer arrives as reasoning deltas, content is
-  // empty, no tool calls. Before the fix this produced no bubble at all.
+  // empty, no tool calls. The turn must still produce a bubble.
   const { completions } = runFrames([
     { type: 'thinking', content: 'The user asks why ' },
     { type: 'thinking', content: 'the 21:00 shutdown ' },
@@ -78,7 +79,7 @@ test('normal content commits the concatenated stream', () => {
   });
 });
 
-// ── #6702: whitespace-only content alongside a tool_call → skip ─────────────
+// ── Whitespace-only content alongside a tool_call → skip ────────────────────
 
 test('whitespace-only content with a tool call skips (issue #6702)', () => {
   const { completions } = runFrames([
@@ -90,7 +91,30 @@ test('whitespace-only content with a tool call skips (issue #6702)', () => {
   assert.deepEqual(completions[0], { kind: 'skip' });
 });
 
-// ── A nameless telemetry tool_call must not flip hadToolCall (#7151) ────────
+// ── The live bubble must not paint the stream's edge whitespace ─────────────
+// The committed bubble trims on `done`; this is the same guard for the
+// in-flight bubble, which renders the raw stream with `whitespace-pre-wrap`.
+
+test('visibleStreamText drops whitespace-only and edge whitespace', () => {
+  // A tool-call-only segment's whole content: no bubble text, no blank lines.
+  assert.equal(visibleStreamText('\n\n'), '');
+  assert.equal(visibleStreamText('  \n\t '), '');
+  // Whitespace the model leaves at a segment edge.
+  assert.equal(visibleStreamText('\n\nChecking the registry.'), 'Checking the registry.');
+  assert.equal(visibleStreamText('Checking the registry.\n\n'), 'Checking the registry.');
+  // Leading indentation is meaningful and kept; only blank lines are dropped.
+  assert.equal(visibleStreamText('\n\n  indented code'), '  indented code');
+  // CRLF edges are blank lines too; providers that emit them must not leave one.
+  assert.equal(visibleStreamText('\r\n\r\nLatest is 1.2.3.'), 'Latest is 1.2.3.');
+  // A blank line that opens with spaces keeps them, matching the runtime
+  // normalizer: until content arrives, those bytes are indistinguishable from
+  // the indentation of the first visible line.
+  assert.equal(visibleStreamText('  \n  indented'), '  \n  indented');
+  // Blank lines inside the prose are meaningful and kept.
+  assert.equal(visibleStreamText('Title\n\nBody'), 'Title\n\nBody');
+});
+
+// ── A nameless telemetry tool_call must not flip hadToolCall ────────────────
 
 test('nameless tool_call frame does not count as a tool call', () => {
   // Empty completion after only a nameless (telemetry) tool_call must still
@@ -118,7 +142,7 @@ test('chunk_reset captures thinking so the commit keeps it', () => {
   });
 });
 
-// ── The invariant the reviewer called out: state resets across turns ────────
+// ── Per-turn state resets across turns ──────────────────────────────────────
 
 test('per-turn state resets between turns', () => {
   // Turn 1: tool-only (skip). Turn 2: reasoning-only (commit). Turn 2 must NOT
@@ -155,7 +179,7 @@ test('empty second turn diagnoses instead of inheriting turn 1 tool call', () =>
 });
 
 test('error then new turn discards thinking captured before the error', () => {
-  // Regression sequence from review: the first turn snapshots reasoning, then
+  // Regression sequence: the first turn snapshots reasoning, then
   // fails. Starting a new turn must not let that stale reasoning turn an empty
   // completion into a reasoning-only assistant message.
   const { state, completions } = runFrames([
@@ -208,9 +232,13 @@ test('captured thinking takes precedence over pending thinking', () => {
   );
 });
 
-test('only CAPABILITY_MISSING and INVALID_JSON leave the running turn going', () => {
+test('request-refusing codes leave the running turn going', () => {
   assert.equal(errorEndsTurn('CAPABILITY_MISSING'), false);
   assert.equal(errorEndsTurn('INVALID_JSON'), false);
+  assert.equal(errorEndsTurn('APPROVAL_ACTION_UNAVAILABLE'), false);
+  // A steering message refused mid-turn never ends the turn that refused it.
+  assert.equal(errorEndsTurn('STEERING_QUEUE_FULL'), false);
+  assert.equal(errorEndsTurn('STEERING_CLOSED'), false);
   for (const code of [
     'AGENT_ERROR', 'CORE_UNAVAILABLE', 'TURN_RESULT_LOST', 'NOT_PERMITTED',
     'SESSION_NOT_FOUND', 'CORE_REFUSED', 'PROVIDER_ERROR', undefined,
@@ -219,3 +247,19 @@ test('only CAPABILITY_MISSING and INVALID_JSON leave the running turn going', ()
   }
 });
 
+test('a refused steering message mid-turn keeps the streamed reasoning', () => {
+  // The handler folds an `error` boundary only when the code ends the turn.
+  // A refused mid-turn steering message must therefore leave the turn state
+  // intact so the reasoning still commits on the done frame.
+  let state = initialTurnStreamState();
+  state = reduceTurnFrame(state, { type: 'thinking', content: 'The pipeline is still running' }).state;
+  state = errorEndsTurn('STEERING_QUEUE_FULL')
+    ? reduceTurnFrame(state, { type: 'error' }).state
+    : state;
+  const { completion } = reduceTurnFrame(state, { type: 'done', full_response: '' });
+  assert.deepEqual(completion, {
+    kind: 'commit',
+    content: '',
+    thinking: 'The pipeline is still running',
+  });
+});

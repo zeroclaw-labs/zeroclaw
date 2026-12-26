@@ -133,6 +133,7 @@ Errors:
 |---|---|
 | `-32000` `SESSION_NOT_FOUND` | No active session with the given `sessionId` |
 | `-32002` `SESSION_BUSY` | A prompt turn is already in flight for this session, wait for it to complete or cancel it first |
+| `-32600` `INVALID_REQUEST` | Gateway WebSocket prompt with a missing or null `id`, or a `jsonrpc` value other than `"2.0"` |
 | `-32602` `INVALID_PARAMS` | Missing or malformed `sessionId` / `prompt` |
 | `-32603` `INTERNAL_ERROR` | Agent task panicked or turn failed |
 
@@ -199,7 +200,7 @@ When a tool requires user approval (via `always_ask` in the autonomy config, or 
   }}
 ```
 
-The server-issued id (`"zc-out-N"`) is always a string prefixed `zc-out-`.
+The server-issued id is an opaque string prefixed `zc-out-`. Echo the entire id on the response. Gateway ids also distinguish requests from different turns so a reattached socket can answer a pending request.
 Correlation is directional: each peer matches responses only against its own
 pending-request map, so the same textual id may be in flight independently in
 both directions.
@@ -218,7 +219,7 @@ Abort an in-flight `session/prompt` turn. This method is a ZeroClaw extension,
 not part of the base ACP spec. If ACP later standardizes a conflicting
 `session/cancel`, ZeroClaw will move its extension to `_meta/session/cancel`.
 
-**Cancel vs. stop:** `session/cancel` aborts an in-flight prompt turn and returns `stopReason: "cancelled"` with any streamed text accumulated up to the interrupt point. `session/stop` gracefully ends the session after the current turn completes, it waits for the turn to finish rather than interrupting it.
+`session/cancel` interrupts the turn and keeps the session open. The prompt returns `stopReason: "cancelled"` with any text streamed before the interruption. Both `session/stop` and `session/close` cancel an active turn and wait for it to finish before ending the session, including after a gateway reconnect.
 
 The canonical parameter is `sessionId`; `session_id` is accepted as a compatibility alias.
 
@@ -301,6 +302,7 @@ Errors:
 |---|---|
 | `-32000` `SESSION_NOT_FOUND` | No record exists for the given `sessionId` in the store |
 | `-32001` `SESSION_LIMIT_REACHED` | `max_sessions` active sessions already in flight |
+| `-32012` `FORBIDDEN` | The session is killed or the connection lacks access |
 | `-32602` `INVALID_PARAMS` | Session is already active, call `session/close` first |
 | `-32603` `INTERNAL_ERROR` | SQLite read failure |
 
@@ -316,6 +318,24 @@ Restore a previously persisted session **without history replay**. The agent is 
 After `session/resume` returns, the session is active and ready to accept `session/prompt` calls. Same errors as `session/load`. Restore alias selection follows the same dispatchable-owner fallback rules as `session/load`.
 
 **Load vs. resume:** use `session/load` when reconnecting after an unexpected disconnect and the client needs to rebuild its UI from the stored history. Use `session/resume` when the client already has the history (e.g., it stored it locally) and only needs the server-side agent state restored.
+
+### `_zeroclaw/session/list`
+
+List active and closed saved sessions visible to the connection. The list excludes killed sessions and sorts by most recent activity. The method takes no parameters. Each entry includes `sessionId`, `name` (which can be null), `agentAlias`, `workspaceDir`, `messageCount`, `createdAt`, and `lastActivity`.
+
+```json
+→ {"jsonrpc":"2.0","id":8,"method":"_zeroclaw/session/list","params":{}}
+← {"jsonrpc":"2.0","id":8,"result":{"sessions":[]}}
+```
+
+### `_zeroclaw/session/rename`
+
+Set the display name of a saved session. Provide its `sessionId` and a `name` of 1–200 characters after trimming surrounding whitespace. Invalid parameters return `-32602` `INVALID_PARAMS`. A missing, killed, or inaccessible session returns `-32012` `FORBIDDEN`.
+
+```json
+→ {"jsonrpc":"2.0","id":9,"method":"_zeroclaw/session/rename","params":{"sessionId":"s-ab12cd","name":"Release notes"}}
+← {"jsonrpc":"2.0","id":9,"result":{"sessionId":"s-ab12cd","name":"Release notes"}}
+```
 
 ### `session/close` _(ZeroClaw extension)_
 
@@ -389,6 +409,25 @@ zeroclaw-acp-bridge --config-dir=/tmp/zeroclaw
 
 You can also supply the bearer token directly via `ZEROCLAW_ACP_BRIDGE_TOKEN` if you prefer not to rely on the cached token file.
 
+### Dashboard sign-in and turn reattachment
+
+When pairing is required, `/acp` also accepts same-origin dashboard sign-in cookies. An explicit pairing token takes precedence. Administrators have operator access. A scoped account must set `?agent=<alias>` and have permission to chat with that agent. It can open one live ACP session per socket, with a shared limit of four conversations across ACP and `/ws/chat` per sign-in, and an 8 MiB frame and message limit. A detached turn keeps its conversation slot while it runs. A replacement socket from the same sign-in can send `?agent=<alias>&resumeSession=<id>` to reuse that slot for the same session, including when all four slots are occupied.
+
+Scoped ACP sessions use the signed-in principal's tool grants. The WebChat surface enables the principal's own memory plane. MCP bundles, external channel handles, and turn steering are reserved for operator access. A sign-out, expiry, or grant change closes the connection and cancels its running turns.
+
+After reconnecting, first restore the session with `session/resume`, then call `_zeroclaw/session/reattach` with `sessionId` and, if known, the last `turnId` and `afterSeq`. A cursor applies only to the turn that issued it. Set `activeOnly` to omit a completed turn or `acceptPartial` to accept the remaining events after older events have been discarded. The result reports `inFlight`, `replayed`, and, when a turn is found, `turnId` and `truncated`.
+
+Turn notifications and successful prompt results carry `_meta.zeroclawTurn` in their `params` and `result`, respectively. Use its `sessionId`, `turnId`, and `seq` to track replay. A reattached socket receives `_zeroclaw/turn_complete` with the terminal result or error. The gateway sends `_zeroclaw/replay_gap` when a live replay reader falls behind. Reattach with the latest cursor to recover buffered events.
+
+When `[gateway] acp_webchat_cutover` and `session_titles` are enabled, a successful saved turn can generate a title for an unnamed operator WebChat. The gateway sends the redacted opening user messages to the agent's summary provider, or to the model that served the turn if no summary provider is configured. A manual rename takes precedence. The socket receives `_zeroclaw/session/title` with only the `sessionId`. Refresh `GET /api/sessions` to read the title.
+
+| WebSocket close code | Meaning |
+|---|---|
+| `4401` | Dashboard sign-in ended |
+| `4403` | Dashboard grants or agent access changed |
+| `4409` | Dashboard conversation budget exhausted |
+| `1012` | Gateway stopped or reloaded |
+
 ## Version compatibility
 
 ACP v0 clients (using the flat `{streaming, maxSessions, ...}` initialize response and `kind: "text"|"tool_call"` session/update shape) will see deserialization errors on connecting to a v1 server. The discriminants and envelope shapes changed in a breaking way. Upgrade steps:
@@ -429,7 +468,7 @@ This separation ensures that ephemeral coding-assist conversations do not pollut
 - Session store (SQLite): `crates/zeroclaw-infra/src/acp_session_store.rs`
 - Gateway ACP-over-WebSocket endpoint: `crates/zeroclaw-gateway/src/acp.rs`
 - Per-session path enforcement: `crates/zeroclaw-config/src/policy.rs` (`SecurityPolicy::from_config`), `crates/zeroclaw-runtime/src/agent/agent.rs` (`from_config_with_session_cwd_and_mcp`)
-- OS-level sandbox detection/backends: `crates/zeroclaw-runtime/src/security/detect.rs`, `landlock.rs`, `bubblewrap.rs`, `seatbelt.rs`
+- OS-level sandbox detection/backends: `crates/zeroclaw-security/src/security/detect.rs`, `landlock.rs`, `bubblewrap.rs`, `seatbelt.rs`
 
 ## See also
 

@@ -13,10 +13,15 @@ publish = true
 zeroclaw-api.workspace = true
 zeroclaw-rpc-client.workspace = true
 zeroclaw-rpc-proto.workspace = true
+zeroclaw-a2a = { workspace = true, features = ["a2a-server"] }
 zeroclaw-spawn.workspace = true
 zeroclaw-config.workspace = true
 zeroclaw-tls.workspace = true
 zeroclaw-infra.workspace = true
+zeroclaw-i18n.workspace = true
+zeroclaw-observability.workspace = true
+zeroclaw-security.workspace = true
+zeroclaw-tunnel.workspace = true
 zeroclaw-log.workspace = true
 zeroclaw-memory.workspace = true
 zeroclaw-providers.workspace = true
@@ -76,7 +81,7 @@ hex = "0.4"
 zeroize.workspace = true
 
 # Database (session queue)
-rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 
 # Misc
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
@@ -93,10 +98,11 @@ rand = "0.10"
 libc = "0.2"
 
 [dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 # A plain HTTP/2 (h2c) client for the connection-drain tests.
 h2 = "0.4"
 zeroclaw-config = { workspace = true, features = ["test-helpers"] }
-rcgen = "0.13"
+rcgen = "0.14"
 tempfile = "3.26"
 # Enables deterministic clock and shared-authority helpers for gateway fixtures;
 # this feature is dev-only and is not part of the shipped gateway.
@@ -117,7 +123,7 @@ default = ["schema-export", "a2a"]
 # no a2a-rs/protobuf footprint.
 a2a = []
 plugins-wasm = ["dep:zeroclaw-plugins"]
-webauthn = ["zeroclaw-runtime/webauthn"]
+webauthn = ["zeroclaw-runtime/webauthn", "zeroclaw-security/webauthn"]
 observability-prometheus = ["zeroclaw-runtime/observability-prometheus"]
 channel-acp-server = ["zeroclaw-channels/channel-acp-server"]
 channel-email = ["zeroclaw-channels/channel-email"]
@@ -127,12 +133,15 @@ channel-nostr = ["zeroclaw-channels/channel-nostr"]
 channel-wechat = ["zeroclaw-channels/channel-wechat"]
 channel-whatsapp-cloud = ["zeroclaw-channels/channel-whatsapp-cloud"]
 whatsapp-web = ["zeroclaw-channels/whatsapp-web"]
-gateway-voice-duplex = []
 # Serves the Claude Code runner's progress hooks at `/hooks/claude-code`.
 tool-claude-code-runner = ["zeroclaw-tools/tool-claude-code-runner"]
 # Enables OPTIONS /api/config* responses with the schemars-generated
 # JSON Schema body and the serde-side schemars derives transitively. Defaults
 # on; turning it off omits OPTIONS schema bodies (returns a small placeholder)
 # and saves a bit of build time. Mirrors zeroclaw-config's `schema-export`.
-schema-export = ["zeroclaw-config/schema-export", "zeroclaw-runtime/schema-export", "dep:schemars"]
+schema-export = ["zeroclaw-config/schema-export", "zeroclaw-runtime/schema-export", "zeroclaw-observability/schema-export", "dep:schemars"]
 embedded-web = ["dep:include_dir"]
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

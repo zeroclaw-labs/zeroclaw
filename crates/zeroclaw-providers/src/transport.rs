@@ -56,6 +56,15 @@ impl HttpTransportConfig {
     }
 
     pub fn client(&self, default_timeout: Duration, service_key: &str) -> Result<Client> {
+        self.client_with_connect_timeout(default_timeout, service_key, None)
+    }
+
+    pub fn client_with_connect_timeout(
+        &self,
+        default_timeout: Duration,
+        service_key: &str,
+        connect_timeout: Option<Duration>,
+    ) -> Result<Client> {
         // The shared cache owns proxy-generation invalidation. The profile
         // fingerprint only identifies this adapter's resolved transport policy.
         let timeout = match &self.request_timeout_secs {
@@ -70,6 +79,7 @@ impl HttpTransportConfig {
             .transpose()?;
         let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
         timeout.hash(&mut fingerprint);
+        connect_timeout.hash(&mut fingerprint);
         self.extra_headers.hash(&mut fingerprint);
         certificate.hash(&mut fingerprint);
         let profile = format!("provider-http:{:016x}", fingerprint.finish());
@@ -82,6 +92,9 @@ impl HttpTransportConfig {
                     .default_headers(self.headers()?);
                 if let Some(timeout) = timeout {
                     builder = builder.timeout(timeout);
+                }
+                if let Some(connect_timeout) = connect_timeout {
+                    builder = builder.connect_timeout(connect_timeout);
                 }
                 if let Some(pem) = certificate {
                     builder = builder.add_root_certificate(

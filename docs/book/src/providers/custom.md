@@ -21,11 +21,98 @@ model = "my-model"
 tool_result_image_policy = "omit"
 ```
 
+### Example: Rapid-MLX on Apple Silicon
+
+[Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) serves MLX models on Apple Silicon Macs behind an OpenAI-compatible API, so it uses the `custom` slot. Start the server:
+
+<div class="os-tabs-src">
+
+#### sh
+
+```sh
+rapid-mlx serve qwen3.5-4b-4bit --port 8000
+```
+
+</div>
+
+Then point a `custom` alias at it and reference that alias from an agent's `model_provider` (here `custom.rapidmlx`). No API key is needed for the default localhost server:
+
+```toml
+[providers.models.custom.rapidmlx]
+uri = "http://127.0.0.1:8000/v1"
+model = "qwen3.5-4b-4bit"
+```
+
+### Native tool calling
+
+This section applies to `custom` aliases on the **chat-completions** wire (`wire_api` unset or `"chat_completions"`). The `custom` slot defaults to **text-fallback**: ZeroClaw describes the tools in the system prompt and parses the model's `<tool_call>` XML from the reply instead of sending OpenAI `tools` in the request. A gateway that speaks the OpenAI tool-calling protocol should opt in per alias:
+
+```toml
+[providers.models.custom.gateway]
+uri = "https://gateway.example.com/v1"
+model = "my-model"
+native_tools = true
+```
+
+With `native_tools = true` the request carries `tools`, and tool results are replayed as native `role = "tool"` messages. Leave it unset (or `false`) for an endpoint that only understands the text protocol. Do not force `runtime_profiles.<profile>.tool_dispatcher = "native"` on a chat-completions alias that does not set `native_tools = true`: the dispatcher then expects native tool calls that the request never carries.
+
+A `custom` alias with `wire_api = "responses"` is not affected by any of the above. The factory selects the Responses provider before `native_tools` is consulted, so the alias ignores `native_tools` and retains native tool support; setting `native_tools = false` does not disable that support.
+
 ### Connection warmup
 
 OpenAI-compatible providers warm the connection with `GET {base_url}/models`, using the same authentication and HTTP client settings as model listing.
 The probe consumes the response body and accepts non-success HTTP status codes, so a service without a models endpoint can still start.
 Chat-completion requests continue to use POST; warmup does not invoke inference or require a model catalog.
+
+### Recipe: Tsubasa (Chat Completions)
+
+Tsubasa exposes an OpenAI-compatible Chat Completions API through the `custom` slot. The [Tsubasa integration catalog](https://github.com/PalmAndWand/tsubasa-integrations) reports a **32,768-token** combined input/output budget for both public model IDs. This recipe sets explicit input and output limits using that published budget. ZeroClaw's unknown-model fallback is 32,000 input tokens.
+
+The reported validation covers controlled Chat Completions transport (JSON and streaming) and rejected credentials. Native tool quality, vision, reasoning, and end-to-end live agent use remain unverified.
+
+```toml
+[providers.models.custom.tsubasa_fast]
+uri            = "https://api.tsubasa.sh/v1"
+model          = "tsubasa-fast"
+api_key        = "op://platform/tsubasa/api-key"
+wire_api       = "chat_completions"
+native_tools   = false
+context_window = 24576
+max_tokens     = 8192
+
+[providers.models.custom.tsubasa_pro]
+uri            = "https://api.tsubasa.sh/v1"
+model          = "tsubasa-pro"
+api_key        = "op://platform/tsubasa/api-key"
+wire_api       = "chat_completions"
+native_tools   = false
+context_window = 24576
+max_tokens     = 8192
+
+[runtime_profiles.tsubasa]
+max_context_tokens = 24576
+
+[agents.default]
+model_provider  = "custom.tsubasa_fast"
+runtime_profile = "tsubasa"
+```
+
+ZeroClaw uses `context_window = 24576` as the hard input limit based on its token count, and `max_tokens = 8192` as the requested output cap. Their sum is the reported 32,768-token combined budget. Keep the runtime profile attached so `max_context_tokens = 24576` sets the matching proactive history-trimming target. A newest complete turn can exceed that target, but the hard input limit is checked before dispatch. Confirm the model limits for your deployment and leave additional headroom if its token counting differs.
+
+Point `api_key` at your secrets store (see
+[Configuration → Credentials](./configuration.md#credentials)). Config loading
+resolves stored `op://` references before schema-mirror environment overrides,
+so a failed `op read` stops startup before any `ZEROCLAW_…__api_key` export can
+help. If you prefer a shell key instead of 1Password, **omit both `api_key`
+lines** from the TOML above and bridge the value:
+
+```sh
+export ZEROCLAW_providers__models__custom__tsubasa_fast__api_key="$TSUBASA_API_KEY"
+export ZEROCLAW_providers__models__custom__tsubasa_pro__api_key="$TSUBASA_API_KEY"
+```
+
+`GET /v1/models` may be unavailable on some Tsubasa deployments; pin `model`
+explicitly as above rather than relying on catalog discovery.
 
 ## First-class local-inference servers
 
@@ -80,6 +167,19 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct
 
 Slots `lmstudio`, `osaurus`, `litellm` follow the same pattern, see the [catalog](./catalog.md).
 
+## Reasoning field name: `reasoning_key`
+
+A tool-calling turn replays a thinking model's scratchpad back to the endpoint as `reasoning_content`. Some backends (notably certain vLLM builds) only accept the shorter `reasoning` alias and reject or drop the canonical key. Rename it on the wire:
+
+```toml
+[providers.models.vllm.default]
+uri           = "http://10.0.0.15:8000/v1"
+model         = "Qwen/Qwen3-32B"
+reasoning_key = "reasoning"
+```
+
+Honored when the selected compatible adapter sends Chat Completions. Actual Responses adapters and branded slots with their own client (`openai`, `openrouter`, `anthropic`, `gemini`, …) ignore it. Some compatible families retain Chat Completions even when `wire_api = "responses"` is configured. Choose a key dedicated to reasoning, such as `reasoning`. Reusing an existing message field such as `role`, `content`, or `tool_calls` overwrites that field.
+
 ## Wire protocol: `wire_api = "responses"`
 
 New **OpenAI** provider slots that are *written to config* (`providers.models.openai.<alias>`, as created by `zeroclaw quickstart` or the gateway/config UI) default to `wire_api = "responses"` because OpenAI's recent GPT models use `POST /v1/responses` as the primary wire. Other bring-your-own-endpoint slots (`custom`, `llamacpp`, and OpenAI-compatible vendors) still default to the chat-completions wire; an endpoint that only speaks the OpenAI **responses** wire (some self-hosted vLLM / TGI deployments) needs an explicit `wire_api = "responses"` opt-in on the alias entry.
@@ -132,6 +232,31 @@ zeroclaw agent -a <alias> -m "hello"          # smoke-test against the agent at 
 ```
 
 </div>
+
+## Rust request construction
+
+`zeroclaw_api::model_provider::ChatRequest` includes an optional neutral
+`thinking_level` independent of its legacy `thinking` token-budget payload.
+Initialize `thinking_level: None` for an unrelated request. When rebuilding an
+existing request, copy its `thinking_level` (or use a struct update) so routing,
+fallback and recovery preserve the selected level. Exhaustive destructuring
+must include `thinking_level` or `..`. Providers that do not support it can
+ignore the field.
+
+`ThinkingLevel` is canonical in `zeroclaw_api::model_provider`; existing config
+and runtime re-exports retain their paths and serialized values. Rust callers
+of `default_budget_tokens()` must import
+`zeroclaw_config::scattered_types::ThinkingLevelBudget`, which keeps the budget
+policy in configuration. Existing TOML keys, values and budgets are unchanged.
+
+Downstream literals of the runtime's `ThinkingParams` also need its new
+`native_level` field. Use `apply_thinking_level_with_config` to resolve it from
+the existing opt-in and selected level; use `None` for a context without an
+explicit native level.
+
+The future returned by `zeroclaw_runtime::agent::loop_::run_tool_call_loop`
+now explicitly guarantees `Send`. It still borrows the supplied turn data
+for the same lifetime.
 
 ## Implementing a new `ModelProvider` trait
 
