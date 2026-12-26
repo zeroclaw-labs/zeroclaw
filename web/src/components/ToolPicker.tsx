@@ -20,6 +20,7 @@ import { Search, X, Wrench, Terminal } from 'lucide-react';
 import {
   loadToolCatalogResult,
   peekToolCatalog,
+  subscribeToolCatalogInvalidation,
   type CatalogEntry as ToolCatalogEntry,
   type CatalogLoadWarning,
 } from '@/lib/toolCatalog';
@@ -64,6 +65,11 @@ export default function ToolPicker({
   const [warnings, setWarnings] = useState<CatalogLoadWarning[]>([]);
   const [reloadSeq, setReloadSeq] = useState(0);
   const [search, setSearch] = useState('');
+
+  useEffect(
+    () => subscribeToolCatalogInvalidation(() => setReloadSeq((n) => n + 1)),
+    [],
+  );
 
   // Reload when the bound agent changes so the catalog reflects that agent's
   // scoped tools (cached per agent, so switching back is instant).
