@@ -1086,13 +1086,14 @@ mod tests {
 
     #[cfg(unix)]
     fn write_fake_op(bin_dir: &Path, script: &str) {
-        use std::os::unix::fs::PermissionsExt;
-
         let op_path = bin_dir.join("op");
-        fs::write(&op_path, script).expect("write fake op");
-        let mut perms = fs::metadata(&op_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&op_path, perms).unwrap();
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh"])
+            .arg(script)
+            .arg(&op_path)
+            .status()
+            .expect("write fake op");
+        assert!(written.success(), "writing fake op failed");
     }
 
     #[test]

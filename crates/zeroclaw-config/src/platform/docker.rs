@@ -899,12 +899,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn docker_effective_path_uses_injected_absolute_entry() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let launcher = dir.path().join("docker");
-        std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &launcher).unwrap();
         let runtime = DockerRuntime::new(DockerRuntimeConfig {
             mount_workspace: false,
             ..DockerRuntimeConfig::default()

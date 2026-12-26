@@ -4407,19 +4407,20 @@ mod service_helper_tests {
     #[cfg(unix)]
     #[test]
     fn scoped_service_termination_refuses_before_platform_side_effects() {
-        use std::os::unix::fs::PermissionsExt;
         let temporary = tempfile::TempDir::new().unwrap();
         let bin = temporary.path().join("bin");
         fs::create_dir(&bin).unwrap();
         let log = temporary.path().join("platform-called");
         for program in ["launchctl", "systemctl", "rc-service"] {
             let path = bin.join(program);
-            fs::write(
+            std::os::unix::fs::symlink(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/service-guard.sh"
+                ),
                 &path,
-                "#!/bin/sh\nprintf called >> \"$ZEROCLAW_SERVICE_GUARD_LOG\"\nexit 0\n",
             )
             .unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         }
         for session in [Some("synthetic-session"), Some(""), None] {
             let mut child = Command::new(std::env::current_exe().unwrap());

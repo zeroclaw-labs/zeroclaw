@@ -278,12 +278,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn bubblewrap_wrap_uses_the_resolved_launcher_identity() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let launcher = dir.path().join("bwrap");
-        std::fs::write(&launcher, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Copy an existing binary from a child so this process never writes a
+        // fresh executable, and `--version` still succeeds.
+        let copied = Command::new("/bin/sh")
+            .args(["-c", r#"cp "$1" "$2" && chmod 755 "$2""#, "sh"])
+            .arg("/usr/bin/true")
+            .arg(&launcher)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "copy bubblewrap launcher fixture");
         let launcher = launcher.canonicalize().unwrap();
         let sandbox = BubblewrapSandbox;
         assert!(

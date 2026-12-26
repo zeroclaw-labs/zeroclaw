@@ -4302,8 +4302,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn registry_rejects_docker_git_writes_before_hook_execution() {
-        use std::os::unix::fs::PermissionsExt;
-
         const KEY: &str = "tool-git-operations-error-docker-runtime-write-unsupported";
 
         let tmp = TempDir::new().unwrap();
@@ -4334,21 +4332,39 @@ mod tests {
             "core.hooksPath",
             hook.parent().unwrap().to_str().unwrap(),
         ]);
-        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
-        let mut permissions = std::fs::metadata(&hook).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&hook, permissions).unwrap();
+        std::fs::write(
+            hook.parent().unwrap().join("post-checkout.marker"),
+            marker.to_str().unwrap(),
+        )
+        .unwrap();
+        // Git metadata authorization rejects hook symlinks, so install a
+        // regular executable copied from the checked-in fixture. Copy from a
+        // child process so this test process never holds the write descriptor.
+        let hook_fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/git-hook-touch-marker.sh");
+        let copied = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"cp "$1" "$2""#, "sh"])
+            .arg(&hook_fixture)
+            .arg(&hook)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "copy git hook fixture");
 
         let filter_marker = tmp.path().join("host-filter-ran");
         let filter = tmp.path().join("clean-filter");
         std::fs::write(
-            &filter,
-            format!("#!/bin/sh\ntouch {}\ncat\n", filter_marker.display()),
+            tmp.path().join("clean-filter.marker"),
+            filter_marker.to_str().unwrap(),
         )
         .unwrap();
-        let mut filter_permissions = std::fs::metadata(&filter).unwrap().permissions();
-        filter_permissions.set_mode(0o755);
-        std::fs::set_permissions(&filter, filter_permissions).unwrap();
+        // The clean filter lives outside Git metadata, so a symlink is enough
+        // to keep this process from writing a fresh executable.
+        std::os::unix::fs::symlink(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/git-clean-filter-touch-marker.sh"),
+            &filter,
+        )
+        .unwrap();
         run_git(&["config", "filter.marker.clean", filter.to_str().unwrap()]);
         std::fs::write(
             repository.join(".gitattributes"),
@@ -4760,12 +4776,11 @@ mod tests {
     #[test]
     fn all_tools_runtime_uses_canonical_configured_shell_from_tui_path() {
         use std::ffi::OsString;
-        use std::os::unix::fs::PermissionsExt;
 
         let tmp = TempDir::new().unwrap();
         let shell = tmp.path().join("all-tools-configured-shell");
-        std::fs::write(&shell, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Resolve an existing executable instead of writing a fresh one.
+        std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
 
         let mut root_config = Config::default();
         root_config.runtime.shell = Some("all-tools-configured-shell".to_string());

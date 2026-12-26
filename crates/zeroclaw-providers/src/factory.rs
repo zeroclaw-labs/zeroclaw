@@ -2881,15 +2881,15 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn kilocli_factory_forwards_timeout_secs() {
-        use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, Instant};
 
         let temp = tempfile::tempdir().expect("temporary directory");
         let script = temp.path().join("kilo");
-        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nsleep 5\necho late\n")
-            .expect("write fake kilo");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("make fake kilo executable");
+        std::os::unix::fs::symlink(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/kilo-slow.sh"),
+            &script,
+        )
+        .expect("symlink fake kilo");
 
         let config = KiloCliModelProviderConfig {
             base: ModelProviderConfig {

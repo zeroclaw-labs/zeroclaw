@@ -646,11 +646,18 @@ mod tests {
                 "{endpoint}"
             );
         }
-        assert_eq!(
-            settings("http://127.0.0.1:1")
-                .rerank("query", &["one", "two"])
-                .await,
-            Err(RerankFailure::Transport)
+        // Windows can take longer than the request timeout to report the
+        // refused loopback connection, so the failure may surface as Timeout.
+        // Either outcome shows the request got past the guard.
+        let outcome = settings("http://127.0.0.1:1")
+            .rerank("query", &["one", "two"])
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                Err(RerankFailure::Transport | RerankFailure::Timeout)
+            ),
+            "{outcome:?}"
         );
     }
 

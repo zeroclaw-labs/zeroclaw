@@ -266,7 +266,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn native_dashboard_declines_onepassword_but_cli_usage_resolves_it() {
-        use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
+        use std::{fs, path::PathBuf, process::Command};
         use zeroclaw_providers::openai_codex::usage::codex_usage_provider_for_route;
 
         const BIN: &str = "ZEROCLAW_TEST_CODEX_USAGE_OP_BIN";
@@ -283,8 +283,11 @@ printf '%s\n' synthetic-op-token
         let Some(bin) = std::env::var_os(BIN) else {
             let dir = tempfile::tempdir().unwrap();
             let op = dir.path().join("op");
-            fs::write(&op, OP).unwrap();
-            fs::set_permissions(&op, fs::Permissions::from_mode(0o700)).unwrap();
+            std::os::unix::fs::symlink(
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/op-token.sh"),
+                &op,
+            )
+            .unwrap();
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", TEST, "--nocapture"])
                 .env(BIN, dir.path())

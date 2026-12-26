@@ -436,29 +436,34 @@ async fn token_cache_backs_off_after_transient_refresh_failure_until_expiry() ->
 #[cfg(unix)]
 #[tokio::test]
 async fn azure_cli_requests_the_cognitive_services_scope_and_times_out() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
     let directory = tempfile::tempdir()?;
     let binary = directory.path().join("az");
     let expires_on = Utc::now().timestamp() + 3600;
-    std::fs::write(
-        &binary,
-        format!(
-            r#"#!/bin/sh
+    let script = format!(
+        r#"#!/bin/sh
 [ "$#" -eq 6 ] && [ "$1" = account ] && [ "$2" = get-access-token ] &&
 [ "$3" = --scope ] && [ "$4" = https://cognitiveservices.azure.com/.default ] &&
 [ "$5" = -o ] && [ "$6" = json ] || exit 1
 printf '%s\n' '{{"accessToken":"synthetic-token","expires_on":{expires_on}}}'
-"#,
-        ),
-    )?;
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))?;
+"#
+    );
+    let written = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 700 "$2""#, "sh"])
+        .arg(script)
+        .arg(&binary)
+        .status()?;
+    assert!(written.success(), "writing fake az failed: {written}");
     assert_eq!(
         cli_token(&binary, TOKEN_TIMEOUT).await?.header,
         "Bearer synthetic-token"
     );
 
-    std::fs::write(&binary, "#!/bin/sh\nexec sleep 5\n")?;
+    let rewritten = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 700 "$2""#, "sh"])
+        .arg("#!/bin/sh\nexec sleep 5\n")
+        .arg(&binary)
+        .status()?;
+    assert!(rewritten.success(), "rewriting fake az failed: {rewritten}");
     let error = cli_token(&binary, Duration::from_millis(50))
         .await
         .err()

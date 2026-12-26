@@ -398,8 +398,6 @@ impl Tool for ArduinoUploadTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
 
     struct FakeCli {
         _dir: tempfile::TempDir,
@@ -434,49 +432,11 @@ mod tests {
         #[cfg(unix)]
         fn create_executable(dir: &std::path::Path) -> (PathBuf, Vec<OsString>) {
             let script = dir.join("arduino-cli");
-            std::fs::write(
+            std::os::unix::fs::symlink(
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/arduino-cli.sh"),
                 &script,
-                r#"#!/bin/sh
-printf '%s\n' "$*" >> "$ZC_FAKE_LOG"
-if IFS= read -r ignored; then
-  stdin_state='data'
-else
-  stdin_state='eof'
-fi
-printf '%s:%s\n' "$1" "$stdin_state" >> "$ZC_STDIN_STATE"
-case "$1" in
-  version)
-    if [ "${ZC_VERSION_SLEEP:-0}" = "1" ]; then
-      printf '%s' "$$" > "$ZC_CHILD_PID"
-      exec sleep 30
-    fi
-    exit "${ZC_VERSION_EXIT:-0}"
-    ;;
-  compile)
-    printf '%s' "$4" > "$ZC_SKETCH_PATH"
-    if [ "${ZC_COMPILE_SLEEP:-0}" = "1" ]; then
-      printf '%s' "$$" > "$ZC_CHILD_PID"
-      exec sleep 30
-    fi
-    printf '%s' "compile error" >&2
-    exit "${ZC_COMPILE_EXIT:-0}"
-    ;;
-  upload)
-    if [ "${ZC_UPLOAD_SLEEP:-0}" = "1" ]; then
-      printf '%s' "$$" > "$ZC_CHILD_PID"
-      exec sleep 30
-    fi
-    printf '%s' "upload error" >&2
-    exit "${ZC_UPLOAD_EXIT:-0}"
-    ;;
-esac
-exit 2
-"#,
             )
             .unwrap();
-            let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-            permissions.set_mode(0o700);
-            std::fs::set_permissions(&script, permissions).unwrap();
             (script, Vec::new())
         }
 
