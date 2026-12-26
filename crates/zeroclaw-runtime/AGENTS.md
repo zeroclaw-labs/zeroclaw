@@ -16,6 +16,17 @@ An exception requires a concrete supported use case. Code with no receiving call
 
 An exception permits continued work on a subsystem already held here. It never permits introducing a new subsystem, and it does not generalise from one subsystem to another.
 
+### Proposed extension for #13258
+
+This row does not authorize a merge. It covers existing owners only. Move it
+to the active table with the approving Core member and review link after an
+explicit placement decision. The security and channel gates in ADR-012 still
+apply.
+
+| Scope | Destination | Approved by | Expires or reviewed |
+| --- | --- | --- | --- |
+| Separate scoped listener proposal for #13258. In `src/rpc/dispatch.rs`, prepare a single eligible Telegram or Slack listener edit, record its outcome against the installed owner and revision, and register existing trusted local tool handles for updates through weak subscriptions. In `src/daemon/mod.rs`, let the registered channel supervisor wait for its first listener. The config writer and the outcome ledger behind this are in `crates/zeroclaw-kernel/src/{live_config_authority,config_application}.rs` and need no exception here. Keep all transport, readiness, routing and cancellation logic in the channel crate. Preserve existing authorization and fallback for wider changes. The active channel generation row below keeps retiring the generation for every structural or access change outside this scope. | RPC and daemon bootstrap at their extractions. Adapter policy stays with the channel orchestrator. | Pending Core review | Review at the first of these extractions or before adding another channel family, widening live grants or extending the status protocol. |
+
 ### Active exceptions
 
 > Note: The core execution kernel modules (`agent`, `announcement`, `composition`, `config_application`, `control_plane`, `hooks`, `identity`, `live_config_authority`, `peers`, `platform`, `plugin_runtime`, `plugin_state`, `ports`, `subagent`, and core `tools`) now live in `crates/zeroclaw-kernel` (with compatibility re-exports in `crates/zeroclaw-runtime`). Rows wholly covering extracted code have been retired; their historical records remain in Git. Mixed rows remain in force only for their scopes still in the holding crate. References to extracted `src/...` paths identify their new owners in `crates/zeroclaw-kernel/src/...`, not permissions to add code to the holding crate.
