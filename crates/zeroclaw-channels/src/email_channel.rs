@@ -443,18 +443,16 @@ impl EmailChannel {
             .unwrap_or_else(|| {
                 self.stable_missing_message_id(parsed, uid, uid_validity, &sender, &body_text)
             });
+        // The Date header carries the sender's UTC offset; apply it so the
+        // timestamp is a real Unix time and not the sender's wall clock.
         let timestamp = parsed
             .date()
             .map(|d| {
-                chrono::NaiveDate::from_ymd_opt(d.year as i32, u32::from(d.month), u32::from(d.day))
-                    .and_then(|date| {
-                        date.and_hms_opt(
-                            u32::from(d.hour),
-                            u32::from(d.minute),
-                            u32::from(d.second),
-                        )
-                    })
-                    .map_or(0, |n| n.and_utc().timestamp() as u64)
+                if d.is_valid() {
+                    u64::try_from(d.to_timestamp()).unwrap_or(0)
+                } else {
+                    0
+                }
             })
             .unwrap_or_else(|| {
                 SystemTime::now()
@@ -1656,6 +1654,13 @@ impl Channel for EmailChannel {
         "email"
     }
 
+    /// Outbound attachments become MIME parts of the sent message, so a
+    /// mailbox that cannot send takes none, and `send_via` refuses before
+    /// reading any file for it.
+    fn supports_outbound_attachments(&self) -> bool {
+        self.supports_outbound_send()
+    }
+
     /// Inbound-only email (no `smtp_host`/`from_address`) cannot deliver
     /// anything, so surfaces that must actually deliver — SOP approval routes,
     /// no-reply notices, escalations, text polls — refuse it up front instead
@@ -2808,6 +2813,32 @@ mod tests {
         let email = channel.build_parsed_email(&parsed, 42, Some(1234));
 
         assert_eq!(email.msg_id, parsed.message_id().unwrap());
+    }
+
+    #[test]
+    fn build_parsed_email_timestamp_applies_date_utc_offset() {
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            empty_resolver(),
+        );
+        // 2026-06-16T08:30:00Z written three ways.
+        for date in [
+            "Tue, 16 Jun 2026 08:30:00 +0000",
+            "Tue, 16 Jun 2026 16:30:00 +0800",
+            "Tue, 16 Jun 2026 04:30:00 -0400",
+        ] {
+            let raw = format!(
+                "From: Sender <sender@example.invalid>\r\n\
+                 Subject: Offset\r\n\
+                 Date: {date}\r\n\
+                 \r\n\
+                 hello"
+            );
+            let parsed = MessageParser::default().parse(raw.as_bytes()).unwrap();
+            let email = channel.build_parsed_email(&parsed, 42, Some(1234));
+            assert_eq!(email.timestamp, 1_781_598_600, "Date: {date}");
+        }
     }
 
     #[test]
@@ -4508,6 +4539,7 @@ mod tests {
             references: Vec::new(),
             suppress_voice: false,
             force_voice: false,
+            inline_attachments: true,
             error_notice: false,
             unfurl: Default::default(),
             allowed_mentions: None,
@@ -4531,6 +4563,14 @@ mod tests {
     fn outbound_supported_with_relay_and_from_address() {
         let channel = outbound_test_channel(Some("smtp.example.com"), Some("bot@example.com"));
         assert!(Channel::supports_outbound_send(&channel));
+    }
+
+    #[test]
+    fn attachments_need_a_mailbox_that_can_send() {
+        let sending = outbound_test_channel(Some("smtp.example.com"), Some("bot@example.com"));
+        assert!(Channel::supports_outbound_attachments(&sending));
+        let inbound_only = outbound_test_channel(None, None);
+        assert!(!Channel::supports_outbound_attachments(&inbound_only));
     }
 
     #[test]
