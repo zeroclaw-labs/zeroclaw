@@ -112,16 +112,19 @@ The **Codex subscription usage** section appears only when the chat route is a
 fixed, native Codex OAuth route. It is hidden on non-Codex routes, custom
 endpoints, agents whose route depends on the prompt, and open gateways.
 
-The **Estimated spend** section appears on every other route. After a turn on a
-native Codex route falls back to another provider, it appears below the Codex
-section as **Estimated fallback spend**. It is a local estimate, not a provider
-billing balance, and shows:
+**This conversation · all routes** shows input, output and cached input tokens,
+the share of input served from cache, and estimated spend for the whole chat.
+It works during a reply, including on Codex. **Refresh** in this section reads
+only the gateway's local cost ledger. Without recorded requests, the dashboard
+can show usage observed on this page instead. It warns about unpriced tokens
+and skipped ledger entries when reported.
 
-- today's and this month's spend across all activity, not only this chat, with
-  the paid spend for each model (UTC day and month);
-- this conversation's tokens, cache hit rate, and estimated spend;
-- a warning when damaged cost ledger records were skipped, because the totals
-  may then be low.
+On metered routes and after a fallback, **Estimated spend** also shows today's
+and this month's totals across all activity, with a breakdown by model (UTC).
+These are local estimates, not a provider balance. A separate fallback estimate
+covers only the serving provider and model on the last completed turn, including
+any billed retries on that pair. It appears only if a positive cost is reported
+for that exact pair. It is not the entire conversation or all fallback usage.
 
 The route and the Codex section update when the chat connects and when a turn
 finishes, fails, or is stopped. Before the first message, the gateway also picks
@@ -129,11 +132,13 @@ up configuration changes to the agent's route within a few seconds. After that,
 it follows the route installed for the chat. A change of primary route clears
 any Codex result on screen.
 
-**Check Codex
-usage** makes one read-only check on the current chat socket; nothing is polled
-or stored. The panel shows the chat route, percentage used and local reset time
-for each window, and when the check ran. Missing windows and failed checks are
-not shown as 0%. Starting another check clears the previous result, even if
+Opening **Usage** on a confirmed, idle Codex route requests one read-only
+subscription check via the current chat socket. **Refresh Codex usage** repeats
+that check. Opening during a turn, reconnection or model switch does not queue a
+later check. There is no polling or persistent storage. The panel shows the
+chat route, percentage used and local reset time for each window, and when the
+check ran. Missing windows and failed checks are not shown as 0%.
+Starting another check clears the previous result, even if
 an account has been relinked under the same alias. An out-of-band relink does
 not notify the dashboard; check again for the newly linked account.
 
@@ -142,8 +147,8 @@ check the agent’s configured primary route without starting a turn or
 initializing the agent. Once the socket has an agent, it checks the installed
 primary route, including a successful model switch, not the model picker’s
 saved selection. The browser cannot supply a route, profile, account, or
-endpoint to the check. Usage is unavailable while a turn is active, when the
-route depends on the next prompt, or when a configuration change makes the
+endpoint to the check. A fresh quota check is unavailable during a turn, when
+the route depends on the next prompt, or when a configuration change makes the
 socket’s installed route stale. Reconnect if the configuration changed. The
 check does not predict which provider might serve a turn after fallback.
 

@@ -1,10 +1,10 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Gauge } from 'lucide-react';
 import CodexUsage from '@/components/CodexUsage';
 import { Button } from '@/components/ui';
 import { getCostForConversation } from '@/lib/api';
 import { AUTH_EVENTS, subscribeOidcSession } from '@/lib/auth';
-import { formatPercent, type CodexUsageFetcher } from '@/lib/codexUsage.logic';
+import { CodexUsageChecker, formatPercent, type CodexUsageFetcher } from '@/lib/codexUsage.logic';
 import { t } from '@/lib/i18n';
 import {
   computeCacheHitPercent,
@@ -78,7 +78,7 @@ function BudgetRow({ label, spentUsd, bar, resetsAt, models }: {
 
 function Stat({ label, value }: { label: string; value: string }) {
   return (
-    <div className="flex justify-between gap-2">
+    <div className="flex flex-wrap justify-between gap-2 break-words">
       <dt className="text-pc-text-secondary">{label}</dt>
       <dd className="text-pc-text">{value}</dd>
     </div>
@@ -89,23 +89,16 @@ function Stat({ label, value }: { label: string; value: string }) {
  * Local spend estimate from the gateway's cost ledger. Mounted only while the
  * popover is open, so opening it is what fetches.
  */
-function MeteredUsage({ sessionId, modelInfoVersion, switching, connected, liveUsage, fallback }: {
+function LocalUsage({ sessionId, liveUsage, showBudget }: {
   sessionId: string;
-  modelInfoVersion: number;
-  switching: boolean;
-  connected: boolean;
   liveUsage: LiveConversationUsage;
-  fallback: boolean;
+  showBudget: boolean;
 }) {
   const [state, setState] = useState<CostState>({ kind: 'loading' });
   const [refresh, setRefresh] = useState(0);
 
   // Before paint: old figures must not flicker under a new chat or model.
   useLayoutEffect(() => {
-    if (!connected || switching) {
-      setState({ kind: 'idle' });
-      return;
-    }
     const controller = new AbortController();
     setState({ kind: 'loading' });
     getCostForConversation(sessionId, controller.signal).then(
@@ -121,22 +114,22 @@ function MeteredUsage({ sessionId, modelInfoVersion, switching, connected, liveU
       unsubscribe();
       events.forEach((name) => window.removeEventListener(name, clear));
     };
-  }, [sessionId, modelInfoVersion, switching, connected, refresh]);
+  }, [sessionId, refresh]);
 
   const data = state.kind === 'ok' ? state.data : null;
   const rejected = data?.cost.rejected_records ?? 0;
   const bars = data ? costOverviewBars(data.cost, data.budget) : null;
-  // After a failed load, what this page saw itself is still worth showing.
-  const usage = data || (state.kind === 'error' && liveUsage.turnCount > 0)
+  const recorded = (data?.conversation?.request_count ?? 0) > 0;
+  const usage = (data || state.kind === 'error') && (recorded || liveUsage.turnCount > 0)
     ? reconcileConversationUsage(data?.conversation, liveUsage)
     : null;
   const cacheHit = usage ? computeCacheHitPercent(usage.inputTokens, usage.cachedInputTokens) : null;
 
   return (
     <div className="flex flex-col gap-2 border-t border-pc-border pt-2">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-sm font-semibold text-pc-text">
-          {t(fallback ? 'agent.route_usage_fallback_heading' : 'agent.route_usage_metered_heading')}
+          {t('agent.route_usage_conversation')}
         </h2>
         <Button
           size="sm"
@@ -154,8 +147,33 @@ function MeteredUsage({ sessionId, modelInfoVersion, switching, connected, liveU
         {state.kind === 'error' && (
           <p className="text-status-error">{t('agent.route_usage_failed')}</p>
         )}
-        {data && (data.budget?.tracking ? (
+        {usage && (
           <>
+            {!recorded && <p className="text-pc-text-secondary">{t('agent.route_usage_page_only')}</p>}
+            <dl className="flex flex-col gap-0.5">
+              <Stat label={t('agent.route_usage_input')} value={usage.inputTokens.toLocaleString()} />
+              <Stat label={t('agent.route_usage_output')} value={usage.outputTokens.toLocaleString()} />
+              <Stat label={t('agent.route_usage_cached')} value={usage.cachedInputTokens.toLocaleString()} />
+              <Stat
+                label={t('agent.route_usage_cache_hit')}
+                value={cacheHit === null ? t('agent.route_usage_unknown') : `${formatPercent(cacheHit)}%`}
+              />
+              {(usage.costUsd > 0 || (recorded && usage.unpricedTokens === 0)) && (
+                <Stat label={t('agent.route_usage_spend')} value={formatUsd(usage.costUsd)} />
+              )}
+            </dl>
+            {usage.unpricedTokens > 0 && (
+              <p className="text-status-warning">
+                {t('agent.route_usage_unpriced')
+                  .replace('{tokens}', () => usage.unpricedTokens.toLocaleString())}
+              </p>
+            )}
+          </>
+        )}
+        {data && !usage && <p className="text-pc-text-secondary">{t('agent.route_usage_empty')}</p>}
+        {data && showBudget && (data.budget?.tracking ? (
+          <>
+            <h3 className="font-medium text-pc-text">{t('agent.route_usage_metered_heading')}</h3>
             <BudgetRow
               label={t('agent.route_usage_daily')}
               spentUsd={data.cost.daily_cost_usd}
@@ -179,26 +197,6 @@ function MeteredUsage({ sessionId, modelInfoVersion, switching, connected, liveU
             {t('agent.route_usage_rejected').replace('{count}', () => rejected.toLocaleString())}
           </p>
         )}
-        {usage && (
-          <>
-            <h3 className="font-medium text-pc-text">{t('agent.route_usage_conversation')}</h3>
-            <dl className="flex flex-col gap-0.5">
-              <Stat label={t('agent.route_usage_input')} value={usage.inputTokens.toLocaleString()} />
-              <Stat label={t('agent.route_usage_output')} value={usage.outputTokens.toLocaleString()} />
-              <Stat
-                label={t('agent.route_usage_cache_hit')}
-                value={cacheHit === null ? t('agent.route_usage_unknown') : `${formatPercent(cacheHit)}%`}
-              />
-              <Stat label={t('agent.route_usage_spend')} value={formatUsd(usage.costUsd)} />
-            </dl>
-            {usage.unpricedTokens > 0 && (
-              <p className="text-status-warning">
-                {t('agent.route_usage_unpriced')
-                  .replace('{tokens}', () => usage.unpricedTokens.toLocaleString())}
-              </p>
-            )}
-          </>
-        )}
       </div>
       <p className="text-pc-text-secondary">{t('agent.route_usage_disclaimer')}</p>
     </div>
@@ -207,8 +205,7 @@ function MeteredUsage({ sessionId, modelInfoVersion, switching, connected, liveU
 
 /**
  * Operator-only usage for the chat's active route, beside the model picker:
- * Codex subscription windows on native Codex, the local spend estimate
- * otherwise.
+ * local conversation totals on every route, plus quota on native Codex.
  */
 export default function RouteUsage({
   activeRoute,
@@ -243,15 +240,43 @@ export default function RouteUsage({
   const buttonRef = useRef<HTMLButtonElement>(null);
   const route = resolveRoutePresentation(activeRoute, currentModel, codexUsageAvailable);
 
-  // Wait for the current socket to report its route (even on older daemons
-  // that omit `active_route`) so switches, drops, and reopens never read an
-  // unknown route as metered and fire `/api/cost`.
+  const checker = useMemo(() => new CodexUsageChecker(fetchUsage), [fetchUsage]);
   const awaitingRoute = switching || !connected || !routeReady;
-  const title = t(open && awaitingRoute
+  const { lastServingCostUsd } = activeRoute;
+  const showCodex = !awaitingRoute && codexUsageAvailable && !route.promptRouted;
+  const title = t(awaitingRoute
     ? 'agent.route_usage'
     : route.mode === 'metered'
       ? 'agent.route_usage_title_metered'
       : 'agent.route_usage_title_codex');
+
+  // The operator's click, never an effect: neither StrictMode nor a change
+  // of route, connection or turn state may start an external quota request.
+  function checkQuota() {
+    if (showCodex && !busy && checker.state.kind !== 'loading') {
+      void checker.check({ connected, switching });
+    }
+  }
+
+  useLayoutEffect(() => {
+    checker.reset();
+  }, [checker, agentAlias, modelInfoVersion, sessionId, showCodex, busy,
+    activeRoute.primaryProviderRef, activeRoute.primaryModel]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const clear = () => checker.reset();
+    const unsubscribe = subscribeOidcSession(clear);
+    const events = [...Object.values(AUTH_EVENTS), 'storage', 'blur', 'pagehide'];
+    events.forEach((name) => window.addEventListener(name, clear));
+    document.addEventListener('visibilitychange', clear);
+    return () => {
+      unsubscribe();
+      events.forEach((name) => window.removeEventListener(name, clear));
+      document.removeEventListener('visibilitychange', clear);
+      clear();
+    };
+  }, [checker, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -275,16 +300,19 @@ export default function RouteUsage({
   }, [open]);
 
   return (
-    <div className="min-w-0 @xl/chat-header:relative" ref={rootRef}>
+    <div className="min-w-0 shrink-0 @xl/chat-header:relative" ref={rootRef}>
       <button
         ref={buttonRef}
         type="button"
         title={title}
         data-route-mode={route.mode}
-        onClick={() => setOpen(!open)}
+        onClick={() => {
+          if (!open) checkQuota();
+          setOpen(!open);
+        }}
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
-        className="flex max-w-full items-center gap-1.5 px-3 h-7 rounded-[var(--radius-md)] text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary transition-colors hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+        className="flex max-w-full items-center gap-1.5 px-2 h-7 rounded-[var(--radius-md)] text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary transition-colors hover:text-pc-text hover:border-pc-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
       >
         <Gauge className="h-3 w-3 shrink-0" aria-hidden="true" />
         <span className="truncate">{t('agent.route_usage')}</span>
@@ -294,9 +322,9 @@ export default function RouteUsage({
         <section
           id={panelId}
           aria-label={title}
-          className="absolute start-0 @xl/chat-header:start-auto @xl/chat-header:end-0 mt-1.5 z-50 w-72 max-w-[100cqw] max-h-[min(75dvh,28rem)] overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated p-3 text-xs shadow-[var(--pc-shadow-md)] flex flex-col gap-2"
+          className="absolute start-0 @xl/chat-header:start-auto @xl/chat-header:end-0 mt-1.5 z-50 w-80 max-w-[100cqw] max-h-[min(68dvh,33rem)] overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated p-3 text-xs shadow-[var(--pc-shadow-md)] flex flex-col gap-2"
         >
-          <p className="break-all text-pc-text">
+          <p className="[overflow-wrap:anywhere] text-pc-text">
             {t('agent.route_usage_primary')
               .replace('{route}', () => route.primaryLabel || t('agent.route_usage_unknown'))}
             {route.promptRouted && (
@@ -306,35 +334,24 @@ export default function RouteUsage({
             )}
           </p>
           {(route.isFallback || route.promptRouted) && route.servingLabel && (
-            <p className={`break-all rounded border border-pc-border px-2 py-1 ${route.isFallback ? 'text-status-warning' : 'text-pc-text-secondary'}`}>
+            <p className={`[overflow-wrap:anywhere] rounded border border-pc-border px-2 py-1 ${route.isFallback ? 'text-status-warning' : 'text-pc-text-secondary'}`}>
               {t('agent.route_usage_served_by').replace('{route}', () => route.servingLabel ?? '')}
             </p>
           )}
-          {codexUsageAvailable && (
-            <CodexUsage
-              agentAlias={agentAlias}
-              modelInfoVersion={modelInfoVersion}
-              switching={switching}
-              connected={connected}
-              busy={busy}
-              sessionId={sessionId}
-              fetchUsage={fetchUsage}
-              routeIdentity={JSON.stringify(
-                [activeRoute.primaryProviderRef, activeRoute.primaryModel],
-              )}
-            />
+          {!awaitingRoute && route.isFallback && route.servingLabel && lastServingCostUsd !== null && (
+            <p>
+              {t('agent.route_usage_fallback_cost').replace('{amount}', () => formatUsd(lastServingCostUsd))}
+            </p>
           )}
-          {awaitingRoute && (
+          {showCodex && <CodexUsage checker={checker} busy={busy} onRefresh={checkQuota} />}
+          {awaitingRoute ? (
             <p role="status" className="text-pc-text-secondary">{t('agent.route_usage_loading')}</p>
-          )}
-          {!awaitingRoute && route.mode !== 'codex' && (
-            <MeteredUsage
+          ) : (
+            <LocalUsage
+              key={modelInfoVersion}
               sessionId={sessionId}
-              modelInfoVersion={modelInfoVersion}
-              switching={switching}
-              connected={connected}
               liveUsage={liveUsage}
-              fallback={route.mode === 'codex_with_metered_fallback'}
+              showBudget={route.mode !== 'codex'}
             />
           )}
         </section>

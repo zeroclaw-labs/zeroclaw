@@ -15,7 +15,7 @@ import {
 } from '@/lib/ws';
 import { AcpChatSocket } from '@/lib/acpChat';
 import { getActiveSessionId, newSessionId, setActiveSessionId } from '@/lib/chatSessions';
-import { getOidcSession } from '@/lib/auth';
+import { AUTH_EVENTS, getOidcSession, getToken, subscribeOidcSession } from '@/lib/auth';
 import { navAccessFor } from '@/lib/navAccess';
 import { generateUUID } from '@/lib/uuid';
 import { t } from '@/lib/i18n';
@@ -58,6 +58,7 @@ import {
 import {
   EMPTY_ACTIVE_ROUTE,
   EMPTY_LIVE_USAGE,
+  servingRouteCost,
   type ActiveRouteState,
   type LiveConversationUsage,
 } from '@/lib/routeUsage.logic';
@@ -899,6 +900,31 @@ export function AgentProvider({
     setTranscriptVersion((version) => version + 1);
   }, []);
 
+  // An account change must also discard figures retained outside the popover.
+  useEffect(() => {
+    let token = getToken();
+    let account = getOidcSession();
+    const clear = () => {
+      const nextToken = getToken();
+      const next = getOidcSession();
+      if (token === nextToken && account?.principal_id === next?.principal_id
+        && account?.provider === next?.provider && account?.admin === next?.admin
+        && account?.features.operator_pages === next?.features.operator_pages) return;
+      token = nextToken;
+      account = next;
+      setLiveConversationUsage(EMPTY_LIVE_USAGE);
+      setActiveRoute((current) => ({ ...current, lastServingCostUsd: null }));
+    };
+    const unsubscribe = subscribeOidcSession(clear);
+    window.addEventListener(AUTH_EVENTS.credentialsChanged, clear);
+    window.addEventListener('storage', clear);
+    return () => {
+      unsubscribe();
+      window.removeEventListener(AUTH_EVENTS.credentialsChanged, clear);
+      window.removeEventListener('storage', clear);
+    };
+  }, []);
+
   // A new primary makes the last turn's serving route say nothing about it.
   const applyPrimaryRoute = useCallback((route: WsMessage['active_route']) => {
     if (!route) return;
@@ -1083,9 +1109,11 @@ export function AgentProvider({
               ...(!msg.active_route && msg.provider && msg.provider !== current.primaryProviderRef
                 ? { primaryProviderRef: msg.provider, primaryModel: null, promptRouted: false }
                 : {}),
-              ...(servingRef !== null || servingModel !== null
-                ? { lastServingProviderRef: servingRef, lastServingModel: servingModel }
-                : {}),
+              lastServingProviderRef: servingRef,
+              lastServingModel: servingModel,
+              lastServingCostUsd: servingRouteCost(
+                msg.usage_by_provider, msg.last_serving_provider_ref ?? null, msg.last_serving_model ?? null,
+              ),
             }));
             const entries = msg.usage_by_provider ?? [];
             if (entries.length > 0) {
@@ -1301,6 +1329,7 @@ export function AgentProvider({
               ...current,
               lastServingProviderRef: servingRef,
               lastServingModel: msg.last_serving_model ?? null,
+              lastServingCostUsd: null,
             }));
           }
         }

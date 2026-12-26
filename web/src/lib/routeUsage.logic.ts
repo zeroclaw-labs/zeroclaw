@@ -1,6 +1,6 @@
 // Active-route usage popover: pure logic, no React or network imports, so it
 // runs under plain `node --test`.
-import type { ConversationCostStats, ModelSpend, PeriodModelCosts } from '../types/api';
+import type { ConversationCostStats, ModelSpend, PeriodModelCosts, ProviderUsageEntry } from '../types/api';
 
 export interface ActiveRouteState {
   primaryProviderRef: string | null;
@@ -8,6 +8,7 @@ export interface ActiveRouteState {
   promptRouted: boolean;
   lastServingProviderRef: string | null;
   lastServingModel: string | null;
+  lastServingCostUsd: number | null;
 }
 
 export const EMPTY_ACTIVE_ROUTE: ActiveRouteState = {
@@ -16,6 +17,7 @@ export const EMPTY_ACTIVE_ROUTE: ActiveRouteState = {
   promptRouted: false,
   lastServingProviderRef: null,
   lastServingModel: null,
+  lastServingCostUsd: null,
 };
 
 export interface LiveConversationUsage {
@@ -69,6 +71,19 @@ export function resolveRoutePresentation(
     isFallback,
     promptRouted,
   };
+}
+
+/** The terminal frame groups all attempts by (provider, model). The ledger's
+ * per-model totals cannot distinguish providers or isolate a fallback turn. */
+export function servingRouteCost(
+  entries: readonly ProviderUsageEntry[] | undefined,
+  provider: string | null,
+  model: string | null,
+): number | null {
+  if (!provider || !model) return null;
+  const cost = entries?.find((e) => e.provider_ref === provider && e.model === model)?.cost_usd;
+  // A zero aggregate can also mean that pricing was unavailable.
+  return typeof cost === 'number' && Number.isFinite(cost) && cost > 0 ? cost : null;
 }
 
 /** `null` when there is no input to take a share of. */

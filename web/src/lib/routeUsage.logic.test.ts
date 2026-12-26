@@ -9,6 +9,7 @@ import {
   parsePeriodModelCosts,
   reconcileConversationUsage,
   resolveRoutePresentation,
+  servingRouteCost,
 } from './routeUsage.logic.ts';
 
 const primary = { ...EMPTY_ACTIVE_ROUTE, primaryProviderRef: 'openai.astra', primaryModel: 'astra-1' };
@@ -155,4 +156,14 @@ test('model spend summary folds everything past three into one entry', () => {
     formatModelSpendSummary(models, '{amount} in {count} others'),
     'a: $3.00 · b: $2.00 · c: $1.00 · $0.0050 in 2 others',
   );
+});
+
+test('fallback pricing never guesses from a partial identity or a missing price', () => {
+  const entry = { provider_ref: 'fixture.a', model: 'one', cost_usd: 0.5,
+    input_tokens: 10, output_tokens: 20, cached_input_tokens: 5 };
+  assert.equal(servingRouteCost([entry], 'fixture.a', 'one'), 0.5);
+  assert.equal(servingRouteCost([entry], 'fixture.b', 'one'), null);
+  assert.equal(servingRouteCost([entry], 'fixture.a', null), null);
+  assert.equal(servingRouteCost(undefined, 'fixture.a', 'one'), null);
+  assert.equal(servingRouteCost([{ ...entry, cost_usd: 0 }], 'fixture.a', 'one'), null);
 });
