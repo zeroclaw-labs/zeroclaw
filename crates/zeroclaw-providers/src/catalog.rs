@@ -117,7 +117,7 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         | "avian" | "deepmyst" | "astrai" | "sglang" | "vllm" | "osaurus" | "litellm"
         | "llamacpp" | "ollama" | "hailo_ollama" | "manifest" | "morph" | "github_models"
         | "upstage" | "featherless" | "arcee" | "lambda_ai" | "inception" | "cheaperinference"
-        | "bf16" | "hopscotch" | "custom" => (None, None),
+        | "bf16" | "hopscotch" | "gmicloud" | "custom" => (None, None),
         _ => return None,
     };
     Some(pair)
@@ -704,6 +704,13 @@ mod tests {
             md,
             <OpperModelProviderConfig as CompatFamilySpec>::MODELS_DEV_KEY
         );
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn gmicloud_family_has_no_keyless_catalog_source() {
+        let (md, or) = catalog_source_for("gmicloud").expect("gmicloud is canonical");
+        assert_eq!(md, None);
         assert_eq!(or, None);
     }
 

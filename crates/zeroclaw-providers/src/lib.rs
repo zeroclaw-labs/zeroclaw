@@ -2468,6 +2468,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("atmorouter", "AtmoRouter", false),
             ("aigrow", "AIGROW", false),
             ("synap402", "Synap", false),
+            ("gmicloud", "GMI Cloud", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
             ("opencode", "OpenCode", false),
@@ -3156,6 +3157,21 @@ model = "{MODEL}"
         assert!(
             create_model_provider("aigrow", Some("provider-test-credential")).is_ok(),
             "AIGROW should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn gmicloud_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let gmicloud = providers
+            .iter()
+            .find(|provider| provider.name == "gmicloud")
+            .expect("GMI Cloud provider should be listed");
+        assert_eq!(gmicloud.display_name, "GMI Cloud");
+        assert_eq!(canonicalize_v2_model_provider_name("gmicloud"), "gmicloud");
+        assert!(
+            create_model_provider("gmicloud", Some("provider-test-credential")).is_ok(),
+            "GMI Cloud should construct through the OpenAI-compatible family factory"
         );
     }
 
