@@ -92,10 +92,14 @@ pub mod notion;
 pub mod qq;
 #[cfg(feature = "channel-reddit")]
 pub mod reddit;
+#[cfg(feature = "channel-sendblue")]
+pub mod sendblue;
 #[cfg(feature = "channel-signal")]
 pub mod signal;
 #[cfg(feature = "channel-slack")]
 pub mod slack;
+#[cfg(feature = "channel-speech-to-speech")]
+pub mod speech_to_speech;
 #[cfg(feature = "channel-telegram")]
 pub mod telegram;
 #[cfg(feature = "channel-twitter")]

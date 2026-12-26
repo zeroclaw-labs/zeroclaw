@@ -212,6 +212,79 @@ async fn handle_socket(
     );
 }
 
+fn turn_metadata(sid: &str, turn_id: uuid::Uuid, seq: u64) -> serde_json::Value {
+    serde_json::json!({"sessionId":sid,"turnId":turn_id.to_string(),"seq":seq})
+}
+
+async fn replay_payload(
+    sid: &str,
+    turn_id: uuid::Uuid,
+    event: AcpTurnEventFrame,
+    server: &AcpServer,
+) -> String {
+    if !event.is_terminal {
+        return event.payload;
+    }
+    let mut response: serde_json::Value =
+        serde_json::from_str(&event.payload).expect("hub stores encoded JSON");
+    // Re-stamp rather than replay: the route or the caller's operator standing
+    // may have changed since the originating turn completed.
+    if response
+        .get("result")
+        .is_some_and(serde_json::Value::is_object)
+    {
+        restamp_operator_route(server, sid, &mut response["result"]).await;
+    } else if let Some(error) = response
+        .get_mut("error")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let mut data = error
+            .remove("data")
+            .unwrap_or_else(|| serde_json::json!({}));
+        if data.is_object() {
+            restamp_operator_route(server, sid, &mut data).await;
+        }
+        // Stripping the fields can empty `data`; leave it off as the live error does.
+        if data.as_object().is_none_or(|data| !data.is_empty()) {
+            error.insert("data".to_owned(), data);
+        }
+    }
+    serde_json::json!({
+        "jsonrpc":"2.0",
+        "method":"_zeroclaw/turn_complete",
+        "params":{
+            "sessionId":sid,
+            "result":response["result"],
+            "error":response["error"],
+            "_meta":{"zeroclawTurn":turn_metadata(sid, turn_id, event.seq)},
+        }
+    })
+    .to_string()
+}
+
+/// Replace the replayed operator route fields in `_meta.zeroclaw` with
+/// `server`'s own, dropping the containers if that leaves them empty.
+async fn restamp_operator_route(server: &AcpServer, sid: &str, body: &mut serde_json::Value) {
+    if let Some(body) = body.as_object_mut()
+        && let Some(meta) = body
+            .get_mut("_meta")
+            .and_then(serde_json::Value::as_object_mut)
+        && let Some(zeroclaw) = meta
+            .get_mut("zeroclaw")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        let usage = zeroclaw.remove("codexUsageAvailable");
+        let route = zeroclaw.remove("activeRoute");
+        if (usage.is_some() || route.is_some()) && zeroclaw.is_empty() {
+            meta.remove("zeroclaw");
+            if meta.is_empty() {
+                body.remove("_meta");
+            }
+        }
+    }
+    server.stamp_operator_route(sid, body).await;
+}
+
 fn extract_ws_token<'a>(headers: &'a HeaderMap, query_token: Option<&'a str>) -> Option<&'a str> {
     headers
         .get(axum::http::header::AUTHORIZATION)
@@ -385,6 +458,14 @@ mod tests {
                 if value.get("id").and_then(|i| i.as_i64()) == Some(2) {
                     if let Some(err) = value.get("error") {
                         panic!("session/new returned an error: {err}");
+                    }
+                    assert!(value.get("result").is_some());
+                    // Without pairing no caller is the operator.
+                    for field in ["codexUsageAvailable", "activeRoute"] {
+                        assert!(
+                            value["result"]["_meta"]["zeroclaw"].get(field).is_none(),
+                            "{value}"
+                        );
                     }
                     return value["result"]["workspaceDir"].as_str().map(String::from);
                 }

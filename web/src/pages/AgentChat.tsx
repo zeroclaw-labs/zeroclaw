@@ -29,6 +29,8 @@ import { CONTEXT_BAR_WIDTH, resolveContextBarState } from '@/lib/contextBar';
 import SessionPicker from '@/components/SessionPicker';
 import { chatInputFocusOwner, nextChatInputRefocus } from '@/pages/chatInputRefocus.logic';
 import { isNearBottom } from './agentChatScroll';
+import RouteUsage from '@/components/RouteUsage';
+import { AvatarIcon, useAgentAvatar } from '@/components/AgentAvatar';
 
 const DRAFT_KEY_PREFIX = 'agent-chat';
 
@@ -223,6 +225,12 @@ export function AgentChatInner({
     currentModel,
     availableModels,
     switchModel,
+    checkCodexUsage,
+    codexUsageAvailable,
+    routeReady,
+    activeRoute,
+    liveConversationUsage,
+    modelInfoVersion,
     modelLoading,
     deleteMessage,
     clearAllMessages,
@@ -882,6 +890,26 @@ export function AgentChatInner({
         <div className="flex items-center justify-between gap-2 min-w-0 w-full @xl/chat-header:w-auto ms-auto">
           {/* Nothing to list or reopen when each socket is its own conversation. */}
           {!conversationPerSocket && <SessionPicker agentAlias={agentAlias} />}
+
+          {/* Operator-only: the active route's usage. Keyed so a conversation
+              switch closes it and drops whatever it had loaded. */}
+          {operator && visible && !conversationPerSocket && (
+            <RouteUsage
+              key={sessionId}
+              activeRoute={activeRoute}
+              currentModel={currentModel}
+              codexUsageAvailable={codexUsageAvailable}
+              routeReady={routeReady}
+              liveUsage={liveConversationUsage}
+              agentAlias={agentAlias}
+              modelInfoVersion={modelInfoVersion}
+              switching={modelLoading}
+              connected={connected}
+              busy={typing}
+              sessionId={sessionId}
+              fetchUsage={checkCodexUsage}
+            />
+          )}
 
           {operator ? (
             <div className="relative min-w-0" ref={modelDropdownRef}>

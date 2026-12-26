@@ -1230,6 +1230,61 @@ fn record_tool_context_collapse(
     );
 }
 
+/// Model-facing feedback for a withheld reply. The rejected text never enters
+/// history, so this is the only place the model learns what happened. When the
+/// payload named known tools it says which ones and that none of them ran, so a
+/// refusal cannot be mistaken for a completed action; otherwise it keeps the
+/// generic parse wording. Models without native tool calling do issue calls as
+/// text, so the wording names the format, never text as such, as the reason.
+fn tool_call_rejection_feedback(tools: &[String]) -> String {
+    if tools.is_empty() {
+        return format!(
+            "{}\n\
+             Your previous response looked like an internal tool-call protocol payload, \
+             but ZeroClaw could not parse it into a valid tool call, so nothing was \
+             executed. Use the supported tool-call schema, or answer in natural language \
+             if no tool is needed.",
+            crate::agent::history_trim::TOOL_CALL_PARSE_ERROR_PREFIX
+        );
+    }
+    let names = tools
+        .iter()
+        .map(|tool| format!("`{tool}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{}\n\
+         Your previous response was withheld: it contained a call to {names} that was not \
+         in the supported tool-call format, so {names} did not run and nothing it would \
+         have produced exists. If you need the tool, issue the call again in the supported \
+         tool-call format with no surrounding prose; otherwise answer in natural language. \
+         Do not tell the user the action was done.",
+        crate::agent::history_trim::TOOL_CALL_NOT_EXECUTED_PREFIX
+    )
+}
+
+fn record_reported_budget_trim(
+    reported_input_tokens: usize,
+    projected_input_tokens: u64,
+    context_token_budget: usize,
+    dropped_messages: usize,
+    kept_turns: usize,
+) {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_category(::zeroclaw_log::EventCategory::Agent)
+            .with_attrs(::serde_json::json!({
+                "reported_input_tokens": reported_input_tokens,
+                "projected_input_tokens": projected_input_tokens,
+                "context_token_budget": context_token_budget,
+                "dropped_messages": dropped_messages,
+                "kept_turns": kept_turns,
+            })),
+        "context_budget_trim: dropped history; reported usage is measured, projected usage is estimated before trimming"
+    );
+}
+
 fn record_dispatch_trim(
     (provider_name, model): (&str, &str),
     trim: &PreDispatchTrimResult,
@@ -3268,6 +3323,7 @@ async fn run_tool_call_loop_inner<'a>(
             assistant_history,
             native_tool_calls,
             parse_issue_detected,
+            parse_issue_tools,
             protocol_suppressed,
             response_streamed_live,
             reported_input_tokens,
@@ -3293,6 +3349,7 @@ async fn run_tool_call_loop_inner<'a>(
                     interpreted.assistant_history,
                     interpreted.native_tool_calls,
                     interpreted.parse_issue_detected,
+                    interpreted.parse_issue_tools,
                     streamed_protocol_suppressed,
                     streamed_live_deltas,
                     interpreted.input_tokens,
@@ -3447,13 +3504,7 @@ async fn run_tool_call_loop_inner<'a>(
             if malformed_tool_protocol_retries <= MAX_MALFORMED_TOOL_PROTOCOL_RETRIES {
                 // This is model feedback, not a tool result: malformed protocol
                 // output has no valid tool_call_id to attach a role=tool message to.
-                let msg = ChatMessage::user(format!(
-                    "{}\n\
-                     Your previous response looked like an internal tool-call protocol payload, \
-                     but ZeroClaw could not parse it into a valid tool call. Use the supported \
-                     tool-call schema, or answer in natural language if no tool is needed.",
-                    crate::agent::history_trim::RUNTIME_FEEDBACK_PREFIXES[0]
-                ));
+                let msg = ChatMessage::user(tool_call_rejection_feedback(&parse_issue_tools));
                 turn_state.push_dual(msg);
                 continue;
             }
@@ -3672,18 +3723,20 @@ async fn run_tool_call_loop_inner<'a>(
         }
 
         // ── Progress: LLM responded ─────────────────────────────
-        // Emitted AFTER the narration relay above: draft updaters flush on
-        // Status boundaries, and flushing before the turn's narration Text is
-        // queued would deliver the pre-tool message a boundary late for
-        // multi_message channels.
+        // Emitted AFTER the narration relay above. The narration boundary and
+        // optional status line are separate events: suppressing status text
+        // must not move the completed pre-tool narration to a later boundary
+        // on multi_message channels.
         if let Some(ref tx) = on_delta {
-            let llm_secs = llm_started_at.elapsed().as_secs();
-            let _ = tx
-                .send(StreamDelta::Status(format!(
-                    "\u{1f4ac} Got {} tool call(s) ({llm_secs}s)\n",
-                    tool_calls.len()
-                )))
-                .await;
+            let _ = tx.send(StreamDelta::NarrationBoundary).await;
+            if let Some(status) = progress::render_tool_round_status(
+                knobs.tool_status_mode,
+                iteration,
+                tool_calls.len(),
+                llm_started_at.elapsed().as_secs(),
+            ) {
+                let _ = tx.send(StreamDelta::Status(status)).await;
+            }
         }
 
         // A cancel that lands while a call waits for approval ends preparation

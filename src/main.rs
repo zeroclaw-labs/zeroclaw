@@ -2493,6 +2493,7 @@ async fn run_quickstart_cli(
                     MemoryChoice::Sqlite
                     | MemoryChoice::Markdown
                     | MemoryChoice::Postgres
+                    | MemoryChoice::Mariadb
                     | MemoryChoice::Qdrant
                     | MemoryChoice::Lucid
                     | MemoryChoice::None => (),
@@ -10963,8 +10964,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     );
                 }
             }
-            let port = port.unwrap_or(config.gateway.port);
-            let host = host.unwrap_or_else(|| config.gateway.host.clone());
+            let (port_override, host_override) = (port, host);
+            let (port, host) = resolve_gateway_addr(&config, port_override, host_override.clone());
             if port == 0 {
                 ::zeroclaw_log::record!(
                     INFO,
@@ -11098,6 +11099,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 }));
 
                 let mut iteration_config = current_config.clone();
+                let (port, host) =
+                    resolve_gateway_addr(&iteration_config, port_override, host_override.clone());
                 iteration_config.gateway.host = host.clone();
                 if port != 0 {
                     iteration_config.gateway.port = port;
@@ -11118,6 +11121,18 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     iteration_config,
                     ownership,
                 );
+                #[cfg(feature = "agent-runtime")]
+                if let Err(error) =
+                    observability::runtime_trace::bind_rolling_limit(authority.live_handle())
+                {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                        "live rolling limit unavailable, keeping the installed log policy"
+                    );
+                }
                 #[cfg(feature = "gateway")]
                 let plugin_webhooks = Arc::new(zeroclaw_api::webhook::PluginWebhookRegistry::new());
                 #[cfg(feature = "gateway")]
@@ -13485,6 +13500,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 return Ok(());
                             }
                             crate::alias_cli::AgentMutationRoute::Offline(ownership) => {
+                                // The route reloaded `config` from disk once it
+                                // held ownership, so the snapshot is retaken from
+                                // that config before the edit is staged on it again.
+                                before = config_publication::AuthSnapshot::capture(&config)?;
                                 Some(ownership)
                             }
                         }
@@ -13693,9 +13712,12 @@ Add pricing to the active provider profile or supply a catalog entry."
                         let strict_error = std::fs::read_to_string(&config.config_path)
                             .ok()
                             .and_then(|raw| {
-                                crate::config::migration::migrate_to_current(&raw)
-                                    .err()
-                                    .map(|e| format!("{e:#}"))
+                                crate::config::migration::validate_migrated_at_path(
+                                    &raw,
+                                    &config.config_path,
+                                )
+                                .err()
+                                .map(|e| format!("{e:#}"))
                             });
                         if json {
                             let envelope = serde_json::json!({

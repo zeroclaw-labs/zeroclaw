@@ -391,6 +391,8 @@ impl Drop for StartupReadinessAttempt {
     }
 }
 
+#[cfg(unix)]
+mod disk_updates;
 mod registry;
 pub use registry::{DaemonInboundAuthority, DaemonRegistry, GatewayReloadControls};
 
@@ -862,6 +864,34 @@ pub async fn run_with_authority(
                 None
             }
         };
+
+    // Reconcile device-refresh metadata before either server can publish a
+    // provider change. Standalone gateways never reach this call. A missing
+    // ledger is not an error: there is no grant to retire, and this does not
+    // create one.
+    inbound_auth
+        .attach_device_refresh(
+            &config,
+            config.wss.enabled && registry.has_wss_start() && cert_audit.is_some(),
+        )
+        .map_err(|error| {
+            anyhow::Error::msg(format!(
+                "device refresh grants could not be reconciled with the accepted provider policy: {error:#}"
+            ))
+        })?;
+
+    // Arm after fallible initialization, before the first external writer.
+    #[cfg(unix)]
+    if !ephemeral
+        && let Some(observer) = disk_updates::start(
+            live_config_authority.clone(),
+            &config,
+            channels_cancel.child_token(),
+        )
+        .await
+    {
+        handles.push(observer);
+    }
 
     if let Some(gateway_start) = registry.take_gateway_start() {
         gateway_required = true;
@@ -5012,6 +5042,170 @@ mod tests {
             .expect("task should not panic")
             .expect("signal handler should not error");
         assert_eq!(result, DaemonExit::Reload);
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn disk_updates_preserve_running_daemon_generation() {
+        let _broadcast_guard = hold_broadcast_hooks().await;
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        config.pacing.step_timeout_secs = Some(45);
+        let path = config.config_path.clone();
+        config.loaded_from = Some(path.clone());
+        std::fs::write(
+            &path,
+            "schema_version = 4\n[pacing]\nstep_timeout_secs = 45\n",
+        )
+        .unwrap();
+        // Some umasks create a group-writable path, which the observer refuses.
+        let private = |path: &std::path::Path, mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        private(tmp.path(), 0o700);
+        private(&path, 0o600);
+        let authority = crate::LiveConfigAuthority::new_owned(config).unwrap();
+        let live = authority.live_handle();
+        let before = live.revision();
+        let mut registry = DaemonRegistry::new();
+        let (ready, mut started) = tokio::sync::mpsc::unbounded_channel();
+        registry.register_gateway(Box::new(move |_, _, _, _, _, controls, _, _, _, _| {
+            let ready = ready.clone();
+            Box::pin(async move {
+                ready.send(controls.unwrap().reload_tx).unwrap();
+                std::future::pending::<Result<()>>().await
+            })
+        }));
+        let running = zeroclaw_spawn::spawn!(run_with_authority(
+            authority,
+            "127.0.0.1".to_string(),
+            0,
+            registry,
+            false,
+            false,
+        ));
+        let reload = tokio::time::timeout(DAEMON_DEADLOCK_GUARD, started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let updated = "schema_version = 4\n[pacing]\nstep_timeout_secs = 90\n# preserve\n";
+        let temp = tmp.path().join("replacement");
+        std::fs::write(&temp, updated).unwrap();
+        private(&temp, 0o600);
+        std::fs::rename(temp, &path).unwrap();
+        let observed = tokio::time::timeout(DAEMON_DEADLOCK_GUARD, async {
+            while live.read().pacing.step_timeout_secs != Some(90) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        assert!(!*reload.borrow());
+        assert!(!running.is_finished());
+        reload.send(true).unwrap();
+        let (exit, _ownership) = tokio::time::timeout(DAEMON_DEADLOCK_GUARD, running)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit, DaemonExit::Reload);
+        observed.expect("file replacement should publish without reload");
+        assert!(live.revision().same_epoch(&before));
+        assert_eq!(live.revision().sequence(), before.sequence() + 1);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), updated);
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn gateway_session_coordination_is_shared_across_restart_and_fresh_on_reload() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let _broadcast_guard = hold_broadcast_hooks().await;
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let mut ownership =
+            crate::live_config_authority::ConfigOwnershipGuard::acquire(&config.data_dir).unwrap();
+        let mut previous: Option<zeroclaw_infra::gateway_session::GatewaySessionCoordination> =
+            None;
+        for _ in 0..2 {
+            // The production daemon transfers ownership between reloads. Reuse
+            // that guard instead of dropping and immediately reacquiring the
+            // lock while a parallel test may be spawning a child process.
+            let authority =
+                crate::LiveConfigAuthority::new_with_ownership(config.clone(), ownership);
+            let (gateway_tx, mut gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (rpc_tx, mut rpc_rx) = tokio::sync::mpsc::unbounded_channel();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let mut registry = DaemonRegistry::new();
+            registry.register_gateway(Box::new(
+                move |_, _, _, _, _, reload, _, _, coordination, _| {
+                    let gateway_tx = gateway_tx.clone();
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async move {
+                        gateway_tx
+                            .send((
+                                coordination.expect("supervised gateway coordination"),
+                                reload.expect("supervised reload controls"),
+                            ))
+                            .unwrap();
+                        if attempt == 0 {
+                            anyhow::bail!("injected supervised gateway restart");
+                        }
+                        std::future::pending::<Result<()>>().await
+                    })
+                },
+            ));
+            registry.register_socket(Box::new(move |ctx, cancel, _, _| {
+                let rpc_tx = rpc_tx.clone();
+                Box::pin(async move {
+                    rpc_tx
+                        .send(
+                            ctx.gateway_sessions
+                                .clone()
+                                .expect("RPC shares gateway coordination"),
+                        )
+                        .unwrap();
+                    cancel.cancelled().await;
+                    Ok(())
+                })
+            }));
+            let (daemon_result, current) = tokio::time::timeout(DAEMON_DEADLOCK_GUARD, async {
+                tokio::join!(
+                    async {
+                        // Preserve startup errors instead of masking them with
+                        // a closed observation channel in the sibling future.
+                        run_with_authority(authority, "127.0.0.1".into(), 0, registry, false, false)
+                            .await
+                            .expect("coordination fixture daemon must start and reload")
+                    },
+                    async {
+                        let (first, _) = gateway_rx.recv().await.unwrap();
+                        let rpc = rpc_rx.recv().await.unwrap();
+                        let (second, reload) = gateway_rx.recv().await.unwrap();
+                        assert!(Arc::ptr_eq(first.queue(), second.queue()));
+                        assert!(Arc::ptr_eq(first.cancellations(), second.cancellations()));
+                        assert!(Arc::ptr_eq(first.queue(), rpc.queue()));
+                        assert!(Arc::ptr_eq(first.cancellations(), rpc.cancellations()));
+                        reload.send(true).unwrap();
+                        first
+                    }
+                )
+            })
+            .await
+            .expect("supervised restart and reload must complete");
+            let (exit, transferred_ownership) = daemon_result;
+            assert_eq!(exit, DaemonExit::Reload);
+            ownership = transferred_ownership.expect("reload transfers process ownership");
+            if let Some(old) = previous {
+                assert!(!Arc::ptr_eq(old.queue(), current.queue()));
+                assert!(!Arc::ptr_eq(old.cancellations(), current.cancellations()));
+            }
+            previous = Some(current);
+        }
+        drop(ownership);
     }
 
     #[allow(clippy::await_holding_lock)]

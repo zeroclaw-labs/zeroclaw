@@ -2107,6 +2107,11 @@
             "type": "string"
           },
           {
+            "const": "mariadb",
+            "description": "MariaDB/MySQL (`crates/zeroclaw-memory/src/mariadb.rs`, feature\n`memory-mariadb`). Keyword recall only; no embeddings or vector search.",
+            "type": "string"
+          },
+          {
             "const": "qdrant",
             "description": "Qdrant vector store (`crates/zeroclaw-memory/src/qdrant.rs`).",
             "type": "string"
@@ -2787,6 +2792,37 @@
           "content"
         ],
         "type": "object"
+      },
+      "PlanPersistenceOperation": {
+        "description": "ACP plan-store operation whose durable projection failed.",
+        "enum": [
+          "load",
+          "write"
+        ],
+        "type": "string"
+      },
+      "PlanPersistenceState": {
+        "description": "Active ACP plan-persistence failure state projected on `session/state`.\nOmitted when durable plan storage is healthy or no failure is active for\nthe live session.",
+        "properties": {
+          "operation": {
+            "$ref": "#/components/schemas/PlanPersistenceOperation"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PlanPersistenceStatus"
+          }
+        },
+        "required": [
+          "operation",
+          "status"
+        ],
+        "type": "object"
+      },
+      "PlanPersistenceStatus": {
+        "description": "Stable status reported when ACP plan persistence is unavailable.",
+        "enum": [
+          "unavailable"
+        ],
+        "type": "string"
       },
       "PlanPriority": {
         "description": "Relative importance of a plan entry. Defaults to `Medium` when a\ncaller omits it; ACP requires `priority` on the outward projection,\nso normalization to a concrete value happens at parse time here.",
@@ -3892,6 +3928,17 @@
               "null"
             ]
           },
+          "plan_persistence": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PlanPersistenceState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Active ACP TodoWrite plan-persistence failure state for the live\nsession. Omitted when durable plan storage is healthy or no failure\nis active, so clients resynchronizing after notification loss can\nrecover or clear failure notices without a new RPC method."
+          },
           "session_id": {
             "type": "string"
           },
@@ -4151,6 +4198,114 @@
               "type",
               "session_id",
               "entries"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A foreground delegate's tool call starting or finishing, attributed\nto the parent's `delegate` call. Live only: not in session history.",
+            "oneOf": [
+              {
+                "properties": {
+                  "arguments_summary": {
+                    "description": "Secret-redacted, bounded summary of the call's arguments.",
+                    "type": "string"
+                  },
+                  "phase": {
+                    "const": "started",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "phase",
+                  "arguments_summary"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "output_preview": {
+                    "description": "Bounded, credential-scrubbed preview of the call's output.",
+                    "type": "string"
+                  },
+                  "phase": {
+                    "const": "finished",
+                    "type": "string"
+                  },
+                  "success": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "phase",
+                  "success",
+                  "output_preview"
+                ],
+                "type": "object"
+              }
+            ],
+            "properties": {
+              "agent": {
+                "description": "The delegate agent that made the call.",
+                "type": "string"
+              },
+              "depth": {
+                "description": "Nesting below the parent's delegate call: 0 for its direct child,\n1 for a child of that child, and so on.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "parent_tool_call_id": {
+                "description": "The parent turn's `delegate` tool call this activity belongs to.",
+                "type": "string"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "tool_call_id": {
+                "description": "The child's own tool call id, shared by its start and finish.",
+                "type": "string"
+              },
+              "tool_name": {
+                "type": "string"
+              },
+              "type": {
+                "const": "delegate_activity",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "session_id",
+              "parent_tool_call_id",
+              "agent",
+              "depth",
+              "tool_call_id",
+              "tool_name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Emitted when the TodoWrite plan remains live in memory, but the ACP\ndurable store could not load or save the persisted projection. The\ndetails stay in logs; the client gets a stable status it can present\nwithout parsing storage errors.",
+            "properties": {
+              "operation": {
+                "$ref": "#/components/schemas/PlanPersistenceOperation"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/components/schemas/PlanPersistenceStatus"
+              },
+              "type": {
+                "const": "plan_persistence",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "session_id",
+              "operation",
+              "status"
             ],
             "type": "object"
           },

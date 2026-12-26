@@ -837,6 +837,372 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use zeroclaw_api::tool::{Tool, ToolExecutionContext};
 
+    #[tokio::test]
+    async fn local_file_diff_executor_requires_live_native_read_admission() {
+        use crate::approval::ApprovalManager;
+        use crate::tools::{FileReadTool, FileWriteTool};
+        use zeroclaw_api::agent::TurnEvent;
+        use zeroclaw_api::local_file_diff::LOCAL_FILE_DIFFS_ALLOWED;
+        use zeroclaw_config::autonomy::AutonomyLevel;
+        use zeroclaw_config::schema::RiskProfileConfig;
+
+        let approved = ApprovalManager::from_risk_profile(&RiskProfileConfig {
+            auto_approve: vec!["file_read".into()],
+            ..RiskProfileConfig::default()
+        });
+        let prompt = ApprovalManager::from_risk_profile(&RiskProfileConfig {
+            always_ask: vec!["file_read".into()],
+            ..RiskProfileConfig::default()
+        });
+        let excluded = ["file_read".to_string()];
+        // The read can be supplied by the current static or activated registry.
+        // Every denied case still completes the authorized write normally.
+        for (label, local, read_mode, exclusions, approval, sink, expected) in [
+            ("native", true, 1, &[][..], &approved, true, true),
+            ("activated", true, 2, &[][..], &approved, true, true),
+            (
+                "other connection",
+                false,
+                1,
+                &[][..],
+                &approved,
+                true,
+                false,
+            ),
+            ("missing read", true, 0, &[][..], &approved, true, false),
+            ("extension read", true, 3, &[][..], &approved, true, false),
+            (
+                "excluded read",
+                true,
+                1,
+                &excluded[..],
+                &approved,
+                true,
+                false,
+            ),
+            ("prompt read", true, 1, &[][..], &prompt, true, false),
+            ("no event sink", true, 1, &[][..], &approved, false, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = dir.path().canonicalize().unwrap().join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            let previous = "private-deleted-sentinel\nunchanged\n";
+            let written = "replacement\nunchanged\n";
+            std::fs::write(workspace.join("SOUL.md"), previous).unwrap();
+            let security = Arc::new(crate::security::SecurityPolicy {
+                autonomy: AutonomyLevel::Supervised,
+                workspace_dir: workspace.clone(),
+                data_dir: Some(dir.path().to_owned()),
+                // `SOUL.md` is a default write guardrail; the
+                // operator must list it as an exception for the agent to
+                // write it at all.
+                guardrail_exceptions: vec!["SOUL.md".into()],
+                ..crate::security::SecurityPolicy::default()
+            });
+            use zeroclaw_tools::identity_history;
+            identity_history::enable(&security, &identity_history::generate_key()).unwrap();
+            let mut tools: Vec<Box<dyn Tool>> =
+                vec![Box::new(FileWriteTool::new(security.clone()))];
+            let activated = Arc::new(Mutex::new(ActivatedToolSet::new()));
+            match read_mode {
+                1 => tools.push(Box::new(FileReadTool::new(security.clone()))),
+                2 => activated.lock().unwrap().activate(
+                    "file_read".into(),
+                    Arc::new(FileReadTool::new(security.clone())),
+                ),
+                3 => tools.push(Box::new(CountingTool::new(
+                    "file_read",
+                    Arc::new(AtomicUsize::new(0)),
+                ))),
+                _ => {}
+            }
+            let observer = RecordingObserver::new();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let outcome = LOCAL_FILE_DIFFS_ALLOWED
+                .scope(
+                    local,
+                    execute_one_tool(
+                        "file_write",
+                        serde_json::json!({"path": "SOUL.md", "content": written}),
+                        Some("reused-provider-id"),
+                        ToolDispatchContext {
+                            tools_registry: &tools,
+                            activated_tools: Some(&activated),
+                            excluded_tools: exclusions,
+                            approval: Some(approval),
+                            model_switch_callback: None,
+                            interactive_authorization: false,
+                        },
+                        &test_turn_meta(),
+                        &observer,
+                        None,
+                        None,
+                        sink.then_some(&tx),
+                    ),
+                )
+                .await
+                .unwrap();
+            // Private operator retention does not require a local diff sink,
+            // but still requires a live, approved native reader.
+            assert_eq!(
+                !identity_history::status(&security)
+                    .unwrap()
+                    .versions
+                    .is_empty(),
+                expected || matches!(label, "other connection" | "no event sink"),
+                "{label}"
+            );
+            assert!(outcome.success, "{label}: {}", outcome.output);
+            assert!(
+                !outcome.output.contains("private-deleted-sentinel"),
+                "{label}"
+            );
+            assert!(
+                !outcome
+                    .output_data
+                    .as_ref()
+                    .is_some_and(|data| data.to_string().contains("private-deleted-sentinel")),
+                "{label}"
+            );
+            assert!(
+                !observer
+                    .last_result()
+                    .unwrap()
+                    .contains("private-deleted-sentinel"),
+                "{label}"
+            );
+            assert!(outcome.error_reason.is_none());
+            assert_eq!(
+                std::fs::read_to_string(workspace.join("SOUL.md")).unwrap(),
+                written
+            );
+            let mut events = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+            let diff = events.iter().find_map(|event| match event {
+                TurnEvent::LocalFileDiff { id, diff } => {
+                    assert_eq!(id, "reused-provider-id");
+                    Some(diff)
+                }
+                TurnEvent::ToolResult { output, .. } => {
+                    assert!(!output.contains("private-deleted-sentinel"), "{label}");
+                    None
+                }
+                _ => None,
+            });
+            assert_eq!(diff.is_some(), expected, "{label}");
+            if let Some(diff) = diff {
+                assert_eq!(diff.previous(), previous);
+                assert_eq!(diff.written(), written);
+                assert!(matches!(events[1], TurnEvent::ToolResult { .. }));
+                assert!(matches!(events[2], TurnEvent::LocalFileDiff { .. }));
+            }
+        }
+    }
+
+    async fn assert_local_file_diff_dropped_for_credentials(previous: &str, written: &str) {
+        use crate::approval::ApprovalManager;
+        use crate::tools::{FileReadTool, FileWriteTool};
+        use zeroclaw_api::agent::TurnEvent;
+        use zeroclaw_api::local_file_diff::{LOCAL_FILE_DIFFS_ALLOWED, LocalFileDiff};
+        use zeroclaw_config::autonomy::AutonomyLevel;
+        use zeroclaw_config::schema::RiskProfileConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        std::fs::write(workspace.join("note.txt"), previous).unwrap();
+        assert!(LocalFileDiff::new(previous.into(), written.into()).is_some());
+        let security = Arc::new(crate::security::SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: workspace.clone(),
+            ..crate::security::SecurityPolicy::default()
+        });
+        let tools: Vec<Box<dyn Tool>> = vec![
+            Box::new(FileWriteTool::new(security.clone())),
+            Box::new(FileReadTool::new(security)),
+        ];
+        let approval = ApprovalManager::from_risk_profile(&RiskProfileConfig {
+            auto_approve: vec!["file_read".into()],
+            ..RiskProfileConfig::default()
+        });
+        let observer = RecordingObserver::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let outcome = LOCAL_FILE_DIFFS_ALLOWED
+            .scope(
+                true,
+                execute_one_tool(
+                    "file_write",
+                    serde_json::json!({"path": "note.txt", "content": written}),
+                    Some("credential-write"),
+                    ToolDispatchContext {
+                        tools_registry: &tools,
+                        activated_tools: None,
+                        excluded_tools: &[],
+                        approval: Some(&approval),
+                        model_switch_callback: None,
+                        interactive_authorization: false,
+                    },
+                    &test_turn_meta(),
+                    &observer,
+                    None,
+                    None,
+                    Some(&tx),
+                ),
+            )
+            .await
+            .unwrap();
+
+        assert!(outcome.success, "{}", outcome.output);
+        assert!(outcome.error_reason.is_none());
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("note.txt")).unwrap(),
+            written
+        );
+        assert!(!outcome.output.contains("supersecretvalue"));
+        assert!(!observer.last_result().unwrap().contains("supersecretvalue"));
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(event, TurnEvent::LocalFileDiff { .. }));
+            events.push(event);
+        }
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[0], TurnEvent::ToolCall { id, .. } if id == "credential-write"));
+        assert!(matches!(
+            &events[1],
+            TurnEvent::ToolResult { id, output, .. }
+                if id == "credential-write"
+                    && output.contains("Before write: existing file")
+                    && !output.contains("supersecretvalue")
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_file_diff_executor_drops_previous_credentials() {
+        assert_local_file_diff_dropped_for_credentials(
+            "token=supersecretvalue\nunchanged\n",
+            "replacement\nunchanged\n",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn local_file_diff_executor_drops_written_credentials() {
+        assert_local_file_diff_dropped_for_credentials(
+            "previous\nunchanged\n",
+            "token=supersecretvalue\nunchanged\n",
+        )
+        .await;
+    }
+
+    struct CaptureProbeTool {
+        native: bool,
+        success: bool,
+        observed_capture: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl zeroclaw_api::attribution::Attributable for CaptureProbeTool {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::System
+        }
+        fn alias(&self) -> &str {
+            "capture-probe"
+        }
+        fn tool_provenance(&self) -> zeroclaw_api::attribution::ToolProvenance {
+            if self.native {
+                zeroclaw_api::attribution::ToolProvenance::Native
+            } else {
+                zeroclaw_api::attribution::ToolProvenance::Extension
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Tool for CaptureProbeTool {
+        fn name(&self) -> &str {
+            "file_write"
+        }
+        fn description(&self) -> &str {
+            "Capture completion probe"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+        ) -> anyhow::Result<crate::tools::ToolResult> {
+            if let Some(capture) = zeroclaw_api::local_file_diff::current_capture() {
+                self.observed_capture.store(true, Ordering::SeqCst);
+                capture.record("private-old-sentinel".into(), "replacement".into());
+            }
+            Ok(crate::tools::ToolResult {
+                success: self.success,
+                output: "ordinary result".into(),
+                error: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn local_file_diff_drops_failed_capture_and_masks_extension_invocations() {
+        use zeroclaw_api::local_file_diff::{
+            LOCAL_FILE_DIFF_CAPTURE, LOCAL_FILE_DIFFS_ALLOWED, LocalFileDiffCapture,
+        };
+        for native in [false, true] {
+            let observed_capture = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let tools: Vec<Box<dyn Tool>> = vec![
+                Box::new(CaptureProbeTool {
+                    native,
+                    success: false,
+                    observed_capture: observed_capture.clone(),
+                }),
+                Box::new(crate::tools::FileReadTool::new(Arc::new(
+                    crate::security::SecurityPolicy::default(),
+                ))),
+            ];
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let outer_capture = LocalFileDiffCapture::new();
+            let outcome = LOCAL_FILE_DIFFS_ALLOWED
+                .scope(
+                    true,
+                    LOCAL_FILE_DIFF_CAPTURE.scope(
+                        Some(outer_capture.clone()),
+                        execute_one_tool(
+                            "file_write",
+                            serde_json::json!({}),
+                            Some("probe-id"),
+                            ToolDispatchContext {
+                                tools_registry: &tools,
+                                activated_tools: None,
+                                excluded_tools: &[],
+                                approval: None,
+                                model_switch_callback: None,
+                                interactive_authorization: false,
+                            },
+                            &test_turn_meta(),
+                            &NoopObserver,
+                            None,
+                            None,
+                            Some(&tx),
+                        ),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert!(!outcome.success);
+            assert_eq!(observed_capture.load(Ordering::SeqCst), native);
+            assert!(outer_capture.take().is_none());
+            assert!(!outcome.output.contains("private-old-sentinel"));
+            while let Ok(event) = rx.try_recv() {
+                assert!(!matches!(
+                    event,
+                    zeroclaw_api::agent::TurnEvent::LocalFileDiff { .. }
+                ));
+            }
+        }
+    }
+
     /// Minimal tool that records invocations. Used to verify that the
     /// poisoned-lock recovery path still resolves an activated tool and
     /// calls its execute method successfully.

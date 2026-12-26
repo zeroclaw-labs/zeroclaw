@@ -305,6 +305,229 @@ pub async fn handle_ws_chat(
                 caller,
             )),
         )
+    });
+    // Usage travels only on the live socket; the HTTP upgrade is not cacheable.
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+/// Run the canonical-key + atomic-ownership-claim gate for an incoming
+/// WS connection's session ID. Mirrors the gate used by the RPC `chat`
+/// mode (see `dispatch.rs`).
+///
+/// - A caller-controlled session id must be canonical
+///   (`[A-Za-z0-9_-]+`). Otherwise distinct raw ids (`alpha.beta` vs
+///   `alpha/beta`) collapse onto the same persistence key while the
+///   client sees two distinct sessions, sharing one transcript,
+///   ownership record, and memory scope.
+/// - Ownership is recorded atomically (compare-and-set) before any
+///   history load so a caller cannot reassign the owner of an existing
+///   session and then read another agent's transcript. The WS path
+///   rejects `Conflict` and `NeedsMigration` outright; the trusted
+///   migration CLI (`migrate session-ownership`) is the only path
+///   allowed to attach ownership to a non-empty ownerless session.
+///
+/// On success returns `Ok(())` (ownership claimed); on failure returns
+/// the JSON error frame the caller should write back before closing.
+///
+/// The id is the connection's already-resolved identity — the query value, or
+/// the UUID minted during the handshake when the query omits one — so the gate
+/// never has to invent a key the caller would not use.
+fn gate_ws_session_claim(
+    session_id: &str,
+    agent_alias: &str,
+    backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
+) -> Result<(), serde_json::Value> {
+    if !zeroclaw_api::session_keys::is_canonical_session_key(session_id) {
+        return Err(serde_json::json!({
+            "type": "error",
+            "code": "INVALID_SESSION_ID",
+            "message":
+                "session_id must contain only [A-Za-z0-9_-] and be non-empty",
+        }));
+    }
+    let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+    match backend.claim_session_agent_alias(&session_key, agent_alias) {
+        Ok(zeroclaw_infra::session_backend::ClaimOutcome::Claimed) => Ok(()),
+        Ok(zeroclaw_infra::session_backend::ClaimOutcome::Conflict(owner)) => {
+            Err(serde_json::json!({
+                "type": "error",
+                "code": "SESSION_OWNED_BY_OTHER_AGENT",
+                "message": format!(
+                    "Session belongs to agent '{owner}', not '{agent_alias}'"
+                ),
+            }))
+        }
+        Ok(zeroclaw_infra::session_backend::ClaimOutcome::NeedsMigration) => {
+            Err(serde_json::json!({
+                "type": "error",
+                "code": "SESSION_NEEDS_MIGRATION",
+                "message":
+                    "Cannot resume session: ownerless session has unowned \
+                     history; run `migrate session-ownership` to adopt",
+            }))
+        }
+        // Backend without ownership tracking: fail closed on both admission
+        // paths (WS and RPC). Even an empty session is rejected —
+        // a persistent connection under such a backend cannot safely adopt
+        // an unowned identity, so accepting it would carry the same
+        // cross-agent isolation gap for any session resumed over it.
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Err(serde_json::json!({
+            "type": "error",
+            "code": "BACKEND_UNSUPPORTED_OWNERSHIP",
+            "message": "Cannot resume session: backend does not track agent ownership",
+        })),
+        Err(e) => Err(serde_json::json!({
+            "type": "error",
+            "code": "INTERNAL_ERROR",
+            "message": format!("Failed to claim session ownership: {e}"),
+        })),
+    }
+}
+
+/// Data a WS handshake carries past identity resolution into the turn loop.
+struct WsStarted {
+    session_key: String,
+    stored_messages: Vec<zeroclaw_api::model_provider::ChatMessage>,
+    /// The alias generation the handshake's ownership claim ran under. The
+    /// socket refuses to build or run if that alias is replaced first.
+    handshake_generation: u64,
+}
+
+/// Starts a WS session: atomic ownership claim, history load, name resolution,
+/// then the `session_start` greeting, in that order. Returns the transcript
+/// state the caller needs to restore, together with the alias generation the
+/// claim ran under. The claim runs before any history load so a
+/// caller-controlled id can never reassign an owner and read another agent's
+/// transcript (`gate_ws_session_claim` fails closed for cross-agent and
+/// ownerless-non-empty cases). The greeting is sent unconditionally here —
+/// before the first client frame is read — so a client never has to send
+/// anything to receive its session identity.
+async fn send_ws_session_start<S>(
+    sender: &mut S,
+    state: &crate::AppState,
+    session_id: &str,
+    agent_alias: &str,
+    session_name: Option<&str>,
+    session_generation: u64,
+    handshake_guard: Option<crate::session_queue::SessionGuard>,
+    operator_route: Option<&OperatorRoute>,
+) -> Result<WsStarted, serde_json::Value>
+where
+    S: SinkExt<Message> + Unpin,
+{
+    let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+    // Hold lifecycle admission for the short window in which this handshake
+    // reads the incarnation, claims the session, and loads its transcript.
+    // A committed delete advances the alias generation before its cleanup
+    // clears the stored ownership; without this reservation a handshake that
+    // started inside that window would capture the *new* generation, still
+    // claim the old owner, and load the previous incarnation's transcript.
+    // The later first-frame comparison would pass because recreating the alias
+    // does not advance the generation again. The reservation is released
+    // before the socket waits for its first frame.
+    let admission = match state.agent_lifecycle.reserve_admission(agent_alias) {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            return Err(serde_json::json!({
+                "type": "error",
+                "message": error.to_string(),
+                "code": "AGENT_LIFECYCLE_UNAVAILABLE"
+            }));
+        }
+    };
+    // With the reservation held, delete cannot begin and the generation
+    // cannot advance, so this is the incarnation the claim below runs under.
+    let handshake_generation = state.agent_lifecycle.alias_generation(agent_alias);
+    let mut resumed = false;
+    let mut message_count = 0usize;
+    let mut stored_messages = Vec::new();
+    let mut effective_name: Option<String> = None;
+    if let Some(ref backend) = state.session_backend {
+        if handshake_guard.is_some() {
+            if state.session_queue.lifecycle_generation(&session_key).await != session_generation {
+                return Err(
+                    serde_json::json!({"type": "error", "code": "SESSION_NOT_FOUND", "message": "Session not found"}),
+                );
+            }
+            gate_ws_session_claim(session_id, agent_alias, backend.as_ref())?;
+        } else if backend
+            .get_session_agent_alias(&session_key)
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some(agent_alias)
+        {
+            return Err(
+                serde_json::json!({"type": "error", "code": "SESSION_NOT_FOUND", "message": "Session not found"}),
+            );
+        }
+        // An unreadable transcript must not become an empty session that a
+        // later turn persists over the existing history.
+        let messages = match backend.try_load(&session_key) {
+            Ok(messages) => messages,
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "session_key": session_key,
+                            "error": format!("{}", e),
+                        })),
+                    "Failed to load WS session transcript; refusing to open with unverified history"
+                );
+                return Err(serde_json::json!({
+                    "type": "error",
+                    "message": "session restore unavailable; retry the connection",
+                    "code": "SESSION_RESTORE_UNAVAILABLE"
+                }));
+            }
+        };
+        if !messages.is_empty() {
+            message_count = messages.len();
+            stored_messages = messages;
+            resumed = true;
+        }
+        if let Some(ref name) = session_name
+            && !name.is_empty()
+        {
+            let _ = backend.set_session_name(&session_key, name);
+            effective_name = Some(name.to_string());
+        }
+        if effective_name.is_none() {
+            effective_name = backend.get_session_name(&session_key).unwrap_or(None);
+        }
+    }
+    // The claim and history load are complete; do not hold the deletion fence
+    // across the greeting write or the first-frame wait.
+    if state.session_queue.lifecycle_generation(&session_key).await != session_generation {
+        return Err(
+            serde_json::json!({"type": "error", "code": "SESSION_NOT_FOUND", "message": "Session not found"}),
+        );
+    }
+    drop(handshake_guard);
+    drop(admission);
+    let mut session_start = serde_json::json!({
+        "type": "session_start",
+        "session_id": session_id,
+        "resumed": resumed,
+        "message_count": message_count,
+    });
+    if let Some(name) = effective_name {
+        session_start["name"] = serde_json::Value::String(name);
+    }
+    attach_operator_route(&mut session_start, operator_route);
+    let _ = sender
+        .send(Message::Text(session_start.to_string().into()))
+        .await;
+    Ok(WsStarted {
+        session_key,
+        stored_messages,
+        handshake_generation,
     })
     .into_response()
 }
@@ -678,6 +901,47 @@ struct SocketCaller {
     session: Option<crate::dashboard_session::SessionWatch>,
 }
 
+/// How often a cold operator socket looks for a config change that moved its
+/// configured route onto or off native Codex.
+const CODEX_USAGE_REFRESH: Duration = Duration::from_secs(2);
+
+/// What an operator's usage popover is told about a chat route: whether Codex
+/// usage checks apply, and which primary route turns start on.
+type OperatorRoute = (bool, crate::codex_usage_route::ActiveRouteSummary);
+
+/// Add the operator route fields to a chat frame. `None` adds nothing.
+fn attach_operator_route(frame: &mut serde_json::Value, route: Option<&OperatorRoute>) {
+    if let Some((codex_usage_available, active_route)) = route {
+        frame["codex_usage_available"] = serde_json::Value::Bool(*codex_usage_available);
+        frame["active_route"] = serde_json::json!(active_route);
+    }
+}
+
+/// The installed route's operator fields. `None` for anyone else, so the
+/// fields stay off their frames.
+fn installed_route_for_operator(
+    state: &AppState,
+    auth_subject: Option<&str>,
+    session: Option<&crate::dashboard_session::SessionWatch>,
+    agent: &zeroclaw_runtime::agent::Agent,
+) -> Option<OperatorRoute> {
+    let admin = session.is_some_and(crate::dashboard_session::SessionWatch::is_operator);
+    usage::operator(&state.pairing, auth_subject, admin).then(|| {
+        (
+            crate::codex_usage_route::supports_installed(agent),
+            crate::codex_usage_route::active_route_installed(agent),
+        )
+    })
+}
+
+/// The configured route's operator fields, for a socket without an Agent.
+fn configured_route(config: &zeroclaw_config::schema::Config, agent_alias: &str) -> OperatorRoute {
+    (
+        crate::codex_usage_route::supports_configured(config, agent_alias),
+        crate::codex_usage_route::active_route_configured(config, agent_alias),
+    )
+}
+
 async fn handle_socket(
     socket: WebSocket,
     state: AppState,
@@ -775,6 +1039,13 @@ async fn handle_socket(
     let mut requested_cwd = session_cwd;
     let mut ping_interval = websocket_ping_interval(&config);
 
+    // A warm socket reports its installed provider, which only a turn can
+    // change, so only this wait for the first message needs the refresh.
+    let mut codex_usage_refresh = cold_route.as_ref().map(|_| {
+        let mut interval = tokio::time::interval(CODEX_USAGE_REFRESH);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval
+    });
     loop {
         let first = tokio::select! {
             // A frame that has already arrived is answered before the socket
@@ -792,6 +1063,45 @@ async fn handle_socket(
             _ = tick_websocket_ping(&mut ping_interval) => {
                 if sender.send(Message::Ping(Vec::new().into())).await.is_err() {
                     return;
+                }
+                continue;
+            }
+            _ = tick_websocket_ping(&mut codex_usage_refresh) => {
+                let Some((sent, seen)) = cold_route.as_mut() else { continue };
+                let route = {
+                    let live_config = state.config.read();
+                    if live_config.revision() == *seen {
+                        continue;
+                    }
+                    *seen = live_config.revision();
+                    configured_route(&live_config, &agent_alias)
+                };
+                let admin = session_watch
+                    .as_ref()
+                    .is_some_and(crate::dashboard_session::SessionWatch::is_operator);
+                if route == *sent
+                    || !usage::operator(&state.pairing, auth_subject.as_deref(), admin)
+                {
+                    continue;
+                }
+                let mut frame = serde_json::json!({ "type": "codex_usage_status" });
+                attach_operator_route(&mut frame, Some(&route));
+                *sent = route;
+                match send_unless_lost(
+                    &mut sender,
+                    Message::Text(frame.to_string().into()),
+                    &mut session_watch,
+                    &state,
+                )
+                .await
+                {
+                    Sent::Delivered => {}
+                    Sent::PeerGone => return,
+                    Sent::SessionLost(code) => {
+                        close_with(&mut sender, &mut receiver, code, "dashboard session ended")
+                            .await;
+                        return;
+                    }
                 }
                 continue;
             }
@@ -1825,6 +2135,69 @@ async fn process_chat_message(
             return false;
         }
     }
+    let session_prompts_enabled = state.config.read().channels.session_prompts_enabled;
+    let mut session_prompt_owner = None;
+    let attachments = if session_prompts_enabled {
+        let Some(backend) = state.session_backend.as_ref() else {
+            let _ = sender
+                .send(Message::Text(
+                    serde_json::json!({
+                        "type": "error",
+                        "message": "Persistent session prompts are enabled but the chat session backend is unavailable.",
+                        "code": "SESSION_PROMPT_LOAD_FAILED",
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            return false;
+        };
+        let snapshot = zeroclaw_infra::session_prompts::admit_session_prompt_snapshot(
+            backend.as_ref(),
+            session_key,
+        );
+        match snapshot {
+            Ok(snapshot) => {
+                session_prompt_owner = Some(snapshot.owner);
+                snapshot.rendered
+            }
+            Err(error) => {
+                record_session_prompt_load_failure(session_key, &error);
+                let _ = sender
+                    .send(Message::Text(
+                        serde_json::json!({
+                            "type": "error",
+                            "message": "Failed to load persistent session prompts; the turn was not started.",
+                            "code": "SESSION_PROMPT_LOAD_FAILED",
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
+                return false;
+            }
+        }
+    } else {
+        String::new()
+    };
+    // Refresh once before the primary turn. Changes made by a prompt tool in
+    // this turn are deliberately picked up only by the next turn.
+    agent.set_session_prompt_attachments(attachments);
+
+    // Derive the best-effort admission snapshot before this function marks a
+    // turn running. Its caller already published the cancellation handle after
+    // queue admission; a construction error still leaves no started turn.
+    let session_prompt_tools_allowed = session_prompts_enabled && state.session_backend.is_some();
+    let session_prompt_budget =
+        match websocket_session_prompt_budget(session_prompt_tools_allowed, || {
+            agent.session_prompt_budget()
+        }) {
+            Ok(budget) => budget,
+            Err(error) => {
+                let _ = send_ws_turn_failure(sender, &error, None, None).await;
+                return false;
+            }
+        };
 
     let (turn_alias, turn_provider, turn_model) = agent.attribution_fields();
     let provider_label = turn_provider.clone();
@@ -2504,6 +2877,12 @@ async fn process_chat_message(
             let safeguard_notice = outcome.safeguard_fallback.as_ref();
             let mut done = build_done_frame_json(&meta, &usage_by_provider_vec);
             add_trim_to_done(&context_display, &mut done);
+            // The turn's id, also the `trace_id` of its log events, so a
+            // client can match its own turn record to them.
+            done["turn_id"] = serde_json::Value::String(turn_id.clone());
+            let operator_route =
+                installed_route_for_operator(state, auth_subject, session.as_ref(), agent);
+            attach_operator_route(&mut done, operator_route.as_ref());
             for frame in success_terminal_ws_frames(safeguard_notice, done) {
                 if client_gone {
                     break;
@@ -3974,6 +4353,681 @@ data: {\"type\":\"message_stop\"}\n\n",
         client.close(None).await.expect("client close frame");
         drop(client);
         tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    /// `active_route` for the fixture agent's configured provider.
+    fn fixture_route() -> serde_json::Value {
+        serde_json::json!({
+            "primary_provider_ref": "anthropic.fixture",
+            "primary_model": "claude-test",
+            "prompt_routed": false,
+        })
+    }
+
+    #[test]
+    fn codex_usage_follows_operator_socket_admission() {
+        run_ws_regression("ws-codex-usage-admission", async || {
+            let idp = crate::dashboard_session::test_support::idp(&["admins", "ops"], "gw").await;
+            let mut fixture = ParkedTurnFixture::spawn_signed_in_with(&idp.uri(), |config| {
+                config.gateway.paired_tokens = vec!["synthetic-operator-device".into()];
+            })
+            .await;
+            let request = |id| {
+                serde_json::json!({
+                    "type": usage::REQUEST, "request_id": id,
+                    // Even an operator cannot substitute a route in this frame.
+                    "provider": "openai.not-this-socket", "profile": "synthetic"
+                })
+            };
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut admin, _) = fixture
+                .connect_signed_in("codex-usage-admin", &cookie)
+                .await;
+            send_raw(&mut admin, request(1)).await;
+            assert_eq!(
+                next_text_frame(&mut admin).await,
+                usage::unavailable(1, "unsupported_route")
+            );
+            send_raw(&mut admin, serde_json::json!({"type": "connect"})).await;
+            assert_eq!(next_text_frame(&mut admin).await["type"], "connected");
+            send_raw(&mut admin, request(2)).await;
+            assert_eq!(
+                next_text_frame(&mut admin).await,
+                usage::unavailable(2, "unsupported_route")
+            );
+
+            fixture.revoke_admin();
+            send_raw(&mut admin, request(3)).await;
+            let (close, frames) = crate::dashboard_session::test_support::until_closed(
+                &mut admin,
+                Duration::from_secs(5),
+            )
+            .await;
+            assert_eq!(close, Some(4403));
+            assert!(frames.iter().all(|frame| {
+                serde_json::from_str::<serde_json::Value>(frame).unwrap()["type"] != "codex_usage"
+            }));
+
+            use tokio_tungstenite::tungstenite::Error;
+            let bearer_request = |bearer: &str| {
+                let mut req = crate::dashboard_session::test_support::loopback_ws_request(
+                    fixture.gateway_addr,
+                    "/ws/chat?agent=web&session_id=codex-usage-paired",
+                );
+                req.headers_mut().insert(
+                    header::AUTHORIZATION,
+                    format!("Bearer {bearer}").parse().unwrap(),
+                );
+                req
+            };
+            assert!(
+                matches!(connect_async(bearer_request("synthetic-unpaired")).await,
+                Err(Error::Http(response)) if response.status() == 401)
+            );
+            let (mut paired, upgrade) = connect_async(bearer_request("synthetic-operator-device"))
+                .await
+                .unwrap();
+            assert_eq!(
+                upgrade.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+            let paired_start = next_text_frame(&mut paired).await;
+            assert_eq!(paired_start["type"], "session_start");
+            assert_eq!(paired_start["codex_usage_available"], false);
+            assert_eq!(paired_start["active_route"], fixture_route());
+            send_raw(&mut paired, serde_json::json!({"type": "connect"})).await;
+            assert_eq!(next_text_frame(&mut paired).await["type"], "connected");
+            send_raw(&mut paired, request(4)).await;
+            assert_eq!(
+                next_text_frame(&mut paired).await,
+                usage::unavailable(4, "unsupported_route")
+            );
+            assert!(
+                fixture
+                    .state
+                    .pairing
+                    .revoke_token("synthetic-operator-device")
+            );
+            send_raw(&mut paired, request(5)).await;
+            assert_eq!(
+                next_text_frame(&mut paired).await,
+                usage::unavailable(5, "not_permitted")
+            );
+            assert!(
+                fixture.request_seen.is_empty(),
+                "usage frames must never initiate inference"
+            );
+            // The same socket, no longer an operator, gets no route fields.
+            send_chat(&mut paired, "after revocation").await;
+            let _ = fixture.next_provider_request().await;
+            fixture.release_next();
+            let done = next_frame_of(&mut paired, "done").await;
+            assert!(done.get("codex_usage_available").is_none());
+            assert!(done.get("active_route").is_none());
+            fixture.shutdown();
+        });
+    }
+
+    #[derive(Default)]
+    struct ParkedUsageLookup {
+        arrived: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        dropped: tokio_util::sync::CancellationToken,
+    }
+
+    #[async_trait::async_trait]
+    impl usage::CodexUsageLookup for ParkedUsageLookup {
+        async fn lookup(
+            &self,
+            _: &zeroclaw_config::schema::Config,
+            route: &str,
+        ) -> Result<
+            zeroclaw_providers::openai_codex::usage::CodexUsage,
+            zeroclaw_providers::openai_codex::usage::CodexUsageError,
+        > {
+            use zeroclaw_providers::openai_codex::usage::{CodexUsage, CodexUsageWindow};
+            assert_eq!(route, "anthropic.fixture", "the fixture owns the route");
+            let _on_drop = self.dropped.clone().drop_guard();
+            self.arrived.notify_one();
+            self.release.notified().await;
+            Ok(CodexUsage {
+                five_hour: Some(CodexUsageWindow {
+                    used_percent: Some(42.0),
+                    resets_at: None,
+                }),
+                weekly: None,
+            })
+        }
+    }
+
+    async fn park_usage(socket: &mut WsClient, lookup: &ParkedUsageLookup, id: u64) {
+        send_raw(
+            socket,
+            serde_json::json!({"type": usage::REQUEST, "request_id": id}),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), lookup.arrived.notified())
+            .await
+            .expect("usage lookup reached the controlled wait");
+    }
+
+    #[test]
+    fn codex_usage_does_not_block_connect_or_chat() {
+        run_ws_regression("ws-usage-input", async || {
+            let idp = crate::dashboard_session::test_support::idp(&["admins"], "gw").await;
+            let lookup = Arc::new(ParkedUsageLookup::default());
+            let mut fixture = ParkedTurnFixture::spawn_with_usage(
+                Some(&idp.uri()),
+                None,
+                |_| {},
+                Some(lookup.clone()),
+            )
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut socket, _) = fixture.connect_signed_in("usage-input", &cookie).await;
+
+            // Never release the lookups: queued input must interrupt them
+            // before the eight-second timeout.
+            park_usage(&mut socket, &lookup, 1).await;
+            send_raw(&mut socket, serde_json::json!({"type": "connect"})).await;
+            assert_eq!(
+                next_text_frame(&mut socket).await,
+                usage::unavailable(1, "unavailable")
+            );
+            assert_eq!(next_text_frame(&mut socket).await["type"], "connected");
+            assert!(fixture.request_seen.is_empty());
+
+            // Both a connected chat and the first-message fallback on a
+            // second socket must see the original prompt, not the usage frame.
+            let (mut cold, _) = fixture.connect_signed_in("usage-first", &cookie).await;
+            for (client, prompt) in [
+                (&mut socket, "chat takes priority"),
+                (&mut cold, "before connect"),
+            ] {
+                park_usage(client, &lookup, 2).await;
+                send_chat(client, prompt).await;
+                assert_eq!(
+                    next_text_frame(client).await,
+                    usage::unavailable(2, "unavailable")
+                );
+                let request = fixture.next_provider_request().await;
+                assert!(matches!(provider_messages(&request).last(),
+                    Some((role, text)) if role == "user" && text.ends_with(prompt)));
+                fixture.release_next();
+                let done = next_frame_of(client, "done").await;
+                assert_eq!(done["codex_usage_available"], false);
+                assert_eq!(done["active_route"], fixture_route());
+                // A subsequent frame on this same socket acts as a barrier.
+                send_chat(client, "").await;
+                assert_eq!(
+                    next_frame_of(client, "error").await["code"],
+                    "EMPTY_CONTENT"
+                );
+                assert!(fixture.request_seen.is_empty(), "chat was dispatched once");
+            }
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn codex_usage_survives_keepalives_and_yields_to_another_check() {
+        run_ws_regression("ws-usage-ping", async || {
+            let idp = crate::dashboard_session::test_support::idp(&["admins"], "gw").await;
+            let lookup = Arc::new(ParkedUsageLookup::default());
+            let fixture = ParkedTurnFixture::spawn_with_usage(
+                Some(&idp.uri()),
+                None,
+                |config| config.gateway.websocket_ping_interval_secs = 1,
+                Some(lookup.clone()),
+            )
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut socket, _) = fixture.connect_signed_in("usage-ping", &cookie).await;
+            park_usage(&mut socket, &lookup, 1).await;
+            tokio::time::timeout(Duration::from_secs(4), async {
+                socket
+                    .send(ClientMessage::Ping(vec![7].into()))
+                    .await
+                    .unwrap();
+                let mut saw_ping = false;
+                let mut saw_pong = false;
+                while !saw_ping || !saw_pong {
+                    match socket.next().await.unwrap().unwrap() {
+                        ClientMessage::Ping(_) => saw_ping = true,
+                        ClientMessage::Pong(data) => {
+                            assert_eq!(data.as_ref(), &[7]);
+                            saw_pong = true;
+                        }
+                        other => panic!("unexpected frame while lookup is parked: {other:?}"),
+                    }
+                }
+                assert!(!lookup.dropped.is_cancelled());
+                lookup.release.notify_one();
+                let reply = next_text_frame(&mut socket).await;
+                assert_eq!(reply["request_id"], 1);
+                assert_eq!(reply["status"], "ok");
+            })
+            .await
+            .expect("pings and result before lookup timeout");
+
+            park_usage(&mut socket, &lookup, 2).await;
+            park_usage(&mut socket, &lookup, 3).await;
+            assert_eq!(
+                next_text_frame(&mut socket).await,
+                usage::unavailable(2, "unavailable")
+            );
+            lookup.release.notify_one();
+            let reply = next_text_frame(&mut socket).await;
+            assert_eq!(reply["request_id"], 3);
+            assert_eq!(reply["status"], "ok");
+            assert!(fixture.request_seen.is_empty());
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn codex_usage_drops_lookup_on_disconnect_or_stop() {
+        run_ws_regression("ws-usage-end", async || {
+            let idp = crate::dashboard_session::test_support::idp(&["admins"], "gw").await;
+            for end in ["close", "disconnect", "stop"] {
+                let lookup = Arc::new(ParkedUsageLookup::default());
+                let fixture = ParkedTurnFixture::spawn_with_usage(
+                    Some(&idp.uri()),
+                    None,
+                    |_| {},
+                    Some(lookup.clone()),
+                )
+                .await;
+                let (cookie, _) = fixture.sign_in(3600).await;
+                let (mut socket, _) = fixture.connect_signed_in(end, &cookie).await;
+                park_usage(&mut socket, &lookup, 1).await;
+                match end {
+                    "close" => socket.close(None).await.unwrap(),
+                    "disconnect" => drop(socket),
+                    _ => {
+                        fixture.state.shutdown_tx.send_replace(true);
+                        // Don't acknowledge the close until the lookup is gone.
+                        let (code, _) = next_close_frame(&mut socket).await;
+                        assert_eq!(code, WS_CLOSE_GOING_AWAY);
+                        assert!(lookup.dropped.is_cancelled());
+                    }
+                }
+                tokio::time::timeout(Duration::from_secs(4), lookup.dropped.cancelled())
+                    .await
+                    .expect("lookup dropped before timeout");
+                assert!(fixture.request_seen.is_empty());
+                fixture.shutdown();
+            }
+        });
+    }
+
+    #[test]
+    fn codex_usage_discards_results_when_route_or_access_changes_in_flight() {
+        run_ws_regression("ws-parked-codex-usage", async || {
+            let idp = crate::dashboard_session::test_support::idp(&["admins", "ops"], "gw").await;
+            let lookup = Arc::new(ParkedUsageLookup::default());
+            let fixture = ParkedTurnFixture::spawn_with_usage(
+                Some(&idp.uri()),
+                None,
+                |_| {},
+                Some(lookup.clone()),
+            )
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut cold, _) = fixture.connect_signed_in("usage-cold", &cookie).await;
+            let (mut warm, _) = fixture.connect_signed_in("usage-warm", &cookie).await;
+
+            // Prove a successful response can reach the WebSocket without
+            // either building an Agent on the cold socket or starting a turn.
+            park_usage(&mut cold, &lookup, 1).await;
+            lookup.release.notify_one();
+            let reply = next_text_frame(&mut cold).await;
+            assert_eq!(reply["type"], "codex_usage");
+            assert_eq!(reply["request_id"], 1);
+            assert_eq!(reply["status"], "ok");
+            assert_eq!(reply["five_hour"]["used_percent"], 42.0);
+            assert_eq!(reply["route"], "anthropic.fixture");
+
+            send_raw(&mut warm, serde_json::json!({"type": "connect"})).await;
+            assert_eq!(next_text_frame(&mut warm).await["type"], "connected");
+            park_usage(&mut warm, &lookup, 2).await;
+            fixture.state.publish_test_config(|config| {
+                let replacement = config.providers.models.anthropic["fixture"].clone();
+                config
+                    .providers
+                    .models
+                    .anthropic
+                    .insert("replacement".into(), replacement);
+                config.agents.get_mut("web").unwrap().model_provider =
+                    "anthropic.replacement".into();
+            });
+            lookup.release.notify_one();
+            assert_eq!(
+                next_text_frame(&mut warm).await,
+                usage::unavailable(2, "route_unavailable")
+            );
+
+            // Use a fresh fixture for the independent admin transition below;
+            // the alias change above would otherwise refuse the old route first.
+            assert!(
+                fixture.request_seen.is_empty(),
+                "usage does not run inference"
+            );
+            fixture.shutdown();
+            let fixture = ParkedTurnFixture::spawn_with_usage(
+                Some(&idp.uri()),
+                None,
+                |_| {},
+                Some(lookup.clone()),
+            )
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut socket, _) = fixture.connect_signed_in("usage-revoked", &cookie).await;
+            park_usage(&mut socket, &lookup, 3).await;
+            fixture.revoke_admin();
+            lookup.release.notify_one();
+            let (close, frames) = crate::dashboard_session::test_support::until_closed(
+                &mut socket,
+                Duration::from_secs(5),
+            )
+            .await;
+            assert_eq!(close, Some(4403));
+            assert!(frames.iter().all(|frame| {
+                serde_json::from_str::<serde_json::Value>(frame).unwrap()["type"] != "codex_usage"
+            }));
+            assert!(
+                fixture.request_seen.is_empty(),
+                "usage does not run inference"
+            );
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn codex_usage_checks_the_configured_codex_route_before_first_message() {
+        run_ws_regression("ws-codex-usage-cold-route", async || {
+            use zeroclaw_config::schema::{ModelProviderConfig, OpenAIModelProviderConfig};
+            let idp = crate::dashboard_session::test_support::idp(&["admins", "ops"], "gw").await;
+            let fixture = ParkedTurnFixture::spawn_signed_in_with(&idp.uri(), |config| {
+                config.providers.models.openai.insert(
+                    "fixture".into(),
+                    OpenAIModelProviderConfig {
+                        base: ModelProviderConfig {
+                            model: Some("codex-test".into()),
+                            requires_openai_auth: true,
+                            ..Default::default()
+                        },
+                    },
+                );
+                config.agents.get_mut("web").unwrap().model_provider = "openai.fixture".into();
+            })
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut client, start) = fixture.connect_signed_in("codex-usage-cold", &cookie).await;
+            assert_eq!(start["message_count"], 0);
+            assert_eq!(start["codex_usage_available"], true);
+            send_raw(
+                &mut client,
+                serde_json::json!({
+                    "type": usage::REQUEST, "request_id": 1, "model_provider": "anthropic.fixture"
+                }),
+            )
+            .await;
+            // The isolated profile store does not exist. This response proves
+            // the cold request reached the configured Codex provider without
+            // sending a usage request or falling through to Agent setup.
+            assert_eq!(
+                next_text_frame(&mut client).await,
+                usage::unavailable(1, "not_signed_in")
+            );
+            assert!(!fixture._tmp.path().join("auth-profiles.json").exists());
+            assert!(
+                fixture.request_seen.is_empty(),
+                "no inference on a cold check"
+            );
+            assert!(fixture.backend.load("gw_codex-usage-cold").is_empty());
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn codex_usage_refreshes_an_idle_cold_socket_after_a_config_change() {
+        run_ws_regression("ws-codex-usage-idle-refresh", async || {
+            use zeroclaw_config::schema::{ModelProviderConfig, OpenAIModelProviderConfig};
+            let idp = crate::dashboard_session::test_support::idp(&["admins", "ops"], "gw").await;
+            let fixture = ParkedTurnFixture::spawn_signed_in_with(&idp.uri(), |config| {
+                config.providers.models.openai.insert(
+                    "codex".into(),
+                    OpenAIModelProviderConfig {
+                        base: ModelProviderConfig {
+                            model: Some("codex-test".into()),
+                            requires_openai_auth: true,
+                            ..Default::default()
+                        },
+                    },
+                );
+            })
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut client, start) = fixture.connect_signed_in("codex-idle", &cookie).await;
+            assert_eq!(start["codex_usage_available"], false);
+            assert_eq!(start["active_route"], fixture_route());
+
+            // The last step moves between two metered providers: the Codex flag
+            // is unchanged, and the new route still reaches the socket.
+            for (provider, model, available) in [
+                ("openai.codex", "codex-test", true),
+                ("anthropic.fixture", "claude-test", false),
+                ("anthropic.replacement", "claude-test", false),
+            ] {
+                fixture.state.publish_test_config(|config| {
+                    let replacement = config.providers.models.anthropic["fixture"].clone();
+                    config
+                        .providers
+                        .models
+                        .anthropic
+                        .insert("replacement".into(), replacement);
+                    config.agents.get_mut("web").unwrap().model_provider = provider.into();
+                });
+                assert_eq!(
+                    next_text_frame(&mut client).await,
+                    serde_json::json!({
+                        "type": "codex_usage_status",
+                        "codex_usage_available": available,
+                        "active_route": {
+                            "primary_provider_ref": provider,
+                            "primary_model": model,
+                            "prompt_routed": false,
+                        },
+                    })
+                );
+            }
+            assert!(
+                fixture.request_seen.is_empty(),
+                "a refresh does not run inference"
+            );
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn codex_usage_is_reported_on_a_failed_turn() {
+        run_ws_regression("ws-codex-usage-failed-turn", async || {
+            use zeroclaw_config::schema::{ModelProviderConfig, OpenAIModelProviderConfig};
+            let idp = crate::dashboard_session::test_support::idp(&["admins", "ops"], "gw").await;
+            let fixture = ParkedTurnFixture::spawn_signed_in_with(&idp.uri(), |config| {
+                // No stored Codex sign-in and no fallback: the turn fails.
+                config.providers.models.openai.insert(
+                    "codex".into(),
+                    OpenAIModelProviderConfig {
+                        base: ModelProviderConfig {
+                            model: Some("codex-test".into()),
+                            requires_openai_auth: true,
+                            ..Default::default()
+                        },
+                    },
+                );
+                config.agents.get_mut("web").unwrap().model_provider = "openai.codex".into();
+            })
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut client, _) = fixture.connect_signed_in("codex-failed", &cookie).await;
+            send_chat(&mut client, "failing turn").await;
+            let error = next_frame_of(&mut client, "error").await;
+            assert_eq!(error["codex_usage_available"], true);
+            assert_eq!(
+                error["active_route"]["primary_provider_ref"],
+                "openai.codex"
+            );
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn codex_usage_is_reported_on_an_aborted_turn() {
+        run_ws_regression("ws-codex-usage-aborted-turn", async || {
+            let idp = crate::dashboard_session::test_support::idp(&["admins", "ops"], "gw").await;
+            let mut fixture = ParkedTurnFixture::spawn_signed_in(&idp.uri()).await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut client, _) = fixture.connect_signed_in("codex-aborted", &cookie).await;
+            send_chat(&mut client, "stopped turn").await;
+            let _ = fixture.next_provider_request().await;
+            for entry in fixture
+                .state
+                .cancel_tokens
+                .lock()
+                .expect("cancel_tokens lock")
+                .values()
+            {
+                entry.token.cancel();
+            }
+            let aborted = next_frame_of(&mut client, "aborted").await;
+            assert_eq!(aborted["codex_usage_available"], false);
+            assert_eq!(aborted["active_route"], fixture_route());
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn codex_usage_refuses_an_open_gateway_socket() {
+        run_ws_regression("ws-codex-usage-open", async || {
+            let mut fixture = ParkedTurnFixture::spawn().await;
+            let (mut socket, start) = fixture.connect("codex-open").await;
+            assert!(start.get("codex_usage_available").is_none());
+            assert!(start.get("active_route").is_none());
+            send_raw(
+                &mut socket,
+                serde_json::json!({"type": usage::REQUEST, "request_id": 1}),
+            )
+            .await;
+            assert_eq!(
+                next_text_frame(&mut socket).await,
+                usage::unavailable(1, "not_permitted")
+            );
+            assert!(fixture.request_seen.is_empty());
+            send_chat(&mut socket, "open turn").await;
+            let _ = fixture.next_provider_request().await;
+            fixture.release_next();
+            let done = next_frame_of(&mut socket, "done").await;
+            assert!(done.get("codex_usage_available").is_none());
+            assert!(done.get("active_route").is_none());
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn codex_usage_reports_true_on_warm_native_codex_done_frame() {
+        run_ws_regression("ws-codex-usage-warm-done", async || {
+            use zeroclaw_config::schema::{
+                AnthropicModelProviderConfig, ModelProviderConfig, OpenAIModelProviderConfig,
+            };
+            let (fallback_tx, mut fallback_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+            let fallback_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind fallback mock");
+            let fallback_addr = fallback_listener.local_addr().expect("fallback mock addr");
+            let fallback_app = Router::new().route(
+                "/v1/messages",
+                post(move |Json(request): Json<serde_json::Value>| {
+                    let fallback_tx = fallback_tx.clone();
+                    async move {
+                        let _ = fallback_tx.send(request["stream"].as_bool() == Some(true));
+                        if request["stream"].as_bool() == Some(true) {
+                            let body = format!("{PARKED_STREAM_HEAD}{}", parked_stream_tail());
+                            axum::response::Response::builder()
+                                .header("content-type", "text/event-stream")
+                                .body(axum::body::Body::from(body))
+                                .expect("sse response")
+                        } else {
+                            Json(serde_json::json!({
+                                "model": "claude-test",
+                                "stop_reason": "end_turn",
+                                "content": [{"type": "text", "text": "fallback reply"}]
+                            }))
+                            .into_response()
+                        }
+                    }
+                }),
+            );
+            let fallback_server = ::zeroclaw_spawn::spawn!(async move {
+                let _ = axum::serve(fallback_listener, fallback_app).await;
+            });
+
+            let idp = crate::dashboard_session::test_support::idp(&["admins", "ops"], "gw").await;
+            let fixture = ParkedTurnFixture::spawn_signed_in_with(&idp.uri(), |config| {
+                config.providers.models.anthropic.insert(
+                    "fallback_ok".into(),
+                    AnthropicModelProviderConfig {
+                        base: ModelProviderConfig {
+                            api_key: Some("test-key".into()),
+                            uri: Some(format!("http://{fallback_addr}")),
+                            model: Some("claude-test".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                );
+                config.providers.models.openai.insert(
+                    "fixture".into(),
+                    OpenAIModelProviderConfig {
+                        base: ModelProviderConfig {
+                            model: Some("codex-test".into()),
+                            requires_openai_auth: true,
+                            // Let the local Anthropic mock serve the turn when
+                            // auth-profiles.json is absent; supports_installed
+                            // must still evaluate the installed primary route.
+                            fallback: vec!["anthropic.fallback_ok".into()],
+                            ..Default::default()
+                        },
+                    },
+                );
+                config.agents.get_mut("web").unwrap().model_provider = "openai.fixture".into();
+            })
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut client, start) = fixture
+                .connect_signed_in("codex-usage-warm-done", &cookie)
+                .await;
+            assert_eq!(start["codex_usage_available"], true);
+            send_chat(&mut client, "warm codex turn").await;
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(10), fallback_rx.recv())
+                    .await
+                    .expect("fallback request deadline")
+                    .is_some(),
+                "warm turn should complete through fallback while openai.fixture stays primary"
+            );
+            let done = next_frame_of(&mut client, "done").await;
+            assert_eq!(done["codex_usage_available"], true);
+            // The primary stays Codex while the fallback is reported as serving.
+            assert_eq!(
+                done["active_route"]["primary_provider_ref"],
+                "openai.fixture"
+            );
+            assert_eq!(done["last_serving_model"], "claude-test");
+            fixture.shutdown();
+            fallback_server.abort();
+        });
     }
 
     // ── Dashboard sign-in: a session that ends takes the socket with it ──

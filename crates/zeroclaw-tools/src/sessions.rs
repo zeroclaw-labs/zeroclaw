@@ -550,6 +550,39 @@ impl Tool for SessionsHistoryTool {
                 let _ = write!(output, "\n{file}");
             }
         }
+
+        // Resolve the id the same way sessions_send does, so a dashboard
+        // session id finds its `gw_<id>` transcript here too.
+        let resolved_session_id =
+            match resolve_existing_session_key(self.backend.as_ref(), session_id) {
+                Some(session_key) => session_key,
+                None if require_existing_chat_session => {
+                    return Ok(session_not_found(session_id));
+                }
+                None => session_id.to_string(),
+            };
+        let messages = self.backend.load(&resolved_session_id);
+
+        if messages.is_empty() {
+            return Ok(ToolResult {
+                success: true,
+                output: format!("No messages found for session '{session_id}'.").into(),
+                error: None,
+            });
+        }
+
+        // Take the last `limit` messages
+        let start = messages.len().saturating_sub(limit);
+        let tail = &messages[start..];
+
+        let mut output = format!(
+            "{}\n",
+            session_history_header(session_id, tail.len(), messages.len())
+        );
+        for msg in tail {
+            let _ = writeln!(output, "[{}] {}", msg.role, msg.content);
+        }
+
         Ok(ToolResult {
             success: true,
             output: output.into(),

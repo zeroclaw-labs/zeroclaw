@@ -36,6 +36,11 @@ impl DeferredMcpToolStub {
         }
     }
 
+    /// Parameter names from the tool's input schema, as searchable text.
+    pub fn parameter_names(&self) -> String {
+        schema_parameter_names(&self.def.input_schema)
+    }
+
     /// Materialize this stub into a live [`McpToolWrapper`].
     ///
     /// `security` is the execution-scope [`SecurityPolicy`] snapshot (source of
@@ -134,10 +139,7 @@ impl DeferredMcpToolSet {
     /// of the query terms (case-insensitive). Results are ranked by number of
     /// matching terms (descending).
     pub fn search(&self, query: &str, max_results: usize) -> Vec<&DeferredMcpToolStub> {
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|t| t.to_ascii_lowercase())
-            .collect();
+        let terms = query_search_terms(query);
         if terms.is_empty() {
             return self.stubs.iter().take(max_results).collect();
         }
@@ -146,7 +148,13 @@ impl DeferredMcpToolSet {
             .stubs
             .iter()
             .filter_map(|stub| {
-                let hits = deferred_search_score(&stub.prefixed_name, &stub.description, &terms);
+                let parameters = schema_parameter_names(&stub.def.input_schema);
+                let hits = deferred_search_score(
+                    &stub.prefixed_name,
+                    &stub.description,
+                    &parameters,
+                    &terms,
+                );
                 if hits > 0 { Some((stub, hits)) } else { None }
             })
             .collect();
@@ -176,13 +184,168 @@ impl DeferredMcpToolSet {
     }
 }
 
+/// English function words that carry no tool-search signal on their own.
+const SEARCH_STOPWORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "could", "did", "do",
+    "does", "for", "from", "had", "has", "have", "how", "i", "if", "in", "into", "is", "it", "its",
+    "me", "my", "of", "on", "or", "our", "per", "should", "so", "some", "such", "than", "that",
+    "the", "their", "them", "then", "there", "these", "they", "this", "those", "through", "to",
+    "was", "we", "were", "what", "when", "where", "which", "who", "will", "with", "would", "you",
+    "your",
+];
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF)
+}
+
+/// Split an identifier (snake_case, camelCase, kebab-case) or free text into
+/// lowercase word tokens so a query word only matches a whole word.
+fn push_search_tokens(text: &str, out: &mut Vec<String>) {
+    let mut current = String::new();
+    let mut prev_lower_or_digit = false;
+    for c in text.chars() {
+        if !c.is_alphanumeric() {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current).to_lowercase());
+            }
+            prev_lower_or_digit = false;
+            continue;
+        }
+        let is_upper = c.is_uppercase();
+        if is_upper && prev_lower_or_digit && !current.is_empty() {
+            out.push(std::mem::take(&mut current).to_lowercase());
+        }
+        prev_lower_or_digit = c.is_lowercase() || c.is_ascii_digit();
+        current.push(c);
+    }
+    if !current.is_empty() {
+        out.push(current.to_lowercase());
+    }
+}
+
+/// Turn a raw query into the search terms used to rank deferred tools.
+///
+/// Words are split on anything that is not alphanumeric, so identifiers such as
+/// `get_secret_value` or `getSecretValue` yield the same words. English
+/// stopwords are dropped, and CJK runs, which carry no spaces, are indexed as
+/// character bigrams so a Chinese query matches. When a query consists only of
+/// stopwords the unfiltered tokens are kept so it still searches for something.
+pub(crate) fn query_search_terms(query: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    push_search_tokens(query, &mut tokens);
+    let mut terms = Vec::new();
+    for token in &tokens {
+        if token.chars().any(is_cjk) {
+            let chars: Vec<char> = token.chars().collect();
+            if chars.len() <= 2 {
+                terms.push(token.clone());
+            } else {
+                for pair in chars.windows(2) {
+                    terms.push(pair.iter().collect::<String>());
+                }
+            }
+            continue;
+        }
+        if SEARCH_STOPWORDS.contains(&token.as_str()) {
+            continue;
+        }
+        terms.push(token.clone());
+    }
+    if terms.is_empty() {
+        for token in tokens {
+            if token.chars().any(is_cjk) {
+                let chars: Vec<char> = token.chars().collect();
+                if chars.len() <= 2 {
+                    terms.push(token);
+                } else {
+                    for pair in chars.windows(2) {
+                        terms.push(pair.iter().collect::<String>());
+                    }
+                }
+            } else {
+                terms.push(token);
+            }
+        }
+    }
+    terms.sort();
+    terms.dedup();
+    terms
+}
+
+/// Score one query term against a tool's name, parameter names and description.
+///
+/// A whole-word match is worth more than a prefix, and a name match more than a
+/// description or parameter match. Terms shorter than three characters only
+/// match a whole word, so `id` never matches inside `provided`.
+fn score_search_term(term: &str, name: &str, parameters: &str, description: &str) -> usize {
+    let name_tokens = {
+        let mut v = Vec::new();
+        push_search_tokens(name, &mut v);
+        v
+    };
+    let param_tokens = {
+        let mut v = Vec::new();
+        push_search_tokens(parameters, &mut v);
+        v
+    };
+    let desc_tokens = {
+        let mut v = Vec::new();
+        push_search_tokens(description, &mut v);
+        v
+    };
+    if name_tokens.iter().any(|t| t == term) {
+        return 4;
+    }
+    if param_tokens.iter().any(|t| t == term) {
+        return 3;
+    }
+    if desc_tokens.iter().any(|t| t == term) {
+        return 2;
+    }
+    // Short Latin words such as `id`, `by` or `to` are too common to match
+    // inside another word; CJK bigrams carry meaning and fall through.
+    if term.is_ascii() && term.chars().count() < 3 {
+        return 0;
+    }
+    if name_tokens.iter().any(|t| t.starts_with(term)) {
+        return 2;
+    }
+    if param_tokens.iter().any(|t| t.starts_with(term)) {
+        return 2;
+    }
+    if desc_tokens.iter().any(|t| t.starts_with(term)) {
+        return 1;
+    }
+    if name.to_lowercase().contains(term)
+        || parameters.to_lowercase().contains(term)
+        || description.to_lowercase().contains(term)
+    {
+        return 1;
+    }
+    0
+}
+
 /// Shared keyword ranking for MCP stubs and built-in schema metadata.
-pub(crate) fn deferred_search_score(name: &str, description: &str, terms: &[String]) -> usize {
-    let haystack = format!("{name} {description}").to_ascii_lowercase();
+pub(crate) fn deferred_search_score(
+    name: &str,
+    description: &str,
+    parameters: &str,
+    terms: &[String],
+) -> usize {
     terms
         .iter()
-        .filter(|term| haystack.contains(term.as_str()))
-        .count()
+        .map(|term| score_search_term(term, name, parameters, description))
+        .sum()
+}
+
+/// The property names of a JSON schema, as searchable text.
+pub(crate) fn schema_parameter_names(schema: &serde_json::Value) -> String {
+    schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .map(|props| props.keys().cloned().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default()
 }
 
 // ── ActivatedToolSet ─────────────────────────────────────────────────────

@@ -471,7 +471,10 @@ pub async fn handle_api_status(
         temperature,
         uptime_seconds: health.uptime_seconds,
         daemon_started_at: zeroclaw_runtime::health::daemon_started_at(),
-        gateway_port: config.gateway.port,
+        gateway_port: state
+            .config_authority
+            .bound_gateway_port()
+            .unwrap_or(config.gateway.port),
         locale,
         memory_backend,
         paired: state.pairing.is_paired(),
@@ -1366,6 +1369,10 @@ pub struct CostQuery {
     pub from: Option<String>,
     #[serde(default)]
     pub to: Option<String>,
+    /// Chat session id. When set, the response adds that conversation's
+    /// ledger totals as `conversation`; `cost` and `budget` are unaffected.
+    #[serde(default)]
+    pub conversation: Option<String>,
 }
 
 /// The spending limits the dashboard draws its cost bars against, from the
@@ -1394,7 +1401,10 @@ fn cost_budget(state: &AppState) -> serde_json::Value {
 /// GET /api/cost — cost summary over `[from, to)` (either bound omitted
 /// = unbounded on that side), plus the spending limits as `budget` (see
 /// `cost_budget`). Pass `?agent=<alias>` for the per-agent view, which
-/// ignores from/to and returns the alias's session+daily rollup.
+/// ignores from/to and returns the alias's session+daily rollup. Pass
+/// `?conversation=<session_id>` to also get that chat's totals. Without
+/// `?agent=`, `period_models` lists paid spend per model for the current UTC
+/// day and month.
 pub async fn handle_api_cost(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1412,39 +1422,74 @@ pub async fn handle_api_cost(
     let from = query.from.as_deref().and_then(parse_bound);
     let to = query.to.as_deref().and_then(parse_bound);
 
-    if let Some(ref tracker) = state.cost_tracker {
-        let result = match query.agent.as_deref().filter(|s| !s.is_empty()) {
-            Some(alias) => tracker.get_summary_for_agent(alias),
-            None => tracker.get_summary_in_bounds(from, to),
-        };
-        match result {
-            Ok(summary) => Json(serde_json::json!({
-                "cost": summary,
-                "budget": cost_budget(&state),
-            }))
-            .into_response(),
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": format!("Cost summary failed: {e}")})),
-            )
-                .into_response(),
-        }
-    } else {
-        Json(serde_json::json!({
-            "cost": {
-                "session_cost_usd": 0.0,
-                "daily_cost_usd": 0.0,
-                "monthly_cost_usd": 0.0,
-                "total_tokens": 0,
-                "request_count": 0,
-                "rejected_records": 0,
-                "by_model": {},
-                "by_agent": {},
-            },
-            "budget": cost_budget(&state),
-        }))
-        .into_response()
+    let conversation = query.conversation.as_deref().filter(|id| !id.is_empty());
+    if conversation.is_some_and(|id| !zeroclaw_api::session_keys::is_canonical_session_key(id)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "invalid conversation id"})),
+        )
+            .into_response();
     }
+
+    let summary_failed = |e: anyhow::Error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("Cost summary failed: {e}")})),
+        )
+            .into_response()
+    };
+
+    let agent = query.agent.as_deref().filter(|s| !s.is_empty());
+    let (cost, period_models) = match (&state.cost_tracker, agent) {
+        (Some(tracker), Some(alias)) => match tracker.get_summary_for_agent(alias) {
+            Ok(summary) => (serde_json::json!(summary), None),
+            Err(e) => return summary_failed(e),
+        },
+        (Some(tracker), None) => match tracker.get_summary_in_bounds_with_period_models(from, to) {
+            Ok((summary, models)) => (serde_json::json!(summary), Some(models)),
+            Err(e) => return summary_failed(e),
+        },
+        (None, Some(_)) => (
+            serde_json::json!(zeroclaw_config::cost::CostSummary::default()),
+            None,
+        ),
+        (None, None) => (
+            serde_json::json!(zeroclaw_config::cost::CostSummary::default()),
+            Some(zeroclaw_config::cost::PeriodModelCosts::default()),
+        ),
+    };
+    let mut body = serde_json::json!({
+        "cost": cost,
+        "budget": cost_budget(&state),
+    });
+
+    // Global spend only: the per-agent view must not carry other agents' models.
+    if let Some(period_models) = period_models {
+        body["period_models"] = serde_json::json!(period_models);
+    }
+
+    if let Some(id) = conversation {
+        // `id` is the chat's session id, never its storage key, so a leading
+        // `gw_` is part of the id. WebSocket turns record `gw_<id>`; RPC and
+        // ACP turns record `<id>`.
+        let gateway_key = format!("{GW_SESSION_PREFIX}{id}");
+        let mut keys = vec![gateway_key.as_str()];
+        // A recorded `gw_x` also means WebSocket chat `x`, so never match a
+        // prefixed id bare.
+        if !id.starts_with(GW_SESSION_PREFIX) {
+            keys.push(id);
+        }
+        let stats = match &state.cost_tracker {
+            Some(tracker) => match tracker.get_conversation_stats(&keys) {
+                Ok(stats) => stats,
+                Err(e) => return summary_failed(e),
+            },
+            None => Default::default(),
+        };
+        body["conversation"] = serde_json::json!(stats);
+    }
+
+    Json(body).into_response()
 }
 
 /// GET /api/openrouter/credits — account credit totals for an active
@@ -2351,6 +2396,7 @@ pub(crate) mod tests {
     // hid it, because `channel-linq` was always along for the ride.
     #[cfg(any(
         feature = "channel-linq",
+        feature = "channel-sendblue",
         feature = "channel-nextcloud",
         feature = "channel-whatsapp-cloud"
     ))]
@@ -3016,6 +3062,10 @@ pub(crate) mod tests {
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -3078,12 +3128,140 @@ pub(crate) mod tests {
                 agent: None,
                 from: None,
                 to: None,
+                conversation: None,
             }),
         )
         .await
         .into_response();
         assert_eq!(response.status(), StatusCode::OK);
         response_json(response).await
+    }
+
+    async fn conversation_cost_response(
+        state: AppState,
+        conversation: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = handle_api_cost(
+            State(state),
+            HeaderMap::new(),
+            Query(CostQuery {
+                agent: None,
+                from: None,
+                to: None,
+                conversation: Some(conversation.into()),
+            }),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        (status, response_json(response).await)
+    }
+
+    #[tokio::test]
+    async fn api_cost_adds_the_requested_conversations_totals() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = zeroclaw_config::schema::Config::default();
+        let ledger = temp.path().join("state").join("costs.jsonl");
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        let lines: String = ["gw_chat-1", "chat-1", "gw_gw_chat-1", "gw_chat-2", ""]
+            .into_iter()
+            .map(|conversation| {
+                let usage = zeroclaw_config::cost::types::TokenUsage::new(
+                    "test/model",
+                    1000,
+                    500,
+                    200,
+                    3.0,
+                    15.0,
+                    0.5,
+                );
+                let record = zeroclaw_config::cost::types::CostRecord::new("tracker", usage)
+                    .with_conversation_id(Some(conversation.into()));
+                format!("{}\n", serde_json::to_string(&record).unwrap())
+            })
+            .collect();
+        std::fs::write(&ledger, lines).unwrap();
+        let tracker =
+            zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), temp.path()).unwrap();
+        let mut state = test_state(config);
+        state.cost_tracker = Some(Arc::new(tracker));
+
+        let without = cost_response(state.clone()).await;
+        assert!(without.get("conversation").is_none());
+
+        let (status, with) = conversation_cost_response(state.clone(), "chat-1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(with["cost"], without["cost"]);
+        assert_eq!(with["budget"], without["budget"]);
+        assert_eq!(with["conversation"]["request_count"], 2);
+        assert_eq!(with["conversation"]["input_tokens"], 2000);
+        assert_eq!(with["conversation"]["cached_input_tokens"], 400);
+
+        let (status, prefixed) = conversation_cost_response(state.clone(), "gw_chat-1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(prefixed["conversation"]["request_count"], 1);
+        assert_eq!(prefixed["conversation"]["input_tokens"], 1000);
+
+        let (status, bare_prefix) = conversation_cost_response(state.clone(), "gw_").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bare_prefix["conversation"]["request_count"], 0);
+
+        for invalid in ["../bad", "has space"] {
+            let (status, _) = conversation_cost_response(state.clone(), invalid).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn api_cost_lists_paid_models_only_outside_the_agent_view() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = zeroclaw_config::schema::Config::default();
+        let tracker =
+            zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), temp.path()).unwrap();
+        for (model, price) in [("paid/model", 2.0), ("local/model", 0.0)] {
+            tracker
+                .record_usage(zeroclaw_config::cost::types::TokenUsage::new(
+                    model, 1_000_000, 0, 0, price, 0.0, 0.0,
+                ))
+                .unwrap();
+        }
+        let mut state = test_state(config);
+        state.cost_tracker = Some(Arc::new(tracker));
+
+        let (status, json) = conversation_cost_response(state.clone(), "chat-1").await;
+        assert_eq!(status, StatusCode::OK);
+        let paid = serde_json::json!([{"model": "paid/model", "cost_usd": 2.0}]);
+        assert_eq!(
+            json["period_models"],
+            serde_json::json!({"daily": paid, "monthly": paid})
+        );
+
+        let response = handle_api_cost(
+            State(state),
+            HeaderMap::new(),
+            Query(CostQuery {
+                agent: Some("agent-a".into()),
+                from: None,
+                to: None,
+                conversation: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response_json(response).await.get("period_models").is_none());
+    }
+
+    #[tokio::test]
+    async fn api_cost_reports_an_empty_conversation_without_a_tracker() {
+        let state = test_state(zeroclaw_config::schema::Config::default());
+        let (status, json) = conversation_cost_response(state, "chat-1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["conversation"]["request_count"], 0);
+        assert_eq!(
+            json["period_models"],
+            serde_json::json!({"daily": [], "monthly": []})
+        );
     }
 
     #[tokio::test]
@@ -4163,6 +4341,704 @@ pub(crate) mod tests {
         assert!(channel["readiness"].get("configured").is_none());
         assert!(channel["readiness"].get("status").is_none());
         assert!(channel["readiness"].get("health").is_none());
+    }
+
+    pub(crate) fn test_state_with_session_backend(
+        config: zeroclaw_config::schema::Config,
+        backend: Arc<dyn SessionBackend>,
+    ) -> AppState {
+        let mut state = test_state(config);
+        state.session_backend = Some(backend);
+        state
+    }
+
+    #[tokio::test]
+    async fn sessions_list_shows_a_generated_title_only_while_titling_is_on() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        for key in ["gw_titled", "gw_named"] {
+            backend
+                .append(
+                    key,
+                    &zeroclaw_providers::ChatMessage::user("plan the migration"),
+                )
+                .unwrap();
+            backend.set_session_agent_alias(key, "default").unwrap();
+        }
+        assert!(
+            backend
+                .set_generated_session_title(
+                    "gw_titled",
+                    "Postgres migration",
+                    backend.transcript_token("gw_titled"),
+                )
+                .unwrap()
+        );
+        backend.set_session_name("gw_named", "Billing DB").unwrap();
+
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
+        store
+            .import_legacy_gateway_sessions(backend.as_ref(), |_| {
+                ("default".into(), tmp.path().into())
+            })
+            .unwrap();
+        let listed = |cutover: bool, enabled: bool| {
+            let mut config = zeroclaw_config::schema::Config::default();
+            config.gateway.session_titles = enabled;
+            let state = test_state_with_session_backend(config, backend.clone());
+            let cutover = cutover.then(|| {
+                axum::Extension(crate::dashboard_core::CutoverWebChat {
+                    store: Arc::clone(&store),
+                    turns: Arc::new(crate::acp::AcpTurnHub::new(Arc::clone(
+                        &state.session_queue,
+                    ))),
+                })
+            });
+            async move {
+                let response = crate::dashboard_core::sessions_list(
+                    State(state),
+                    cutover,
+                    None,
+                    None,
+                    HeaderMap::new(),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let json = response_json(response).await;
+                let row = |id: &str| {
+                    json["sessions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|s| s["session_id"] == id)
+                        .cloned()
+                        .unwrap()
+                };
+                (row("titled"), row("named"))
+            }
+        };
+
+        for cutover in [false, true] {
+            let (titled, named) = listed(cutover, false).await;
+            assert!(titled.get("title").is_none());
+            assert_eq!(named["name"], "Billing DB");
+
+            let (titled, named) = listed(cutover, true).await;
+            assert_eq!(titled["title"], "Postgres migration");
+            assert!(titled.get("name").is_none());
+            assert_eq!(named["name"], "Billing DB");
+            assert!(named.get("title").is_none());
+        }
+        assert_eq!(
+            backend
+                .get_session_metadata("gw_titled")
+                .and_then(|meta| meta.title)
+                .as_deref(),
+            Some("Postgres migration")
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_list_skips_claim_only_sessions() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        // A socket that connected and never sent anything leaves only the
+        // ownership claim behind.
+        backend
+            .claim_session_agent_alias("gw_untouched", "default")
+            .unwrap();
+        // A cleared conversation: the socket reconnects with the same id
+        // and the handshake claims it again.
+        backend
+            .append("gw_cleared", &zeroclaw_providers::ChatMessage::user("hi"))
+            .unwrap();
+        backend
+            .set_session_agent_alias("gw_cleared", "default")
+            .unwrap();
+        assert!(backend.delete_session("gw_cleared").unwrap());
+        backend
+            .claim_session_agent_alias("gw_cleared", "default")
+            .unwrap();
+        // A deliberately named empty session stays listed.
+        backend
+            .claim_session_agent_alias("gw_named", "default")
+            .unwrap();
+        backend.set_session_name("gw_named", "Scratch").unwrap();
+        // A first turn still running has no persisted messages yet.
+        backend
+            .claim_session_agent_alias("gw_running", "default")
+            .unwrap();
+        backend
+            .set_session_state("gw_running", "running", Some("t1"))
+            .unwrap();
+        backend
+            .append("gw_used", &zeroclaw_providers::ChatMessage::user("hello"))
+            .unwrap();
+        backend
+            .set_session_agent_alias("gw_used", "default")
+            .unwrap();
+
+        let state = test_state_with_session_backend(
+            zeroclaw_config::schema::Config::default(),
+            backend.clone(),
+        );
+        let response = handle_api_sessions_list(State(state), HeaderMap::new())
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        let mut ids: Vec<String> = json["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["session_id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["named", "running", "used"]);
+    }
+
+    #[tokio::test]
+    async fn session_message_post_persists_and_broadcasts_to_session() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        backend
+            .append(
+                "gw_operator-1",
+                &zeroclaw_providers::ChatMessage::assistant("existing"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let mut rx = state.event_tx.subscribe();
+
+        let response = handle_api_session_message_post(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+            Json(
+                serde_json::from_value::<SessionMessagePostBody>(serde_json::json!({
+                    "content": "deploy finished"
+                }))
+                .expect("body should deserialize"),
+            ),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        assert_eq!(json["status"], "ok");
+        assert_eq!(json["session_id"], "operator-1");
+        assert_eq!(json["message"]["role"], "assistant");
+        assert_eq!(json["message"]["content"], "deploy finished");
+        assert!(json.get("message_count").is_none());
+
+        let messages = backend.load("gw_operator-1");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].content, "deploy finished");
+
+        let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("broadcast event")
+            .expect("broadcast value");
+        assert_eq!(event["type"], "message");
+        assert_eq!(event["session_id"], "operator-1");
+        assert_eq!(event["role"], "assistant");
+        assert_eq!(event["content"], "deploy finished");
+
+        let history = state.event_buffer.snapshot();
+        assert!(
+            history.is_empty(),
+            "session-scoped chat messages stay out of global event history"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_message_post_rejects_empty_content() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        let state = test_state_with_session_backend(config, backend);
+
+        let response = handle_api_session_message_post(
+            State(state),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+            Json(
+                serde_json::from_value::<SessionMessagePostBody>(serde_json::json!({
+                    "content": "   "
+                }))
+                .expect("body should deserialize"),
+            ),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let json = response_json(response).await;
+        assert_eq!(json["error"], "content is required");
+    }
+
+    #[tokio::test]
+    async fn session_message_post_rejects_unknown_session_without_creating_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        let state = test_state_with_session_backend(config, backend.clone());
+
+        let response = handle_api_session_message_post(
+            State(state),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+            Json(
+                serde_json::from_value::<SessionMessagePostBody>(serde_json::json!({
+                    "content": "deploy finished"
+                }))
+                .expect("body should deserialize"),
+            ),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let json = response_json(response).await;
+        assert_eq!(json["error"], "Session not found");
+        assert!(backend.load("gw_operator-1").is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_message_post_waits_for_session_queue_before_append() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        backend
+            .append(
+                "gw_operator-1",
+                &zeroclaw_providers::ChatMessage::assistant("existing"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let session_guard = state.session_queue.acquire("gw_operator-1").await.unwrap();
+
+        let response_fut = handle_api_session_message_post(
+            State(state),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+            Json(
+                serde_json::from_value::<SessionMessagePostBody>(serde_json::json!({
+                    "content": "queued notification"
+                }))
+                .expect("body should deserialize"),
+            ),
+        );
+        tokio::pin!(response_fut);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut response_fut)
+                .await
+                .is_err(),
+            "POST should wait behind the active session queue guard"
+        );
+        assert_eq!(backend.load("gw_operator-1").len(), 1);
+
+        drop(session_guard);
+        let response = tokio::time::timeout(Duration::from_secs(1), response_fut)
+            .await
+            .expect("queued POST should complete")
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let messages = backend.load("gw_operator-1");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].content, "queued notification");
+    }
+
+    #[tokio::test]
+    async fn session_message_post_does_not_recreate_a_session_deleted_while_queued() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        backend
+            .append(
+                "gw_operator-1",
+                &zeroclaw_providers::ChatMessage::assistant("existing"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let session_guard = state.session_queue.acquire("gw_operator-1").await.unwrap();
+
+        let response_fut = handle_api_session_message_post(
+            State(state),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+            Json(
+                serde_json::from_value::<SessionMessagePostBody>(serde_json::json!({
+                    "content": "stale queued notification"
+                }))
+                .expect("body should deserialize"),
+            ),
+        );
+        tokio::pin!(response_fut);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut response_fut)
+                .await
+                .is_err(),
+            "POST should be queued before deletion"
+        );
+        assert!(backend.delete_session("gw_operator-1").unwrap());
+        drop(session_guard);
+
+        let response = tokio::time::timeout(Duration::from_secs(1), response_fut)
+            .await
+            .expect("queued POST should complete")
+            .into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!backend.session_exists("gw_operator-1"));
+        assert!(backend.load("gw_operator-1").is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_message_post_does_not_append_to_a_same_id_successor_after_delete() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        backend
+            .append(
+                "gw_operator-1",
+                &zeroclaw_providers::ChatMessage::assistant("predecessor"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let session_guard = state.session_queue.acquire("gw_operator-1").await.unwrap();
+
+        let response_fut = handle_api_session_message_post(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+            Json(
+                serde_json::from_value::<SessionMessagePostBody>(serde_json::json!({
+                    "content": "stale queued notification"
+                }))
+                .expect("body should deserialize"),
+            ),
+        );
+        tokio::pin!(response_fut);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut response_fut)
+                .await
+                .is_err(),
+            "POST should be queued before the lifecycle changes"
+        );
+        assert!(backend.delete_session("gw_operator-1").unwrap());
+        state.session_queue.invalidate("gw_operator-1").await;
+        backend
+            .append(
+                "gw_operator-1",
+                &zeroclaw_providers::ChatMessage::assistant("successor"),
+            )
+            .unwrap();
+        drop(session_guard);
+
+        let response = tokio::time::timeout(Duration::from_secs(1), response_fut)
+            .await
+            .expect("queued POST should complete")
+            .into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let messages = backend.load("gw_operator-1");
+        assert_eq!(messages.len(), 1, "the successor must remain untouched");
+        assert_eq!(messages[0].content, "successor");
+    }
+
+    #[tokio::test]
+    async fn session_message_post_rejects_same_key_successor_without_queue_invalidation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let key = "rpc_test-session";
+        backend
+            .append(
+                key,
+                &zeroclaw_providers::ChatMessage::assistant("predecessor"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let session_guard = state.session_queue.acquire(key).await.unwrap();
+        let response_fut = handle_api_session_message_post(
+            State(state),
+            HeaderMap::new(),
+            Path(key.to_string()),
+            Json(
+                serde_json::from_value(serde_json::json!({
+                    "content": "stale queued notification"
+                }))
+                .unwrap(),
+            ),
+        );
+        tokio::pin!(response_fut);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut response_fut)
+                .await
+                .is_err()
+        );
+        assert!(backend.delete_session(key).unwrap());
+        backend
+            .append(
+                key,
+                &zeroclaw_providers::ChatMessage::assistant("successor"),
+            )
+            .unwrap();
+        drop(session_guard);
+
+        let response = tokio::time::timeout(Duration::from_secs(1), response_fut)
+            .await
+            .expect("queued POST should complete")
+            .into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let messages = backend.load(key);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "successor");
+    }
+
+    #[tokio::test]
+    async fn session_delete_refuses_sqlite_reset_successor_while_queued() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let other = zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap();
+        let key = "gw_reset-successor";
+        backend
+            .append(key, &zeroclaw_providers::ChatMessage::user("old"))
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let before = state.session_queue.lifecycle_generation(key).await;
+        let guard = state.session_queue.acquire(key).await.unwrap();
+        let delete = handle_api_session_delete(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("reset-successor".to_string()),
+        );
+        tokio::pin!(delete);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut delete)
+                .await
+                .is_err()
+        );
+        other.reset_session(key).unwrap();
+        other
+            .append(key, &zeroclaw_providers::ChatMessage::user("successor"))
+            .unwrap();
+        other
+            .set_session_prompt(key, "task", "successor prompt")
+            .unwrap();
+        drop(guard);
+        let response = tokio::time::timeout(Duration::from_secs(5), delete)
+            .await
+            .unwrap()
+            .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(backend.load(key)[0].content, "successor");
+        assert_eq!(backend.list_session_prompts(key).unwrap().len(), 1);
+        assert_eq!(state.session_queue.lifecycle_generation(key).await, before);
+    }
+
+    #[tokio::test]
+    async fn session_delete_finishes_fencing_after_http_request_is_dropped() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        let key = "gw_http-delete-disconnect";
+        backend
+            .append(
+                key,
+                &zeroclaw_providers::ChatMessage::assistant("predecessor"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let lifecycle_before = state.session_queue.lifecycle_generation(key).await;
+        let transcript_before = state.session_queue.transcript_generation(key);
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *DELETE_COMMIT_TEST_PAUSE.lock().unwrap() =
+            Some((key.into(), arrived.clone(), release.clone()));
+        let request_state = state.clone();
+        let request = zeroclaw_spawn::spawn!(async move {
+            handle_api_session_delete(
+                State(request_state),
+                HeaderMap::new(),
+                Path("http-delete-disconnect".to_string()),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), arrived.notified())
+            .await
+            .unwrap();
+        assert!(
+            !backend.session_exists(key),
+            "storage must be committed before cancellation"
+        );
+        request.abort();
+        assert!(matches!(request.await, Err(error) if error.is_cancelled()));
+        release.notify_one();
+        let _successor_permit =
+            tokio::time::timeout(Duration::from_secs(5), state.session_queue.acquire(key))
+                .await
+                .expect("settlement must release its permit")
+                .unwrap();
+        assert_ne!(
+            state.session_queue.lifecycle_generation(key).await,
+            lifecycle_before
+        );
+        assert_ne!(
+            state.session_queue.transcript_generation(key),
+            transcript_before
+        );
+    }
+
+    #[tokio::test]
+    async fn session_delete_does_not_remove_a_same_id_successor_after_queue_wait() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        backend
+            .append(
+                "gw_operator-1",
+                &zeroclaw_providers::ChatMessage::assistant("predecessor"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let session_guard = state.session_queue.acquire("gw_operator-1").await.unwrap();
+
+        let delete_fut = handle_api_session_delete(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+        );
+        tokio::pin!(delete_fut);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut delete_fut)
+                .await
+                .is_err(),
+            "DELETE should be queued behind the lifecycle guard"
+        );
+        assert!(backend.delete_session("gw_operator-1").unwrap());
+        state.session_queue.invalidate("gw_operator-1").await;
+        backend
+            .append(
+                "gw_operator-1",
+                &zeroclaw_providers::ChatMessage::assistant("successor"),
+            )
+            .unwrap();
+        drop(session_guard);
+
+        let response = tokio::time::timeout(Duration::from_secs(1), delete_fut)
+            .await
+            .expect("queued DELETE should finish")
+            .into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let messages = backend.load("gw_operator-1");
+        assert_eq!(messages.len(), 1, "the successor must remain intact");
+        assert_eq!(messages[0].content, "successor");
+    }
+
+    #[tokio::test]
+    async fn stale_session_delete_cannot_cancel_a_same_id_successor_turn() {
+        let state = test_state(zeroclaw_config::schema::Config::default());
+        let session_key = "gw_operator-1";
+        let predecessor_generation = 4;
+        let successor_generation = predecessor_generation + 1;
+        let successor_token = tokio_util::sync::CancellationToken::new();
+        state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock")
+            .insert(
+                session_key.to_string(),
+                crate::GatewayCancellationEntry {
+                    session_key: session_key.to_string(),
+                    generation: successor_generation,
+                    token: Arc::new(successor_token.clone()),
+                },
+            );
+
+        let stale =
+            signal_gateway_deletion_at_generation(&state, session_key, predecessor_generation);
+        assert!(
+            !stale.cancelled_active_turn,
+            "a stale DELETE must not find the successor token"
+        );
+        drop(stale);
+        assert!(
+            !successor_token.is_cancelled(),
+            "a stale DELETE must not cancel the same-ID successor"
+        );
+
+        let active =
+            signal_gateway_deletion_at_generation(&state, session_key, successor_generation);
+        assert!(active.cancelled_active_turn);
+        assert!(successor_token.is_cancelled());
     }
 
     #[test]
