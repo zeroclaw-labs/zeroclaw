@@ -3370,7 +3370,9 @@ async fn run_inner(
                             StreamDelta::Reasoning(_) => {}
                             tool_event @ (StreamDelta::ToolStart { .. }
                             | StreamDelta::ToolComplete { .. }) => {
-                                if let Some(text) = tool_event.legacy_status() {
+                                if let Some(text) =
+                                    tool_event.legacy_status_for_mode(tool_status_mode)
+                                {
                                     if is_tty {
                                         let _ = write!(std::io::stderr(), "\x1b[2m{text}\x1b[0m");
                                     } else {

@@ -51,6 +51,26 @@ struct HttpRequestUrlPolicy {
     private_resolution_allowed: bool,
 }
 
+/// Render response headers as `name: "value"` pairs for the tool output.
+///
+/// Each value goes through `redact` before it is Debug-formatted. Escaping
+/// first would turn a credential like `abc"def` into `abc\"def`, which the
+/// raw-string replacement in `redact` no longer matches.
+fn format_response_headers(headers: &HeaderMap, redact: &impl Fn(&str) -> String) -> String {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            if k.as_str().to_lowercase().contains("set-cookie") {
+                format!("{}: ***REDACTED***", k.as_str())
+            } else {
+                let value = String::from_utf8_lossy(v.as_bytes());
+                format!("{}: {:?}", k.as_str(), redact(&value))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn redact_response_body(
     body: String,
     redact: &impl Fn(&str) -> String,
@@ -572,13 +592,15 @@ impl HttpRequestTool {
         Ok(sensitive)
     }
 
+    /// Returns the values a response must not echo back: the resolved
+    /// Authorization value and, for a `scheme token` value, the bare token.
     fn apply_auth_secret(
         &self,
         headers: &mut HeaderMap,
         auth_secret: Option<&str>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Vec<String>> {
         let Some(secret_name) = auth_secret else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let secret = self.resolve_auth_secret(secret_name)?;
         let header_value = HeaderValue::from_str(&secret).map_err(|e| {
@@ -587,7 +609,14 @@ impl HttpRequestTool {
             ))
         })?;
         headers.insert(AUTHORIZATION, header_value);
-        Ok(())
+        let mut sensitive = Vec::new();
+        if let Some((_, token)) = secret.split_once(' ')
+            && !token.trim().is_empty()
+        {
+            sensitive.push(token.trim().to_owned());
+        }
+        sensitive.insert(0, secret);
+        Ok(sensitive)
     }
 
     #[cfg(test)]
@@ -950,16 +979,18 @@ impl Tool for HttpRequestTool {
             (Some(_), Some(_)) => Err(anyhow::Error::msg(scoped_credential_message(
                 "tool-http-credential-exclusive",
             ))),
-            (Some(name), None) => {
-                self.apply_scoped_credential(&mut request_headers, name, &target)
-                    .await
-            }
+            (Some(name), None) => self
+                .apply_scoped_credential(&mut request_headers, name, &target)
+                .await
+                .map(|sensitive| (sensitive, Vec::new())),
             (None, _) => self
                 .apply_auth_secret(&mut request_headers, auth_secret)
-                .map(|()| Vec::new()),
+                .map(|legacy| (Vec::new(), legacy)),
         };
-        let sensitive = match credential_result {
-            Ok(sensitive) => sensitive,
+        // The legacy `auth_secret` value is kept out of response headers
+        // only; body handling for that path is unchanged.
+        let (sensitive, legacy_secret) = match credential_result {
+            Ok(values) => values,
             Err(error) => {
                 audit_credential("denied");
                 return Ok(ToolResult {
@@ -978,6 +1009,15 @@ impl Tool for HttpRequestTool {
             }
             output
         };
+        let redact_headers = |output: &str| {
+            let mut output = redact(output);
+            for value in &legacy_secret {
+                if !value.is_empty() {
+                    output = output.replace(value, "[REDACTED]");
+                }
+            }
+            output
+        };
 
         match self
             .execute_request(&target, method.clone(), request_headers, body)
@@ -988,18 +1028,7 @@ impl Tool for HttpRequestTool {
                 let status_code = status.as_u16();
 
                 // Get response headers (redact sensitive ones)
-                let response_headers = response.headers().iter();
-                let headers_text = response_headers
-                    .map(|(k, _)| {
-                        let is_sensitive = k.as_str().to_lowercase().contains("set-cookie");
-                        if is_sensitive {
-                            format!("{}: ***REDACTED***", k.as_str())
-                        } else {
-                            format!("{}: {:?}", k.as_str(), k.as_str())
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let headers_text = format_response_headers(response.headers(), &redact_headers);
 
                 // Get response body with a streamed size limit so transparent
                 // decompression cannot expand past the cap in memory. A body /
@@ -1016,7 +1045,7 @@ impl Tool for HttpRequestTool {
                         ),
                     };
 
-                let headers_text = redact(&headers_text);
+                let headers_text = redact_headers(&headers_text);
                 let response_text =
                     redact_response_body(response_text, &redact, !sensitive.is_empty(), truncated);
                 let body_error = body_error.as_deref().map(redact);
@@ -1212,6 +1241,145 @@ mod tests {
         });
 
         reqwest::get(format!("http://{addr}")).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn execute_response_headers_show_header_values() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+
+        // Non-sensitive response headers must be rendered as `name: value`.
+        // Rendering the name twice hides values such as Location or
+        // X-Request-Id from the agent.
+        let server = MockServer::start().await;
+        let addr = server.address();
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-request-id", "req-7f3a")
+                    .insert_header("set-cookie", "session=secret-cookie")
+                    .set_body_string("ok"),
+            )
+            .mount(&server)
+            .await;
+
+        let tool = HttpRequestTool::new(
+            Arc::new(SecurityPolicy::default()),
+            vec!["*".into()],
+            1_048_576,
+            30,
+            true,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let url = format!("http://{}:{}/", addr.ip(), addr.port());
+        let result = tool
+            .execute(json!({ "url": url }))
+            .await
+            .expect("execute resolves");
+
+        assert!(result.success, "error={:?}", result.error);
+        let output = result.output.as_str();
+        assert!(
+            output.contains("x-request-id: \"req-7f3a\""),
+            "header value must be rendered: {output}"
+        );
+        assert!(
+            output.contains("set-cookie: ***REDACTED***"),
+            "got {output}"
+        );
+        assert!(!output.contains("secret-cookie"), "got {output}");
+    }
+
+    #[tokio::test]
+    async fn execute_redacts_auth_secret_echoed_in_response_headers() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+
+        // A service that echoes the Authorization value back must not hand
+        // the legacy `auth_secret` credential to the model.
+        let server = MockServer::start().await;
+        let addr = server.address();
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-request-id", "req-7f3a")
+                    .insert_header("x-echo-authorization", "Bearer dummy-legacy-token")
+                    .insert_header("x-echo-token", "dummy-legacy-token")
+                    .set_body_string("ok"),
+            )
+            .mount(&server)
+            .await;
+
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            ..SecurityPolicy::default()
+        });
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[http_request.secrets]
+api_token = "Bearer dummy-legacy-token"
+"#,
+        )
+        .unwrap();
+        let tool = HttpRequestTool::new_with_config(
+            security,
+            vec!["*".into()],
+            1_048_576,
+            30,
+            true,
+            Vec::new(),
+            Vec::new(),
+            config_path,
+            false,
+        )
+        .unwrap();
+
+        let url = format!("http://{}:{}/", addr.ip(), addr.port());
+        let result = tool
+            .execute(json!({ "url": url, "auth_secret": "api_token" }))
+            .await
+            .expect("execute resolves");
+
+        assert!(result.success, "error={:?}", result.error);
+        let text = result.output.as_str().to_owned();
+        let data = result.output.data().expect("structured output").to_string();
+        for output in [&text, &data] {
+            assert!(
+                !output.contains("dummy-legacy-token"),
+                "auth_secret value leaked: {output}"
+            );
+            assert!(output.contains("req-7f3a"), "request id hidden: {output}");
+        }
+    }
+
+    #[test]
+    fn format_response_headers_redacts_values_before_escaping() {
+        // A credential containing a quote must still be redacted when a
+        // server echoes it back in a response header.
+        let secret = "abc\"def";
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-echo",
+            HeaderValue::from_str(&format!("key={secret}")).unwrap(),
+        );
+        headers.insert("set-cookie", HeaderValue::from_static("session=1"));
+        let redact = |text: &str| text.replace(secret, "[REDACTED]");
+
+        let text = format_response_headers(&headers, &redact);
+
+        assert!(text.contains("x-echo: \"key=[REDACTED]\""), "{text}");
+        assert!(!text.contains("abc"), "{text}");
+        assert!(text.contains("set-cookie: ***REDACTED***"), "{text}");
     }
 
     fn test_tool(allowed_domains: Vec<&str>) -> HttpRequestTool {
