@@ -482,9 +482,11 @@ export function AgentChatInner({
   // moved to AgentContext. Tool activity is filtered at render
   // time below using `showToolActivity`, not at the message-handler layer.
   useEffect(() => {
-    if (!followTailRef.current) return;
+    // A hidden tab has no scroll range. Catch up when it becomes visible,
+    // but never reset a reader's paused position just for switching tabs.
+    if (!visible || !followTailRef.current) return;
     scrollToTail();
-  }, [messages, typing, streamingContent, scrollToTail]);
+  }, [visible, messages, typing, streamingContent, scrollToTail]);
 
   // A conversation switch is a fresh transcript; follow its tail again even
   // if the reader had scrolled up in the previous one.
@@ -1060,7 +1062,8 @@ export function AgentChatInner({
           the component's own scroll-to-bottom keeps following intact. */}
       <div
         ref={messagesContainerRef}
-        onScroll={handleMessagesScroll}
+        // A queued scroll can arrive after hiding, when all metrics are zero.
+        onScroll={visible ? handleMessagesScroll : undefined}
         className={`flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 ${compact ? 'space-y-1.5' : 'space-y-4'}`}
       >
         {messages.length === 0 && (
