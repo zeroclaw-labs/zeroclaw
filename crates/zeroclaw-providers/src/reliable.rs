@@ -10498,10 +10498,6 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for RateLimitRetryMock {
-        fn has_stable_request_identity(&self, _model: &str) -> bool {
-            true
-        }
-
         fn supports_native_tools(&self) -> bool {
             true
         }
@@ -10876,9 +10872,6 @@ mod tests {
         }
         #[async_trait]
         impl ModelProvider for ModelAwareRateLimitMock {
-            fn has_stable_request_identity(&self, _model: &str) -> bool {
-                true
-            }
             async fn chat_with_system(
                 &self,
                 _system_prompt: Option<&str>,
@@ -11005,9 +10998,6 @@ mod tests {
         }
         #[async_trait]
         impl ModelProvider for TerminalMock {
-            fn has_stable_request_identity(&self, _model: &str) -> bool {
-                true
-            }
             async fn chat_with_system(
                 &self,
                 _system_prompt: Option<&str>,
