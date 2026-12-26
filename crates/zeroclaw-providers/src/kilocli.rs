@@ -197,7 +197,20 @@ impl ModelProvider for KiloCliModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<String> {
-        crate::tool_protocol::chat_with_last_user(self, messages, model, temperature).await
+        let mut messages = messages.to_vec();
+        messages = crate::tool_protocol::render_text_tool_protocol(&messages).into_owned();
+        let projected = crate::multimodal::project_attachment_metadata(&messages);
+        let system = projected
+            .iter()
+            .find(|message| message.role == "system")
+            .map(|message| message.content.as_str());
+        let last_user = projected
+            .iter()
+            .rfind(|message| message.role == "user")
+            .map(|message| message.content.as_str())
+            .unwrap_or_default();
+        self.chat_with_system(system, last_user, model, temperature)
+            .await
     }
 
     async fn chat(

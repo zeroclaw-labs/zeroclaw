@@ -66,6 +66,7 @@ impl LocationAttachment {
 
 /// The provider-facing kind of a structured attachment reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum AttachmentKind {
     Image,

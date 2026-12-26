@@ -8,6 +8,7 @@ pub mod debounce;
 pub mod health;
 pub mod net_guard;
 pub mod redact;
+pub mod restart;
 pub mod session_events;
 pub mod session_prompts;
 pub mod session_queue;
