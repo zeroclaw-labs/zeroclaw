@@ -5312,7 +5312,7 @@ impl RpcDispatcher {
     /// connection may deliver there. The caller's channel selector must name
     /// the owning channel instance, the live config must still bind that
     /// instance (`[channels.plugin.<alias>]`), and neither the instance nor an
-    /// agent that handles it may refuse injected webhooks
+    /// enabled agent that handles it may refuse injected webhooks
     /// (`accept_injected_webhooks = false`), whatever the caller's grants. A
     /// refusal is audited and answered FORBIDDEN. A caller the channel is not
     /// granted to is not told which channel owns the path; the audit record
@@ -5364,7 +5364,8 @@ impl RpcDispatcher {
                     .agents
                     .iter()
                     .filter(|(_, agent)| {
-                        !agent.accept_injected_webhooks
+                        agent.enabled
+                            && !agent.accept_injected_webhooks
                             && agent
                                 .channels
                                 .iter()
@@ -21128,6 +21129,42 @@ mod tests {
                 3,
                 DISPATCH,
                 params("accepted-1", "fixture"),
+            )
+            .await;
+            assert_eq!(response["result"], json!({"outcome": "ack"}), "{response}");
+            assert_eq!(next_seen(&mut routes).await.path, "fixture");
+        }
+
+        #[tokio::test]
+        async fn plugin_webhook_dispatch_ignores_disabled_agent_refusal() {
+            use zeroclaw_config::providers::ChannelRef;
+            use zeroclaw_config::schema::AliasedAgentConfig;
+
+            let ingress = test_ingress();
+            let mut routes = publish(&ingress, &[ack_route()]);
+            let (mut dispatcher, mut rx) = connection(Some(ingress), 8);
+            publish_test_config(&dispatcher.ctx, |config| {
+                for (alias, enabled, accept_injected_webhooks) in
+                    [("support", true, true), ("retired", false, false)]
+                {
+                    config.agents.insert(
+                        alias.into(),
+                        AliasedAgentConfig {
+                            enabled,
+                            channels: vec![ChannelRef::new("plugin.fixture-alias")],
+                            accept_injected_webhooks,
+                            ..AliasedAgentConfig::default()
+                        },
+                    );
+                }
+            });
+
+            let response = call(
+                &mut dispatcher,
+                &mut rx,
+                1,
+                DISPATCH,
+                params("active-only", "fixture"),
             )
             .await;
             assert_eq!(response["result"], json!({"outcome": "ack"}), "{response}");
