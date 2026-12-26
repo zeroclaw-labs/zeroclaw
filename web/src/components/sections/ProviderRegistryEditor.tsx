@@ -5,8 +5,14 @@ import { t } from '@/lib/i18n';
 import { useConfigDraft } from '@/lib/draftStore';
 import { Button } from '@/components/ui';
 
-const sections = ['connections', 'models', 'model_presets', 'fallback'] as const;
-type Section = typeof sections[number];
+const sectionLabels = {
+  connections: 'config.registry_connections',
+  models: 'config.registry_models',
+  model_presets: 'config.registry_model_presets',
+  fallback: 'config.registry_fallback',
+} as const;
+type Section = keyof typeof sectionLabels;
+const sections = Object.keys(sectionLabels) as Section[];
 
 type RegistrySections = Record<Section, string>;
 
@@ -125,11 +131,11 @@ export default function ProviderRegistryEditor({ onSaved }: { onSaved: () => voi
     <p className="text-sm text-pc-text-muted">{t('config.registry_help')}</p>
     {selectedModel && <p className="font-mono text-sm break-all">{selectedModel}</p>}
     <div className="flex flex-wrap gap-2" role="tablist">
-      {sections.map((key) => <Button key={key} role="tab" aria-selected={section === key} variant={section === key ? 'primary' : 'ghost'} onClick={() => setSection(key)}>{t(`config.registry_${key}`)}</Button>)}
+      {sections.map((key) => <Button key={key} role="tab" aria-selected={section === key} variant={section === key ? 'primary' : 'ghost'} onClick={() => setSection(key)}>{t(sectionLabels[key])}</Button>)}
     </div>
     {error && <p role="alert" className="text-status-error whitespace-pre-wrap">{error}</p>}
     {registry && drafts && <textarea
-      aria-label={t(`config.registry_${section}`)}
+      aria-label={t(sectionLabels[section])}
       className="w-full min-h-96 resize-y rounded border border-pc-border bg-pc-base text-pc-text p-3 font-mono text-sm"
       value={drafts[section]}
       disabled={saving || loading || refreshRequired}

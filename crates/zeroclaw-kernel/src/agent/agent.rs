@@ -20338,6 +20338,7 @@ options = { extract_text_tool_calls = true }
                     "fixture".into(),
                     OpenAIModelProviderConfig {
                         base: ModelProviderConfig {
+                            model: Some("gpt-5.4".into()),
                             api_key: Some("fixture-key".into()),
                             uri: Some(server.uri()),
                             wire_api: Some(WireApi::Responses),
@@ -20347,7 +20348,8 @@ options = { extract_text_tool_calls = true }
                 );
                 (
                     zeroclaw_providers::model::build_raw_provider(
-                        &config,
+                        &zeroclaw_config::migration::try_admit_test_input(&config)
+                            .expect("admit fixture provider"),
                         "openai.fixture",
                         Default::default(),
                     )
@@ -24871,11 +24873,21 @@ model_provider = "custom.primary"
 
         let mut startup =
             direct_live_generation_config(temp.path(), "old", "old-model", 32_000, 12);
-        let model = &mut startup.providers.models.custom.get_mut("old").unwrap().base;
-        model.uri = Some(format!("{}/v1", server.uri()));
-        model.api_key = Some("synthetic-test-key".into());
-        model.native_tools = Some(false);
-        model.wire_api = Some(WireApi::ChatCompletions);
+        // The live fixture is already admitted. Bind its canonical connection
+        // to the mock server instead of editing a retired family map.
+        startup.providers = serde_json::from_value(serde_json::json!({
+            "connections": {"rerank-test": {
+                "kind":"custom", "uri":format!("{}/v1",server.uri()),
+                "auth":{"mode":"api_key","api_key":"synthetic-test-key"},
+                "api":{"chat":{"wire_api":WireApi::ChatCompletions}}
+            }},
+            "models": {"custom.old": {
+                "capability":"chat", "provider":"rerank-test", "model":"old-model",
+                "options":{"native_tools":false,"extract_text_tool_calls":true},
+                "metadata":{"context_window":32000}
+            }}
+        }))
+        .expect("canonical mock connection");
         startup.memory.backend = "sqlite".into();
         startup.memory.auto_save = false;
         startup.memory.min_relevance_score = 0.0;
@@ -24945,14 +24957,14 @@ model_provider = "custom.primary"
             .memory
             .auto_recall = false;
         reloaded.memory.external_rerank.endpoint = format!("{}/v1/rerank-reloaded", server.uri());
-        reloaded
+        let Some(zeroclaw_config::provider_registry::ModelDefinition::Chat(model)) = reloaded
             .providers
             .models
-            .custom
-            .get_mut("old")
-            .unwrap()
-            .base
-            .model = Some("new-model".into());
+            .canonical_model_mut(&"custom.old".into())
+        else {
+            panic!("expected the admitted custom.old chat model");
+        };
+        model.model = Some("new-model".into());
         authority.publish_for_test(reloaded);
 
         let (events, _rx) = tokio::sync::mpsc::channel(128);

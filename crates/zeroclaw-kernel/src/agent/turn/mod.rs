@@ -9356,10 +9356,19 @@ mod sop_step_reassembly_tests {
                     native,
                 };
                 let mut config = zeroclaw_config::schema::Config::default();
+                // The non-native branch includes prompt tool instructions
+                // only for models configured for text tool extraction.
+                config.providers = serde_json::from_value(serde_json::json!({
+                    "connections":{"fixture":{"kind":"custom","uri":"http://127.0.0.1:9"}},
+                    "models":{"mock":{"capability":"chat","provider":"fixture",
+                        "model":"mock","options":{"extract_text_tool_calls":true}}}
+                }))
+                .expect("scope test model");
                 config.channels.session_prompts_enabled = true;
                 config.agents.insert(
                     "outer".into(),
                     zeroclaw_config::schema::AliasedAgentConfig {
+                        model_provider: "mock".into(),
                         runtime_profile: "scope".into(),
                         ..Default::default()
                     },

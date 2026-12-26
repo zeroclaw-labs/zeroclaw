@@ -5756,7 +5756,6 @@ permissions = ["http_client"]
                     ..MemoryConfig::default()
                 },
                 tmp.path(),
-                None,
             )
             .unwrap(),
         );

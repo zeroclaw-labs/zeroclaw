@@ -16086,14 +16086,15 @@ options = { extract_text_tool_calls = false }
             agent: "target".to_string(),
             mode: DelegateExecutionMode::Independent,
         }];
-        config
+        let Some(zeroclaw_config::provider_registry::ModelDefinition::Chat(model)) = config
             .providers
             .models
-            .custom
-            .get_mut("local")
-            .unwrap()
-            .base
-            .native_tools = Some(native);
+            .canonical_model_mut(&"custom.local".into())
+        else {
+            panic!("expected the admitted custom.local chat model");
+        };
+        model.options.native_tools = Some(native);
+        model.options.extract_text_tool_calls = Some(!native);
         let workspace = config.agent_workspace_dir("target");
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(workspace.join("IDENTITY.md"), "TARGET_IDENTITY").unwrap();
@@ -16211,6 +16212,8 @@ options = { extract_text_tool_calls = false }
             agent.model_provider = "openai.native".into();
             agent.memory.backend = zeroclaw_config::multi_agent::MemoryBackendKind::None;
         }
+        let config = zeroclaw_config::migration::try_admit_test_input(&config)
+            .expect("delegate thinking fixture must admit its model");
         tool.agents = Arc::new(config.agents.clone());
         tool.runtime_profiles = Arc::new(config.runtime_profiles.clone());
         tool = tool
@@ -16341,6 +16344,8 @@ options = { extract_text_tool_calls = false }
                 agent.model_provider = "custom.local".into();
                 agent.memory.backend = zeroclaw_config::multi_agent::MemoryBackendKind::None;
             }
+            let config = zeroclaw_config::migration::try_admit_test_input(&config)
+                .expect("delegate thinking fixture must admit its model");
             tool.agents = Arc::new(config.agents.clone());
             tool.runtime_profiles = Arc::new(config.runtime_profiles.clone());
             tool = tool
