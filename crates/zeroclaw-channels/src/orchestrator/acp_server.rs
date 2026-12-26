@@ -3810,20 +3810,36 @@ impl AcpServer {
         live: Arc<LiveSession>,
     ) {
         if let Ok(mut session) = live.session.try_lock() {
-            self.register_session_channel(session_id, &mut session.agent);
+            self.register_session_channel(session_id, &live, &mut session.agent)
+                .await;
             return;
         }
         let server = Arc::clone(self);
         let session_id = session_id.to_string();
         zeroclaw_spawn::spawn!(async move {
             let mut session = live.session.lock().await;
-            if server.sessions.lock().await.contains_key(&session_id) {
-                server.register_session_channel(&session_id, &mut session.agent);
-            }
+            server
+                .register_session_channel(&session_id, &live, &mut session.agent)
+                .await;
         });
     }
 
-    fn register_session_channel(&self, session_id: &str, agent: &mut Agent) {
+    async fn register_session_channel(
+        &self,
+        session_id: &str,
+        live: &Arc<LiveSession>,
+        agent: &mut Agent,
+    ) {
+        // A previous holder can retain its map entry until the prompt drains.
+        // Handoff takes this same map lock before transferring the claim.
+        let sessions = self.sessions.lock().await;
+        if sessions
+            .get(session_id)
+            .is_none_or(|entry| !Arc::ptr_eq(entry, live))
+            || self.session_owner(session_id) != Some(self.owner_id)
+        {
+            return;
+        }
         let acp_channel = Arc::new(AcpChannel::new(
             "acp",
             session_id.to_string(),
@@ -3881,12 +3897,15 @@ impl AcpServer {
     }
 
     fn session_owned_by_other(&self, session_id: &str) -> bool {
+        self.session_owner(session_id)
+            .is_some_and(|owner| owner != self.owner_id)
+    }
+
+    fn session_owner(&self, session_id: &str) -> Option<u64> {
         let owners = self.lifecycle.live_owners.lock().expect(
             "live_owners lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
         );
-        owners
-            .get(session_id)
-            .is_some_and(|owner| *owner != self.owner_id)
+        owners.get(session_id).copied()
     }
 
     fn claim_session(&self, session_id: &str) -> bool {
@@ -12364,6 +12383,9 @@ mod tests {
             .try_adopt_disconnected_session(&owner, &session_id)
             .await
             .expect("first reconnect must adopt");
+        let live = Arc::clone(&first.sessions.lock().await[&session_id]);
+        let handles = live.session.lock().await.agent.channel_handles().clone();
+        let previous = handles.get_channel("acp").expect("first reconnect channel");
         first.mark_disconnected();
 
         let adopted = tokio::time::timeout(
@@ -12377,6 +12399,22 @@ mod tests {
             "second reconnect must adopt from the current live holder"
         );
         assert!(second.has_gateway_session(&session_id).await);
+
+        // Resume the first reconnect's delayed registration after the second
+        // has bound its channel, but before the first has released its map.
+        let mut session = live.session.lock().await;
+        let current = handles
+            .get_channel("acp")
+            .expect("second reconnect channel");
+        assert!(!Arc::ptr_eq(&previous, &current));
+        first
+            .register_session_channel(&session_id, &live, &mut session.agent)
+            .await;
+        let remaining = handles.get_channel("acp").expect("current channel");
+        assert!(
+            Arc::ptr_eq(&current, &remaining),
+            "stale reconnect replaced the current channel"
+        );
     }
 
     #[tokio::test]
