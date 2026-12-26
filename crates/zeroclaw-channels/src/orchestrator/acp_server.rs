@@ -32,6 +32,7 @@ use zeroclaw_providers::turn_accounting::{
 use zeroclaw_runtime::agent::SteeringInput;
 use zeroclaw_runtime::agent::agent::{Agent, TurnEvent};
 use zeroclaw_runtime::cost::CostTracker;
+use zeroclaw_runtime::rpc::types::{PlanPersistenceOperation, PlanPersistenceStatus};
 use zeroclaw_runtime::tools::CanvasStore;
 
 use super::acp_embedded;
@@ -192,6 +193,24 @@ struct Session {
     model: String,
     /// Session cwd / workspace jail root (absolute), used for embedded blob materialization.
     workspace_dir: String,
+    /// Whether the current consecutive ACP plan-write failure episode has
+    /// already emitted a `_zeroclaw/plan_persistence` notice for this session.
+    /// Reset once a durable plan write succeeds so a later failure notifies again.
+    plan_write_failure_notified: bool,
+}
+
+impl Session {
+    fn record_plan_write_result(&mut self, succeeded: bool) -> bool {
+        if succeeded {
+            self.plan_write_failure_notified = false;
+            false
+        } else if self.plan_write_failure_notified {
+            false
+        } else {
+            self.plan_write_failure_notified = true;
+            true
+        }
+    }
 }
 
 // ── ACP Server ───────────────────────────────────────────────────
@@ -201,7 +220,21 @@ enum ConfigSource {
     Live(zeroclaw_config::live::LiveConfigHandle),
 }
 
+/// Operator-only facts about a live session's installed route.
+pub struct OperatorRouteMeta {
+    /// Whether Codex usage checks apply to the route.
+    pub codex_usage_available: bool,
+    /// The primary route, already in its `_meta.zeroclaw` JSON shape.
+    pub active_route: Value,
+}
+
+/// Describe a live session's installed route. `None` keeps the fields off the
+/// result, for callers who may not see them.
+pub type OperatorRouteProbe = Arc<dyn Fn(&Agent) -> Option<OperatorRouteMeta> + Send + Sync>;
+
 pub struct AcpServer {
+    /// Set by a transport whose client shows a usage control.
+    operator_route_probe: Option<OperatorRouteProbe>,
     /// The sole authority for `Config`-backed settings. Managed stdio and
     /// gateway ACP resolve their shared authority's config.
     config_source: ConfigSource,
@@ -414,6 +447,7 @@ impl AcpServer {
             principal_id: None,
             scoped_grants: None,
             connection_default_agent: None,
+            operator_route_probe: None,
             client_elicitation_caps: std::sync::RwLock::new(ElicitationCapabilities::default()),
         }
     }
@@ -676,6 +710,14 @@ impl AcpServer {
         self
     }
 
+    /// Report `_meta.zeroclaw.codexUsageAvailable` and
+    /// `_meta.zeroclaw.activeRoute` on session creation, resume and prompt
+    /// results, and in the `data` of prompt errors.
+    pub fn with_operator_route_probe(mut self, probe: Option<OperatorRouteProbe>) -> Self {
+        self.operator_route_probe = probe;
+        self
+    }
+
     /// Resolve the authenticated dashboard caller's current grants at agent admission.
     pub fn with_scoped_grants(
         mut self,
@@ -927,6 +969,20 @@ impl AcpServer {
                 })
             }
         };
+
+        let mut result = result;
+        if matches!(request.method.as_str(), "session/new" | "session/resume")
+            && let Ok(value) = &mut result
+            // `session/new` names the session in its result, resume in its params.
+            && let Some(session_id) = value
+                .get("sessionId")
+                .or_else(|| request.params.get("sessionId"))
+                .or_else(|| request.params.get("session_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        {
+            self.stamp_operator_route(&session_id, value).await;
+        }
 
         // Only send response for requests (with id), not notifications
         if !is_notification {
@@ -1452,6 +1508,7 @@ impl AcpServer {
                         .and_then(|mp| mp.model.clone())
                         .unwrap_or_default(),
                     workspace_dir: workspace_dir.clone(),
+                    plan_write_failure_notified: false,
                 })),
             );
         }
@@ -1887,6 +1944,7 @@ impl AcpServer {
                         .and_then(|mp| mp.model.clone())
                         .unwrap_or_default(),
                     workspace_dir: workspace_dir.to_string_lossy().into_owned(),
+                    plan_write_failure_notified: false,
                 })),
             );
         }
@@ -2182,6 +2240,7 @@ impl AcpServer {
                         .and_then(|mp| mp.model.clone())
                         .unwrap_or_default(),
                     workspace_dir: workspace_dir.to_string_lossy().into_owned(),
+                    plan_write_failure_notified: false,
                 })),
             );
         }
@@ -2202,14 +2261,21 @@ impl AcpServer {
             .unwrap_or_default();
 
         // Replay the durable TodoWrite plan so the resuming client's tracker
-        // repopulates without a model round-trip — parity with the daemon RPC
-        // ACP bridge. Best-effort: a load failure or empty plan emits nothing.
-        if let Some(store) = self.store.as_ref() {
-            let entries = store.get_plan(&session_id).unwrap_or_default();
-            if !entries.is_empty()
-                && let Some(notification) =
+        // repopulates without a model round-trip. Durability is best-effort,
+        // but storage failure is observable instead of being flattened into
+        // the same shape as "no saved plan".
+        match load_plan_from_acp_store(Arc::clone(store), session_id.clone()).await {
+            Ok(entries) if !entries.is_empty() => {
+                if let Some(notification) =
                     notification_for_turn_event(&session_id, &TurnEvent::Plan { entries })
-            {
+                {
+                    self.write_notification(&notification).await;
+                }
+            }
+            Ok(_) => {}
+            Err(failure) => {
+                log_plan_persistence_failure(&session_id, &failure);
+                let notification = plan_persistence_notification(&session_id, failure.operation);
                 self.write_notification(&notification).await;
             }
         }
@@ -2390,6 +2456,31 @@ impl AcpServer {
         ))
     }
 
+    /// Replace the operator route fields of `result` with this server's view
+    /// of `session_id`. Fields already there are always removed, so a stored
+    /// result cannot carry another socket's or an earlier route's values; they
+    /// come back only when the configured probe returns `Some`.
+    pub async fn stamp_operator_route(&self, session_id: &str, result: &mut Value) {
+        if let Some(meta) = result
+            .pointer_mut("/_meta/zeroclaw")
+            .and_then(Value::as_object_mut)
+        {
+            meta.remove("codexUsageAvailable");
+            meta.remove("activeRoute");
+        }
+        let Some(probe) = &self.operator_route_probe else {
+            return;
+        };
+        if let Some(route) = self
+            .inspect_idle_gateway_session(session_id, |agent, _, _, _| probe(agent))
+            .await
+            .flatten()
+        {
+            result["_meta"]["zeroclaw"]["codexUsageAvailable"] = route.codex_usage_available.into();
+            result["_meta"]["zeroclaw"]["activeRoute"] = route.active_route;
+        }
+    }
+
     /// Dispatch an admitted gateway turn with the same cancellation token that reconnect uses.
     pub async fn gateway_prompt(
         &self,
@@ -2405,18 +2496,41 @@ impl AcpServer {
             }
             .await;
             if let Err(e) = refreshed {
-                self.write_error_with_data(id, e.code, &e.message, e.wire_data())
-                    .await;
+                self.write_prompt_error(id, params, e).await;
                 return;
             }
         }
         match self.run_prompt(params, cancel).await {
-            Ok(value) => self.write_result(id, value).await,
-            Err(e) => {
-                self.write_error_with_data(id, e.code, &e.message, e.wire_data())
-                    .await
+            Ok(mut value) => {
+                if let Some(session_id) = value
+                    .get("sessionId")
+                    .or_else(|| params.get("sessionId"))
+                    .or_else(|| params.get("session_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                {
+                    self.stamp_operator_route(&session_id, &mut value).await;
+                }
+                self.write_result(id, value).await;
             }
+            Err(e) => self.write_prompt_error(id, params, e).await,
         }
+    }
+
+    /// A failed turn can leave a switched provider installed, so its error
+    /// carries the route fields too, in `error.data._meta.zeroclaw`.
+    async fn write_prompt_error(&self, id: Value, params: &Value, error: RpcError) {
+        let mut data = error.wire_data().unwrap_or_else(|| serde_json::json!({}));
+        if let Some(session_id) = params
+            .get("sessionId")
+            .or_else(|| params.get("session_id"))
+            .and_then(Value::as_str)
+        {
+            self.stamp_operator_route(session_id, &mut data).await;
+        }
+        let data = Some(data).filter(|data| data.as_object().is_none_or(|d| !d.is_empty()));
+        self.write_error_with_data(id, error.code, &error.message, data)
+            .await;
     }
 
     /// Route a reattached client's answer back to the original pending ACP request.
@@ -2599,6 +2713,7 @@ impl AcpServer {
         let persist_store = self.store.clone();
         let persist_session_id = session_id.clone();
         let user_prompt_for_consolidation = prompt.clone();
+        let session_arc_for_plan = Arc::clone(&session_arc);
         let turn_handle = zeroclaw_spawn::spawn!(async move {
             let _lifecycle_turn = lifecycle_turn;
             let mut session = session_arc.lock().await;
@@ -3070,28 +3185,9 @@ impl AcpServer {
         // replays on session/resume (best-effort; the live emission above
         // already reached the client). Whole-list replace, including an
         // empty list (a cleared plan).
-        if let Some(store) = &self.store
-            && let Some(entries) = latest_plan
-        {
-            let store = store.clone();
-            let sid = session_id.clone();
-            let persisted =
-                tokio::task::spawn_blocking(move || store.set_plan(&sid, &entries)).await;
-            let error = match persisted {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(e.to_string()),
-                Err(join) => Some(join.to_string()),
-            };
-            if let Some(detail) = error {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_category(::zeroclaw_log::EventCategory::Channel)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({ "error": detail })),
-                    "Failed to persist TodoWrite plan; session continues in memory"
-                );
-            }
+        if let Some(entries) = latest_plan {
+            self.persist_turn_plan(&session_id, &session_arc_for_plan, entries)
+                .await;
         }
 
         // Surface an at-most-one safety-safeguard downgrade notice just before
@@ -4149,6 +4245,30 @@ impl AcpServer {
         self.write_json(notification).await;
     }
 
+    async fn persist_turn_plan(
+        &self,
+        session_id: &str,
+        session_arc: &Arc<Mutex<Session>>,
+        entries: Vec<PlanEntry>,
+    ) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let write_result =
+            write_plan_to_acp_store(store.clone(), session_id.to_string(), entries).await;
+        let should_notify = {
+            let mut session = session_arc.lock().await;
+            session.record_plan_write_result(write_result.is_ok())
+        };
+        if let Err(failure) = write_result {
+            log_plan_persistence_failure(session_id, &failure);
+            if should_notify {
+                let notification = plan_persistence_notification(session_id, failure.operation);
+                self.write_notification(&notification).await;
+            }
+        }
+    }
+
     async fn write_json<T: Serialize>(&self, value: &T) {
         match serde_json::to_string(value) {
             Ok(json) => {
@@ -4434,6 +4554,80 @@ fn truncate_acp_title(text: &str) -> String {
     let mut out: String = text.chars().take(keep).collect();
     out.push('…');
     out
+}
+
+#[derive(Debug, Clone)]
+struct PlanPersistenceFailure {
+    operation: PlanPersistenceOperation,
+    error: String,
+}
+
+fn map_plan_task_result<T>(
+    operation: PlanPersistenceOperation,
+    result: std::result::Result<anyhow::Result<T>, tokio::task::JoinError>,
+) -> std::result::Result<T, PlanPersistenceFailure> {
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(PlanPersistenceFailure {
+            operation,
+            error: error.to_string(),
+        }),
+        Err(join) => Err(PlanPersistenceFailure {
+            operation,
+            error: join.to_string(),
+        }),
+    }
+}
+
+async fn load_plan_from_acp_store(
+    store: Arc<AcpSessionStore>,
+    session_id: String,
+) -> std::result::Result<Vec<PlanEntry>, PlanPersistenceFailure> {
+    let result = tokio::task::spawn_blocking(move || store.get_plan(&session_id)).await;
+    map_plan_task_result(PlanPersistenceOperation::Load, result)
+}
+
+async fn write_plan_to_acp_store(
+    store: Arc<AcpSessionStore>,
+    session_id: String,
+    entries: Vec<PlanEntry>,
+) -> std::result::Result<(), PlanPersistenceFailure> {
+    let result = tokio::task::spawn_blocking(move || store.set_plan(&session_id, &entries)).await;
+    map_plan_task_result(PlanPersistenceOperation::Write, result)
+}
+
+fn log_plan_persistence_failure(session_id: &str, failure: &PlanPersistenceFailure) {
+    let action = match failure.operation {
+        PlanPersistenceOperation::Load => ::zeroclaw_log::Action::Read,
+        PlanPersistenceOperation::Write => ::zeroclaw_log::Action::Write,
+    };
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), action)
+            .with_category(::zeroclaw_log::EventCategory::Channel)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({
+                "session_id": session_id,
+                "operation": failure.operation,
+                "error": failure.error,
+            })),
+        "TodoWrite plan persistence unavailable"
+    );
+}
+
+fn plan_persistence_notification(
+    session_id: &str,
+    operation: PlanPersistenceOperation,
+) -> JsonRpcNotification {
+    JsonRpcNotification {
+        jsonrpc: "2.0",
+        method: "_zeroclaw/plan_persistence",
+        params: serde_json::json!({
+            "sessionId": session_id,
+            "operation": operation,
+            "status": PlanPersistenceStatus::Unavailable,
+        }),
+    }
 }
 
 fn notification_for_turn_event(session_id: &str, event: &TurnEvent) -> Option<JsonRpcNotification> {
@@ -11830,6 +12024,199 @@ mod tests {
         assert_eq!(v["params"]["update"]["sessionUpdate"], "plan");
         assert_eq!(v["params"]["update"]["entries"][0]["content"], "Resume me");
         assert_eq!(v["params"]["update"]["entries"][0]["status"], "in_progress");
+    }
+
+    #[tokio::test]
+    async fn session_resume_reports_plan_load_failure() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+
+        let session_id = "sess-resume-plan-load-fails";
+        store
+            .create_session(
+                session_id,
+                "test-agent",
+                &cwd.path().to_string_lossy(),
+                None,
+            )
+            .unwrap();
+        let db_path = cwd.path().join("sessions/acp-sessions.db");
+        let second = rusqlite::Connection::open(&db_path).unwrap();
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
+            .unwrap();
+
+        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel::<String>(64);
+        let server = Arc::new(AcpServer::new_with_writer_and_store(
+            make_test_config(cwd.path()),
+            AcpServerConfig::default(),
+            writer_tx,
+            Arc::clone(&store),
+        ));
+
+        server
+            .handle_session_resume(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect("session/resume remains best-effort for plan restore");
+
+        let raw = writer_rx
+            .try_recv()
+            .expect("resume must report plan storage status");
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["method"], "_zeroclaw/plan_persistence");
+        assert_eq!(v["params"]["sessionId"], session_id);
+        assert_eq!(v["params"]["operation"], "load");
+        assert_eq!(v["params"]["status"], "unavailable");
+    }
+
+    #[tokio::test]
+    async fn plan_write_failure_reports_status_and_later_write_recovers() {
+        use zeroclaw_api::plan::{PlanEntry, PlanPriority, PlanStatus};
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+
+        let session_id = "sess-plan-write-recovers";
+        store
+            .create_session(
+                session_id,
+                "test-agent",
+                &cwd.path().to_string_lossy(),
+                None,
+            )
+            .unwrap();
+        let db_path = cwd.path().join("sessions/acp-sessions.db");
+        let second = rusqlite::Connection::open(&db_path).unwrap();
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
+            .unwrap();
+
+        let entries = vec![PlanEntry {
+            content: "Recover on next refresh".to_string(),
+            status: PlanStatus::InProgress,
+            priority: PlanPriority::High,
+            active_form: None,
+        }];
+        let failure =
+            write_plan_to_acp_store(Arc::clone(&store), session_id.to_string(), entries.clone())
+                .await
+                .expect_err("missing plan_json should make the durable write observable");
+        assert_eq!(failure.operation, PlanPersistenceOperation::Write);
+
+        let notification = plan_persistence_notification(session_id, failure.operation);
+        assert_eq!(notification.method, "_zeroclaw/plan_persistence");
+        assert_eq!(notification.params["operation"], "write");
+        assert_eq!(notification.params["status"], "unavailable");
+
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json_broken TO plan_json;")
+            .unwrap();
+        write_plan_to_acp_store(Arc::clone(&store), session_id.to_string(), entries.clone())
+            .await
+            .expect("later TodoWrite refresh should persist once storage recovers");
+        assert_eq!(store.get_plan(session_id).unwrap(), entries);
+    }
+
+    #[tokio::test]
+    async fn plan_write_failure_notifications_dedup_and_reset_after_recovery() {
+        use zeroclaw_api::plan::{PlanEntry, PlanPriority, PlanStatus};
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel::<String>(64);
+        let server = Arc::new(AcpServer::new_with_writer_and_store(
+            make_test_config(cwd.path()),
+            AcpServerConfig::default(),
+            writer_tx,
+            Arc::clone(&store),
+        ));
+
+        let new_result = server
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect("session/new must succeed");
+        let session_id = new_result["sessionId"].as_str().unwrap().to_string();
+        let session_arc = {
+            let sessions = server.sessions.lock().await;
+            Arc::clone(sessions.get(&session_id).unwrap())
+        };
+
+        let db_path = cwd.path().join("sessions/acp-sessions.db");
+        let second = rusqlite::Connection::open(&db_path).unwrap();
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
+            .unwrap();
+
+        let make_plan = |content: &str| {
+            vec![PlanEntry {
+                content: content.to_string(),
+                status: PlanStatus::InProgress,
+                priority: PlanPriority::High,
+                active_form: None,
+            }]
+        };
+
+        // First write failure emits one notification.
+        server
+            .persist_turn_plan(&session_id, &session_arc, make_plan("step 1"))
+            .await;
+        let raw = writer_rx
+            .try_recv()
+            .expect("first write failure must emit notification");
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["method"], "_zeroclaw/plan_persistence");
+        assert_eq!(v["params"]["sessionId"], session_id);
+        assert_eq!(v["params"]["operation"], "write");
+        assert_eq!(v["params"]["status"], "unavailable");
+
+        // Second consecutive write failure is deduplicated.
+        server
+            .persist_turn_plan(&session_id, &session_arc, make_plan("step 2"))
+            .await;
+        assert!(
+            writer_rx.try_recv().is_err(),
+            "consecutive write failures must not repeat the notice"
+        );
+
+        // Storage recovers: write succeeds, emits nothing, and resets dedup state.
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json_broken TO plan_json;")
+            .unwrap();
+        let recovered = make_plan("recovered");
+        server
+            .persist_turn_plan(&session_id, &session_arc, recovered.clone())
+            .await;
+        assert!(writer_rx.try_recv().is_err());
+        assert_eq!(store.get_plan(&session_id).unwrap(), recovered);
+
+        // Storage breaks again: failure notifies once more, then deduplicates again.
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
+            .unwrap();
+        server
+            .persist_turn_plan(&session_id, &session_arc, make_plan("broken again"))
+            .await;
+        let raw = writer_rx
+            .try_recv()
+            .expect("failure after recovery must emit notification again");
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["method"], "_zeroclaw/plan_persistence");
+        assert_eq!(v["params"]["operation"], "write");
+        assert_eq!(v["params"]["status"], "unavailable");
+
+        server
+            .persist_turn_plan(&session_id, &session_arc, make_plan("still broken"))
+            .await;
+        assert!(
+            writer_rx.try_recv().is_err(),
+            "consecutive failure after re-break must be deduplicated"
+        );
     }
 
     #[tokio::test]

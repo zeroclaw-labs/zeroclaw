@@ -4032,6 +4032,7 @@ mod tests {
                 );
             }
             for query in [
+                "excluded".to_string(),
                 "h6_builtin_excluded".to_string(),
                 "h6_mcp_excluded".to_string(),
                 format!("select:{BUILTIN_EXCLUDED},{MCP_EXCLUDED}"),
@@ -4041,11 +4042,19 @@ mod tests {
                     .await
                     .unwrap();
                 assert!(result.success, "unexpected tool_search error: {result:?}");
-                assert!(
-                    search_schemas(&result).is_empty(),
-                    "{query} disclosed an excluded schema: {}",
-                    result.output
-                );
+                // Keyword search splits identifiers at underscores. A shared
+                // term such as "h6" may match allowed tools, never denied ones.
+                let schemas = search_schemas(&result);
+                if query == "excluded" || query.starts_with("select:") {
+                    assert!(schemas.is_empty(), "{query}: {}", result.output);
+                }
+                for schema in schemas {
+                    assert!(
+                        schema["name"] == BUILTIN_ALLOWED || schema["name"] == MCP_ALLOWED,
+                        "{query} disclosed an excluded schema: {schema}"
+                    );
+                    assert!(!schema.to_string().contains("h6 excluded MCP description"));
+                }
                 if query.starts_with("select:") {
                     assert!(result.output.contains("Not found:"));
                     assert!(result.output.contains(BUILTIN_EXCLUDED));

@@ -646,6 +646,7 @@ async fn start_matrix_goal_draft_stream(
     context: &ChannelRuntimeContext,
     message: &ChannelMessage,
     channel: Arc<dyn Channel>,
+    tool_status_mode: zeroclaw_config::schema::ToolStatusMode,
 ) -> MatrixGoalDraftStream {
     let single_message = super::matrix_single_message_streaming_enabled(context, message);
     let use_draft_streaming = channel.supports_draft_updates();
@@ -714,6 +715,7 @@ async fn start_matrix_goal_draft_stream(
                     matrix_config,
                     matrix_alias,
                     live_config,
+                    tool_status_mode,
                 )
                 .await;
             }))
@@ -748,6 +750,7 @@ async fn start_matrix_goal_draft_stream(
                     outbound_channel,
                     None,
                     zeroclaw_config::schema::StreamReasoningMode::Off,
+                    tool_status_mode,
                     rx,
                 )
                 .await;
@@ -1750,10 +1753,12 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                 }
             };
         let channel = &prepared_channel;
+        let tool_status_mode = self.context.live_config.read().channels.tool_status_mode;
         let draft_stream = start_matrix_goal_draft_stream(
             self.context.as_ref(),
             &self.message,
             Arc::clone(channel),
+            tool_status_mode,
         )
         .await;
         let (notify_tx, notify_task) = if draft_stream.single_message {
@@ -1840,6 +1845,7 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
         );
         let cost_tracking_context = matrix_goal_cost_tracking_context(self.context.as_ref());
         let mut loop_knobs = LoopKnobs {
+            tool_status_mode,
             provider_attempt_allowlist: attempt_allowlist.clone(),
             ..LoopKnobs::default()
         };
@@ -4035,6 +4041,8 @@ mod tests {
                 config.security.leak_detection.enabled = true;
                 config.security.leak_detection.sensitivity = 0.9;
                 config.security.leak_detection.high_entropy_tokens = false;
+                config.channels.tool_status_mode =
+                    zeroclaw_config::schema::ToolStatusMode::Detailed;
                 ctx.live_config = live_override.as_ref().map_or_else(
                     || zeroclaw_config::live::LiveConfig::new(config).handle(),
                     |live| live.handle(),
@@ -4202,6 +4210,7 @@ mod tests {
             let mut config = Config::default();
             config.security.leak_detection.enabled = false;
             config.security.leak_detection.high_entropy_tokens = false;
+            config.channels.tool_status_mode = zeroclaw_config::schema::ToolStatusMode::Detailed;
             let live = Arc::new(zeroclaw_config::live::LiveConfig::new(config));
             assert_eq!(
                 super::super::super::matrix_scrub_structured_display(TOKEN),
@@ -4273,6 +4282,50 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn matrix_goal_honors_live_tool_status_mode() {
+            use zeroclaw_config::schema::ToolStatusMode;
+            for mode in [
+                ToolStatusMode::Detailed,
+                ToolStatusMode::Thinking,
+                ToolStatusMode::Off,
+            ] {
+                let mut fixture = Fixture::new(MatrixStreamMode::SingleMessage).await;
+                fixture.config.stream_tool_arguments =
+                    vec![zeroclaw_config::schema::StreamToolArgumentEntry::Defaults {
+                        default_base: zeroclaw_config::schema::StreamToolArgumentBase::All,
+                        argument_chars: Some(0),
+                    }];
+                let mut config = Config::default();
+                config.channels.tool_status_mode = mode;
+                let live = Arc::new(zeroclaw_config::live::LiveConfig::new(config));
+                let provider = Arc::new(Provider {
+                    name: "echo".into(),
+                    arguments: serde_json::json!({"label":"mode-probe"}).to_string(),
+                    requests: Mutex::new(Vec::new()),
+                    first_response_delay: None,
+                });
+                let (_, received) = parent(&fixture, provider, false, Some(live)).await;
+                assert_eq!(received.lock().unwrap().len(), 1);
+                let sends = fixture.sends.lock().unwrap();
+                let contains = |needle: &str| {
+                    sends
+                        .iter()
+                        .any(|(_, body)| body.to_string().contains(needle))
+                };
+                assert_eq!(
+                    contains("Got 1 tool call(s)"),
+                    mode == ToolStatusMode::Detailed,
+                    "{mode:?}: {sends:?}"
+                );
+                assert_eq!(
+                    contains("mode-probe"),
+                    mode != ToolStatusMode::Off,
+                    "{mode:?}: {sends:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
         async fn goal_egress_matrix_single_disabled_and_entropy_off_preserve_differential() {
             use zeroclaw_config::schema::{StreamToolArgumentBase, StreamToolArgumentEntry};
             const TOKEN: &str = "aB3xK9mW2pQ7vL4naB3xK9mW2pQ7vL4n";
@@ -4332,6 +4385,7 @@ mod tests {
                     context.as_ref(),
                     &message,
                     fixture.channel.clone(),
+                    zeroclaw_config::schema::ToolStatusMode::Thinking,
                 )
                 .await;
                 stream
@@ -5529,6 +5583,7 @@ mod tests {
                 Arc::new(MatrixGoalDraftFailureChannel {
                     error: error.clone(),
                 }),
+                zeroclaw_config::schema::ToolStatusMode::Thinking,
             )
             .await;
             assert!(draft.draft_id.is_none());

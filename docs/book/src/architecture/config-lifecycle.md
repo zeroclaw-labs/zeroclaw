@@ -136,12 +136,16 @@ reported setting and retry. If preflight outlasts `gateway.request_timeout_secs`
 (for example, waiting for a secret resolver), the gateway returns HTTP 408
 without scheduling a reload. Once the resolver is responsive, retry. The supervisor still reads the file again after
 drain: do not edit it between an accepted request and the new gateway becoming
-ready. This preflight does not change cold-start recovery or other reload triggers.
+ready. The new gateway listens on the host and port in that file, except where
+`--host`, `--port` or the environment sets them.
+This preflight does not change cold-start recovery or other reload triggers.
 
 Gateway config writes call `persist_and_swap()`: validate the staged authorization
 policy, save to disk inside an admitted, serialized config commit, publish that
 policy, publish the saved config and its revision as the new pair, and set
-`pending_reload`. In a supervised run, the gateway and RPC context share the
+`pending_reload`, except for a new port that the running gateway takes at once
+(see [Application status](#application-status)).
+In a supervised run, the gateway and RPC context share the
 daemon generation's config, accepted authorization authority, and process-wide
 config write lock. A policy edit through either surface therefore reaches both
 before the write returns success, without a daemon reload. See
@@ -164,6 +168,32 @@ publishes it at save time; when it does not, the CLI saves the file and
 reports the edit pending reload, or fails without saving. See
 [When authorization edits take effect](../security/authentication.md#when-authorization-edits-take-effect).
 
+On Unix, direct edits to `pacing.step_timeout_secs`, `scheduler.max_tasks` and
+`scheduler.max_concurrent` are another exception. The supervised daemon watches
+the file it loaded and publishes a new value for these settings without a
+reload. The setting has to be in the file already and not come from an
+environment variable, and the other settings in the file have to stay as they
+were when the daemon started watching it. The file and its directory must
+belong to the daemon's user and not be writable by anyone else. If the daemon
+can't use the file when it starts, it logs the reason and direct edits need a
+reload.
+
+If another writer has just changed one of the three and the file still holds
+the older value, the daemon refuses that whole save. Save the file again with
+the other writer's value, or with a new one, to publish it. The daemon reads
+another writer's save within a few seconds. From then on it can't tell an old
+editor buffer from a deliberate change back, so reopen the file before you edit
+it.
+
+A setting the file leaves out counts as the value the daemon started with. Once
+another writer changes it, direct edits need a reload, or that setting put back
+as it was.
+
+A refused edit stays on disk, the running values stay in place, and the daemon
+logs `Disk config change not applied` with the reason. Saving through the
+dashboard, the CLI or RPC can also change the rest of the file. Direct edits
+then need a reload, or the other settings put back as they were.
+
 Standalone `zeroclaw gateway start` has no daemon supervisor. Its reload
 endpoint returns a restart-required response because there is no outer daemon
 loop to signal.
@@ -181,13 +211,24 @@ Other boundaries worth naming:
 - A committed publication is not rolled back when a later side effect fails. Quickstart publishes the committed config even when installing personality files subsequently fails. The CLI reports the saved alias and directs workspace-file recovery instead of rerunning Quickstart. Web and RPC still return the same error outcome used for refusal, without a distinct committed outcome, even though they signal reload after this partial success.
 - The config migrate endpoint prepares a fully hydrated candidate (secrets decrypted, env overrides applied, strict validation) *before* replacing the file, so a candidate that cannot hydrate or validate is refused with the original file untouched.
 - The `model_routing_config` and `proxy_config` tools still save independently loaded disk snapshots without config-commit admission or publication. `model_routing_config upsert_agent` uses dirty-path persistence so unrelated values and comments survive, but its other actions and `proxy_config` still write full typed snapshots. These non-participating writers can lose same-path concurrent edits or leave published readers stale. Migrating them into the participating writer contract remains separate work.
-- Publication does not itself apply config to running subsystems. The application ledger records acknowledgements from existing RPC model-provider refreshes; other daemon-owned components still require `/admin/reload`. New security overlays and channel handover behavior remain gated by [ADR-012](./decisions/ADR-012-generation-scoped-live-config-apply.md).
+- Publication does not itself apply config to running subsystems. The application ledger records acknowledgements from existing RPC model-provider refreshes and from the gateway when it takes a new `gateway.port` without a reload. The daemon's cost tracker takes a `[cost]` edit made over RPC at once, without an acknowledgement. Most other daemon-owned components still require `/admin/reload`. New security overlays and channel handover behavior remain gated by [ADR-012](./decisions/ADR-012-generation-scoped-live-config-apply.md).
 
 ## Application status
 
 `GET /api/config/reload-status` preserves `pending_reload` and adds an `application` view from the live config authority. RPC `config/status` preserves onboarding readiness and adds the same view. The published revision contains an opaque epoch and sequence. Each record identifies the revision actually processed, a semantic path as field/key components, and the target instance. A dotted map key remains one component.
 
-The daemon target reports `queued_for_reload` with `daemon_reload_required`. Only an existing, selected RPC model-provider refresh can report `applied_live` for its captured session incarnation. Its record is `pending` until the owning consumer acknowledges, and a refused instance update is `rejected`. Schema application metadata identifies potential existing refresh capability, not evidence that a running instance adopted a value. Unknown paths require reload. If changed-path extraction is unavailable, an empty path denotes a whole-config reload requirement with `change_scope_unavailable`.
+The daemon target reports `queued_for_reload` with `daemon_reload_required`, except for some edits to `gateway.port`. A daemon's gateway can take a new port without a reload if it listens on a loopback address with a fixed port, neither `--port` nor the environment sets that port, and it uses no TLS, tunnel, WebAuthn, dashboard OIDC sign-in or Claude Code runner. That has to be true of both the config it started with and the saved one, with the same `gateway.host` and `gateway.path_prefix` in both. If an edit then changes only the port, the gateway binds the new one before anything is saved:
+
+| The gateway | Result |
+| --- | --- |
+| can't bind the new port, or is already stopping | The edit is refused and nothing is saved |
+| switches to the new port, or already listens on it | Saved, `applied_live` |
+| stops while the edit is being saved | Saved, `rejected`; the next start uses the saved port |
+| isn't running, for example because its port was taken | Saved, `queued_for_reload` |
+
+A daemon whose gateway couldn't bind its port keeps trying. If edits through the daemon have changed only the port since it started or last reloaded, the next attempt uses the new one within the same limits, and the record stays `queued_for_reload`.
+
+Apart from that port, only an existing, selected RPC model-provider refresh can report `applied_live`, for its captured session incarnation. Its record is `pending` until the owning consumer acknowledges, and a refused instance update is `rejected`. Schema application metadata identifies potential existing refresh capability, not evidence that a running instance adopted a value. Unknown paths require reload. If changed-path extraction is unavailable, an empty path denotes a whole-config reload requirement with `change_scope_unavailable`.
 
 The HTTP view contains daemon records only. RPC session records additionally require current session-read grants, the agent selector, authenticated principal ownership, connection ownership and the current live incarnation. Administrators and the shared operator retain the existing principal-ownership bypass. No config values, credentials, transcripts or provider error text enter these records. Removing or replacing a session retires its record at the guarded status-read boundary; an old callback cannot recreate it or acknowledge its successor.
 

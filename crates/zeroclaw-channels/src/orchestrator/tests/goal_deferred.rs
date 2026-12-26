@@ -5475,10 +5475,11 @@ struct MatrixAuditFailureGate {
 
 struct MatrixAuditFailureRegistry {
     registry: Arc<dyn zeroclaw_goal::GoalTaskRegistry>,
-    gate: Arc<MatrixAuditFailureGate>,
+    gate: Option<Arc<MatrixAuditFailureGate>>,
+    fail_once: std::sync::atomic::AtomicBool,
 }
 
-// All methods still reach the concrete store; only one observational read waits.
+// Reject only the first applied write. The retry must reach the concrete store.
 macro_rules! forward_matrix_audit_registry {
     ($($name:ident($($argument:ident: $ty:ty),*) -> $result:ty;)*) => {
         #[async_trait::async_trait]
@@ -5487,15 +5488,27 @@ macro_rules! forward_matrix_audit_registry {
                 self.registry.$name($($argument),*).await
             })*
 
+            async fn settle_control_intent(
+                &self, intent_id: &str, settlement: zeroclaw_goal::task::GoalControlIntentSettlement,
+            ) -> anyhow::Result<zeroclaw_goal::GoalTransitionResult> {
+                if settlement == zeroclaw_goal::task::GoalControlIntentSettlement::Applied
+                    && self.fail_once.swap(false, Ordering::AcqRel)
+                {
+                    anyhow::bail!("private fixture audit detail");
+                }
+                self.registry.settle_control_intent(intent_id, settlement).await
+            }
+
             async fn current_goal_for_session(
                 &self, session_id: &str,
             ) -> anyhow::Result<Option<zeroclaw_api::task::TaskRecord>> {
                 let task = self.registry.current_goal_for_session(session_id).await?;
-                if task.as_ref().is_some_and(|task| task.status == zeroclaw_api::task::TaskStatus::Failed)
-                    && !self.gate.claimed.swap(true, Ordering::AcqRel)
+                if let Some(gate) = &self.gate
+                    && task.as_ref().is_some_and(|task| task.status == zeroclaw_api::task::TaskStatus::Failed)
+                    && !gate.claimed.swap(true, Ordering::AcqRel)
                 {
-                    self.gate.reached.notify_one();
-                    self.gate.release.notified().await;
+                    gate.reached.notify_one();
+                    gate.release.notified().await;
                 }
                 Ok(task)
             }
@@ -5506,7 +5519,6 @@ macro_rules! forward_matrix_audit_registry {
 forward_matrix_audit_registry! {
     record_control_intent(intent: &zeroclaw_goal::task::GoalControlIntent) -> anyhow::Result<()>;
     claim_control_intent(intent_id: &str, owner_boot_id: &str) -> anyhow::Result<zeroclaw_goal::GoalTransitionResult>;
-    settle_control_intent(intent_id: &str, settlement: zeroclaw_goal::task::GoalControlIntentSettlement) -> anyhow::Result<zeroclaw_goal::GoalTransitionResult>;
     latest_active_goal_for_agent(agent: &str) -> anyhow::Result<Option<zeroclaw_api::task::TaskRecord>>;
     latest_active_goal_for_context(agent: &str, route: Option<&str>, principal: Option<&str>) -> anyhow::Result<Option<zeroclaw_api::task::TaskRecord>>;
     latest_active_goal_id_for_context(agent: &str, route: Option<&str>, principal: Option<&str>) -> anyhow::Result<Option<String>>;
@@ -5598,10 +5610,11 @@ async fn assert_matrix_goal_deferred_ingress(
     let audit_gate = matches!(ending, GoalIngressEnding::AuditFailureCompetingStart)
         .then(|| Arc::new(MatrixAuditFailureGate::default()));
     let execution_registry: Arc<dyn zeroclaw_goal::GoalTaskRegistry> =
-        if let Some(gate) = audit_gate.as_ref() {
+        if audit_gate.is_some() || matches!(ending, GoalIngressEnding::AuditFailure) {
             Arc::new(MatrixAuditFailureRegistry {
                 registry: registry.clone(),
-                gate: gate.clone(),
+                gate: audit_gate.clone(),
+                fail_once: true.into(),
             })
         } else {
             registry.clone()
@@ -5872,15 +5885,7 @@ async fn assert_matrix_goal_deferred_ingress(
             ending,
             GoalIngressEnding::AuditFailure | GoalIngressEnding::AuditFailureCompetingStart
         ) {
-            // Fail settlement after the real deferred transition, not admission.
-            audit
-                .execute_batch(
-                    "CREATE TRIGGER fixture_refuse_goal_audit
-                     BEFORE UPDATE OF state ON goal_control_intents
-                     WHEN NEW.state = 'applied'
-                     BEGIN SELECT RAISE(ABORT, 'private fixture audit detail'); END;",
-                )
-                .unwrap();
+            // The registry injects the failure after the real deferred transition.
             return;
         }
         if matches!(ending, GoalIngressEnding::SettingsFailure) {
@@ -6350,9 +6355,6 @@ async fn assert_matrix_goal_deferred_ingress(
                         .as_deref(),
                     Some("executor_start_failed")
                 );
-                audit
-                    .execute_batch("DROP TRIGGER fixture_refuse_goal_audit")
-                    .unwrap();
                 message.content = "/goal start --unlimited competing fixture objective".into();
                 sender.send(message.clone()).await.unwrap();
                 let queued = channel_runtime_cli_string("goal-mode-queued-start");
@@ -6522,15 +6524,22 @@ async fn assert_matrix_goal_deferred_ingress(
                 .as_deref(),
             Some("executor_start_failed")
         );
-        assert_eq!(intent_state(), "abandoned");
-        let reason: String = audit
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while unsettled_intents() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the exact audit retry must settle the claimed intent");
+        assert_eq!(intent_state(), "applied");
+        let reason: Option<String> = audit
             .query_row(
                 "SELECT outcome_reason FROM goal_control_intents WHERE session_id = ?1",
                 [&key],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(reason, "control_dropped");
+        assert_eq!(reason, None);
         let replies = channel.sent_messages.lock().await;
         let queued = channel_runtime_cli_string("goal-mode-queued-start");
         let notice = channel_runtime_cli_string("goal-mode-failure-executor-start");
