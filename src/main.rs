@@ -880,6 +880,87 @@ where
     anyhow::bail!("{}", human.into())
 }
 
+/// Rows across the keyed list sections (`plugins.entries`, `mcp.servers`,
+/// ...). `config patch` creates a missing row; the daemon's property writes
+/// never do.
+#[cfg(feature = "agent-runtime")]
+fn keyed_list_rows(config: &Config) -> usize {
+    Config::map_key_sections()
+        .into_iter()
+        .filter(|section| {
+            section.kind == zeroclaw_config::traits::MapKeyKind::List
+                && section.natural_key.is_some()
+        })
+        .filter_map(|section| config.get_map_keys(section.path))
+        .map(|keys| keys.len())
+        .sum()
+}
+
+/// Whether the daemon's config methods take the write of `value` to `path`
+/// that the CLI staged on `config`. They refuse to overwrite a secret with an
+/// empty or masked value. The field info is
+/// looked up the way the daemon looks it up.
+#[cfg(feature = "agent-runtime")]
+fn daemon_replays_write(config: &Config, path: &str, value: &str) -> bool {
+    let info = config.prop_fields().into_iter().find(|f| f.name == path);
+    zeroclaw_runtime::rpc::dispatch::secret_write_refusal(info.as_ref(), path, value).is_none()
+}
+
+/// Whether the daemon can commit a `config patch` as one `config/set-many`
+/// batch: every staged write is one it can replay, and the batch is neither
+/// empty nor over its cap. The CLI saves any other patch itself.
+#[cfg(feature = "agent-runtime")]
+fn patch_batch_is_delegatable(entries: usize, replayable: bool) -> bool {
+    replayable
+        && (1..=zeroclaw_runtime::rpc::dispatch::RpcDispatcher::CONFIG_SET_MANY_MAX_ENTRIES)
+            .contains(&entries)
+}
+
+/// The API error for an authorization edit that failed a `config patch`, in
+/// the daemon or before a local save: a rejection as invalid params, a
+/// refusal of the principal the daemon bound, or a policy that would not
+/// compile, is a validation verdict (no code names a permission denial, and
+/// a refusal is a verdict on this edit, not a server fault); a `test` op the
+/// running daemon's live configuration could not be checked against is an
+/// unsupported op on its path; any other rejection, and an edit whose outcome
+/// is unknown (which names the property to check), is internal.
+#[cfg(feature = "agent-runtime")]
+fn daemon_commit_api_error(err: &anyhow::Error) -> ConfigApiError {
+    use config_publication::CommitFailure;
+    use zeroclaw_api::jsonrpc::error_codes::INVALID_PARAMS;
+
+    let message = err.to_string();
+    match err.downcast_ref::<CommitFailure>() {
+        Some(CommitFailure::Rejected { code, .. }) if *code == i64::from(INVALID_PARAMS) => {
+            ConfigApiError::new(ConfigApiCode::ValidationFailed, message)
+        }
+        Some(CommitFailure::Forbidden { .. } | CommitFailure::PolicyWouldNotCompile { .. }) => {
+            ConfigApiError::new(ConfigApiCode::ValidationFailed, message)
+        }
+        Some(CommitFailure::UncheckableTest { path }) => {
+            ConfigApiError::new(ConfigApiCode::OpNotSupported, message).with_path(path)
+        }
+        Some(CommitFailure::Unknown { path }) => {
+            ConfigApiError::new(ConfigApiCode::InternalError, message).with_path(path)
+        }
+        _ => ConfigApiError::new(ConfigApiCode::InternalError, message),
+    }
+}
+
+/// `envelope` with a `daemon` member saying what the running daemon did with
+/// an authorization edit, or unchanged when the daemon had no part in it.
+#[cfg(feature = "agent-runtime")]
+fn with_daemon_member(
+    mut envelope: serde_json::Value,
+    publication: &config_publication::Publication,
+) -> serde_json::Value {
+    if let (Some(members), Some(daemon)) = (envelope.as_object_mut(), publication.envelope_field())
+    {
+        members.insert("daemon".to_owned(), daemon);
+    }
+    envelope
+}
+
 fn parse_temperature(s: &str) -> std::result::Result<f64, String> {
     let t: f64 = s
         .parse()
@@ -988,11 +1069,15 @@ mod rag {
 mod browse;
 mod config;
 #[cfg(feature = "agent-runtime")]
+mod config_publication;
+#[cfg(feature = "agent-runtime")]
 mod cost;
 #[cfg(feature = "agent-runtime")]
 mod cron;
 #[cfg(feature = "agent-runtime")]
 mod daemon;
+#[cfg(feature = "agent-runtime")]
+mod daemon_rpc;
 #[cfg(feature = "agent-runtime")]
 mod doctor;
 #[cfg(feature = "gateway")]
@@ -1005,6 +1090,8 @@ mod hooks;
 mod i18n;
 #[cfg(feature = "agent-runtime")]
 mod identity;
+#[cfg(feature = "agent-runtime")]
+mod identity_history;
 #[cfg(feature = "agent-runtime")]
 mod integrations;
 #[cfg(feature = "agent-runtime")]
@@ -1022,6 +1109,8 @@ mod plugin_registry;
 #[cfg(feature = "plugins-wasm")]
 mod plugins;
 mod providers;
+#[cfg(feature = "agent-runtime")]
+mod quickstart_editor;
 #[cfg(all(feature = "agent-runtime", feature = "plugins-wasm"))]
 mod quickstart_plugins;
 #[cfg(feature = "agent-runtime")]
@@ -1436,6 +1525,7 @@ an explicit IANA timezone.
 
 Examples:
   zeroclaw cron list
+  zeroclaw cron runs --limit 10
   zeroclaw cron add '0 9 * * 1-5' 'Good morning' --agent sentinel --prompt --tz America/New_York
   zeroclaw cron add '*/30 * * * *' 'Check system health' --agent sentinel --prompt
   zeroclaw cron add '*/5 * * * *' 'echo ok' --agent sentinel
@@ -1585,6 +1675,16 @@ Examples:
     Peripheral {
         #[command(subcommand)]
         peripheral_command: zeroclaw::PeripheralCommands,
+    },
+
+    /// Manage private history for workspace-root SOUL.md and AGENTS.md
+    #[cfg(feature = "agent-runtime")]
+    IdentityHistory {
+        /// Configured agent whose workspace to use
+        #[arg(long)]
+        agent: String,
+        #[command(subcommand)]
+        action: identity_history::Action,
     },
 
     /// Manage agent memory (list, get, stats, clear)
@@ -1865,7 +1965,7 @@ async fn run_quickstart_cli(
     api_key: Option<String>,
     agent: Option<String>,
 ) -> anyhow::Result<()> {
-    use dialoguer::{Confirm, Editor, FuzzySelect, Input};
+    use dialoguer::{Confirm, FuzzySelect, Input};
     use zeroclaw_config::presets::{
         AgentIdentity, BuilderSubmission, ChannelQuickStart, MemoryChoice, ModelProviderChoice,
         RISK_PRESETS, SelectorChoice,
@@ -2441,7 +2541,14 @@ async fn run_quickstart_cli(
                     &t("cli-quickstart-risk-profile-prompt", "Risk profile"),
                     RISK_PRESETS
                         .iter()
-                        .map(|p| (p.preset_name, p.label, p.help))
+                        .map(|p| {
+                            let help = match p.preset_name {
+                                "locked_down" => qta("cli-quickstart-risk-locked-down-help", &[]),
+                                "balanced" => qta("cli-quickstart-risk-balanced-help", &[]),
+                                _ => p.help.to_string(),
+                            };
+                            (p.preset_name, p.label, help)
+                        })
                         .collect(),
                     &state.risk_profiles,
                 )?;
@@ -2795,12 +2902,12 @@ async fn run_quickstart_cli(
                 let edit = Confirm::new()
                     .with_prompt(t(
                         "cli-quickstart-edit-system-prompt",
-                        "Edit system prompt in $EDITOR? (blank if you skip)",
+                        "Edit system prompt in a text editor? (blank if you skip)",
                     ))
                     .default(false)
                     .interact_opt()?;
                 if let Some(true) = edit
-                    && let Some(edited) = Editor::new().edit(&system_prompt)?
+                    && let Some(edited) = quickstart_editor::edit_text(&system_prompt)
                 {
                     system_prompt = edited;
                 }
@@ -2848,18 +2955,18 @@ async fn run_quickstart_cli(
                         match self {
                             Self::StartWithTemplate => t(
                                 "cli-quickstart-personality-start-template",
-                                "Start with template (open in $EDITOR)",
+                                "Start with template (open in editor)",
                             ),
                             Self::StartFromScratch => {
                                 if has_staged {
                                     t(
                                         "cli-quickstart-personality-start-current",
-                                        "Start from current content (open in $EDITOR)",
+                                        "Start from current content (open in editor)",
                                     )
                                 } else {
                                     t(
                                         "cli-quickstart-personality-start-scratch",
-                                        "Start from scratch (open in $EDITOR)",
+                                        "Start from scratch (open in editor)",
                                     )
                                 }
                             }
@@ -2929,33 +3036,25 @@ async fn run_quickstart_cli(
                         idx -= 1;
                         continue;
                     };
-                    match actions[pick] {
+                    let edited = match actions[pick] {
                         PersonalityAction::StartWithTemplate => {
                             let seed = templates
                                 .get(filename)
                                 .cloned()
                                 .unwrap_or_else(|| staged.clone());
-                            if let Some(edited) = Editor::new().edit(&seed)?
-                                && !edited.trim().is_empty()
-                            {
-                                personality_results.insert(filename.to_string(), edited);
-                            }
+                            quickstart_editor::edit_text(&seed)
                         }
                         PersonalityAction::StartFromScratch => {
-                            if let Some(edited) = Editor::new().edit(&staged)?
-                                && !edited.trim().is_empty()
-                            {
-                                personality_results.insert(filename.to_string(), edited);
-                            }
+                            quickstart_editor::edit_text(&staged)
                         }
-                        PersonalityAction::Skip => {
-                            // Keep any previously-staged content rather than
-                            // dropping it silently.
-                            if has_staged {
-                                personality_results.insert(filename.to_string(), staged);
-                            }
-                        }
-                    }
+                        PersonalityAction::Skip => None,
+                    };
+                    quickstart_editor::stage_personality(
+                        &mut personality_results,
+                        filename,
+                        staged,
+                        edited,
+                    );
                     idx += 1;
                 }
                 if back_to_checklist {
@@ -2966,12 +3065,15 @@ async fn run_quickstart_cli(
                     files
                         .iter()
                         .filter_map(|filename| {
-                            personality_results.get(*filename).map(|content| {
-                                zeroclaw_config::presets::QuickstartPersonalityFile {
-                                    filename: (*filename).to_string(),
-                                    content: content.clone(),
-                                }
-                            })
+                            personality_results
+                                .get(*filename)
+                                .filter(|content| !content.trim().is_empty())
+                                .map(|content| {
+                                    zeroclaw_config::presets::QuickstartPersonalityFile {
+                                        filename: (*filename).to_string(),
+                                        content: content.clone(),
+                                    }
+                                })
                         })
                         .collect();
                 form.agent = Some(AgentChoice {
@@ -3475,7 +3577,7 @@ fn prompt_for_catalog_model(
 #[cfg(feature = "agent-runtime")]
 fn pick_preset(
     prompt: &str,
-    presets: Vec<(&'static str, &'static str, &'static str)>,
+    presets: Vec<(&'static str, &'static str, String)>,
     existing: &[String],
 ) -> anyhow::Result<Option<Result<&'static str, String>>> {
     use dialoguer::FuzzySelect;
@@ -3809,7 +3911,10 @@ fn with_update_pointer(
     let zeroclaw::plugins::error::PluginError::AlreadyLoaded(name) = &error else {
         return error.into();
     };
-    let command = crate::plugins::update::update_command(config_dir, name, source, &[]);
+    let Some(command) = crate::plugins::update::update_command(config_dir, name, source, &[])
+    else {
+        return anyhow::Error::from(error).context(plugin_command_unavailable());
+    };
     let pointer = ta(
         "cli-plugin-install-already-installed",
         &[("name", name.as_str()), ("command", command.as_str())],
@@ -6617,7 +6722,7 @@ enum UpdateFrom<'a> {
     /// The registry index, fetched once for the whole command, and the
     /// `--registry` URL the operator passed, if any.
     Registry {
-        index: &'a zeroclaw::plugins::registry::PluginRegistryIndex,
+        index: &'a zeroclaw::plugins::registry::RegistryCollection,
         registry: Option<&'a str>,
     },
     /// A local package directory, as an absolute path.
@@ -6657,11 +6762,11 @@ enum PluginUpdateOutcome {
     NeedsApproval {
         version: String,
         items: Vec<String>,
-        command: String,
+        command: Option<String>,
     },
     /// No package of that name is installed. `install` is the command that
     /// installs it from the source the update named.
-    NotInstalled { install: String },
+    NotInstalled { install: Option<String> },
     /// The installed package was not replaced. `kept` is its version, when
     /// one is installed. Config rows created for the replacement, and a
     /// displaced copy recovery put back, stay as they are.
@@ -6679,7 +6784,7 @@ enum PluginUpdateOutcome {
     Interrupted {
         error: String,
         preserved: std::path::PathBuf,
-        command: String,
+        command: Option<String>,
     },
 }
 
@@ -6810,7 +6915,7 @@ async fn run_plugin_update(
         let from = if let Some(dir) = &local {
             UpdateFrom::Local(dir)
         } else {
-            let registry_url = plugin_registry::registry_url(registry.as_deref());
+            let registry_url = plugin_registry::registry_url(registry.as_deref())?;
             println!(
                 "{}",
                 t(
@@ -6819,9 +6924,8 @@ async fn run_plugin_update(
                 )
             );
             fetched = plugin_registry::fetch_registry_index(&registry_url).await?;
-            zeroclaw::plugins::registry::write_cached_registry_index(
+            zeroclaw::plugins::registry::write_cached_registry_collection(
                 &config.data_dir,
-                &registry_url,
                 &fetched,
             )?;
             UpdateFrom::Registry {
@@ -7002,6 +7106,14 @@ fn recover_before_update(
     }
 }
 
+#[cfg(feature = "plugins-wasm")]
+fn plugin_command_unavailable() -> String {
+    t(
+        "cli-plugin-command-unavailable",
+        "No copy-ready command is available. Supply the original arguments separately for the intended source.",
+    )
+}
+
 /// The note `plugin list` and `plugin update --all` print for a package an
 /// interrupted update left displaced, with both commands from
 /// [`plugin_displaced_commands`].
@@ -7014,6 +7126,13 @@ fn plugin_displaced_note(
     let (command, local) =
         plugin_displaced_commands(egress_command_config_dir(config), name, registry);
     let name = crate::plugins::update::printable(name);
+    let (Some(command), Some(local)) = (command, local) else {
+        return ta(
+            "cli-plugin-displaced-command-unavailable",
+            &[("name", &name)],
+            "Displaced package; no copy-ready recovery command.",
+        );
+    };
     ta(
         "cli-plugin-list-displaced",
         &[("name", &name), ("command", &command), ("local", &local)],
@@ -7034,7 +7153,7 @@ fn plugin_displaced_commands(
     config_dir: &std::path::Path,
     name: &str,
     registry: Option<&str>,
-) -> (String, String) {
+) -> (Option<String>, Option<String>) {
     use crate::plugins::update::{UpdateSource, update_command};
 
     (
@@ -7119,7 +7238,17 @@ async fn update_one_plugin(
                 name: name.to_string(),
                 version: pin.map(str::to_string),
             };
-            let Ok(entry) = zeroclaw::plugins::registry::resolve_entry(index, &spec) else {
+            // Installed metadata does not establish a registry publisher.
+            // Never infer one from whichever origin happens to list the name today.
+            if registry.is_none_or(|url| url.trim().is_empty()) && index.registries.len() > 1 {
+                return failed(ta(
+                    "cli-plugin-registry-ambiguous",
+                    &[("name", name)],
+                    "Select a registry with --registry <url>",
+                ));
+            }
+            let Ok(entry) = zeroclaw::plugins::registry::resolve_registry_entry(index, &spec)
+            else {
                 if policy.all {
                     return PluginUpdateOutcome::NotListed;
                 }
@@ -7136,15 +7265,15 @@ async fn update_one_plugin(
                     version: installed.version.clone(),
                 };
             }
-            downloaded = match plugin_registry::download_registry_entry(entry).await {
+            downloaded = match plugin_registry::download_registry_entry(entry.entry).await {
                 Ok(downloaded) => downloaded,
                 Err(error) => return failed(format!("{error:#}")),
             };
             (
                 downloaded.plugin_dir().to_path_buf(),
                 UpdateSource::Registry {
-                    version: Some(&entry.version),
-                    registry,
+                    version: Some(&entry.entry.version),
+                    registry: Some(entry.origin),
                 },
             )
         }
@@ -7520,6 +7649,10 @@ fn plugin_update_outcome_text(name: &str, outcome: &PluginUpdateOutcome) -> Vec<
                     )
                 ));
             }
+            let Some(command) = command else {
+                lines.push(plugin_command_unavailable());
+                return lines;
+            };
             lines.push(ta(
                 "cli-plugin-update-approval-command",
                 &[("command", command)],
@@ -7527,7 +7660,14 @@ fn plugin_update_outcome_text(name: &str, outcome: &PluginUpdateOutcome) -> Vec<
             ));
             lines
         }
-        PluginUpdateOutcome::NotInstalled { install } => vec![ta(
+        PluginUpdateOutcome::NotInstalled { install: None } => vec![ta(
+            "cli-plugin-not-installed-command-unavailable",
+            &[("name", name)],
+            "Package not installed; no copy-ready install command.",
+        )],
+        PluginUpdateOutcome::NotInstalled {
+            install: Some(install),
+        } => vec![ta(
             "cli-plugin-update-not-installed",
             &[("name", name), ("command", install)],
             format!("Could not update '{name}': it is not installed. Install it with: {install}"),
@@ -7562,6 +7702,13 @@ fn plugin_update_outcome_text(name: &str, outcome: &PluginUpdateOutcome) -> Vec<
             command,
         } => {
             let preserved = preserved.display().to_string();
+            let Some(command) = command else {
+                return vec![ta(
+                    "cli-plugin-interrupted-command-unavailable",
+                    &[("name", name), ("error", error), ("preserved", &preserved)],
+                    "Interrupted update; no copy-ready recovery command.",
+                )];
+            };
             vec![ta(
                 "cli-plugin-update-interrupted",
                 &[
@@ -9089,6 +9236,9 @@ enum AuthCommands {
         /// Supports `openai-codex` (`~/.codex/auth.json`), `gemini` (`~/.gemini/oauth_creds.json`), and `xai` (`~/.grok/auth.json`).
         #[arg(long, value_name = "PATH", conflicts_with = "device_code")]
         import: Option<PathBuf>,
+        /// Skip interactive confirmation prompt when importing a personal/pilot OAuth token
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Complete OAuth by pasting redirect URL or auth code
     PasteRedirect {
@@ -9342,6 +9492,24 @@ fn apply_i18n_to_command(cmd: clap::Command) -> clap::Command {
                 arg.help(crate::i18n::get_required_cli_string(
                     "cli-status-format-local-health",
                 ))
+            })
+        });
+        let cmd = cmd.mut_subcommand("migrate", |cmd| {
+            cmd.mut_subcommand("session-ownership", |mut cmd| {
+                for (id, key) in [
+                    ("list", "cli-migrate-session-ownership-list-help"),
+                    ("claim", "cli-migrate-session-ownership-claim-help"),
+                    (
+                        "agent_alias",
+                        "cli-migrate-session-ownership-agent-alias-help",
+                    ),
+                    ("yes", "cli-migrate-session-ownership-yes-help"),
+                ] {
+                    cmd = cmd.mut_arg(id, |arg| {
+                        arg.help(crate::i18n::get_required_cli_string(key))
+                    });
+                }
+                cmd
             })
         });
         apply_cmd_translations(cmd, "cli")
@@ -10642,6 +10810,14 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     } else {
         None
     };
+    #[cfg(feature = "agent-runtime")]
+    if matches!(
+        cli.command,
+        Commands::Daemon { .. } | Commands::Agent { .. }
+    ) {
+        let data = config.data_dir.clone();
+        ::zeroclaw_spawn::spawn!(async move { identity_history::maintain(data).await });
+    }
     // Enrollment's contract is that stdout carries exactly the token and
     // nothing else, so the `oidc` commands are dispatched before any
     // startup prelude that may print: the OTP prelude below discloses a
@@ -10820,10 +10996,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     #[cfg(feature = "agent-runtime")]
     {
         zeroclaw_runtime::announcement::register_delivery_fn(Box::new(
-            |config, channel, target, thread_id, output| {
+            |config, channel, target, thread_id, unfurl, output, addressing| {
                 Box::pin(async move {
-                    zeroclaw_channels::orchestrator::deliver_announcement(
-                        &config, &channel, &target, thread_id, &output,
+                    zeroclaw_channels::orchestrator::deliver_announcement_addressed(
+                        &config, &channel, &target, thread_id, unfurl, &output, addressing,
                     )
                     .await
                 })
@@ -11062,6 +11238,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     new,
                     rotate,
                     rotate_device,
+                    user,
                     port,
                     host,
                     json,
@@ -11073,6 +11250,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                         PaircodeAction::RotateAll
                     } else if let Some(id) = rotate_device {
                         PaircodeAction::RotateDevice(id)
+                    } else if let Some(user) = user {
+                        PaircodeAction::AddUserClient(user)
                     } else if new {
                         PaircodeAction::AddClient
                     } else {
@@ -11089,18 +11268,34 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     )
                     .await;
                     if json {
-                        let (code, message) = match fetched? {
-                            PaircodeResult::Code { code, message } => (Some(code), message),
-                            PaircodeResult::NoCode { message } => (None, message),
+                        let (code, message, principal_id) = match fetched? {
+                            PaircodeResult::Code {
+                                code,
+                                message,
+                                principal_id,
+                            } => (Some(code), message, principal_id),
+                            PaircodeResult::NoCode { message }
+                            | PaircodeResult::RotationWithheld { message } => (None, message, None),
+                            PaircodeResult::BindingUnconfirmed { user } => {
+                                (None, Some(binding_unconfirmed_message(&user)), None)
+                            }
                         };
                         println!(
                             "{}",
-                            serde_json::json!({ "pairing_code": code, "message": message })
+                            serde_json::json!({
+                                "pairing_code": code,
+                                "message": message,
+                                "principal_id": principal_id,
+                            })
                         );
                         return Ok(());
                     }
                     match fetched {
-                        Ok(PaircodeResult::Code { code, message }) => {
+                        Ok(PaircodeResult::Code {
+                            code,
+                            message,
+                            principal_id,
+                        }) => {
                             println!(
                                 "{}",
                                 t("cli-pairing-enabled", "🔐 Gateway pairing is enabled.")
@@ -11131,6 +11326,12 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                     "POST /pair with header X-Pairing-Code"
                                 )
                             );
+                            // Always say who the code pairs as, so a bound code
+                            // that another mint replaced is not mistaken for it.
+                            if let Some(line) = paircode_principal_line(principal_id.as_deref()) {
+                                println!();
+                                println!("{line}");
+                            }
                         }
                         Ok(PaircodeResult::NoCode { message }) => {
                             println!(
@@ -11145,6 +11346,23 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                     message.as_deref(),
                                 )
                             );
+                        }
+                        Ok(PaircodeResult::RotationWithheld { message }) => {
+                            println!(
+                                "{}",
+                                rotation_withheld_message(
+                                    &host,
+                                    port,
+                                    &config.gateway.host,
+                                    config.gateway.port,
+                                    message.as_deref(),
+                                )
+                            );
+                        }
+                        Ok(PaircodeResult::BindingUnconfirmed { user }) => {
+                            // Not a fetch failure: the gateway answered, so the
+                            // "is the gateway running" hint below would misdirect.
+                            println!("  ⚠️  {}", binding_unconfirmed_message(&user));
                         }
                         Err(e) => {
                             println!(
@@ -11322,7 +11540,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 zeroclaw_channels::orchestrator::live_channel_map()
             }));
 
-            let canvas_store = zeroclaw_runtime::tools::CanvasStore::new();
+            let canvas_store = zeroclaw_runtime::tools::CanvasStore::for_data_dir(&config.data_dir);
             let canvas_store_for_gateway = canvas_store.clone();
             let canvas_store_for_channels = canvas_store.clone();
 
@@ -11522,6 +11740,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                           reload_controls,
                           tui_registry,
                           daemon_authority,
+                          gateway_sessions,
                           ready_tx| {
                         let canvas_store = canvas_store_for_gateway.clone();
                         let sop_engine = sop_e.clone();
@@ -11541,7 +11760,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                 plugin_webhooks,
                                 authority,
                                 sop_driver_handles,
-                            );
+                            )
+                            .with_session_coordination(gateway_sessions);
                             let supervision = match dashboard_ingress {
                                 Some(ingress) => supervision.with_dashboard_ingress(ingress),
                                 None => supervision,
@@ -12449,7 +12669,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 .resolved_runtime_agent_alias()
                 .filter(|alias| config.agents.get(*alias).is_some_and(|agent| agent.enabled))
                 .or_else(|| agent_aliases.first().map(|alias| alias.as_str()));
-            let memory_backend = zeroclaw_memory::configured_memory_backend(&config, runtime_agent);
+            let memory_backend = zeroclaw_memory::reportable_memory_backend(&config, runtime_agent)
+                .unwrap_or_else(|| t("cli-status-memory-invalid", "invalid (see memory.backend)"));
             let memory_auto_save = if config.memory.auto_save {
                 t("cli-status-word-on", "on")
             } else {
@@ -13021,15 +13242,20 @@ Add pricing to the active provider profile or supply a catalog entry."
                 // Standalone channel mode owns the live-pricing refresher.
                 zeroclaw_runtime::daemon::spawn_pricing_refresher(&config);
 
-                let result = Box::pin(channels::start_channels_with_authority(
+                let channels = Box::pin(channels::start_channels_with_authority(
                     authority,
                     None,
                     cancel,
                     sop_engine,
                     sop_audit,
                     sop_driver_sink,
-                ))
-                .await;
+                ));
+                // Only standalone channel start owns this loop. The daemon
+                // already maintains history across channel generations.
+                let result = tokio::select! {
+                    result = channels => result,
+                    never = identity_history::maintain(config.data_dir.clone()) => never,
+                };
 
                 // `channel start` runs one configuration generation and exits,
                 // but drivers still hold the engine; drain them before the
@@ -13043,6 +13269,12 @@ Add pricing to the active provider profile or supply a catalog entry."
                     drop(supervisor.shutdown().await);
                 }
                 result
+            }
+            #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
+            ChannelCommands::XmppInbox { args } => {
+                let result = zeroclaw_channels::xmpp::inbox_admin::run(&args)?;
+                println!("{}", serde_json::to_string(&result)?);
+                Ok(())
             }
             ChannelCommands::Doctor => Box::pin(channels::doctor_channels(config)).await,
             other => Box::pin(channels::handle_command(other, &config)).await,
@@ -13078,6 +13310,9 @@ Add pricing to the active provider profile or supply a catalog entry."
             migration::handle_command(migrate_command, &config).await
         }
 
+        Commands::IdentityHistory { agent, action } => {
+            Box::pin(identity_history::run(&config, &agent, action)).await
+        }
         Commands::Memory { memory_command } => {
             memory::cli::handle_command(memory_command, &config).await
         }
@@ -13530,6 +13765,11 @@ Add pricing to the active provider profile or supply a catalog entry."
                 let known_paths: Vec<String> =
                     config.prop_fields().into_iter().map(|f| f.name).collect();
                 let mut path = zeroclaw_config::helpers::resolve_field_path(&known_paths, &path);
+                // Taken before the map key is materialized: an edit that
+                // creates a roster or OIDC entry then counts as an
+                // authorization edit, and whether the policy compiled is
+                // judged without the entry's empty defaults.
+                let mut before = config_publication::AuthSnapshot::capture(&config)?;
                 if ensure_map_key_for_prop_path(&mut config, &path)? {
                     let known_paths: Vec<String> =
                         config.prop_fields().into_iter().map(|f| f.name).collect();
@@ -13693,7 +13933,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 };
 
                 #[cfg(feature = "agent-runtime")]
-                let _offline_ownership =
+                let offline_ownership =
                     if zeroclaw_config::alias_refs::agent_alias_for_prop_path(&path).is_some() {
                         match crate::alias_cli::route_agent_mutation(
                             &mut config,
@@ -13723,6 +13963,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 return Ok(());
                             }
                             crate::alias_cli::AgentMutationRoute::Offline(ownership) => {
+                                // The route reloaded `config` from disk once it
+                                // held ownership, so the snapshot is retaken from
+                                // that config before the edit is staged on it again.
+                                before = config_publication::AuthSnapshot::capture(&config)?;
                                 Some(ownership)
                             }
                         }
@@ -13737,16 +13981,38 @@ Add pricing to the active provider profile or supply a catalog entry."
                     path = zeroclaw_config::helpers::resolve_field_path(&known_paths, &path);
                 }
                 config.set_prop_persistent(&path, &selected_value)?;
-                // The comment is written by the value save itself, so it is
-                // serialized exactly as the save is: a second write after it
-                // would re-read the file and could overwrite a save another
-                // process made in between.
+                // An offline agent route already holds the configuration's
+                // ownership lock, which no daemon can hold meanwhile.
+                let holds_config_ownership = offline_ownership.is_some();
+                let publication = if daemon_replays_write(&config, &path, &selected_value) {
+                    Box::pin(config_publication::commit_set(
+                        &before,
+                        &config,
+                        &path,
+                        &selected_value,
+                        comment.as_deref(),
+                        holds_config_ownership,
+                    ))
+                    .await?
+                } else {
+                    config_publication::classify_local_save(
+                        &before,
+                        &config,
+                        std::slice::from_ref(&path),
+                        config_publication::PendingReason::NotReplayable,
+                        true,
+                        holds_config_ownership,
+                    )?
+                };
+                // The daemon-applied path is already saved. Pending local
+                // writes validate the final persisted policy at the writer.
                 let annotations: Vec<(String, String)> = comment
                     .iter()
                     .filter(|c| !c.is_empty())
                     .map(|c| (path.clone(), c.clone()))
                     .collect();
-                Box::pin(config.save_dirty_with_comments(&annotations)).await?;
+                Box::pin(publication.save_local(&mut config, true, &annotations)).await?;
+                publication.report(json);
                 if json {
                     let envelope = if Config::prop_is_secret(&path) {
                         serde_json::json!({"path": path, "populated": true})
@@ -13754,6 +14020,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                         let value_str = config.get_prop(&path).unwrap_or_default();
                         serde_json::json!({"path": path, "value": value_str})
                     };
+                    let envelope = with_daemon_member(envelope, &publication);
                     println!("{}", serde_json::to_string_pretty(&envelope)?);
                 } else {
                     println!(
@@ -13765,7 +14032,7 @@ Add pricing to the active provider profile or supply a catalog entry."
             }
             ConfigCommands::Init { section, json } => {
                 #[cfg(feature = "agent-runtime")]
-                let _offline_ownership = if let Some(("agents", alias)) = section
+                let offline_ownership = if let Some(("agents", alias)) = section
                     .as_deref()
                     .and_then(|arg| alias_target_for_path(arg, map_key_for_section_arg, false))
                 {
@@ -13819,6 +14086,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                     None
                 };
                 crate::config::migration::ensure_disk_at_current_version(&config.config_path)?;
+                let before = config_publication::AuthSnapshot::capture(&config)?;
                 let mut initialized: Vec<String> = config
                     .init_defaults(section.as_deref())
                     .into_iter()
@@ -13836,11 +14104,28 @@ Add pricing to the active provider profile or supply a catalog entry."
                     mark_new_map_alias_dirty(&mut config, &created);
                     initialized.push(created);
                 }
+                // `config init` has no daemon path for a roster, profile or
+                // OIDC entry: one it creates waits for the running daemon's
+                // next reload. Check its effective policy here and the final
+                // persisted policy at the local save. An offline agent route
+                // already holds the configuration's ownership lock.
+                let publication = config_publication::classify_local_save(
+                    &before,
+                    &config,
+                    &initialized,
+                    config_publication::PendingReason::OfflineCommand,
+                    true,
+                    offline_ownership.is_some(),
+                )?;
                 if !initialized.is_empty() {
-                    Box::pin(config.save_dirty()).await?;
+                    Box::pin(publication.save_local(&mut config, true, &[])).await?;
                 }
+                publication.report(json);
                 if json {
-                    let envelope = serde_json::json!({"initialized": initialized});
+                    let envelope = with_daemon_member(
+                        serde_json::json!({"initialized": initialized}),
+                        &publication,
+                    );
                     println!("{}", serde_json::to_string_pretty(&envelope)?);
                 } else if initialized.is_empty() {
                     println!(
@@ -14051,7 +14336,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 let verifiable_intent_was_enabled = config.verifiable_intent.enabled;
 
                 #[cfg(feature = "agent-runtime")]
-                let _offline_ownership = if ops.iter().any(|op| {
+                let offline_ownership = if ops.iter().any(|op| {
                     let op_name = op.get("op").and_then(|value| value.as_str());
                     let path = op.get("path").and_then(|value| value.as_str()).map(|path| {
                         path.strip_prefix('/')
@@ -14079,8 +14364,22 @@ Add pricing to the active provider profile or supply a catalog entry."
                 };
 
                 crate::config::migration::ensure_disk_at_current_version(&config.config_path)?;
+                // Taken before any op is staged, so an op that creates a roster,
+                // profile or OIDC entry counts as an authorization edit.
+                let before = config_publication::AuthSnapshot::capture(&config)?;
 
                 let mut results: Vec<serde_json::Value> = Vec::with_capacity(ops.len());
+                // The staged writes in order, which the daemon replays as one
+                // `config/set-many` batch when the patch writes or changes the
+                // authorization inputs. A patch it cannot replay (one that
+                // clears or masks a secret or creates a keyed list row) is
+                // saved here instead.
+                let mut sets: Vec<(String, String)> = Vec::with_capacity(ops.len());
+                let mut replayable = true;
+                // The properties the patch's `test` ops checked, on this copy
+                // of config.toml. A daemon that commits the batch applies its
+                // writes to its live configuration instead.
+                let mut tested: Vec<String> = Vec::new();
 
                 for (idx, op) in ops.iter().enumerate() {
                     let object = match op.as_object() {
@@ -14126,6 +14425,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                     } else {
                         raw_path.to_string()
                     };
+                    let list_rows = keyed_list_rows(&config);
                     if matches!(op_name, "add" | "replace")
                         && config.ensure_map_or_list_key_for_path(&path)
                     {
@@ -14140,6 +14440,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                         );
                         config_patch_fail_json_or_human(json, err, human)?;
                     }
+                    replayable &= keyed_list_rows(&config) == list_rows;
                     let comment = match object.get("comment") {
                         Some(value) => match value.as_str() {
                             Some(comment) => Some(comment),
@@ -14204,6 +14505,8 @@ Add pricing to the active provider profile or supply a catalog entry."
                                     config_patch_fail_json_or_human(json, api_err, human)?;
                                 }
                             }
+                            sets.push((path.clone(), value_str.clone()));
+                            replayable &= daemon_replays_write(&config, &path, &value_str);
                             if is_secret {
                                 serde_json::json!({
                                     "op": op_name,
@@ -14230,6 +14533,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                                     config_patch_fail_json_or_human(json, api_err, human)?;
                                 }
                             }
+                            // The daemon reads an empty value as a reset to the
+                            // default, the same as the write above.
+                            sets.push((path.clone(), String::new()));
+                            replayable &= daemon_replays_write(&config, &path, "");
                             if is_secret {
                                 serde_json::json!({
                                     "op": "remove",
@@ -14307,6 +14614,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 );
                                 config_patch_fail_json_or_human(json, err, human)?;
                             }
+                            tested.push(path.clone());
                             serde_json::json!({
                                 "op": "test",
                                 "path": path,
@@ -14345,7 +14653,61 @@ Add pricing to the active provider profile or supply a catalog entry."
                     );
                     config_patch_fail_json_or_human(json, api_err, human)?;
                 }
-                Box::pin(config.save_dirty()).await?;
+                // An offline agent route already holds the configuration's
+                // ownership lock, which no daemon can hold meanwhile.
+                let holds_config_ownership = offline_ownership.is_some();
+                let publication = if patch_batch_is_delegatable(sets.len(), replayable) {
+                    match Box::pin(config_publication::commit_set_many(
+                        &before,
+                        &config,
+                        &sets,
+                        &tested,
+                        holds_config_ownership,
+                    ))
+                    .await
+                    {
+                        Ok(publication) => publication,
+                        // The daemon's verdict, or a `test` op that cannot be
+                        // checked where the daemon would apply the batch,
+                        // fails the whole patch, in the same envelope its
+                        // other failures use.
+                        Err(err) => config_patch_fail_json_or_human(
+                            json,
+                            daemon_commit_api_error(&err),
+                            err.to_string(),
+                        )?,
+                    }
+                } else {
+                    let touched: Vec<String> = sets.iter().map(|(path, _)| path.clone()).collect();
+                    match config_publication::classify_local_save(
+                        &before,
+                        &config,
+                        &touched,
+                        config_publication::PendingReason::NotReplayable,
+                        false,
+                        holds_config_ownership,
+                    ) {
+                        Ok(publication) => publication,
+                        Err(err) => config_patch_fail_json_or_human(
+                            json,
+                            daemon_commit_api_error(&err),
+                            err.to_string(),
+                        )?,
+                    }
+                };
+                if let Err(err) = Box::pin(publication.save_local(&mut config, false, &[])).await {
+                    if err
+                        .downcast_ref::<config_publication::CommitFailure>()
+                        .is_some()
+                    {
+                        config_patch_fail_json_or_human(
+                            json,
+                            daemon_commit_api_error(&err),
+                            err.to_string(),
+                        )?;
+                    }
+                    return Err(err);
+                }
 
                 // Report only a new enable transition: startup already recorded
                 // an enabled section. Drain this post-save notice before the
@@ -14370,8 +14732,12 @@ Add pricing to the active provider profile or supply a catalog entry."
                     }
                 }
 
+                publication.report(json);
                 if json {
-                    let body = serde_json::json!({"saved": true, "results": results});
+                    let body = with_daemon_member(
+                        serde_json::json!({"saved": true, "results": results}),
+                        &publication,
+                    );
                     println!("{}", serde_json::to_string_pretty(&body)?);
                 } else {
                     println!(
@@ -14526,11 +14892,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                 Ok(())
             }
             PluginCommands::Search { query, registry } => {
-                let registry_url = plugin_registry::registry_url(registry.as_deref());
+                let registry_url = plugin_registry::registry_url(registry.as_deref())?;
                 let index = plugin_registry::fetch_registry_index(&registry_url).await?;
-                zeroclaw::plugins::registry::write_cached_registry_index(
+                zeroclaw::plugins::registry::write_cached_registry_collection(
                     &config.data_dir,
-                    &registry_url,
                     &index,
                 )?;
                 let matches = plugin_registry::search_entries(&index, &query);
@@ -14566,7 +14931,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                             ta(
                                 "cli-plugin-search-result",
                                 &[
-                                    ("name", &plugin.name),
+                                    (
+                                        "name",
+                                        &ta("cli-plugin-registry-origin", &[("name", &plugin.name), ("origin", &zeroclaw::plugins::registry::registry_origin_label(plugin.origin))], "Plugin registry origin")
+                                    ),
                                     ("version", &plugin.version),
                                     ("description", description),
                                 ],
@@ -14625,7 +14993,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                     ))
                     .await?
                 } else {
-                    let registry_url = plugin_registry::registry_url(registry.as_deref());
+                    let registry_url = plugin_registry::registry_url(registry.as_deref())?;
                     println!(
                         "{}",
                         ta(
@@ -14634,7 +15002,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             "Resolving plugin from registry..."
                         )
                     );
-                    let downloaded = plugin_registry::download_registry_plugin(
+                    let (downloaded, origin) = plugin_registry::download_registry_plugin(
                         &registry_url,
                         &source,
                         Some(&config.data_dir),
@@ -14650,7 +15018,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             egress_command_config_dir(&config),
                             crate::plugins::update::UpdateSource::Registry {
                                 version: pinned.as_deref(),
-                                registry: registry.as_deref(),
+                                registry: Some(&origin),
                             },
                         )
                     })?;
@@ -15358,6 +15726,9 @@ enum PaircodeAction {
     Show,
     /// Issue a fresh code for an additional client; revoke nothing.
     AddClient,
+    /// Issue a fresh code bound to this `[users.<name>]` roster entry;
+    /// revoke nothing.
+    AddUserClient(String),
     /// Revoke every paired token + clear the registry, then issue a code.
     RotateAll,
     /// Revoke a single device's token, then issue a code.
@@ -15384,7 +15755,17 @@ impl PaircodeAction {
         match self {
             PaircodeAction::RotateAll => Some("all".to_string()),
             PaircodeAction::RotateDevice(id) => Some(id.clone()),
-            PaircodeAction::Show | PaircodeAction::AddClient => None,
+            PaircodeAction::Show | PaircodeAction::AddClient | PaircodeAction::AddUserClient(_) => {
+                None
+            }
+        }
+    }
+
+    /// The `user` query value to send, if any.
+    fn user_query(&self) -> Option<&str> {
+        match self {
+            PaircodeAction::AddUserClient(user) => Some(user),
+            _ => None,
         }
     }
 }
@@ -15396,10 +15777,19 @@ enum PaircodeResult {
     Code {
         code: String,
         message: Option<String>,
+        /// Who a token paired with the code authenticates as, when the
+        /// gateway reports it (`shared-operator` or `user:<id>`).
+        principal_id: Option<String>,
     },
     /// No code is available (with an optional explanatory message from the
     /// gateway, e.g. a revoke that succeeded but could not issue a code).
     NoCode { message: Option<String> },
+    /// A code was requested for a roster user, but the gateway did not
+    /// confirm the binding, so the code it returned is withheld.
+    BindingUnconfirmed { user: String },
+    /// A device rotation succeeded, but the gateway withheld the replacement
+    /// code (with its reason), rather than failing the request.
+    RotationWithheld { message: Option<String> },
 }
 
 #[cfg(feature = "agent-runtime")]
@@ -15423,11 +15813,7 @@ async fn fetch_paircode(
     let client = reqwest::Client::new();
 
     let response = if action.mints_code() {
-        let mut url = gateway_admin_url(host, port, path_prefix, "/admin/paircode/new");
-        if let Some(rotate) = action.rotate_query() {
-            url.push_str("?rotate=");
-            url.push_str(&urlencoding::encode(&rotate));
-        }
+        let url = admin_paircode_new_url(host, port, path_prefix, action);
         client
             .post(&url)
             .header(
@@ -15475,6 +15861,21 @@ async fn fetch_paircode(
         anyhow::Error::msg(format!("Gateway responded with status {status}: {e}"))
     })?;
 
+    interpret_paircode_response(status, &json, action)
+}
+
+/// Turn a pairing-code admin response into a [`PaircodeResult`].
+///
+/// A code requested for a roster user is shown only when the gateway
+/// confirms the binding. A gateway older than this CLI ignores the `user`
+/// parameter and mints an ordinary code; showing that code as the user's
+/// would hand the shared operator's authority to whoever redeems it.
+#[cfg(feature = "agent-runtime")]
+fn interpret_paircode_response(
+    status: reqwest::StatusCode,
+    json: &serde_json::Value,
+    action: &PaircodeAction,
+) -> Result<PaircodeResult> {
     if status == reqwest::StatusCode::FORBIDDEN
         && let Some(error) = json.get("error").and_then(|v| v.as_str())
     {
@@ -15499,13 +15900,87 @@ async fn fetch_paircode(
         return Ok(PaircodeResult::NoCode { message });
     }
 
+    let principal_id = json
+        .get("principal_id")
+        .and_then(|v| v.as_str())
+        .map(String::from);
     match json.get("pairing_code").and_then(|v| v.as_str()) {
-        Some(code) => Ok(PaircodeResult::Code {
-            code: code.to_string(),
-            message,
-        }),
+        Some(code) => {
+            if let Some(user) = action.user_query() {
+                let confirmed = json.get("user").and_then(|v| v.as_str()) == Some(user)
+                    && principal_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("user:"));
+                if !confirmed {
+                    return Ok(PaircodeResult::BindingUnconfirmed {
+                        user: user.to_string(),
+                    });
+                }
+            }
+            Ok(PaircodeResult::Code {
+                code: code.to_string(),
+                message,
+                principal_id,
+            })
+        }
+        // `success` with no code on a device rotation: the revocation stood
+        // and the gateway chose not to issue a replacement.
+        None if matches!(action, PaircodeAction::RotateDevice(_)) => {
+            Ok(PaircodeResult::RotationWithheld { message })
+        }
         None => Ok(PaircodeResult::NoCode { message }),
     }
+}
+
+/// The line naming who a shown code pairs as, from the principal the gateway
+/// reported. `None` for a gateway that reports none (older than `--user`).
+#[cfg(feature = "agent-runtime")]
+fn paircode_principal_line(principal_id: Option<&str>) -> Option<String> {
+    match principal_id? {
+        principal if principal.starts_with("user:") => Some(ta(
+            "cli-pairing-bound-user",
+            &[("principal", principal)],
+            format!("This code pairs as {principal}"),
+        )),
+        "shared-operator" => Some(t(
+            "cli-pairing-shared-operator",
+            "This code pairs as the shared operator, with full access.",
+        )),
+        _ => None,
+    }
+}
+
+/// Why a code requested with `--user` is withheld: the gateway did not confirm
+/// the binding, most likely because it predates `--user`.
+#[cfg(feature = "agent-runtime")]
+fn binding_unconfirmed_message(user: &str) -> String {
+    ta(
+        "cli-pairing-bound-unconfirmed",
+        &[("user", user)],
+        format!(
+            "The gateway did not confirm the code is bound to user {user}, so it is not shown."
+        ),
+    )
+}
+
+/// The minting request for `action`: `rotate` or `user`, never both (the
+/// actions that carry them are distinct), each percent-encoded.
+#[cfg(feature = "agent-runtime")]
+fn admin_paircode_new_url(
+    host: &str,
+    port: u16,
+    path_prefix: Option<&str>,
+    action: &PaircodeAction,
+) -> String {
+    let mut url = gateway_admin_url(host, port, path_prefix, "/admin/paircode/new");
+    if let Some(rotate) = action.rotate_query() {
+        url.push_str("?rotate=");
+        url.push_str(&urlencoding::encode(&rotate));
+    } else if let Some(user) = action.user_query() {
+        url.push_str("?user=");
+        url.push_str(&urlencoding::encode(user));
+    }
+    url
 }
 
 #[cfg(feature = "agent-runtime")]
@@ -15597,6 +16072,22 @@ fn paircode_no_code_message(
                 Some("--rotate"),
             ));
         }
+        PaircodeAction::AddUserClient(user) => {
+            lines.push(ta(
+                "cli-pairing-bound-no-code",
+                &[("user", user)],
+                format!(
+                    "No code was minted for user {user}. Check that pairing is enabled and that [users.{user}] exists in the running gateway's config, then run:"
+                ),
+            ));
+            lines.push(paircode_command(
+                host,
+                port,
+                default_host,
+                default_port,
+                Some(&format!("--new --user {user}")),
+            ));
+        }
         PaircodeAction::RotateAll | PaircodeAction::RotateDevice(_) => {
             lines.push(t(
                 "cli-pairing-rotate-no-code",
@@ -15621,6 +16112,49 @@ fn paircode_no_code_message(
     lines.push(format!(
         "    open http://{}:{port}",
         gateway_browser_host(host)
+    ));
+    indent_paircode_lines(lines)
+}
+
+/// What to do after `--rotate-device` revoked a device but the gateway
+/// withheld its replacement code, typically because it could not honor the
+/// device's roster binding. A plain `--new` would give the device the
+/// operator's authority, so it is offered last and only for a device that
+/// should have it.
+#[cfg(feature = "agent-runtime")]
+fn rotation_withheld_message(
+    host: &str,
+    port: u16,
+    default_host: &str,
+    default_port: u16,
+    gateway_message: Option<&str>,
+) -> String {
+    let mut lines = Vec::new();
+    if let Some(message) = gateway_message.filter(|m| !m.trim().is_empty()) {
+        lines.push(format!("⚠️  {message}"));
+        lines.push(String::new());
+    }
+    lines.push(t(
+        "cli-pairing-rotate-device-no-code",
+        "No replacement code was issued. To re-pair the device as a roster user, run:",
+    ));
+    lines.push(paircode_command(
+        host,
+        port,
+        default_host,
+        default_port,
+        Some("--new --user <name>"),
+    ));
+    lines.push(t(
+        "cli-pairing-rotate-device-unbound",
+        "Mint an unbound code only for a device that should have the operator's full access:",
+    ));
+    lines.push(paircode_command(
+        host,
+        port,
+        default_host,
+        default_port,
+        Some("--new"),
     ));
     indent_paircode_lines(lines)
 }
@@ -15886,6 +16420,7 @@ async fn run_inline_provider_auth(auth: InlineProviderAuth, config: &mut Config)
                 profile: "default".to_string(),
                 device_code: false,
                 import: codex_import,
+                yes: false,
             };
             handle_auth_command(cmd, config).await
         }
@@ -16204,6 +16739,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
             profile,
             device_code,
             import,
+            yes,
         } => {
             let provider: auth::AuthProvider = model_provider.parse()?;
             let client = reqwest::Client::new();
@@ -16212,6 +16748,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 auth_service: &auth_service,
                 client: &client,
                 format_cli: &auth_cli_formatter,
+                assume_yes: yes,
             };
             provider
                 .flow()
@@ -16231,6 +16768,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 auth_service: &auth_service,
                 client: &client,
                 format_cli: &auth_cli_formatter,
+                assume_yes: false,
             };
             let input_str: Option<String> = match input {
                 Some(value) => Some(value),
@@ -16328,6 +16866,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 auth_service: &auth_service,
                 client: &client,
                 format_cli: &auth_cli_formatter,
+                assume_yes: false,
             };
             let status = provider
                 .flow()
@@ -20251,6 +20790,7 @@ mod tests {
                         new,
                         rotate,
                         rotate_device,
+                        user,
                         port,
                         host,
                         json,
@@ -20259,6 +20799,7 @@ mod tests {
                 assert!(new);
                 assert!(!rotate);
                 assert_eq!(rotate_device, None);
+                assert_eq!(user, None, "a plain --new code is unbound");
                 assert_eq!(port, Some(3001));
                 assert_eq!(host.as_deref(), Some("192.168.1.20"));
                 assert!(!json, "text output is the default");
@@ -20647,6 +21188,283 @@ mod tests {
             ])
             .is_err(),
             "--rotate and --rotate-device must conflict"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn gateway_get_paircode_user_requires_new_and_excludes_rotation() {
+        let cli = Cli::try_parse_from([
+            "zeroclaw",
+            "gateway",
+            "get-paircode",
+            "--new",
+            "--user",
+            "alice",
+        ])
+        .expect("--new --user should parse");
+        match cli.command {
+            Commands::Gateway {
+                gateway_command: Some(zeroclaw::GatewayCommands::GetPaircode { new, user, .. }),
+            } => {
+                assert!(new);
+                assert_eq!(user.as_deref(), Some("alice"));
+            }
+            other => panic!("expected gateway get-paircode command, got {other:?}"),
+        }
+
+        // The name is trimmed before it is sent, so the gateway's echo of the
+        // trimmed name confirms the binding.
+        let cli = Cli::try_parse_from([
+            "zeroclaw",
+            "gateway",
+            "get-paircode",
+            "--new",
+            "--user",
+            " alice ",
+        ])
+        .expect("a padded name parses");
+        match cli.command {
+            Commands::Gateway {
+                gateway_command: Some(zeroclaw::GatewayCommands::GetPaircode { user, .. }),
+            } => assert_eq!(user.as_deref(), Some("alice")),
+            other => panic!("expected gateway get-paircode command, got {other:?}"),
+        }
+
+        for args in [
+            vec![
+                "zeroclaw",
+                "gateway",
+                "get-paircode",
+                "--new",
+                "--user",
+                "  ",
+            ],
+            vec!["zeroclaw", "gateway", "get-paircode", "--user", "alice"],
+            vec![
+                "zeroclaw",
+                "gateway",
+                "get-paircode",
+                "--rotate",
+                "--user",
+                "alice",
+            ],
+            vec![
+                "zeroclaw",
+                "gateway",
+                "get-paircode",
+                "--rotate-device",
+                "dash-1",
+                "--user",
+                "alice",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&args).is_err(),
+                "{args:?} must be refused: --user only binds a fresh --new code"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn a_user_code_is_shown_only_when_the_gateway_confirms_the_binding() {
+        let action = PaircodeAction::AddUserClient("alice".into());
+        let confirmed = serde_json::json!({
+            "success": true,
+            "pairing_code": "CODE",
+            "user": "alice",
+            "principal_id": "user:alice",
+        });
+        match interpret_paircode_response(reqwest::StatusCode::OK, &confirmed, &action) {
+            Ok(PaircodeResult::Code {
+                code, principal_id, ..
+            }) => {
+                assert_eq!(code, "CODE");
+                assert_eq!(principal_id.as_deref(), Some("user:alice"));
+            }
+            _ => panic!("a confirmed binding must show the code"),
+        }
+
+        // A gateway older than the CLI ignores `user` and mints an ordinary
+        // code: it must not be shown as the user's.
+        let older_gateway = serde_json::json!({ "success": true, "pairing_code": "CODE" });
+        let other_user = serde_json::json!({
+            "success": true,
+            "pairing_code": "CODE",
+            "user": "bob",
+            "principal_id": "user:bob",
+        });
+        let unbound = serde_json::json!({
+            "success": true,
+            "pairing_code": "CODE",
+            "user": "alice",
+            "principal_id": "shared-operator",
+        });
+        for response in [older_gateway, other_user, unbound] {
+            assert!(
+                matches!(
+                    interpret_paircode_response(reqwest::StatusCode::OK, &response, &action),
+                    Ok(PaircodeResult::BindingUnconfirmed { ref user }) if user == "alice"
+                ),
+                "an unconfirmed binding must withhold the code: {response}"
+            );
+        }
+
+        // An ordinary --new keeps accepting a response without a principal.
+        let plain = serde_json::json!({ "success": true, "pairing_code": "CODE" });
+        assert!(matches!(
+            interpret_paircode_response(
+                reqwest::StatusCode::OK,
+                &plain,
+                &PaircodeAction::AddClient
+            ),
+            Ok(PaircodeResult::Code { .. })
+        ));
+    }
+
+    /// When the gateway withholds a device's replacement code (for example
+    /// because its roster user is gone), the CLI must not steer the operator
+    /// straight to an unbound code for that device.
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn a_withheld_rotation_leads_with_a_bound_code_and_errors_keep_the_generic_hint() {
+        let default = config::GatewayConfig::default();
+        let action = PaircodeAction::RotateDevice("phone".into());
+        let reason = "Revoked the bearer token for device 'phone'. It was bound to user:alice, which no longer has a [users] entry, so no replacement code was issued.";
+
+        // The gateway succeeded but issued no code: a withheld replacement.
+        let withheld = serde_json::json!({
+            "success": true,
+            "pairing_code": null,
+            "message": reason,
+        });
+        assert!(matches!(
+            interpret_paircode_response(reqwest::StatusCode::OK, &withheld, &action),
+            Ok(PaircodeResult::RotationWithheld { .. })
+        ));
+        // An error reply is not a withheld replacement.
+        let not_found = serde_json::json!({
+            "success": false,
+            "pairing_code": null,
+            "message": "Device 'phone' not found; nothing revoked.",
+        });
+        assert!(matches!(
+            interpret_paircode_response(reqwest::StatusCode::NOT_FOUND, &not_found, &action),
+            Ok(PaircodeResult::NoCode { .. })
+        ));
+        let generic_hint = t(
+            "cli-pairing-check-enabled",
+            "Check whether pairing is enabled, then request a new device code:",
+        );
+        let error_msg = paircode_no_code_message(
+            &default.host,
+            default.port,
+            &default.host,
+            default.port,
+            &action,
+            true,
+            Some("Device 'phone' not found; nothing revoked."),
+        );
+        assert!(
+            error_msg.contains(&generic_hint),
+            "errors keep the generic hint: {error_msg}"
+        );
+
+        let msg = rotation_withheld_message(
+            &default.host,
+            default.port,
+            &default.host,
+            default.port,
+            Some(reason),
+        );
+        assert!(msg.contains("which no longer has a [users] entry"));
+        let bound = msg
+            .find("zeroclaw gateway get-paircode --new --user <name>")
+            .expect("the bound remedy is offered");
+        let unbound = msg
+            .find(&t(
+                "cli-pairing-rotate-device-unbound",
+                "Mint an unbound code only for a device that should have the operator's full access:",
+            ))
+            .expect("an unbound code is offered only with its caveat");
+        assert!(bound < unbound, "the bound remedy comes first: {msg}");
+        assert!(
+            !msg.contains(&generic_hint),
+            "the generic rotation hint must not follow a withheld replacement: {msg}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn a_user_code_request_carries_the_encoded_user_query() {
+        assert_eq!(
+            admin_paircode_new_url(
+                "127.0.0.1",
+                42617,
+                Some("/gw"),
+                &PaircodeAction::AddUserClient("alice".into())
+            ),
+            "http://127.0.0.1:42617/gw/admin/paircode/new?user=alice"
+        );
+        assert!(
+            admin_paircode_new_url(
+                "127.0.0.1",
+                42617,
+                None,
+                &PaircodeAction::AddUserClient("a&rotate=all".into())
+            )
+            .ends_with("?user=a%26rotate%3Dall"),
+            "a name cannot smuggle a second parameter"
+        );
+        assert_eq!(
+            admin_paircode_new_url("127.0.0.1", 42617, None, &PaircodeAction::AddClient),
+            "http://127.0.0.1:42617/admin/paircode/new"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn a_shown_code_always_says_who_it_pairs_as() {
+        assert!(
+            paircode_principal_line(Some("user:alice"))
+                .expect("a bound code is named")
+                .contains("user:alice")
+        );
+        assert_eq!(
+            paircode_principal_line(Some("shared-operator")),
+            Some(t(
+                "cli-pairing-shared-operator",
+                "This code pairs as the shared operator, with full access.",
+            )),
+            "an unbound code is named too, so a replaced bound code stands out"
+        );
+        assert_eq!(
+            paircode_principal_line(None),
+            None,
+            "an older gateway reports no principal"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn paircode_no_code_message_for_user_points_at_the_roster() {
+        let default = config::GatewayConfig::default();
+        let msg = paircode_no_code_message(
+            "127.0.0.1",
+            42617,
+            &default.host,
+            default.port,
+            &PaircodeAction::AddUserClient("mallory".into()),
+            true,
+            Some("No [users.mallory] entry is configured; no pairing code was minted."),
+        );
+        assert!(msg.contains("No [users.mallory] entry is configured"));
+        assert!(msg.contains("[users.mallory]"));
+        assert!(msg.contains("zeroclaw gateway get-paircode --new --user mallory"));
+        assert!(
+            !msg.contains("--rotate"),
+            "an unknown user is not a reason to revoke pairings: {msg}"
         );
     }
 
@@ -21654,6 +22472,166 @@ mod tests {
                 .bot_token
                 .as_str(),
             "test-token"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn config_set_keeps_clearing_a_secret_off_the_daemon() {
+        let mut config = Config::default();
+        assert!(
+            !config.ensure_map_key_for_path("oidc.corp.client_secret"),
+            "an OIDC entry is not a reserved alias"
+        );
+        for masked in ["", zeroclaw_config::traits::MASKED_SECRET, "****"] {
+            assert!(
+                !daemon_replays_write(&config, "oidc.corp.client_secret", masked),
+                "the daemon refuses to overwrite a secret with {masked:?}"
+            );
+        }
+        assert!(daemon_replays_write(
+            &config,
+            "oidc.corp.client_secret",
+            "rotated"
+        ));
+        assert!(
+            daemon_replays_write(&config, "users.me.permission_profiles", ""),
+            "an empty value resets a plain field on both sides"
+        );
+        assert!(
+            daemon_replays_write(&config, "oidc.corp.issuer", "****"),
+            "only a secret refuses a masked-looking value"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn config_patch_reports_a_daemon_verdict_with_the_matching_api_error() {
+        use zeroclaw_api::jsonrpc::error_codes::{INTERNAL_ERROR, INVALID_PARAMS};
+
+        let rejected = |code: i32| -> anyhow::Error {
+            config_publication::CommitFailure::Rejected {
+                message: "users.bob.permission_profiles is required".into(),
+                code: i64::from(code),
+                suggest_patch: false,
+            }
+            .into()
+        };
+        let invalid = daemon_commit_api_error(&rejected(INVALID_PARAMS));
+        assert_eq!(invalid.code, ConfigApiCode::ValidationFailed);
+        assert!(
+            invalid
+                .message
+                .contains("users.bob.permission_profiles is required"),
+            "{}",
+            invalid.message
+        );
+        assert_eq!(invalid.path, None);
+        assert_eq!(
+            daemon_commit_api_error(&rejected(INTERNAL_ERROR)).code,
+            ConfigApiCode::InternalError,
+            "a rejection for another reason than the edit's validity is internal"
+        );
+
+        let unknown: anyhow::Error = config_publication::CommitFailure::Unknown {
+            path: "users.bob.uid".into(),
+        }
+        .into();
+        let unknown = daemon_commit_api_error(&unknown);
+        assert_eq!(unknown.code, ConfigApiCode::InternalError);
+        assert_eq!(
+            unknown.path.as_deref(),
+            Some("users.bob.uid"),
+            "an unknown outcome names the property to check"
+        );
+
+        let forbidden: anyhow::Error = config_publication::CommitFailure::Forbidden {
+            message: "Principal is not granted config:update".into(),
+        }
+        .into();
+        let forbidden = daemon_commit_api_error(&forbidden);
+        assert_eq!(
+            forbidden.code,
+            ConfigApiCode::ValidationFailed,
+            "a refusal of the bound principal is a verdict on the edit, not a server fault"
+        );
+        assert!(
+            forbidden
+                .message
+                .contains("Principal is not granted config:update"),
+            "{}",
+            forbidden.message
+        );
+
+        let uncheckable: anyhow::Error = config_publication::CommitFailure::UncheckableTest {
+            path: "users.bob.permission_profiles".into(),
+        }
+        .into();
+        let uncheckable = daemon_commit_api_error(&uncheckable);
+        assert_eq!(uncheckable.code, ConfigApiCode::OpNotSupported);
+        assert_eq!(
+            uncheckable.path.as_deref(),
+            Some("users.bob.permission_profiles"),
+            "the error names the `test` op's property"
+        );
+
+        let uncompilable: anyhow::Error =
+            config_publication::CommitFailure::PolicyWouldNotCompile {
+                error: "users.bob.permission_profiles is required".into(),
+                suggest_patch: false,
+            }
+            .into();
+        assert_eq!(
+            daemon_commit_api_error(&uncompilable).code,
+            ConfigApiCode::ValidationFailed
+        );
+        assert_eq!(
+            daemon_commit_api_error(&anyhow::Error::msg("encoding failed")).code,
+            ConfigApiCode::InternalError
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn config_patch_delegates_only_batches_the_daemon_can_replay() {
+        let cap = zeroclaw_runtime::rpc::dispatch::RpcDispatcher::CONFIG_SET_MANY_MAX_ENTRIES;
+        assert!(patch_batch_is_delegatable(1, true));
+        assert!(patch_batch_is_delegatable(cap, true));
+        assert!(
+            !patch_batch_is_delegatable(0, true),
+            "the daemon refuses an empty batch"
+        );
+        assert!(
+            !patch_batch_is_delegatable(cap + 1, true),
+            "the daemon refuses a batch over its cap"
+        );
+        assert!(
+            !patch_batch_is_delegatable(1, false),
+            "a write the daemon cannot replay keeps the whole patch local"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn config_patch_counts_only_the_keyed_list_rows_it_creates() {
+        let mut config = Config::default();
+        let rows = keyed_list_rows(&config);
+
+        assert!(!config.ensure_map_or_list_key_for_path("users.alice.uid"));
+        assert_eq!(
+            keyed_list_rows(&config),
+            rows,
+            "a roster entry is a map key, which the daemon creates too"
+        );
+
+        let key = "zpi1_WyJ3ZWF0aGVyLXRvb2wiLCJ0b29sIiwid2VhdGhlci10b29sIl0";
+        assert!(
+            !config.ensure_map_or_list_key_for_path(&format!("plugins.entries.{key}.egress_hosts"))
+        );
+        assert_eq!(
+            keyed_list_rows(&config),
+            rows + 1,
+            "a plugin row is a keyed list row, which only the CLI creates"
         );
     }
 
@@ -29372,6 +30350,7 @@ hosts = ["api.example.com", "api2.example.com"]
             },
             &increase,
         );
+        let command = command.unwrap();
         // The shell only tokenizes these synthetic literals into positional
         // arguments; it never runs the rendered zeroclaw command.
         let out = std::process::Command::new("/bin/sh")
@@ -29448,19 +30427,21 @@ hosts = ["api.example.com", "api2.example.com"]
     fn unfetchable_index(
         name: &str,
         version: &str,
-    ) -> zeroclaw::plugins::registry::PluginRegistryIndex {
-        zeroclaw::plugins::registry::PluginRegistryIndex {
-            plugins: vec![zeroclaw::plugins::registry::PluginRegistryEntry {
-                name: name.to_string(),
-                version: version.to_string(),
-                description: None,
-                author: None,
-                capabilities: Vec::new(),
-                url: "http://127.0.0.1:9/never-downloaded.zip".to_string(),
-                sha256: None,
-            }],
-            registry_url: None,
-        }
+    ) -> zeroclaw::plugins::registry::RegistryCollection {
+        zeroclaw::plugins::registry::RegistryCollection::from(
+            zeroclaw::plugins::registry::PluginRegistryIndex {
+                plugins: vec![zeroclaw::plugins::registry::PluginRegistryEntry {
+                    name: name.to_string(),
+                    version: version.to_string(),
+                    description: None,
+                    author: None,
+                    capabilities: Vec::new(),
+                    url: "http://127.0.0.1:9/never-downloaded.zip".to_string(),
+                    sha256: None,
+                }],
+                registry_url: Some(plugin_registry::DEFAULT_REGISTRY_URL.into()),
+            },
+        )
     }
 
     #[cfg(feature = "plugins-wasm")]
@@ -29517,6 +30498,7 @@ hosts = ["api.example.com", "api2.example.com"]
             panic!("expected NeedsApproval, got {outcome:?}");
         };
         assert_eq!(version, "2.0.0");
+        let command = command.unwrap();
         assert_eq!(items, ["permission:http_client"]);
         for part in [
             "plugin update",
@@ -29678,6 +30660,62 @@ capabilities = ["tool"]
                 .version,
             "1.0.0"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "plugins-wasm")]
+    async fn registry_update_rejects_cross_origin_names_even_with_a_unique_pinned_version() {
+        let plugins = tempfile::tempdir().unwrap();
+        let mut host = host_with_installed_tool(plugins.path(), "weather");
+        let config_dir = tempfile::tempdir().unwrap();
+        let mut config = config_in_dir(config_dir.path());
+        let mut a = unfetchable_index("weather", "1.0.0");
+        a.registries[0].registry_url = Some("https://a.invalid/index".to_string());
+        let mut b = unfetchable_index("weather", "2.0.0");
+        b.registries[0].registry_url = Some("https://b.invalid/index".to_string());
+        a.registries.extend(b.registries);
+        for all in [false, true] {
+            let policy = update_policy(
+                UpdateFrom::Registry {
+                    index: &a,
+                    registry: None,
+                },
+                &[],
+                all,
+            );
+            let outcome = Box::pin(update_one_plugin(
+                &mut host,
+                &mut config,
+                "weather",
+                Some("1.0.0"),
+                &policy,
+            ))
+            .await;
+            assert!(
+                matches!(outcome, PluginUpdateOutcome::Failed { ref error, .. } if error.contains("--registry")),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(host.get_plugin("weather").unwrap().version, "1.0.0");
+        // An explicitly selected single-origin view retains the old current-version path.
+        a.registries.truncate(1);
+        let policy = update_policy(
+            UpdateFrom::Registry {
+                index: &a,
+                registry: Some("https://a.invalid/index"),
+            },
+            &[],
+            false,
+        );
+        let outcome = Box::pin(update_one_plugin(
+            &mut host,
+            &mut config,
+            "weather",
+            None,
+            &policy,
+        ))
+        .await;
+        assert!(matches!(outcome, PluginUpdateOutcome::UpToDate { .. }));
     }
 
     /// The version the registry selects being the installed one is up to date,
@@ -30102,7 +31140,7 @@ type = "integer"
             &PluginUpdateOutcome::NeedsApproval {
                 version: "2.0.0\u{1b}[2K".to_string(),
                 items: vec!["provides:tele\u{1b}[8mgram".to_string()],
-                command: "zeroclaw plugin update 'weather@2.0.0\u{1b}[2K'".to_string(),
+                command: Some("zeroclaw plugin update 'weather@2.0.0\u{1b}[2K'".to_string()),
             },
         );
         assert!(
@@ -30127,7 +31165,7 @@ type = "integer"
                     "permission:http_client".to_string(),
                     "capability:channel".to_string(),
                 ],
-                command: command.to_string(),
+                command: Some(command.to_string()),
             },
         );
         assert_eq!(lines.len(), 4, "{lines:#?}");
@@ -30185,6 +31223,7 @@ type = "integer"
         let registry = "https://registry.example/i.json";
         let (command, local) =
             plugin_displaced_commands(config_dir.path(), "weather", Some(registry));
+        let (command, local) = (command.unwrap(), local.unwrap());
 
         assert!(
             command.contains("--registry") && !command.contains("--from"),
@@ -30293,6 +31332,7 @@ type = "integer"
             },
         );
 
+        let command = command.unwrap();
         assert_eq!(lines.len(), 1, "{lines:#?}");
         assert!(
             lines[0].contains(

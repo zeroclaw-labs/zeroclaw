@@ -201,6 +201,21 @@ const translations: Record<Locale, Record<string, string>> = {
     'cron.command': '命令',
     'cron.command_required': '命令',
     'cron.schedule_required': '计划',
+    'cron.field_minute': '分钟',
+    'cron.field_hour': '小时',
+    'cron.field_day': '日期',
+    'cron.field_month': '月份',
+    'cron.field_weekday': '星期',
+    'cron.field_placeholder': '* / */15 / 1-5',
+    'cron.field_hint': '单个字段',
+    'cron.field_invalid': '请输入有效的字段值。',
+    'cron.schedule_assembled': '组合表达式',
+    'cron.schedule_readback': '含义',
+    'cron.schedule_invalid': '表达式无效',
+    'cron.schedule_preserved_note': '此计划超出分步编辑器的支持范围。保存其他字段会保留原计划。',
+    'cron.schedule_type_cron': '现有 Cron 表达式',
+    'cron.schedule_type_at': '单次计划',
+    'cron.schedule_type_every': '重复间隔（毫秒）',
     'cron.timezone': '时区',
     'cron.runtime_local_timezone': '运行时本地',
     'cron.next_run': '下次执行',
@@ -394,7 +409,32 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   en: {
+    'agent.avatar_upload': 'Or upload a square thumbnail to this workspace now (PNG, JPEG or WebP). Save to use it.',
+    'agent.avatar_failed': 'Could not upload the avatar. Choose a PNG, JPEG or WebP image up to 8 MiB.',
+    'xmpp.allowed_users': 'Allowed users',
+    'xmpp.create_policy': 'Create authorization policy for this channel',
+    'xmpp.allowed_users_help': 'Authorization uses peer groups for this channel. Add bare account JIDs to external_peers; ignore rules override grants. An empty list denies everyone. Bind the channel to an enabled agent separately.',
+    'xmpp.manage_peer_groups': 'Create or manage peer groups',
     'plugin_tls.title': "Plugin TLS credentials",
+    'http_credentials.user_password': "Username and password credentials",
+    'http_credentials.api_key': "API token credentials",
+    'http_credentials.name': "Alias",
+    'http_credentials.origin': "HTTPS origin",
+    'http_credentials.username': "Username",
+    'http_credentials.password': "Password",
+    'http_credentials.token': "API token",
+    'http_credentials.header': "Authentication header",
+    'http_credentials.add': "Add credential",
+    'http_credentials.load_failed': 'Could not load HTTP credentials. Refresh and check operator access.',
+    'http_credentials.saved_refresh_failed': 'The change was saved, but the list could not be refreshed. Refresh before making another change.',
+    'http_credentials.external_change': 'This alias changed in the saved configuration. Reload the daemon configuration before editing it again. No credential change was saved.',
+    'http_credentials.environment_controlled': 'This alias is controlled by the daemon environment. Change or remove its ZEROCLAW_http_request__scoped_credentials__ override and restart the daemon before editing it here. The requested change was not saved.',
+  'http_credentials.conflict': 'The configuration changed. The list was refreshed; review the current permissions and try again.',
+    'http_credentials.hint': "Grant HTTP Request access before using an alias. Credentials are sent only to the configured HTTPS origin.",
+    'http_credentials.grant': "Grant HTTP Request access",
+    'http_credentials.revoke': "Revoke HTTP Request access",
+    'http_credentials.empty': "No credentials configured.",
+    'http_credentials.unavailable': "This credential cannot be read. Delete it and create it again to restore access.",
     'plugin_tls.operator': "Plugin TLS credentials are available to authenticated operators.",
     'plugin_tls.saved': "Credential saved.",
     'plugin_tls.deleted': "Credential deleted.",
@@ -432,6 +472,9 @@ const translations: Record<Locale, Record<string, string>> = {
     "voice.help_limits": "Speech recognition requires HTTPS (or localhost), browser support and microphone permission. Available voices, including male voices, depend on what the system/browser provides; use Test voice to choose. Capture and chat reading stop when you switch conversation or hide the chat/tab.",
     "voice.help_identity": "Preferences are stored in ZeroClaw by paired-device ID, without browser preference storage. One browser may use one voice, another a different voice, and another may have voice disabled. Reloading preserves each device’s choices. A new pairing creates a new device identity with its own defaults.",
     "voice.settings": "Browser Voice and Audio",
+    "voice.account_browser": "This browser (signed-in account)",
+    "voice.oidc_setup": "Enable the microphone and speaker below, then choose and test an available voice.",
+    "voice.oidc_note": "Preferences are saved in this browser for the signed-in account.",
     "voice.device_note": "Preferences are saved in ZeroClaw for the selected device. Chat controls in this browser always use the record marked “this browser”.",
     "voice.dictation": "Show microphone / enable dictation",
     "voice.language": "Language",
@@ -648,7 +691,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'cron.no_configured_agents': "no configured agents",
     'cron.pause_resume_unsupported_error': "This daemon build can’t pause/resume jobs from the web yet — the cron API accepted the request but ignored the enabled change. Update the gateway (add `enabled` to CronPatchBody) and reload to enable it.",
     'cron.run_history': "Run history",
-    'cron.schedule_placeholder': "e.g. 0 0 * * * (cron expression)",
     'cron.select_channel': "select a channel...",
     'cron.show_recent_runs': "Show this job's recent runs",
     'cron.timezone_placeholder': "e.g. America/New_York",
@@ -1533,6 +1575,27 @@ const translations: Record<Locale, Record<string, string>> = {
     'agent.model_switching': 'Switching...',
     'agent.model_loading': 'Loading...',
     'agent.select_model': 'Select model',
+    'agent.codex_usage': 'Codex usage',
+    'agent.codex_usage_heading': 'Codex subscription usage',
+    'agent.codex_usage_check': 'Check Codex usage',
+    'agent.codex_usage_checking': 'Checking…',
+    'agent.codex_usage_busy': 'Available when this turn finishes.',
+    'agent.codex_usage_note': 'Share of your Codex subscription allowance used. This is not model token or cost reporting.',
+    'agent.codex_usage_five_hour': '5-hour window',
+    'agent.codex_usage_weekly': 'Weekly window',
+    'agent.codex_usage_used': '{percent}% used',
+    'agent.codex_usage_unknown': 'Unknown',
+    'agent.codex_usage_resets': 'Resets {time}',
+    'agent.codex_usage_checked': 'Last checked {time}',
+    'agent.codex_usage_route': 'Chat route: {route}',
+    'agent.codex_usage_p_switching': 'The model route is still being saved. Check again once it has switched.',
+    'agent.codex_usage_p_route_unavailable': 'This chat’s route could not be verified. Reconnect if the configuration changed. Prompt-dependent routes cannot be checked here.',
+    'agent.codex_usage_p_unsupported_route': "This chat's route is not a supported native Codex route.",
+    'agent.codex_usage_p_not_signed_in': 'The server has no usable Codex sign-in for this route.',
+    'agent.codex_usage_p_token_expired': "The server's Codex sign-in has expired. Refresh the server’s Codex sign-in, then check again.",
+    'agent.codex_usage_p_unavailable': 'Usage is unavailable right now. This is not zero usage.',
+    'agent.codex_usage_p_not_permitted': 'Not available for your account.',
+    'agent.codex_usage_p_request_failed': 'The check failed. This is not zero usage.',
     'agent.connection_closed': 'Connection closed unexpectedly',
     'agent.check_configuration': 'Please check your configuration',
     'agent.configuration_error': 'Configuration error',
@@ -1556,6 +1619,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'agent.session_delete': 'Delete conversation',
     'agent.session_delete_confirm': 'Delete “{name}”?',
     'agent.session_delete_failed': "Couldn't delete this conversation.",
+    'agent.session_close_failed': "Couldn't close this conversation.",
     'agent.session_loading': 'Loading conversation…',
     'agent.session_open_elsewhere': 'Open in another tab',
     'agent.sessions_not_stored': 'This gateway does not store conversations.',
@@ -1671,6 +1735,21 @@ const translations: Record<Locale, Record<string, string>> = {
     'cron.command': 'Command',
     'cron.command_required': 'Command',
     'cron.schedule_required': 'Schedule',
+    'cron.field_minute': 'Minute',
+    'cron.field_hour': 'Hour',
+    'cron.field_day': 'Day',
+    'cron.field_month': 'Month',
+    'cron.field_weekday': 'Week day',
+    'cron.field_placeholder': '* / */15 / 1-5',
+    'cron.field_hint': 'One field',
+    'cron.field_invalid': 'Enter a valid field value.',
+    'cron.schedule_assembled': 'Assembled expression',
+    'cron.schedule_readback': 'Meaning',
+    'cron.schedule_invalid': 'Invalid expression',
+    'cron.schedule_preserved_note': 'This schedule is outside the guided editor. Saving other fields will keep it unchanged.',
+    'cron.schedule_type_cron': 'Existing cron expression',
+    'cron.schedule_type_at': 'One-time schedule',
+    'cron.schedule_type_every': 'Recurring interval (milliseconds)',
     'cron.timezone': 'Timezone',
     'cron.runtime_local_timezone': 'Runtime local',
     'cron.next_run': 'Next Run',
@@ -1799,6 +1878,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'agent.conversation_ended': 'This conversation has ended. Its messages stay here; send a message to start a new conversation.',
     'agent.conversation_ends_with_page': 'This conversation ends when you leave or reload this page, or sign out.',
     'agent.turn_result_lost': 'The turn finished, but its result could not be displayed. You can continue this conversation.',
+    'agent.approval_action_unavailable': 'The approval action could not be accepted. If the approval remains visible, choose another action; otherwise, retry the turn if needed.',
     'agent.ready_status': 'Ready',
     'agent.conversation_started_over': 'This conversation started over. The agent no longer has the earlier messages.',
     'pairing.title': 'Device Pairing',
@@ -1890,6 +1970,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'dashboard.no_sessions_match': 'No sessions match the current search and filters',
     'dashboard.view_messages': 'View messages',
     'dashboard.delete_session': 'Delete session',
+    'dashboard.delete_unavailable': 'Delete this session through its owning interface',
     'dashboard.confirm_delete_session_prefix': 'Delete session',
     'dashboard.confirm_delete_suffix': '? This cannot be undone.',
     'dashboard.flip_transcript': 'Flip transcript order',
@@ -1995,6 +2076,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   tr: {
+    "voice.sample_text": "Merhaba. Bu, seçilen sesin bir örneğidir.",
     'sidebar.update_available': "Güncelleme mevcut",
     'upgrade.title': "Yükselt",
     'upgrade.current': "Geçerli",
@@ -2640,6 +2722,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   bn: {
+    "voice.sample_text": "নমস্কার। এটি নির্বাচিত কণ্ঠের একটি নমুনা।",
     'sidebar.update_available': "আপডেট উপলব্ধ",
     'upgrade.title': "আপগ্রেড",
     'upgrade.current': "বর্তমান",
@@ -2929,6 +3012,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   cs: {
+    "voice.sample_text": "Dobrý den. Toto je ukázka vybraného hlasu.",
     'sidebar.update_available': "Dostupná aktualizace",
     'upgrade.title': "Aktualizovat",
     'upgrade.current': "Aktuální",
@@ -3218,6 +3302,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   da: {
+    "voice.sample_text": "Hej. Dette er en prøve på den valgte stemme.",
     'sidebar.update_available': "Opdatering tilgængelig",
     'upgrade.title': "Opgrader",
     'upgrade.current': "Nuværende",
@@ -3851,6 +3936,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   el: {
+    "voice.sample_text": "Γεια σας. Αυτό είναι ένα δείγμα της επιλεγμένης φωνής.",
     'sidebar.update_available': "Διαθέσιμη ενημέρωση",
     'upgrade.title': "Αναβάθμιση",
     'upgrade.current': "Τρέχουσα",
@@ -4484,6 +4570,9 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   fi: {
+    'agent.avatar_upload': 'Voit myös lähettää työtilaan pienoiskuvan (PNG, JPEG tai WebP). Ota kuva käyttöön tallentamalla asetukset.',
+    'agent.avatar_failed': 'Profiilikuvan lataus epäonnistui. Valitse enintään 8 MiB:n PNG-, JPEG- tai WebP-kuva.',
+    "voice.sample_text": "Hei. Tämä on näyte valitusta äänestä.",
     'sidebar.update_available': "Päivitys saatavilla",
     'upgrade.title': "Päivitä",
     'upgrade.current': "Nykyinen",
@@ -5131,6 +5220,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   he: {
+    "voice.sample_text": "שלום. זוהי דוגמה לקול שנבחר.",
     'sidebar.update_available': "עדכון זמין",
     'upgrade.title': "שדרוג",
     'upgrade.current': "נוכחית",
@@ -5420,6 +5510,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   hi: {
+    "voice.sample_text": "नमस्ते। यह चुनी गई आवाज़ का एक नमूना है।",
     'sidebar.update_available': "अपडेट उपलब्ध",
     'upgrade.title': "अपग्रेड",
     'upgrade.current': "वर्तमान",
@@ -5709,6 +5800,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   hu: {
+    "voice.sample_text": "Üdvözlöm. Ez a kiválasztott hang mintája.",
     'sidebar.update_available': "Frissítés érhető el",
     'upgrade.title': "Frissítés",
     'upgrade.current': "Jelenlegi",
@@ -5998,6 +6090,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   id: {
+    "voice.sample_text": "Halo. Ini adalah contoh suara yang dipilih.",
     'sidebar.update_available': "Pembaruan tersedia",
     'upgrade.title': "Tingkatkan",
     'upgrade.current': "Saat ini",
@@ -6989,6 +7082,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   ko: {
+    "voice.sample_text": "안녕하세요. 선택한 음성의 예시입니다.",
     'sidebar.update_available': "업데이트 사용 가능",
     'upgrade.title': "업그레이드",
     'upgrade.current': "현재",
@@ -7278,6 +7372,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   nb: {
+    "voice.sample_text": "Hei. Dette er en prøve på den valgte stemmen.",
     'sidebar.update_available': "Oppdatering tilgjengelig",
     'upgrade.title': "Oppgrader",
     'upgrade.current': "Nåværende",
@@ -7567,6 +7662,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   nl: {
+    "voice.sample_text": "Hallo. Dit is een voorbeeld van de geselecteerde stem.",
     'sidebar.update_available': "Update beschikbaar",
     'upgrade.title': "Upgraden",
     'upgrade.current': "Huidige",
@@ -7856,6 +7952,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   pl: {
+    "voice.sample_text": "Dzień dobry. To jest próbka wybranego głosu.",
     'sidebar.update_available': "Dostępna aktualizacja",
     'upgrade.title': "Aktualizuj",
     'upgrade.current': "Bieżąca",
@@ -8145,7 +8242,26 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   pt: {
+    'xmpp.allowed_users': 'Usuários autorizados',
+    'xmpp.create_policy': 'Criar política de autorização para este canal',
+    'xmpp.allowed_users_help': 'A autorização usa os peer groups deste canal. Adicione JIDs de contas, sem recurso, em external_peers; regras ignore prevalecem. Uma lista vazia nega todos. Vincule o canal separadamente a um agente habilitado.',
+    'xmpp.manage_peer_groups': 'Criar ou gerenciar peer groups',
     'plugin_tls.title': "Credenciais TLS de plugins",
+    'http_credentials.user_password': "Credenciais de usuário e senha",
+    'http_credentials.api_key': "Credenciais de token de API",
+    'http_credentials.conflict': 'A configuração mudou. A lista foi atualizada; revise as permissões atuais e tente novamente.',
+    'http_credentials.name': "Nome da referência",
+    'http_credentials.origin': "Origem HTTPS",
+    'http_credentials.username': "Usuário",
+    'http_credentials.password': "Senha",
+    'http_credentials.token': "Token de API",
+    'http_credentials.header': "Cabeçalho de autenticação",
+    'http_credentials.add': "Adicionar credencial",
+    'http_credentials.hint': "Conceda acesso à ferramenta HTTP Request antes de usar o alias. A credencial é enviada apenas à origem HTTPS cadastrada.",
+    'http_credentials.grant': "Conceder acesso ao HTTP Request",
+    'http_credentials.revoke': "Revogar acesso do HTTP Request",
+    'http_credentials.empty': "Nenhuma credencial cadastrada.",
+    'http_credentials.unavailable': "Esta credencial não pode ser lida. Exclua e cadastre novamente para restaurar o acesso.",
     'plugin_tls.operator': "As credenciais TLS de plugins estão disponíveis para operadores autenticados.",
     'plugin_tls.saved': "Credencial salva.",
     'plugin_tls.deleted': "Credencial excluída.",
@@ -8183,6 +8299,9 @@ const translations: Record<Locale, Record<string, string>> = {
     "voice.help_limits": "O ditado exige HTTPS (ou localhost), navegador compatível e permissão para usar o microfone. As vozes disponíveis, inclusive masculinas, dependem do sistema/navegador; use Testar voz para escolher. O ditado e a leitura do chat param ao trocar de conversa ou ocultar o chat/a aba.",
     "voice.help_identity": "As preferências ficam no ZeroClaw por ID do dispositivo pareado, sem armazenamento de preferências no navegador. Um navegador pode usar uma voz, outro uma voz diferente e outro ficar com a voz desativada. Recarregar preserva as escolhas de cada dispositivo. Um novo pareamento cria outra identidade, com seus próprios padrões.",
     "voice.settings": "Voz e áudio do navegador",
+    "voice.account_browser": "Este navegador (conta conectada)",
+    "voice.oidc_setup": "Ative o microfone e o alto-falante abaixo. Depois escolha e teste uma voz disponível.",
+    "voice.oidc_note": "As preferências ficam neste navegador para a conta conectada.",
     "voice.device_note": "As preferências são salvas no ZeroClaw para o dispositivo selecionado. Os botões de fala deste navegador sempre usam o registro identificado como “este navegador”.",
     "voice.dictation": "Mostrar microfone / habilitar ditado",
     "voice.language": "Idioma",
@@ -8516,6 +8635,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   ro: {
+    "voice.sample_text": "Bună ziua. Acesta este un exemplu al vocii selectate.",
     'sidebar.update_available': "Actualizare disponibilă",
     'upgrade.title': "Actualizează",
     'upgrade.current': "Curentă",
@@ -9163,6 +9283,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   sv: {
+    "voice.sample_text": "Hej. Det här är ett prov på den valda rösten.",
     'sidebar.update_available': "Uppdatering tillgänglig",
     'upgrade.title': "Uppgradera",
     'upgrade.current': "Nuvarande",
@@ -9452,6 +9573,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   th: {
+    "voice.sample_text": "สวัสดี นี่คือตัวอย่างเสียงที่เลือก",
     'sidebar.update_available': "มีอัปเดต",
     'upgrade.title': "อัปเกรด",
     'upgrade.current': "ปัจจุบัน",
@@ -9741,6 +9863,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   tl: {
+    "voice.sample_text": "Kumusta. Ito ay halimbawa ng napiling boses.",
     'sidebar.update_available': "May available na update",
     'upgrade.title': "I-upgrade",
     'upgrade.current': "Kasalukuyan",
@@ -10030,6 +10153,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   uk: {
+    "voice.sample_text": "Вітаю. Це зразок вибраного голосу.",
     'sidebar.update_available': "Доступне оновлення",
     'upgrade.title': "Оновити",
     'upgrade.current': "Поточна",
@@ -10319,6 +10443,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   ur: {
+    "voice.sample_text": "سلام۔ یہ منتخب آواز کا ایک نمونہ ہے۔",
     'sidebar.update_available': "اپ ڈیٹ دستیاب ہے",
     'upgrade.title': "اپ گریڈ",
     'upgrade.current': "موجودہ",
@@ -10608,6 +10733,7 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   vi: {
+    "voice.sample_text": "Xin chào. Đây là mẫu của giọng đã chọn.",
     'sidebar.update_available': "Có bản cập nhật",
     'upgrade.title': "Nâng cấp",
     'upgrade.current': "Hiện tại",

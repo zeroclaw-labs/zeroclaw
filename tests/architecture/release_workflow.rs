@@ -1404,7 +1404,7 @@ fn assert_manual_qualification_wiring(manual: &str) {
         assert!(job.contains("needs: [release-tool-smoke"));
         assert!(job.contains("if: ${{ inputs.qualification_profile == 'stable-gnu-ubuntu22' }}"));
         assert!(job.contains("dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537"));
-        assert!(job.contains("toolchain: 1.98.0"));
+        assert!(job.contains("toolchain: 1.100.1"));
         assert!(!job.contains("CARGO_INCREMENTAL:"));
         let receipt_header = match role {
             "web" => "      - name: Record same-run web inputs\n",
@@ -1417,7 +1417,7 @@ fn assert_manual_qualification_wiring(manual: &str) {
         assert!(!receipt.contains(".removeprefix("));
         let cache = yaml_block(
             job,
-            "      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2\n",
+            "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3\n",
         );
         let prefix = match role {
             "build" => "          prefix-key: ${{ matrix.os }}-${{ matrix.target }}\n",
@@ -1518,7 +1518,7 @@ fn stable_and_qualification_builds_share_the_actual_cache_prefix() {
     let release = workflow("release-stable-manual.yml");
     let manual = workflow("cross-platform-build-manual.yml");
     let cache_header =
-        "      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2\n";
+        "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3\n";
     let stable_cache = yaml_block(yaml_block(&release, "  build:\n"), cache_header);
     let qualifier_cache = yaml_block(yaml_block(&manual, "  stable-gnu-build:\n"), cache_header);
     let stable_prefix = yaml_block(stable_cache, "        with:\n")
@@ -1893,7 +1893,7 @@ fn assert_arm64_baseline_wiring(manual: &str) {
         upload.trim_end(),
         r##"        if: matrix.target == 'aarch64-unknown-linux-gnu'
         timeout-minutes: 2
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: runner-baseline-gnu-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -1974,7 +1974,7 @@ fn gnu_arm64_runner_baseline_wiring_refuses_scope_upload_and_budget_mutants() {
             "          if-no-files-found: warn\n",
         ),
         (
-            "        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1\n",
+            "        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2\n",
             "        uses: actions/upload-artifact@main\n",
         ),
         ("READ_LIMIT = 4096", "READ_LIMIT = 8192"),

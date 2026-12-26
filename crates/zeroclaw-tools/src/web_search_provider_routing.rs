@@ -68,6 +68,7 @@ mod tests {
     const FIRECRAWL_PROVIDER: &str = "firecrawl";
     const AUTOM_PROVIDER: &str = "autom";
     const SOFYA_PROVIDER: &str = "sofya";
+    const SEARCHAPI_PROVIDER: &str = "searchapi";
 
     #[test]
     fn resolve_aliases_to_duckduckgo() {
@@ -181,6 +182,20 @@ mod tests {
     }
 
     #[test]
+    fn resolves_contextdev_only_when_selected() {
+        for alias in ["contextdev", " Context.dev ", "context-dev", "context_dev"] {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::ContextDev);
+            assert_eq!(resolved.canonical_provider, "contextdev");
+            assert!(!resolved.used_fallback);
+        }
+        assert_eq!(
+            resolve_web_search_provider("default").route,
+            WebSearchProviderRoute::DuckDuckGo
+        );
+    }
+
+    #[test]
     fn resolves_parallel() {
         assert_eq!(
             resolve_web_search_provider("parallel").route,
@@ -237,12 +252,32 @@ mod tests {
     }
 
     #[test]
+    fn resolve_aliases_to_searchapi() {
+        for alias in ["searchapi", "searchapi-io", "searchapi_io", " SearchApi "] {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::SearchApi);
+            assert_eq!(resolved.canonical_provider, SEARCHAPI_PROVIDER);
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
     fn resolve_aliases_to_perplexity() {
         let perplexity_aliases = ["perplexity", "perplexity-search", "perplexity_search"];
         for alias in perplexity_aliases {
             let resolved = resolve_web_search_provider(alias);
             assert_eq!(resolved.route, WebSearchProviderRoute::Perplexity);
             assert_eq!(resolved.canonical_provider, "perplexity");
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
+    fn resolve_aliases_to_exa() {
+        for alias in ["exa", " Exa ", "exa-search", "exa_search"] {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::Exa);
+            assert_eq!(resolved.canonical_provider, "exa");
             assert!(!resolved.used_fallback);
         }
     }

@@ -296,6 +296,7 @@ mod approval {
         pub destination: String,
         pub registration: Arc<()>,
         pub message_id: Option<String>,
+        pub strict_session_prompt_approval: bool,
     }
 
     #[derive(Default)]
@@ -310,6 +311,7 @@ mod approval {
             sender: tokio::sync::oneshot::Sender<ChannelApprovalResponse>,
             destination: String,
             registration: Arc<()>,
+            strict_session_prompt_approval: bool,
             mut generate: impl FnMut() -> String,
         ) -> anyhow::Result<String> {
             for _ in 0..16 {
@@ -324,6 +326,7 @@ mod approval {
                         destination,
                         registration,
                         message_id: None,
+                        strict_session_prompt_approval,
                     },
                 );
                 return Ok(token);
@@ -376,6 +379,11 @@ mod approval {
                 return PendingApprovalResolution::NotFound;
             };
             if !responder_allowed || destination.is_empty() || pending.destination != destination {
+                return PendingApprovalResolution::Rejected;
+            }
+            if pending.strict_session_prompt_approval
+                && response == ChannelApprovalResponse::AlwaysApprove
+            {
                 return PendingApprovalResolution::Rejected;
             }
             let Some(pending) = self.pending.remove(token) else {
@@ -487,6 +495,15 @@ mod approval {
         bot_user_id: Option<&matrix_sdk::ruma::UserId>,
         typed_instructions: bool,
     ) -> String {
+        if zeroclaw_api::is_strict_session_prompt_approval(request) {
+            return crate::util::build_approve_deny_approval_prompt_with_policy(
+                token,
+                &request.tool_name,
+                &request.arguments_summary,
+                request.position_counter(),
+                true,
+            );
+        }
         let tool_name = super::approval_args::inert(&request.tool_name);
         let arguments = super::approval_args::inert(&request.arguments_summary);
         if bot_user_id.is_none() {
@@ -665,10 +682,19 @@ mod approval {
 
     /// Build the outbound `SendMessage` for an approval prompt: the rendered
     /// prompt text to the requesting recipient, with voice synthesis
-    /// suppressed. Kept as a small, pure helper so tests can assert its shape
-    /// (recipient, voice suppression) without standing up a live client.
-    pub(super) fn build_prompt_message(prompt: String, recipient: &str) -> SendMessage {
-        SendMessage::new(prompt, recipient).suppress_voice()
+    /// suppressed and inline attachments off, so a file marker in the tool's
+    /// arguments is shown to the operator rather than uploaded. Kept as a
+    /// small, pure helper so tests can assert its shape (recipient, voice
+    /// suppression) without standing up a live client.
+    pub(super) fn build_prompt_message(
+        prompt: String,
+        recipient: &str,
+        thread_ts: Option<String>,
+    ) -> SendMessage {
+        SendMessage::new(prompt, recipient)
+            .in_thread(thread_ts)
+            .suppress_voice()
+            .with_inline_attachments(false)
     }
 
     /// Try to parse an approval reply. Returns `Some((token, response))` if the
@@ -2493,7 +2519,7 @@ mod client {
 // ─── inbound ───────────────────────────────────────────────────────────────
 mod inbound {
     use std::{
-        collections::HashSet,
+        collections::{HashMap, HashSet},
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -2506,9 +2532,10 @@ mod inbound {
         config::SyncSettings,
         event_handler::RawEvent,
         ruma::{
-            OwnedEventId, OwnedUserId, UserId,
+            OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
             events::{
                 AnySyncTimelineEvent,
+                direct::DirectEventContent,
                 reaction::{OriginalSyncReactionEvent, ReactionEventContent},
                 relation::Annotation,
                 room::{
@@ -2550,6 +2577,16 @@ mod inbound {
         /// could not be decrypted. Tracked so the bot reacts ❓ exactly once
         /// per event across sync catchup deliveries.
         pub undecryptable_seen: Arc<TokioMutex<HashSet<OwnedEventId>>>,
+        /// SDK client for outbound side-effects that must bypass the
+        /// orchestrator (the owner notice DM). `None` in unit tests that
+        /// drive `handle_message` without a logged-in client.
+        pub client: Option<Client>,
+        /// Shared with [`super::MatrixChannel`]: DM room cache for the owner
+        /// notice, keyed by the configured owner user ID.
+        pub owner_notice_room: Arc<TokioMutex<Option<(String, OwnedRoomId)>>>,
+        /// Shared with [`super::MatrixChannel`]: owner-notice throttle map.
+        pub owner_notice_throttle:
+            Arc<std::sync::Mutex<HashMap<(String, String), std::time::Instant>>>,
     }
 
     /// Register the inbound event handlers on `client`. The returned guards
@@ -2936,6 +2973,266 @@ mod inbound {
         }
     }
 
+    /// Minimum interval between owner notices for the same (sender, room)
+    /// pair. Matrix has no transport-level flood gate (unlike Telegram's Bot
+    /// API), so the channel throttles its own notices — without this a
+    /// determined spammer could turn the operator's DM into a firehose.
+    const OWNER_NOTICE_THROTTLE: Duration = Duration::from_secs(300);
+
+    /// Sliding-window throttle admission: returns true (and records `now`)
+    /// when both the (sender, room) pair and the per-alias aggregate are
+    /// outside the [`OWNER_NOTICE_THROTTLE`] window, false otherwise.
+    ///
+    /// The per-pair slot alone cannot bound the operator's DM: a spammer
+    /// rotating senders (or rooms) would keep every pair inside its own
+    /// budget while the total flow to the owner stays a firehose. The
+    /// aggregate slot caps the whole alias at one notice per window. It
+    /// lives in the same map under `(alias, "")` — a real pair can never
+    /// collide with it because a room id is never empty. The map stays
+    /// bounded in practice because every admission rewrites its slot and
+    /// keys are only created by real turn-away events.
+    pub(super) fn owner_notice_throttle_admits(
+        throttle: &mut HashMap<(String, String), std::time::Instant>,
+        alias: &str,
+        sender: &str,
+        room_id: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        let pair = (sender.to_string(), room_id.to_string());
+        let aggregate = (alias.to_string(), String::new());
+        let pair_ready = match throttle.get(&pair) {
+            Some(last) => now.duration_since(*last) >= OWNER_NOTICE_THROTTLE,
+            None => true,
+        };
+        let aggregate_ready = match throttle.get(&aggregate) {
+            Some(last) => now.duration_since(*last) >= OWNER_NOTICE_THROTTLE,
+            None => true,
+        };
+        if !pair_ready || !aggregate_ready {
+            return false;
+        }
+        throttle.insert(pair, now);
+        throttle.insert(aggregate, now);
+        true
+    }
+
+    /// Bounded single-line preview of the turned-away message for the owner
+    /// notice: whitespace-collapsed, `PREVIEW_MAX_CHARS` cap with an
+    /// ellipsis — the same contract as the Telegram owner notice.
+    pub(super) fn owner_notice_preview(body: &str) -> String {
+        const PREVIEW_MAX_CHARS: usize = 160;
+        let collapsed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut preview: String = collapsed.chars().take(PREVIEW_MAX_CHARS).collect();
+        if collapsed.chars().count() > PREVIEW_MAX_CHARS {
+            preview.push('…');
+        }
+        preview
+    }
+
+    /// Compose the operator-facing heads-up for a message the sender
+    /// allowlist turned away. The authorization hint is static copy: Matrix
+    /// admits users through `peer_groups` configuration, so unlike the
+    /// Telegram notice there is no bind command to name.
+    pub(super) fn compose_owner_notice(
+        sender: &str,
+        room_id: &str,
+        preview: &str,
+        alias: &str,
+    ) -> String {
+        zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+            "channel-matrix-unauthorized-owner-notice",
+            &[
+                ("sender", sender),
+                ("room", room_id),
+                ("preview", preview),
+                ("alias", alias),
+            ],
+        )
+    }
+
+    /// Gate and compose an owner notice for a turned-away sender. Returns
+    /// `(notice, owner, client)` when the alias configures `owner_user_id`
+    /// (non-blank), the (sender, room) pair is outside the throttle window,
+    /// and a logged-in client is available; `None` otherwise, in which case
+    /// the drop stays exactly as silent as before this feature.
+    pub(super) fn prepare_owner_notice(
+        ctx: &HandlerCtx,
+        sender: &str,
+        room_id: &str,
+        body: &str,
+    ) -> Option<(String, String, Client)> {
+        let owner = ctx.config.owner_user_id.as_deref()?.trim();
+        if owner.is_empty() {
+            return None;
+        }
+        {
+            let mut throttle = ctx.owner_notice_throttle.lock().ok()?;
+            if !owner_notice_throttle_admits(
+                &mut throttle,
+                &ctx.alias,
+                sender,
+                room_id,
+                std::time::Instant::now(),
+            ) {
+                return None;
+            }
+        }
+        let notice = compose_owner_notice(sender, room_id, &owner_notice_preview(body), &ctx.alias);
+        let client = ctx.client.clone()?;
+        Some((notice, owner.to_string(), client))
+    }
+
+    /// Prepare a replacement for the account's direct-room mapping only
+    /// when the existing account data can be read and decoded. A successful
+    /// lookup with no event is the only case that starts with an empty map.
+    pub(super) fn owner_notice_direct_mapping(
+        current: matrix_sdk::Result<Option<Raw<DirectEventContent>>>,
+        user_id: &UserId,
+        room_id: &RoomId,
+    ) -> anyhow::Result<DirectEventContent> {
+        let mut direct = current?
+            .map(|raw| raw.deserialize())
+            .transpose()?
+            .unwrap_or_default();
+        // Replace only the owner's entry: it may hold a stale room the
+        // owner left. Keep every other user's DM classification intact.
+        direct.insert(user_id.to_owned().into(), vec![room_id.to_owned()]);
+        Ok(direct)
+    }
+
+    /// Resolve the persisted owner DM when its delivery is still appropriate.
+    async fn reusable_owner_dm(client: &Client, owner: &UserId) -> Option<Room> {
+        use matrix_sdk::{RoomMemberships, ruma::events::room::member::MembershipState};
+
+        let room = client.get_dm_room(owner)?;
+        let member = room.get_member(owner).await.ok()??;
+        match member.membership() {
+            MembershipState::Join => Some(room),
+            MembershipState::Invite => {
+                // The owner cannot read the room yet. Only reuse a pending
+                // DM containing the bot and the owner as its active participants.
+                let bot = client.user_id()?;
+                let members = room.members(RoomMemberships::ACTIVE).await.ok()?;
+                let private = members.len() == 2
+                    && members
+                        .iter()
+                        .all(|member| member.user_id() == bot || member.user_id() == owner);
+                private.then_some(room)
+            }
+            _ => None,
+        }
+    }
+
+    /// Deliver the owner heads-up DM off the serial inbound loop. Reuses the
+    /// cached DM room while it still belongs to the configured owner, falls
+    /// back to an existing DM with that user, and creates one (`is_direct`,
+    /// encrypted when the SDK's e2e feature is on) as a last resort. Any
+    /// failure is logged as a failure event — never silently dropped — and
+    /// never re-fires anything at the turned-away sender, who by design
+    /// receives no public stub.
+    async fn deliver_owner_notice(
+        client: Client,
+        room_cache: Arc<TokioMutex<Option<(String, OwnedRoomId)>>>,
+        owner: String,
+        notice: String,
+        alias: String,
+    ) {
+        let result = async {
+            let user_id: OwnedUserId = owner.parse().map_err(|e| {
+                anyhow::Error::msg(format!(
+                    "matrix: owner_user_id {owner:?} is not a valid MXID: {e}"
+                ))
+            })?;
+            let room = {
+                let mut cache = room_cache.lock().await;
+                let cached = cache
+                    .as_ref()
+                    .filter(|(cached_owner, _)| cached_owner == &owner)
+                    .and_then(|(_, room_id)| client.get_room(room_id));
+                match cached {
+                    Some(room) => room,
+                    None => {
+                        // `get_dm_room` resolves through the persisted
+                        // `m.direct` account data, which can point at a room
+                        // the owner already left (typical after a bot
+                        // restart): a notice sent there would land in a room
+                        // the owner no longer reads, with no error. Reuse a
+                        // DM with a joined owner or a safe pending invitation.
+                        let existing = reusable_owner_dm(&client, &user_id).await;
+                        let room =
+                            match existing {
+                                Some(room) => room,
+                                None => {
+                                    let room = client.create_dm(&user_id).await.map_err(|e| {
+                                        anyhow::Error::msg(format!(
+                                            "matrix: failed to create owner DM: {e}"
+                                        ))
+                                    })?;
+                                    // Classify the fresh room as a DM in the
+                                    // bot's account data: the homeserver does
+                                    // not manage `m.direct`, so without this
+                                    // clients (Element) render the owner notice
+                                    // room as an ordinary room instead of under
+                                    // People. Best-effort — a failure here only
+                                    // degrades presentation, never the notice.
+                                    let account = client.account();
+                                    let result: anyhow::Result<()> = async {
+                                        let direct = owner_notice_direct_mapping(
+                                            account.account_data::<DirectEventContent>().await,
+                                            &user_id,
+                                            room.room_id(),
+                                        )?;
+                                        account.set_account_data(direct).await?;
+                                        Ok(())
+                                    }
+                                    .await;
+                                    if let Err(e) = result {
+                                        ::zeroclaw_log::record!(
+                                            WARN,
+                                            ::zeroclaw_log::Event::new(
+                                                module_path!(),
+                                                ::zeroclaw_log::Action::Note
+                                            )
+                                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                            .with_attrs(::serde_json::json!({
+                                                "error": e.to_string(),
+                                            })),
+                                            "matrix: failed to mark owner DM as direct"
+                                        );
+                                    }
+                                    room
+                                }
+                            };
+                        *cache = Some((owner.clone(), room.room_id().to_owned()));
+                        room
+                    }
+                }
+            };
+            room.send(
+                matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(
+                    &notice,
+                ),
+            )
+            .await
+            .map_err(|e| anyhow::Error::msg(format!("matrix: owner notice send failed: {e}")))?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(err) = result {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "alias": alias,
+                        "owner": owner,
+                        "error": err.to_string(),
+                    })),
+                "matrix: owner notice delivery failed; owner was not notified"
+            );
+        }
+    }
+
     async fn handle_message(
         ctx: HandlerCtx,
         ev: OriginalSyncRoomMessageEvent,
@@ -2971,6 +3268,29 @@ mod inbound {
             // Isolation-gate drops are security-relevant: they must be
             // visible at the default log level, or a misconfigured gate is
             // indistinguishable from a dead channel.
+            //
+            // Owner heads-up: unlike Telegram's public stub, a Matrix
+            // turn-away is invisible to everyone, so when the alias
+            // configures `owner_user_id` the operator gets a throttled DM
+            // naming the sender, the room, and a bounded preview. Composed
+            // inline (deterministic for tests); the DM round-trips off the
+            // serial inbound loop so a slow homeserver cannot head-of-line
+            // block authorized traffic behind a rejected one.
+            if let Some((notice, owner, client)) =
+                prepare_owner_notice(&ctx, sender, room_id, &body)
+            {
+                let delivery = deliver_owner_notice(
+                    client,
+                    ctx.owner_notice_room.clone(),
+                    owner,
+                    notice,
+                    ctx.alias.clone(),
+                );
+                #[cfg(test)]
+                delivery.await;
+                #[cfg(not(test))]
+                let _delivery_task = ::zeroclaw_spawn::spawn!(delivery);
+            }
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -3726,6 +4046,89 @@ mod inbound {
         })?;
         manager.transcribe(&bytes, file_name).await.map(Some)
     }
+
+    #[cfg(test)]
+    mod owner_notice_delivery_tests {
+        use super::*;
+        use matrix_sdk::ruma::{event_id, events::room::member::MembershipState};
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use matrix_sdk_test::{JoinedRoomBuilder, TestRoom, User, event_factory::EventFactory};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        #[tokio::test]
+        async fn cold_cache_reuses_joined_or_private_pending_owner_dm() {
+            let owner = User::Carol;
+            let user_id: &UserId = owner.into();
+            let room_id: &RoomId = TestRoom::Default.into();
+            for (membership, other_member, reuse) in [
+                (MembershipState::Join, None, true),
+                (MembershipState::Invite, None, true),
+                (MembershipState::Leave, None, false),
+                (MembershipState::Invite, Some(MembershipState::Join), false),
+                (
+                    MembershipState::Invite,
+                    Some(MembershipState::Invite),
+                    false,
+                ),
+            ] {
+                let matrix = MatrixMockServer::new().await;
+                let client = matrix.client_builder().build().await;
+                let event = EventFactory::new().room(room_id).sender(User::Default);
+                let mut room = JoinedRoomBuilder::new(room_id)
+                    .add_state_event(event.member(User::Default))
+                    .add_state_event(event.member(owner).membership(membership.clone()));
+                let mut members = vec![
+                    event.member(User::Default).into_raw(),
+                    event.member(owner).membership(membership).into_raw(),
+                ];
+                if let Some(state) = other_member {
+                    room = room.add_state_event(event.member(User::Bob).membership(state.clone()));
+                    members.push(event.member(User::Bob).membership(state).into_raw());
+                }
+                matrix
+                    .mock_sync()
+                    .ok_and_run(&client, |builder| {
+                        builder.add_joined_room(room).add_global_account_data(
+                            event.direct().add_user(owner, TestRoom::Default),
+                        );
+                    })
+                    .await;
+                assert_eq!(client.get_dm_room(user_id).unwrap().room_id(), room_id);
+                matrix.mock_get_members().ok(members).mount().await;
+                matrix.mock_room_state_encryption().plain().mount().await;
+                matrix
+                    .mock_room_send()
+                    .for_room(room_id)
+                    .ok(event_id!("$owner-notice"))
+                    .expect(if reuse { 1 } else { 0 })
+                    .mount()
+                    .await;
+                Mock::given(method("POST"))
+                    .and(path("/_matrix/client/v3/createRoom"))
+                    .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                        "errcode": "M_FORBIDDEN", "error": "test prevents actual room creation"
+                    })))
+                    .expect(if reuse { 0 } else { 1 })
+                    .mount(matrix.server())
+                    .await;
+
+                let cache = Arc::new(TokioMutex::new(None));
+                deliver_owner_notice(
+                    client,
+                    Arc::clone(&cache),
+                    user_id.to_string(),
+                    "owner notice".to_owned(),
+                    "matrix.test".to_owned(),
+                )
+                .await;
+                assert_eq!(
+                    cache.lock().await.as_ref().map(|(_, id)| id.as_str()),
+                    reuse.then(|| room_id.as_str())
+                );
+            }
+        }
+    }
 }
 
 /// Registers every configured provider — legacy `[transcription]` and typed
@@ -4393,11 +4796,24 @@ mod outbound {
         })
     }
 
+    /// The text to send for `message` and the markers to deliver from it.
+    /// With inline attachments off, the content is sent as written and no
+    /// marker is taken from it.
+    pub(super) fn outbound_text_and_markers(
+        message: &SendMessage,
+    ) -> (String, Vec<markers::Marker>) {
+        if message.inline_attachments {
+            markers::parse(&message.content)
+        } else {
+            (message.content.clone(), Vec::new())
+        }
+    }
+
     pub(super) async fn send(outbox: &Outbox<'_>, message: &SendMessage) -> Result<OwnedEventId> {
         let room =
             resolve_joined_room(outbox.client, outbox.alias_cache, &message.recipient).await?;
 
-        let (text, ms) = markers::parse(&message.content);
+        let (text, ms) = outbound_text_and_markers(message);
 
         // Build the thread anchor used by both attachment uploads and the
         // text reply, so attachments live in the same thread instead of
@@ -5114,6 +5530,17 @@ pub struct MatrixChannel {
     bot_display_name: Arc<TokioRwLock<Option<String>>>,
     initial_sync_done: Arc<AtomicBool>,
     undecryptable_seen: Arc<TokioMutex<HashSet<OwnedEventId>>>,
+    /// Cached DM room for the configured owner-notice target: `(owner_user_id,
+    /// room_id)`. Refreshed when the configured owner changes, so switching
+    /// `owner_user_id` re-targets the notice instead of writing into the
+    /// previous owner's DM.
+    owner_notice_room: Arc<TokioMutex<Option<(String, OwnedRoomId)>>>,
+    /// Sliding-window throttle timestamps for owner notices, keyed by
+    /// `(sender, room_id)`: at most one notice per pair per
+    /// [`inbound::OWNER_NOTICE_THROTTLE`]. Matrix has no transport-level
+    /// flood gate like Telegram's, so without this a determined spammer
+    /// would turn the operator's DM into a firehose.
+    owner_notice_throttle: Arc<std::sync::Mutex<HashMap<(String, String), std::time::Instant>>>,
     /// Resolved `ack_reactions` for this Matrix instance — the
     /// per-channel `MatrixConfig.ack_reactions` override falls back to
     /// `[channels].ack_reactions` here at construction time, so the
@@ -5131,7 +5558,7 @@ impl MatrixChannel {
         room_id: &OwnedRoomId,
         event_id: &OwnedEventId,
         still_live: bool,
-        recipient: &str,
+        prompt: &SendMessage,
         token: &str,
     ) {
         let attrs = || {
@@ -5147,8 +5574,7 @@ impl MatrixChannel {
             let (failed_tx, failed_rx) = oneshot::channel();
             let fallback = async {
                 if failed_rx.await.is_ok() {
-                    self.send_hidden_typed_commands(client, recipient, token)
-                        .await;
+                    self.send_hidden_typed_commands(client, prompt, token).await;
                 }
             };
             tokio::join!(
@@ -5187,19 +5613,19 @@ impl MatrixChannel {
                     .with_attrs(attrs()),
                 "matrix: approval room missing; skipping reactions"
             );
-            self.send_hidden_typed_commands(client, recipient, token)
-                .await;
+            self.send_hidden_typed_commands(client, prompt, token).await;
         }
     }
 
     /// Sends the typed approval commands when `approval_typed_instructions`
     /// left them out of the prompt. Failure is logged; the prompt stands.
-    async fn send_hidden_typed_commands(&self, client: &Client, recipient: &str, token: &str) {
+    async fn send_hidden_typed_commands(&self, client: &Client, prompt: &SendMessage, token: &str) {
         if self.config.approval_typed_instructions {
             return;
         }
         let reply = crate::util::build_approve_deny_reply_instruction(token);
-        let message = approval::build_prompt_message(reply, recipient);
+        let recipient = &prompt.recipient;
+        let message = approval::build_prompt_message(reply, recipient, prompt.thread_ts.clone());
         if let Err(error) = outbound::send(&self.outbox(client), &message).await {
             ::zeroclaw_log::record!(
                 WARN,
@@ -5256,6 +5682,10 @@ impl MatrixChannel {
             bot_display_name: Arc::new(TokioRwLock::new(None)),
             initial_sync_done: Arc::new(AtomicBool::new(false)),
             undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+            owner_notice_room: Arc::new(TokioMutex::new(None)),
+            owner_notice_throttle: Arc::new(
+                std::sync::Mutex::new(std::collections::HashMap::new()),
+            ),
             ack_reactions,
         })
     }
@@ -5785,6 +6215,9 @@ impl Channel for MatrixChannel {
             bot_display_name: self.bot_display_name.clone(),
             initial_sync_done: self.initial_sync_done.clone(),
             undecryptable_seen: self.undecryptable_seen.clone(),
+            client: Some(client.clone()),
+            owner_notice_room: self.owner_notice_room.clone(),
+            owner_notice_throttle: self.owner_notice_throttle.clone(),
         };
         inbound::run_sync_loop(client, ctx).await
     }
@@ -5812,6 +6245,11 @@ impl Channel for MatrixChannel {
             let _ = room.typing_notice(false).await;
         }
         Ok(())
+    }
+
+    /// Outbound attachments are uploaded to the room, in the reply's thread.
+    fn supports_outbound_attachments(&self) -> bool {
+        true
     }
 
     fn supports_draft_updates(&self) -> bool {
@@ -6375,6 +6813,8 @@ impl Channel for MatrixChannel {
         request: &ChannelApprovalRequest,
     ) -> Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
         let client = self.ensure_client().await?;
+        let strict_session_prompt_approval =
+            zeroclaw_api::is_strict_session_prompt_approval(request);
         let room_id = client::resolve_room(client, &self.alias_cache, recipient).await?;
         let destination = room_id.to_string();
         let (tx, rx) = oneshot::channel();
@@ -6383,6 +6823,7 @@ impl Channel for MatrixChannel {
             tx,
             destination,
             Arc::clone(&registration),
+            strict_session_prompt_approval,
             approval::generate_token_default,
         )?;
         let mut guard = approval::Guard::new(
@@ -6397,20 +6838,47 @@ impl Channel for MatrixChannel {
             self.config.approval_typed_instructions,
         );
 
-        let send_msg = approval::build_prompt_message(prompt, recipient);
-        let event_id = match outbound::send(&self.outbox(client), &send_msg).await {
+        let send_msg = approval::build_prompt_message(prompt, recipient, request.thread_ts.clone());
+        let send_result = if strict_session_prompt_approval {
+            // The proposed text is approval data, not an outbound instruction:
+            // bypass marker expansion, Markdown rendering and body truncation.
+            async {
+                let room =
+                    outbound::resolve_joined_room(client, &self.alias_cache, recipient).await?;
+                let mut content =
+                    matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(
+                        &send_msg.content,
+                    );
+                if let Some(anchor) =
+                    outbound::thread_anchor_from_message(&self.outbox(client), &send_msg)
+                {
+                    use matrix_sdk::ruma::events::{relation::Thread, room::message::Relation};
+                    content.relates_to =
+                        Some(Relation::Thread(Thread::plain(anchor.clone(), anchor)));
+                }
+                // An explicit empty mention set also disables legacy push rules
+                // that could interpret proposed @room text as a notification.
+                content.mentions = Some(matrix_sdk::ruma::events::Mentions::new());
+                Ok(room.send(content).await?.response.event_id)
+            }
+            .await
+        } else {
+            outbound::send(&self.outbox(client), &send_msg).await
+        };
+        let event_id = match send_result {
             Ok(event_id) => event_id,
             Err(e) => {
                 guard.remove().await;
                 return Err(e);
             }
         };
-        let still_live =
-            self.pending_approvals
-                .lock()
-                .await
-                .bind(&token, &registration, event_id.to_string());
-        if !still_live {
+        let still_live = !strict_session_prompt_approval
+            && self.pending_approvals.lock().await.bind(
+                &token,
+                &registration,
+                event_id.to_string(),
+            );
+        if !strict_session_prompt_approval && !still_live {
             ::zeroclaw_log::record!(
                 DEBUG,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -6425,10 +6893,12 @@ impl Channel for MatrixChannel {
         // Catch-up and seeding must not delay a typed answer or stretch the
         // timeout. Dropping the request cancels both alongside the decision wait.
         let seed = async {
-            self.prepare_approval_reactions(
-                client, &room_id, &event_id, still_live, recipient, &token,
-            )
-            .await;
+            if !strict_session_prompt_approval {
+                self.prepare_approval_reactions(
+                    client, &room_id, &event_id, still_live, &send_msg, &token,
+                )
+                .await;
+            }
             std::future::pending().await
         };
 
@@ -6484,6 +6954,168 @@ fn streaming_key(recipient: &str, message_id: &str) -> Result<streaming::DraftKe
 // ─── tests ─────────────────────────────────────────────────────────────────
 #[cfg(test)]
 mod tests {
+    mod strict_approval_delivery {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use matrix_sdk::ruma::{event_id, room_id};
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use zeroclaw_api::channel::{
+            ApprovalSource, Channel, ChannelApprovalRequest, ChannelApprovalResponse,
+        };
+        use zeroclaw_config::schema::MatrixConfig;
+
+        use super::super::MatrixChannel;
+
+        /// A refused SDK send releases the pending token rather than parking it.
+        #[tokio::test]
+        async fn strict_preview_send_failure_removes_pending() {
+            use wiremock::matchers::{method, path_regex};
+            use wiremock::{Mock, ResponseTemplate};
+
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.mock_room_state_encryption().plain().mount().await;
+            let room_id = room_id!("!approval:localhost");
+            matrix.sync_joined_room(&client, room_id).await;
+            Mock::given(method("PUT"))
+                .and(path_regex(r"/send/m\.room\.message/"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(
+                    serde_json::json!({"errcode": "M_BAD_JSON", "error": "synthetic rejection"}),
+                ))
+                .expect(1)
+                .mount(matrix.server())
+                .await;
+            let workspace = tempfile::TempDir::new().expect("synthetic workspace");
+            let channel = MatrixChannel::new(
+                MatrixConfig {
+                    homeserver: matrix.server().uri(),
+                    access_token: Some("test-token".into()),
+                    ..MatrixConfig::default()
+                },
+                "approval-test",
+                Arc::new(Vec::new),
+                workspace.path().to_path_buf(),
+            )
+            .expect("Matrix channel");
+            assert!(channel.client.set(client).is_ok());
+            let request = ChannelApprovalRequest {
+                tool_name: "session_prompt_set".into(),
+                arguments_summary: "[FILE:report.txt]".into(),
+                raw_arguments: None,
+                position: None,
+                thread_ts: None,
+                strict_session_prompt_approval: true,
+            };
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    channel.request_approval_attributed(room_id.as_str(), &request),
+                )
+                .await
+                .expect("bounded delivery")
+                .is_err()
+            );
+            assert!(channel.pending_approvals.lock().await.pending.is_empty());
+        }
+
+        /// Real SDK delivery must leave proposed file/media markers visible,
+        /// without uploading workspace data before the operator decides.
+        #[tokio::test]
+        async fn strict_preview_is_literal_and_never_expands_attachments() {
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.mock_room_state_encryption().plain().mount().await;
+            let room_id = room_id!("!approval:localhost");
+            matrix.sync_joined_room(&client, room_id).await;
+            matrix
+                .mock_room_send()
+                .ok(event_id!("$approval"))
+                .expect(1)
+                .mount()
+                .await;
+
+            let workspace = tempfile::TempDir::new().expect("synthetic workspace");
+            std::fs::write(workspace.path().join("report.txt"), "private-test-report")
+                .expect("synthetic attachment");
+            let channel = MatrixChannel::new(
+                MatrixConfig {
+                    homeserver: matrix.server().uri(),
+                    access_token: Some("test-token".into()),
+                    approval_timeout_secs: 1,
+                    ..MatrixConfig::default()
+                },
+                "approval-test",
+                Arc::new(Vec::new),
+                workspace.path().to_path_buf(),
+            )
+            .expect("Matrix channel")
+            .with_workspace_dir(workspace.path().to_path_buf());
+            assert!(channel.client.set(client).is_ok());
+            let marker_host = wiremock::MockServer::start().await;
+            let summary = format!(
+                "content_escaped: \"[FILE:report.txt] [image:{}/x.png] **literal** @room <b>text</b>\"",
+                marker_host.uri()
+            );
+            let request = ChannelApprovalRequest {
+                tool_name: "session_prompt_set".into(),
+                arguments_summary: summary.clone(),
+                raw_arguments: None,
+                position: None,
+                thread_ts: None,
+                strict_session_prompt_approval: true,
+            };
+
+            let response = tokio::time::timeout(
+                Duration::from_secs(10),
+                channel.request_approval_attributed(room_id.as_str(), &request),
+            )
+            .await
+            .expect("bounded approval delivery")
+            .expect("literal send")
+            .expect("timeout decision");
+            assert_eq!(response.response, ChannelApprovalResponse::Deny);
+            assert_eq!(response.source, ApprovalSource::TimedOut);
+            assert!(channel.pending_approvals.lock().await.pending.is_empty());
+
+            let requests = matrix
+                .server()
+                .received_requests()
+                .await
+                .expect("HTTP requests");
+            let sends: Vec<_> = requests
+                .iter()
+                .filter(|request| request.url.path().contains("/send/m.room.message/"))
+                .collect();
+            assert_eq!(sends.len(), 1);
+            let body: serde_json::Value = sends[0].body_json().expect("message event");
+            assert_eq!(body["msgtype"], "m.text");
+            assert!(body["body"].as_str().expect("text body").contains(&summary));
+            assert!(body.get("formatted_body").is_none());
+            assert!(body.get("format").is_none());
+            assert_eq!(body["m.mentions"], serde_json::json!({}));
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| !(request.url.path().contains("/media/")
+                        && request.url.path().contains("/upload"))),
+                "unexpected media upload endpoints: {:?}",
+                requests
+                    .iter()
+                    .map(|request| request.url.path())
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                marker_host
+                    .received_requests()
+                    .await
+                    .expect("marker requests")
+                    .is_empty()
+            );
+            assert!(sends.iter().all(|request| request.method == "PUT"));
+        }
+    }
+
     /// Regression: Matrix
     /// streams paragraphs via `update_draft` and does NOT implement the
     /// `flush_draft_turn` narration contract, so it must NOT opt into the
@@ -6644,6 +7276,7 @@ mod tests {
                 OpenAITtsProviderConfig {
                     base: TtsProviderConfig {
                         api_key: Some("test-key".to_string()),
+                        model: Some("tts-1".to_string()),
                         uri: Some(uri),
                         response_format: Some("opus".to_string()),
                         ..TtsProviderConfig::default()
@@ -6766,6 +7399,63 @@ mod tests {
                 Some(1),
                 "the TTS endpoint must be asked to synthesize exactly once"
             );
+        }
+
+        /// With inline attachments off, a marker naming a real workspace file
+        /// reaches the room as literal text and nothing is uploaded.
+        #[tokio::test]
+        async fn a_message_without_inline_attachments_sends_its_marker_as_text() {
+            let room_id = owned_room_id!("!room:server");
+            let homeserver = homeserver_with_room(room_id.as_str()).await;
+            mount_room_members(&homeserver, room_id.as_str(), &["@alice:server"]).await;
+
+            Mock::given(method("PUT"))
+                .and(path_regex(
+                    r"^/_matrix/client/(v3|r0)/rooms/.*/send/m\.room\.message/.*$",
+                ))
+                .and(body_partial_json(serde_json::json!({
+                    "msgtype": "m.text",
+                    "body": "see [image:a.png]"
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "event_id": "$text:server"
+                })))
+                .expect(1)
+                .mount(&homeserver)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"^.*/upload$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "content_uri": "mxc://server/image"
+                })))
+                .expect(0)
+                .mount(&homeserver)
+                .await;
+
+            let state_dir = TempDir::new().expect("temp state dir");
+            let workspace = TempDir::new().expect("temp workspace");
+            std::fs::write(workspace.path().join("a.png"), b"\x89PNG\r\n\x1a\n")
+                .expect("write workspace image");
+            let channel = channel_for(&homeserver, Config::default(), Vec::new(), &state_dir)
+                .await
+                .with_workspace_dir(workspace.path().to_path_buf());
+
+            let client = channel.ensure_client().await.expect("matrix client");
+            client
+                .sync_once(SyncSettings::default())
+                .await
+                .expect("mock sync populates the joined room");
+
+            channel
+                .send(
+                    &SendMessage::new("see [image:a.png]", room_id.as_str())
+                        .with_inline_attachments(false),
+                )
+                .await
+                .expect("text is delivered");
+
+            // Mock `.expect` assertions verify on drop: one text event with
+            // the marker in its body and no media upload.
         }
 
         /// The event wrapper was always encrypted by `send_raw`; the audio was
@@ -7900,6 +8590,11 @@ mod tests {
                 bot_display_name: Arc::new(TokioRwLock::new(None)),
                 initial_sync_done: Arc::new(AtomicBool::new(true)),
                 undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+                client: None,
+                owner_notice_room: Arc::new(TokioMutex::new(None)),
+                owner_notice_throttle: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
             }
         }
 
@@ -8926,6 +9621,7 @@ mod tests {
             ctx.pending_approvals.lock().await.pending.insert(
                 "APPROVAL".to_string(),
                 crate::matrix::approval::Pending {
+                    strict_session_prompt_approval: false,
                     sender,
                     destination: test_room().to_string(),
 
@@ -9036,6 +9732,7 @@ mod tests {
                 ctx.pending_approvals.lock().await.pending.insert(
                     token.to_string(),
                     crate::matrix::approval::Pending {
+                        strict_session_prompt_approval: false,
                         sender,
                         destination: test_room().to_string(),
                         registration: Arc::clone(&registration),
@@ -9117,6 +9814,11 @@ mod tests {
                 bot_display_name: Arc::new(TokioRwLock::new(None)),
                 initial_sync_done: Arc::new(AtomicBool::new(true)),
                 undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+                client: None,
+                owner_notice_room: Arc::new(TokioMutex::new(None)),
+                owner_notice_throttle: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
             };
             let (approved_tx, approved_rx) = oneshot::channel();
             let (wrong_tx, _wrong_rx) = oneshot::channel();
@@ -9126,6 +9828,7 @@ mod tests {
                 approvals.pending.insert(
                     "AUTH0001".into(),
                     crate::matrix::approval::Pending {
+                        strict_session_prompt_approval: false,
                         registration: std::sync::Arc::new(()),
                         message_id: None,
                         sender: approved_tx,
@@ -9135,6 +9838,7 @@ mod tests {
                 approvals.pending.insert(
                     "WRONG001".into(),
                     crate::matrix::approval::Pending {
+                        strict_session_prompt_approval: false,
                         registration: std::sync::Arc::new(()),
                         message_id: None,
                         sender: wrong_tx,
@@ -9144,6 +9848,7 @@ mod tests {
                 approvals.pending.insert(
                     "OTHER001".into(),
                     crate::matrix::approval::Pending {
+                        strict_session_prompt_approval: false,
                         registration: std::sync::Arc::new(()),
                         message_id: None,
                         sender: unauthorized_tx,
@@ -9329,6 +10034,11 @@ mod tests {
                 bot_display_name: Arc::new(TokioRwLock::new(None)),
                 initial_sync_done: Arc::new(AtomicBool::new(true)),
                 undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+                client: None,
+                owner_notice_room: Arc::new(TokioMutex::new(None)),
+                owner_notice_throttle: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
             }
         }
 
@@ -9679,6 +10389,7 @@ mod tests {
                 pending.lock().await.pending.insert(
                     "APPROVAL".to_string(),
                     crate::matrix::approval::Pending {
+                        strict_session_prompt_approval: false,
                         sender: tx,
                         destination: room.to_string(),
 
@@ -9758,6 +10469,7 @@ mod tests {
             pending.lock().await.pending.insert(
                 "APPROVAL".into(),
                 crate::matrix::approval::Pending {
+                    strict_session_prompt_approval: false,
                     sender,
                     destination: room.into(),
                     registration: std::sync::Arc::new(()),
@@ -9788,6 +10500,8 @@ mod tests {
                 arguments_summary: "pwd".into(),
                 raw_arguments: None,
                 position: None,
+                thread_ts: None,
+                strict_session_prompt_approval: false,
             }
         }
 
@@ -10122,6 +10836,7 @@ mod tests {
             channel.pending_approvals.lock().await.pending.insert(
                 "APPROVAL".into(),
                 crate::matrix::approval::Pending {
+                    strict_session_prompt_approval: false,
                     sender,
                     destination: "!room:localhost".into(),
                     registration: std::sync::Arc::new(()),
@@ -10134,7 +10849,7 @@ mod tests {
                     &room_id!("!room:localhost").to_owned(),
                     &event_id!("$prompt:localhost").to_owned(),
                     true,
-                    "!room:localhost",
+                    &zeroclaw_api::channel::SendMessage::new(prompt, "!room:localhost"),
                     "APPROVAL",
                 )
                 .await;
@@ -10226,6 +10941,8 @@ mod tests {
                     arguments_summary: "pwd".to_string(),
                     raw_arguments: None,
                     position: None,
+                    thread_ts: None,
+                    strict_session_prompt_approval: false,
                 };
                 let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
                     tokio::join!(
@@ -10382,6 +11099,8 @@ mod tests {
                 arguments_summary: "pwd".to_string(),
                 raw_arguments: None,
                 position: None,
+                thread_ts: None,
+                strict_session_prompt_approval: false,
             };
             let expected_messages = if typed_instructions { 1 } else { 2 };
             let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -10488,6 +11207,7 @@ mod tests {
             pending.lock().await.pending.insert(
                 "APPROVAL".to_string(),
                 crate::matrix::approval::Pending {
+                    strict_session_prompt_approval: false,
                     registration: std::sync::Arc::new(()),
                     message_id: None,
                     sender: tx,
@@ -10547,6 +11267,7 @@ mod tests {
             pending.lock().await.pending.insert(
                 "APPROVE2".to_string(),
                 crate::matrix::approval::Pending {
+                    strict_session_prompt_approval: false,
                     registration: std::sync::Arc::new(()),
                     message_id: None,
                     sender: approve_tx,
@@ -10581,6 +11302,7 @@ mod tests {
                     sender,
                     "!room:example.invalid".into(),
                     Arc::clone(&registration),
+                    false,
                     || "APPROVAL".into(),
                 )
                 .unwrap();
@@ -10626,6 +11348,7 @@ mod tests {
                         sender,
                         "!room:example.invalid".into(),
                         Arc::clone(&original),
+                        false,
                         || "APPROVAL".into(),
                     )
                     .unwrap();
@@ -10644,9 +11367,13 @@ mod tests {
                     let (sender, _receiver) = tokio::sync::oneshot::channel();
                     let mut entries = state.lock().await;
                     let next = entries
-                        .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                            format!("T{index:07}")
-                        })
+                        .register(
+                            sender,
+                            "!room:example.invalid".into(),
+                            Arc::new(()),
+                            false,
+                            || format!("T{index:07}"),
+                        )
                         .unwrap();
                     assert!(entries.resolve_reply(
                         &next,
@@ -10665,6 +11392,7 @@ mod tests {
                             sender,
                             "!room:example.invalid".into(),
                             Arc::clone(&replacement),
+                            false,
                             || token.clone()
                         )
                         .unwrap(),
@@ -10713,9 +11441,13 @@ mod tests {
             let mut state = State::default();
             let (sender, receiver) = tokio::sync::oneshot::channel();
             state
-                .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                    "RETIRED1".into()
-                })
+                .register(
+                    sender,
+                    "!room:example.invalid".into(),
+                    Arc::new(()),
+                    false,
+                    || "RETIRED1".into(),
+                )
                 .unwrap();
             assert!(state.resolve_reply(
                 "RETIRED1",
@@ -10726,17 +11458,25 @@ mod tests {
             assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
             let (sender, _receiver) = tokio::sync::oneshot::channel();
             state
-                .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                    "LIVE0001".into()
-                })
+                .register(
+                    sender,
+                    "!room:example.invalid".into(),
+                    Arc::new(()),
+                    false,
+                    || "LIVE0001".into(),
+                )
                 .unwrap();
             let (sender, _receiver) = tokio::sync::oneshot::channel();
             let mut tokens = ["RETIRED1", "LIVE0001", "FRESH001"].into_iter();
             assert_eq!(
                 state
-                    .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                        tokens.next().unwrap().into()
-                    })
+                    .register(
+                        sender,
+                        "!room:example.invalid".into(),
+                        Arc::new(()),
+                        false,
+                        || { tokens.next().unwrap().into() }
+                    )
                     .unwrap(),
                 "FRESH001"
             );
@@ -10744,10 +11484,16 @@ mod tests {
             let mut attempts = 0;
             assert!(
                 state
-                    .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                        attempts += 1;
-                        "LIVE0001".into()
-                    })
+                    .register(
+                        sender,
+                        "!room:example.invalid".into(),
+                        Arc::new(()),
+                        false,
+                        || {
+                            attempts += 1;
+                            "LIVE0001".into()
+                        }
+                    )
                     .is_err()
             );
             assert_eq!(attempts, 16);
@@ -10760,9 +11506,13 @@ mod tests {
                 let (sender, receiver) = tokio::sync::oneshot::channel();
                 drop(receiver);
                 let token = state
-                    .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                        format!("T{index:07}")
-                    })
+                    .register(
+                        sender,
+                        "!room:example.invalid".into(),
+                        Arc::new(()),
+                        false,
+                        || format!("T{index:07}"),
+                    )
                     .unwrap();
                 assert_eq!(
                     state.resolve(
@@ -10879,7 +11629,7 @@ mod tests {
                 None,
             );
 
-            let message = build_prompt_message(prompt.clone(), "!room:example.invalid");
+            let message = build_prompt_message(prompt.clone(), "!room:example.invalid", None);
 
             assert_eq!(message.recipient, "!room:example.invalid");
             assert_eq!(message.content, prompt);
@@ -10888,6 +11638,117 @@ mod tests {
                 "the approval prompt must suppress voice synthesis"
             );
             assert!(!message.force_voice);
+            assert!(
+                !message.inline_attachments,
+                "the approval prompt must not upload files named in its text"
+            );
+        }
+
+        #[test]
+        fn approval_prompt_keeps_file_markers_from_arguments_as_text() {
+            let prompt = crate::util::build_approve_deny_approval_prompt(
+                &generate_token_default(),
+                "send_via",
+                "body: see [image:a.png]",
+                None,
+            );
+
+            let message = build_prompt_message(prompt.clone(), "!room:example.invalid", None);
+            let (text, markers) = super::super::outbound::outbound_text_and_markers(&message);
+
+            assert_eq!(text, prompt);
+            assert!(text.contains("[image:a.png]"));
+            assert!(markers.is_empty());
+        }
+
+        /// Sends one approval prompt through a mock homeserver, lets it time
+        /// out, and returns the body of the `m.room.message` it posted.
+        async fn sent_approval_prompt(thread_ts: Option<&str>) -> serde_json::Value {
+            use matrix_sdk::ruma::room_id;
+            use matrix_sdk::test_utils::mocks::MatrixMockServer;
+            use std::sync::Arc;
+            use wiremock::matchers::{method, path_regex};
+            use wiremock::{Mock, ResponseTemplate};
+            use zeroclaw_api::channel::{Channel, ChannelApprovalRequest};
+            use zeroclaw_config::schema::MatrixConfig;
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.mock_room_state_encryption().plain().mount().await;
+            matrix
+                .sync_joined_room(&client, room_id!("!room:localhost"))
+                .await;
+            Mock::given(method("PUT"))
+                .and(path_regex("/send/m.room.message/"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"event_id":"$prompt:localhost"})),
+                )
+                .expect(1)
+                .mount(matrix.server())
+                .await;
+            // Threaded sends fetch the thread root to build the relation.
+            Mock::given(method("GET"))
+                .and(path_regex("/rooms/.*/event/"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "type": "m.room.message",
+                    "event_id": "$root:localhost",
+                    "room_id": "!room:localhost",
+                    "sender": "@operator:localhost",
+                    "origin_server_ts": 1,
+                    "content": {"msgtype": "m.text", "body": "check my email"}
+                })))
+                .mount(matrix.server())
+                .await;
+            let workspace = tempfile::tempdir().unwrap();
+            let channel = super::super::MatrixChannel::new(
+                MatrixConfig {
+                    homeserver: matrix.server().uri(),
+                    access_token: Some("test-token".to_string()),
+                    approval_timeout_secs: 1,
+                    reply_in_thread: true,
+                    ..MatrixConfig::default()
+                },
+                "test",
+                Arc::new(|| vec!["@operator:localhost".to_string()]),
+                workspace.path().to_path_buf(),
+            )
+            .unwrap();
+            channel.client.set(client).unwrap();
+            let request = ChannelApprovalRequest {
+                tool_name: "shell".to_string(),
+                arguments_summary: "pwd".to_string(),
+                raw_arguments: None,
+                position: None,
+                thread_ts: thread_ts.map(str::to_owned),
+                strict_session_prompt_approval: false,
+            };
+            channel
+                .request_approval_attributed("!room:localhost", &request)
+                .await
+                .unwrap();
+            let requests = matrix.server().received_requests().await.unwrap();
+            requests
+                .iter()
+                .find(|req| req.url.path().contains("/send/m.room.message/"))
+                .expect("the prompt was sent")
+                .body_json::<serde_json::Value>()
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn approval_prompt_stays_in_the_originating_thread() {
+            let body = sent_approval_prompt(Some("$root:localhost")).await;
+            assert_eq!(body["m.relates_to"]["rel_type"], "m.thread", "{body}");
+            assert_eq!(
+                body["m.relates_to"]["event_id"], "$root:localhost",
+                "{body}"
+            );
+        }
+
+        #[tokio::test]
+        async fn approval_prompt_without_a_thread_goes_to_the_room() {
+            let body = sent_approval_prompt(None).await;
+            assert!(body.get("m.relates_to").is_none(), "{body}");
         }
 
         #[test]
@@ -11385,6 +12246,9 @@ mod tests {
                 bot_display_name: Arc::clone(&channel.bot_display_name),
                 initial_sync_done: Arc::clone(&channel.initial_sync_done),
                 undecryptable_seen: Arc::clone(&channel.undecryptable_seen),
+                client: None,
+                owner_notice_room: Arc::clone(&channel.owner_notice_room),
+                owner_notice_throttle: Arc::clone(&channel.owner_notice_throttle),
             };
             inbound::handle_message_for_test(handler_ctx, event, room, RawEvent(raw.into_json()))
                 .await
@@ -13318,6 +14182,9 @@ mod tests {
 
         fn cfg(password: Option<&str>, user_id: Option<&str>) -> MatrixConfig {
             MatrixConfig {
+                ack_reaction_in_progress: None,
+                ack_reaction_done: None,
+                ack_reaction_error: None,
                 enabled: true,
                 homeserver: "https://m.org".into(),
                 access_token: None,
@@ -13325,6 +14192,7 @@ mod tests {
                 device_id: None,
                 allowed_rooms: vec![],
                 interrupt_on_new_message: false,
+                owner_user_id: None,
                 stream_mode: Default::default(),
                 stream_tool_arguments: vec![],
                 draft_update_interval_ms: 1500,
@@ -14698,6 +15566,47 @@ mod tests {
         }
     }
 
+    mod outbound_inline_attachments {
+        //! Which markers `outbound::send` takes from a message's text, by its
+        //! `inline_attachments` flag.
+
+        use super::super::markers::MarkerKind;
+        use super::super::outbound::outbound_text_and_markers;
+        use zeroclaw_api::channel::SendMessage;
+        use zeroclaw_api::media::MediaAttachment;
+
+        const CONTENT: &str = "hi [image:a.png] [file:https://x/y.pdf]";
+
+        #[test]
+        fn default_message_takes_markers_from_text() {
+            let (text, markers) = outbound_text_and_markers(&SendMessage::new(CONTENT, "!r:s"));
+
+            assert_eq!(text, "hi");
+            assert_eq!(markers.len(), 2);
+            assert_eq!(markers[0].kind, MarkerKind::Image);
+            assert_eq!(markers[0].target, "a.png");
+            assert_eq!(markers[1].kind, MarkerKind::File);
+        }
+
+        #[test]
+        fn without_inline_attachments_text_is_sent_as_written() {
+            let message = SendMessage::new(CONTENT, "!r:s")
+                .with_attachments(vec![MediaAttachment {
+                    file_name: "explicit.txt".to_string(),
+                    data: b"bytes".to_vec(),
+                    mime_type: Some("text/plain".to_string()),
+                    marker: None,
+                }])
+                .with_inline_attachments(false);
+
+            let (text, markers) = outbound_text_and_markers(&message);
+
+            assert_eq!(text, CONTENT);
+            assert!(markers.is_empty());
+            assert_eq!(message.attachments.len(), 1);
+        }
+    }
+
     mod outbound_send_outcome {
         //! Decision logic for what `outbound::send` does after attachment
         //! uploads complete. Marker-only messages used to error even though
@@ -14833,6 +15742,212 @@ mod tests {
             assert_eq!(
                 info_size(info),
                 UInt::try_from(image_marker_with_file_mime.data.len()).ok()
+            );
+        }
+    }
+
+    /// Gate, throttle, and composition behavior for the owner notice a
+    /// sender-allowlist drop can trigger. Delivery itself (DM creation,
+    /// send) needs a logged-in client and is exercised by the live test on
+    /// the NB stand; here the pure decision layer is pinned.
+    mod owner_notice_gates {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        use matrix_sdk::ruma::{room_id, serde::Raw, user_id};
+        use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, mpsc};
+        use zeroclaw_config::schema::MatrixConfig;
+
+        use super::super::inbound::{
+            HandlerCtx, compose_owner_notice, owner_notice_direct_mapping, owner_notice_preview,
+            owner_notice_throttle_admits, prepare_owner_notice,
+        };
+
+        fn ctx_with_owner(owner: Option<&str>) -> HandlerCtx {
+            let (tx, _rx) = mpsc::channel(1);
+            HandlerCtx {
+                config: Arc::new(MatrixConfig {
+                    owner_user_id: owner.map(str::to_string),
+                    ..MatrixConfig::default()
+                }),
+                alias: "test".to_string(),
+                peer_resolver: Arc::new(|| vec!["*".to_string()]),
+                transcription: None,
+                workspace_dir: None,
+                tx,
+                pending_approvals: Arc::new(TokioMutex::new(
+                    crate::matrix::approval::State::default(),
+                )),
+                threads_seen: Arc::new(TokioRwLock::new(HashSet::new())),
+                bot_user_id: user_id!("@bot:localhost").to_owned(),
+                bot_display_name: Arc::new(TokioRwLock::new(None)),
+                initial_sync_done: Arc::new(AtomicBool::new(true)),
+                undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+                client: None,
+                owner_notice_room: Arc::new(TokioMutex::new(None)),
+                owner_notice_throttle: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
+            }
+        }
+
+        #[test]
+        fn preview_collapses_whitespace_and_truncates_with_ellipsis() {
+            let collapsed = owner_notice_preview("a\n\n b\t\tc ");
+            assert_eq!(collapsed, "a b c");
+            let long = "word ".repeat(60);
+            let preview = owner_notice_preview(&long);
+            assert!(preview.ends_with('…'));
+            assert!(preview.chars().count() <= 161);
+            assert_eq!(owner_notice_preview("short"), "short");
+        }
+
+        #[test]
+        fn throttle_admits_first_suppresses_within_window_readmits_after() {
+            let mut map = HashMap::new();
+            let t0 = Instant::now();
+            assert!(owner_notice_throttle_admits(
+                &mut map, "bot", "@a:s", "!r:s", t0
+            ));
+            assert!(!owner_notice_throttle_admits(
+                &mut map,
+                "bot",
+                "@a:s",
+                "!r:s",
+                t0 + Duration::from_secs(10)
+            ));
+            // A different (sender, room) pair has its own budget — but the
+            // per-alias aggregate caps the total flow to the owner, so a
+            // spammer rotating pairs cannot turn the DM into a firehose.
+            assert!(!owner_notice_throttle_admits(
+                &mut map,
+                "bot",
+                "@b:s",
+                "!r:s",
+                t0 + Duration::from_secs(10)
+            ));
+            assert!(!owner_notice_throttle_admits(
+                &mut map,
+                "bot",
+                "@a:s",
+                "!other:s",
+                t0 + Duration::from_secs(20)
+            ));
+            // Past the window the pair is admitted again.
+            assert!(owner_notice_throttle_admits(
+                &mut map,
+                "bot",
+                "@a:s",
+                "!r:s",
+                t0 + Duration::from_secs(301)
+            ));
+        }
+
+        #[test]
+        fn throttle_aggregate_is_per_alias() {
+            // Each channel instance owns its throttle map (see HandlerCtx),
+            // so aliases never share one — model production with two maps.
+            let mut map_a = HashMap::new();
+            let mut map_b = HashMap::new();
+            let t0 = Instant::now();
+            assert!(owner_notice_throttle_admits(
+                &mut map_a, "bot-a", "@a:s", "!r:s", t0
+            ));
+            // A different alias has its own aggregate budget.
+            assert!(owner_notice_throttle_admits(
+                &mut map_b, "bot-b", "@a:s", "!r:s", t0
+            ));
+            // ...and each alias's aggregate is still suppressed within the
+            // window regardless of which pair rotates in.
+            assert!(!owner_notice_throttle_admits(
+                &mut map_a,
+                "bot-a",
+                "@b:s",
+                "!r:s",
+                t0 + Duration::from_secs(10)
+            ));
+            assert!(!owner_notice_throttle_admits(
+                &mut map_b,
+                "bot-b",
+                "@b:s",
+                "!r:s",
+                t0 + Duration::from_secs(10)
+            ));
+        }
+
+        #[test]
+        fn compose_names_sender_room_preview_and_alias() {
+            let notice = compose_owner_notice(
+                "@alice:example.org",
+                "!room:example.org",
+                "hi there",
+                "mybot",
+            );
+            assert!(notice.contains("@alice:example.org"));
+            assert!(notice.contains("!room:example.org"));
+            assert!(notice.contains("hi there"));
+            assert!(notice.contains("mybot"));
+        }
+
+        #[test]
+        fn owner_notice_direct_mapping_preserves_other_dms_and_rejects_unreadable_data() {
+            let owner = user_id!("@owner:example.org");
+            let room = room_id!("!new:example.org");
+            let existing = ::serde_json::json!({
+                "@owner:example.org": ["!old:example.org"],
+                "@other:example.org": ["!a:example.org", "!b:example.org"],
+            });
+            let raw = Raw::new(&existing).unwrap().cast_unchecked();
+            let updated = owner_notice_direct_mapping(Ok(Some(raw)), owner, room).unwrap();
+            assert_eq!(
+                ::serde_json::to_value(updated).unwrap(),
+                ::serde_json::json!({
+                    "@owner:example.org": ["!new:example.org"],
+                    "@other:example.org": ["!a:example.org", "!b:example.org"],
+                })
+            );
+
+            let absent = owner_notice_direct_mapping(Ok(None), owner, room).unwrap();
+            assert_eq!(
+                ::serde_json::to_value(absent).unwrap(),
+                ::serde_json::json!({"@owner:example.org": ["!new:example.org"]})
+            );
+
+            // Neither failure may produce a replacement mapping the caller
+            // could send to set_account_data.
+            let read_error = matrix_sdk::Error::Io(std::io::Error::other("store read failed"));
+            assert!(owner_notice_direct_mapping(Err(read_error), owner, room).is_err());
+
+            let malformed = Raw::new(&::serde_json::json!({"@other:example.org": false}))
+                .unwrap()
+                .cast_unchecked();
+            assert!(owner_notice_direct_mapping(Ok(Some(malformed)), owner, room).is_err());
+        }
+
+        #[test]
+        fn prepare_returns_none_without_owner_or_client() {
+            // No owner configured: nothing to send.
+            assert!(
+                prepare_owner_notice(&ctx_with_owner(None), "@mallory:s", "!r:s", "hello")
+                    .is_none()
+            );
+            // Owner configured but no logged-in client (unit-test ctx): the
+            // gate must not pretend a notice was deliverable.
+            assert!(
+                prepare_owner_notice(
+                    &ctx_with_owner(Some("@op:s")),
+                    "@mallory:s",
+                    "!r:s",
+                    "hello"
+                )
+                .is_none()
+            );
+            // Blank owner behaves as unset.
+            assert!(
+                prepare_owner_notice(&ctx_with_owner(Some("   ")), "@mallory:s", "!r:s", "hello")
+                    .is_none()
             );
         }
     }

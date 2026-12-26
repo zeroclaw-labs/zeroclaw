@@ -3,6 +3,7 @@ members = [
   ".",
   "crates/zeroclaw-api",
   "crates/zeroclaw-buildinfo",
+  "crates/zeroclaw-desktop-proto",
   "crates/zeroclaw-rpc-proto",
   "crates/zeroclaw-rpc-client",
   "crates/zeroclaw-infra",
@@ -54,7 +55,7 @@ members = [
   "xtask/mcp-echo-fixture",
   "tests/fixtures/runtime-composition-consumer",
 ]
-exclude = ["vendor/crossterm-0.29.0"]
+exclude = ["vendor/crossterm-0.29.0", "vendor/xmpp-parsers-0.23.0"]
 resolver = "2"
 
 [workspace.package]
@@ -89,6 +90,7 @@ zeroclaw-providers = { path = "crates/zeroclaw-providers", version = "0.9.1" }
 zeroclaw-memory = { path = "crates/zeroclaw-memory", version = "0.9.1" }
 zeroclaw-channels = { path = "crates/zeroclaw-channels", version = "0.9.1", default-features = false }
 zeroclaw-tools = { path = "crates/zeroclaw-tools", version = "0.9.1" }
+zeroclaw-a2a = { path = "crates/zeroclaw-a2a", version = "0.9.1" }
 zeroclaw-sop-graph = { path = "crates/zeroclaw-sop-graph", version = "0.9.1", default-features = false }
 zeroclaw-kernel = { path = "crates/zeroclaw-kernel", version = "0.9.1", default-features = false }
 zeroclaw-runtime = { path = "crates/zeroclaw-runtime", version = "0.9.1", default-features = false }
@@ -240,6 +242,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 
 # Interactive CLI prompts (memory CLI uses dialoguer unconditionally)
 dialoguer = { version = "0.12", features = ["fuzzy-select"] }
+shell-words = { version = "1.1", optional = true }
+similar = { version = "3.2", optional = true, default-features = false, features = ["text", "std"] }
+zeroize = { version = "1.8", optional = true }
 console = "0.16"
 crossterm = { version = "0.29", optional = true }
 
@@ -368,10 +373,11 @@ default = [
 # Channels are opt-in via the lean `default-channels` bundle, `channels-full`,
 # or individual `channel-*` features.
 agent-runtime = [
-    "dep:zeroclaw-i18n",
+    "dep:zeroclaw-i18n", "dep:similar", "dep:zeroize",
     "dep:zeroclaw-runtime", "dep:zeroclaw-eval", "dep:zeroclaw-channels", "dep:zeroclaw-tools",
     "dep:rusqlite",
     "dep:which",
+    "dep:shell-words",
     "dep:glob",
     "dep:regex",
     "dep:crossterm",
@@ -395,7 +401,7 @@ channels-full = [
     "default-channels", "zeroclaw-channels/channels-full", "channel-lark",
     "channel-line",
     "channel-slack", "channel-signal",
-    "channel-mattermost", "channel-imessage",
+    "channel-mattermost", "channel-msteams", "channel-xmpp", "channel-zulip", "channel-imessage",
     "channel-dingtalk", "channel-qq", "channel-bluesky", "channel-git",
     "channel-twitter", "channel-reddit", "channel-notion", "channel-mqtt", "channel-amqp",
     "channel-linq", "channel-nextcloud",
@@ -462,6 +468,9 @@ channel-discord = ["zeroclaw-channels/channel-discord"]
 channel-slack = ["zeroclaw-channels/channel-slack"]
 channel-signal = ["zeroclaw-channels/channel-signal"]
 channel-mattermost = ["zeroclaw-channels/channel-mattermost"]
+channel-msteams = ["zeroclaw-channels/channel-msteams"]
+channel-xmpp = ["zeroclaw-channels/channel-xmpp"]
+channel-zulip = ["zeroclaw-channels/channel-zulip"]
 channel-imessage = ["zeroclaw-channels/channel-imessage"]
 channel-dingtalk = ["zeroclaw-channels/channel-dingtalk"]
 channel-qq = ["zeroclaw-channels/channel-qq"]
@@ -619,7 +628,7 @@ tokio-tungstenite = "0.29"
 criterion = { version = "0.8", features = ["async_tokio"] }
 wiremock = "0.6"
 scopeguard = "1.2"
-rcgen = "0.13"
+rcgen = "0.14"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", features = ["full", "visit"] }
 # Also used by tests in builds without the relay CLI feature.
@@ -681,3 +690,6 @@ harness = false
 [patch.crates-io]
 # Temporary upstream terminal EOF/error backport. See vendor/crossterm-0.29.0/PATCH.md.
 crossterm = { path = "vendor/crossterm-0.29.0" }
+
+# Remove the XMPP chrono edge; provenance and API changes are in PATCH.md.
+xmpp-parsers = { path = "vendor/xmpp-parsers-0.23.0" }

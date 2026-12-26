@@ -69,25 +69,130 @@ importantly, what changes for existing remote connections.
    the session's queue, so a request queued before its principal was
    narrowed or its credential expired is refused when its turn comes.
 
-Authorization is **live** for edits made through the daemon's RPC config
-methods (used by zerocode's config editor) and its supervised gateway's
-configuration API (used by the web dashboard). Both share the daemon
-generation's live configuration, config write lock, and accepted authorization
-authority. Editing `[permission_profiles]`, `[users]`, `[oidc]`, or
-`security.trust_daemon_uid` through either surface compiles and publishes the
-policy at save time, before the write returns success. Established native-token and
-local connections re-resolve at their next operation, with no reconnect or
-restart, and an OIDC connection must initialize again. The dashboard's
-pending-reload flag still covers daemon-owned subsystems that need rebuilding;
-it does not delay this authorization publication. Edits made outside the
-daemon, directly in `config.toml` or with `zeroclaw config set`, still apply
-at the next daemon reload or restart. These authorization CLI writes save to disk without
-publishing to the running daemon or triggering its reload.
+### When authorization edits take effect
+
+Authorization is **live** for edits the running daemon commits: the daemon's
+RPC config methods, which is what zerocode's config editor uses, the web
+dashboard's config API when the gateway runs under the daemon, and
+`zeroclaw config set` or `zeroclaw config patch` when the daemon accepts the
+edit from the CLI. The RPC methods and the supervised gateway share the
+daemon generation's live configuration, config write lock, and accepted
+authorization authority. Editing `[permission_profiles]`, `[users]`,
+`[oidc]`, or `security.trust_daemon_uid` that way compiles and publishes the
+policy at save time, before the write returns success. Established
+native-token and local connections re-resolve at their next operation, with
+no reconnect or restart, and an OIDC connection must initialize again. The
+dashboard's pending-reload flag still covers daemon-owned subsystems that
+need rebuilding; it does not delay this authorization publication. Edits
+made directly in `config.toml` apply at the next daemon reload or restart.
+
+For `zeroclaw config`, an authorization edit is one that writes or changes
+`[permission_profiles]`, `[users]`, `[oidc]`, or
+`security.trust_daemon_uid`. The CLI counts this configuration's daemon as
+running while its heartbeat file beside `config.toml`
+(`state/daemon_state.json`) is recent and names a live process.
+Without such a heartbeat, the CLI checks the configuration's ownership
+lock, which a daemon takes before it loads its configuration and holds
+while it runs. If another process holds the lock, typically a daemon still
+starting, before its first heartbeat, or a standalone `zeroclaw agent` or
+`zeroclaw gateway start`, the CLI sends nothing, saves the edit itself and
+reports it pending reload. Only when the lock is free does the CLI find no
+daemon: it then saves `config.toml` as before, prints nothing new, and
+contacts no endpoint, not even one an exported `ZEROCLAW_SOCKET` names; the
+edit applies when a daemon next starts.
+
+With the daemon running, `config set` and `config patch` first check that
+the endpoint is that daemon's (on Unix, the socket's peer must be this
+account or root, and its process the one the heartbeat names; on Windows,
+the process the kernel reports as the pipe's server must be the one the
+heartbeat names and run as this account or SYSTEM), then hand the edit to
+it as `config/set`, or `config/set-many` for a patch. The
+daemon validates and saves the edit, swaps it into its live configuration
+and publishes the policy before the CLI reports it applied. It commits a
+patch that also writes other paths as one batch. A patch the daemon would
+commit fails whole if it has any `test` op, whatever path it checks, before
+the daemon is contacted and with nothing saved: the CLI would check that
+`test` against its on-disk copy while every write in the patch lands on the
+daemon's live configuration. A patch the CLI saves itself, as with no
+daemon, keeps the usual meaning of its `test` ops.
+
+With the daemon running, the CLI instead saves `config.toml` itself and
+reports the edit as pending reload, naming the reason, when the daemon
+refuses the caller at the handshake, before binding a principal: a uid
+outside the roster, or any caller while the daemon is in the deny-all
+state. This lets the file's owner repair a lockout from the command line
+(see [Recovery](#recovery)). The CLI does the same when the daemon runs
+another release, fails the handshake, or cannot be reached; when the
+endpoint is not this configuration's daemon, or a check of which process
+serves its named pipe could not be completed (the CLI then sends nothing);
+and when the daemon's config methods do not take the write (clearing or
+masking a secret, a patch that creates a
+keyed-list row such as `plugins.entries`, a patch of more than 256
+writes). `config init` never commits an authorization entry through the
+daemon, so while the daemon runs it reports every one it writes as
+pending. Until a reload or restart picks up a pending edit, the running
+daemon enforces the previous policy.
+
+Before any pending save, the CLI checks that the resulting policy compiles.
+It refuses, saving nothing, only an edit that would turn a policy that
+compiles into one that does not, so with `config set` and `config init` a
+file whose policy already fails to compile can still be repaired one field
+at a time; `config patch` validates the whole resulting configuration
+first, as it always has. A save writes back the value each `ZEROCLAW_*`
+override replaced, so while such overrides set authorization inputs, the
+policy config.toml holds after the save is checked the same way as the one
+the CLI sees: a daemon started without the overrides compiles that one. The
+file check uses the actual persisted baseline and candidate after environment
+masking and incremental merging, including unrelated file edits made while
+the CLI waited for the daemon. Both policies keep the same repair allowance;
+CLI environment overrides are not reapplied when parsing the persisted file.
+So while a daemon runs or another process holds
+the ownership lock, `config init users.<name>` and
+`config init oidc.<alias>` fail, since their entries cannot compile until
+filled in, and `config init permission_profiles.<name>` is saved and
+reported pending. The command fails with the daemon's reason, and nothing
+is saved, when the daemon rejects the edit, or identifies the caller and
+then refuses it because its principal lacks the config-write grant.
+Set fields that are only valid together, such as those of a new roster or
+OIDC entry, in one `zeroclaw config patch`. If the daemon is asked and does
+not answer, the command fails without saving and names the property to
+check with `zeroclaw config get`. A standalone `zeroclaw gateway start`
+publishes its own config-API edits but picks up CLI and hand edits only at
+its restart.
+
+Human output adds one notice on stderr for an applied or pending edit.
+With `--json` there is no notice; instead the envelope of `config set`,
+`config patch` and `config init` gains a `daemon` member for an
+authorization edit the daemon applied or the CLI reports pending:
+`{"applied": true}`, or
+`{"applied": false, "pending_reload": true, "reason": R}` with `R` one of
+these codes.
+
+| `reason` | Why the CLI saved the edit itself |
+|---|---|
+| `refused` | The daemon refused this caller at the handshake, before binding a principal: its uid is outside the roster, or the daemon is in the deny-all state. |
+| `version_mismatch` | The daemon runs another release than the CLI. |
+| `handshake` | The daemon answered, but the handshake failed. |
+| `unreachable` | The heartbeat names a running daemon, but its endpoint could not be reached. |
+| `other_daemon` | The endpoint is not this configuration's daemon, so it was not sent the edit. |
+| `unverified_endpoint` | A check of which process serves the Windows named pipe could not be completed, so the CLI sent nothing. |
+| `owner_unconfirmed` | No recent heartbeat confirms a daemon, but another process holds the configuration's ownership lock, so the CLI sent nothing. |
+| `not_replayable` | The daemon's config methods do not take this write. |
+| `offline_command` | The command never commits this write through the daemon (`config init`). |
+
+A `config patch --json` that fails uses the command's JSON error envelope:
+`validation_failed` for an edit the daemon rejects as invalid, refuses for
+the principal it identified, or one that would break a compiling policy;
+`op_not_supported`, with `path` naming the tested property, for a `test` op
+in a patch the daemon would commit; and `internal_error` otherwise, with
+`path` naming the property to check when the outcome is unknown.
+
 Revoking a gateway pairing token through the gateway's pairing controls
 invalidates connections authenticated with it before their next operation.
-Removing a token from `gateway.paired_tokens` by editing config, over RPC
-or on disk, has no effect on the running daemon, and connections using the
-token stay authorized. The removal applies at the next daemon reload or
+Removing a token from `gateway.paired_tokens` or
+`gateway.paired_token_users` by editing config, over RPC or on disk, has
+no effect on the running daemon, and connections using the token stay
+authorized. The removal applies at the next daemon reload or
 restart, unless a pairing change made through the gateway before then
 writes the live token set, that token included, back to config. Revoke
 tokens through the pairing controls.
@@ -96,7 +201,7 @@ tokens through the pairing controls.
 
 | Provider | Credential | Configured by |
 |---|---|---|
-| `native` | Gateway pairing bearer token | Gateway pairing (`/pair`); the daemon and gateway share one live token authority |
+| `native` | Gateway pairing bearer token | Gateway pairing (`/pair`); the daemon and gateway share one live token authority. An unbound token is the shared operator; a token bound to a roster user is that user (see [Binding a pairing token to a roster user](#binding-a-pairing-token-to-a-roster-user)) |
 | `peercred` | Unix peer uid on the local socket | Always on; `[users.<name>].uid` maps a uid to a named principal |
 | `oidc.<alias>` | JWT or opaque bearer from your IdP | `[oidc.<alias>]` |
 
@@ -126,11 +231,14 @@ Windows named pipes carry no peer uid. With no roster, the pipe ACL is the
 credential and a local connection is the shared operator. Once a
 `[users]` roster exists, a local client there must present a token,
 `security.trust_daemon_uid` has no effect, and the daemon's own account has
-no trusted local route. A paired gateway token still authenticates as the
-shared operator while the policy compiles, so a client that sends one, over
+no trusted local route. An unbound paired gateway token still authenticates
+as the shared operator while the policy compiles, so a client that sends one, over
 WSS or over the pipe, can repair the roster live. zerocode's local pipe
 connection sends no token, so without such a client a lockout is repaired
-by editing `config.toml` and restarting.
+by editing `config.toml` and restarting. `zeroclaw config set` and
+`config patch` send no token either: while no roster exists they verify
+the pipe's server and commit through the daemon; once one exists they are
+refused at the handshake and save the edit as pending.
 
 A client may forward its shell environment in `initialize` so the
 daemon's subprocesses see its `PATH` and credential sockets (see
@@ -157,7 +265,7 @@ environment-free session can still be resumed after `admin` is removed.
 
 A remote authentication bypass is never offered: a remote connection always
 has to present a valid credential. While the authorization policy still
-compiles, a client holding a paired gateway token or an operator-level
+compiles, a client holding an unbound paired gateway token or an operator-level
 principal can repair a lockout from anywhere. Without such a credential,
 and always in the deny-all state, the route back runs on the host that runs
 the daemon. Which local route applies depends on whether the policy still
@@ -168,23 +276,33 @@ local trusted path is intact on a Unix socket; on Windows, see the named
 pipe note above. Connect locally as the daemon's own uid:
 with `security.trust_daemon_uid = true` (the default) that account is the
 trusted shared operator whatever the roster says. Repair the offending
-entry over that local connection, for example in zerocode's config editor
-or with an RPC `config/set` of `users.alice.uid`, and the change is
-compiled and published at save time. Editing `config.toml` or running
-`zeroclaw config set` also repairs it, but only once the daemon reloads or
-restarts.
+entry over that local connection, for example in zerocode's config editor,
+with an RPC `config/set` of `users.alice.uid`, or with
+`zeroclaw config set` run as that account, which commits through the
+daemon on Unix (on Windows a roster already refuses the CLI at the
+handshake, so its edit is saved and pending); the change is compiled and
+published at save time. Editing
+`config.toml` by hand also repairs it, but only once the daemon reloads or
+restarts, and so does a `zeroclaw config set` that the CLI reports as
+pending. When a roster principal without the config-write grant runs
+`zeroclaw config set`, the daemon identifies it and refuses the edit, so
+the command fails and saves nothing. The refusal does not guard the file:
+the file's owner can still change `config.toml` directly, and that takes
+effect at the next reload or restart.
 
 **Locked out by a deny-all accepted state.** The policy did not compile,
 so the accepted state refuses every principal before resolution runs, the
 daemon's own uid and the shared operator included. No RPC repairs it:
 `config/set` and `config/reload` are refused along with everything else.
-Edit `config.toml` directly as its owner, then restart the daemon so the
-repaired sections are compiled and published. The daemon ignores `SIGHUP`,
-so a restart is the step that reloads it.
+Edit `config.toml` as its owner, by hand or with `zeroclaw config set`:
+the daemon refuses that command at the handshake, so the CLI saves the
+edit itself and reports it pending (`refused`). Then restart the daemon so
+the repaired sections are compiled and published. The daemon ignores
+`SIGHUP`, so a restart is the step that reloads it.
 
 If `security.trust_daemon_uid` is set to `false`, the trusted-uid route is
 gone. A policy that compiles can still be repaired live by a client that
-presents a paired gateway token, or by a roster principal with admin
+presents an unbound paired gateway token, or by a roster principal with admin
 grants; otherwise both states repair the same way: edit `config.toml` as
 its owner and restart. Turn the setting off only where that is acceptable.
 
@@ -198,6 +316,69 @@ and approvals are not keyed on it yet (see
 [What this layer does not do (yet)](#what-this-layer-does-not-do-yet)), but
 they will be, so to rename an entry without orphaning its data later, set
 `principal_id` to the original id in the same edit.
+
+### Binding a pairing token to a roster user
+
+A gateway pairing token normally authenticates as the shared operator. To
+give a remote person their own principal without an identity provider,
+bind the pairing code to their roster entry when you mint it:
+
+```sh
+zeroclaw gateway get-paircode --new --user alice
+```
+
+Run it on the gateway host, as the account that runs the gateway: the
+command presents the gateway's owner-only admin token. The device that
+redeems the code at `/pair` gets a token that authenticates as
+`user:alice`, with the grants of alice's `permission_profiles`, exactly as
+a peer uid listed in `[users.alice]` does. The client redeeming the code
+cannot choose or remove the binding. A code minted without `--user` still
+pairs as the shared operator, and existing tokens are unchanged.
+
+- **Where the token works.** It is accepted where the daemon resolves
+  principals: the RPC connection zerocode uses (over WSS, over the relay,
+  or on the local socket with an `auth_token`) and the gateway's
+  configuration routes. Every other gateway route that checks a pairing
+  token, the web dashboard's included, acts with the operator's full
+  authority and answers a bound token with `401`. Pair the dashboard with an
+  unbound code. Routes that trust a loopback caller without a token, such
+  as `/admin/reload` and `/admin/shutdown`, keep doing so, and a bound
+  token changes nothing there.
+- **The roster entry.** `--user` must name an existing `[users.<name>]`
+  entry. An unknown name is refused and nothing is minted. The entry still
+  needs a `uid` today. For a person who only connects remotely, choose a
+  uid that no account on the daemon host holds, because the local socket
+  accepts that uid as the same user.
+- **Storage.** The gateway stores the binding in
+  `gateway.paired_token_users`, which maps the token's SHA-256 hash to the
+  entry's principal id, and never also in `gateway.paired_tokens`. It
+  writes both fields in one save. Both are gateway-managed, so do not edit
+  them by hand. The map holds hashes, not tokens, and a hash cannot be
+  presented as a credential. Unlike `gateway.paired_tokens`, it is stored
+  in plain text, and principals granted `Config:Read` can see it through
+  the configuration APIs.
+- **Revocation and rotation.** Revoking the token (the dashboard's device
+  controls, or `zeroclaw gateway get-paircode --rotate-device <id>`) drops
+  the binding with it. Rotating a bound device mints a replacement code
+  bound to the same user. If that user's roster entry is gone, or the
+  device's token was already revoked, the rotation revokes and issues no
+  code rather than an unbound one. `--rotate` revokes every token, bound
+  or not, and mints an unbound code. Removing the user's roster entry
+  denies the token at its next operation; it never falls back to the
+  shared operator.
+- **Retiring a user.** Removing a roster entry suspends that user's tokens
+  but keeps their bindings, so re-adding an entry with the same principal
+  id revives every device still bound to it, lost ones included. Revoke
+  the user's devices when you retire the user. The device list
+  (`GET /api/devices`) reports each device's `principal_id`, the principal
+  its token authenticates as (`null` once that token is revoked), so revoke
+  every device that reports `user:<id>`, with the dashboard's device
+  controls or `DELETE /api/devices/<device id>`.
+- **Downgrading.** A daemon older than this feature ignores
+  `gateway.paired_token_users`, so bound tokens stop working there instead
+  of turning into operator tokens. Entries left in the file work again
+  after a later upgrade, so delete the table when you downgrade if the
+  bound devices should stay revoked.
 
 ### OIDC
 
@@ -684,7 +865,9 @@ speaks the same principal model as the RPC path, through the same
 provider registry and resolver:
 
 - A **paired bearer** (`Authorization: Bearer zc_...`) resolves to the
-  shared operator with full access, exactly as before. Denials keep the
+  shared operator with full access, exactly as before, unless it is bound
+  to a roster user: then it resolves to that scoped user, whose `Config`
+  grants gate the request as described below. Denials keep the
   historical 401 shape.
 - An **OIDC bearer** presented with the `X-ZeroClaw-Auth-Provider:
   oidc.<alias>` header is verified by that provider and resolved to a
@@ -1000,6 +1183,29 @@ session they were raised for. Sessions created before this change (or by
 unscoped connections) carry no owner: they stay fully visible to unscoped
 connections and invisible to scoped principals.
 
+A separate, per-session axis records the **owning agent alias**. Persistent RPC
+Chat and gateway WebSocket admission claim it atomically before transcript
+restoration or live session publication.
+On these paths, a caller-supplied session id cannot reassign ownership and then
+read another agent's history:
+the claim refuses a session owned by a different alias, and it refuses an
+unowned session that already has history rather than silently adopting it.
+Those ownerless histories are adopted deliberately, with an explicit target
+agent, by `zeroclaw migrate session-ownership`. Session ids are also required
+to be canonical before chat ownership admission or transcript restoration, so
+a display id can never collapse onto another session's key. That rule reaches
+existing sessions too: a gateway session whose display id is not canonical, for
+example one containing a dot, can no longer be resumed over the WebSocket, and
+reconnecting with that id is refused with `INVALID_SESSION_ID` before the
+session is reached. Nothing re-keys stored sessions, so the transcript is left
+on disk untouched and stops being reachable through admission; recovering it
+means reading the stored history directly rather than re-keying it. A backend
+that cannot enforce the claim (raw JSONL)
+is refused for every caller on these paths, empty and non-empty sessions alike,
+rather than admitting a session whose owner cannot outlive the process. With
+the configured SQLite default, the factory imports legacy JSONL history on
+construction and preserves it for explicit ownership migration.
+
 Every authenticated principal gets PRIVATE memory: their memory operations
 read and write a per-principal plane whose owner travels in every storage
 statement, composed with the agent, namespace and tenant dimensions (the
@@ -1124,9 +1330,10 @@ caller's own sessions, and scheduled agent jobs, SOP runs, and peer turns can
 still call them unless the agent's risk profile excludes them.
 `sops/runs` and `sops/run-detail` return the run history of every
 procedure to a principal holding `Sops:Read`, whichever agents it ran as,
-unlike cron history. Gateway HTTP routes outside the configuration
-group keep their existing pairing checks, which a dashboard sign-in
-satisfies only for an administrator, and channel identities do not
+unlike cron history. Gateway HTTP routes outside the configuration group
+keep their existing pairing checks, so a pairing token bound to a roster
+user works on the configuration routes only. A dashboard sign-in satisfies
+those pairing checks only for an administrator, and channel identities do not
 resolve into this principal model.
 
 While `security.trust_daemon_uid = true` (the default) and the policy
@@ -1152,7 +1359,8 @@ Some config paths carry authority themselves, so treat a broad
 leaf settings. For example:
 
 - a principal that can write `permission_profiles`, `users`, `oidc`,
-  `security`, or `gateway.paired_tokens` can grant itself anything;
+  `security`, `gateway.paired_tokens`, or `gateway.paired_token_users`
+  can grant itself anything;
 - one that can write `agents`, `risk_profiles`, `cron`, `channels`, or
   provider settings can change which agents run, with which tools, and
   where they may read and write;

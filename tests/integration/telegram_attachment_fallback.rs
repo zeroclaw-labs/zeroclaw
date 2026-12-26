@@ -99,7 +99,7 @@ async fn photo_url_failure_falls_back_to_text_link() {
 }
 
 #[tokio::test]
-async fn text_portion_delivered_before_attachment_failure() {
+async fn caption_survives_a_failed_attachment_as_text() {
     let server = MockServer::start().await;
 
     // sendDocument fails
@@ -114,9 +114,8 @@ async fn text_portion_delivered_before_attachment_failure() {
         .mount(&server)
         .await;
 
-    // sendMessage should be called at least twice:
-    // 1. for the text portion ("Here is the file")
-    // 2. for the fallback text link
+    // The reply text is the document's caption now, so the failed send
+    // produces exactly one fallback message carrying both the link and text.
     Mock::given(method("POST"))
         .and(path_regex(r"/botTEST_TOKEN/sendMessage$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -127,7 +126,7 @@ async fn text_portion_delivered_before_attachment_failure() {
                 "text": "ok"
             }
         })))
-        .expect(2)
+        .expect(1)
         .mount(&server)
         .await;
 
@@ -139,6 +138,17 @@ async fn text_portion_delivered_before_attachment_failure() {
 
     let result = channel.send(&msg).await;
     assert!(result.is_ok(), "send should succeed, got: {result:?}");
+
+    let requests = server.received_requests().await.unwrap();
+    let fallback = requests
+        .iter()
+        .find(|request| request.url.path().ends_with("/sendMessage"))
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .expect("fallback message");
+    assert!(
+        fallback.contains("Here is the file"),
+        "the caption text must survive the failed attachment; body: {fallback}"
+    );
 }
 
 #[tokio::test]
@@ -169,7 +179,8 @@ async fn multiple_attachments_independent_fallback() {
         .mount(&server)
         .await;
 
-    // sendMessage succeeds (text + 2 fallback links)
+    // The first failure falls back with the reply text, the second with its
+    // bare link: two messages, and no separate text message before them.
     Mock::given(method("POST"))
         .and(path_regex(r"/botTEST_TOKEN/sendMessage$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -180,7 +191,7 @@ async fn multiple_attachments_independent_fallback() {
                 "text": "ok"
             }
         })))
-        .expect(3) // text + doc fallback + image fallback
+        .expect(2)
         .mount(&server)
         .await;
 
@@ -216,8 +227,8 @@ async fn successful_attachment_no_fallback() {
         .mount(&server)
         .await;
 
-    // sendMessage should only be called once (for the text portion),
-    // NOT a second time for a fallback
+    // The reply text rides as the document's caption, so no sendMessage is
+    // sent and no fallback is needed.
     Mock::given(method("POST"))
         .and(path_regex(r"/botTEST_TOKEN/sendMessage$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -228,7 +239,7 @@ async fn successful_attachment_no_fallback() {
                 "text": "ok"
             }
         })))
-        .expect(1) // only the text portion, no fallback
+        .expect(0)
         .mount(&server)
         .await;
 
@@ -242,6 +253,17 @@ async fn successful_attachment_no_fallback() {
     assert!(
         result.is_ok(),
         "send should succeed normally, got: {result:?}"
+    );
+
+    let requests = server.received_requests().await.unwrap();
+    let document = requests
+        .iter()
+        .find(|request| request.url.path().ends_with("/sendDocument"))
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .expect("document request");
+    assert!(
+        document.contains("Report attached"),
+        "the reply text must ride as the document caption; body: {document}"
     );
 }
 

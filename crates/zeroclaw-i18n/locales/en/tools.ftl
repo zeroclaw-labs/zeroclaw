@@ -15,11 +15,21 @@ tool-backup = Create, list, verify, and restore shared data directory backups
 tool-browser = Web/browser automation with pluggable backends (agent-browser, rust-native, computer_use). Supports DOM actions plus optional OS-level actions (mouse_move, mouse_click, mouse_drag, key_type, key_press, screen_capture) through a computer-use sidecar. Use 'snapshot' to map interactive elements to refs (@e1, @e2). Enforces browser.allowed_domains for open actions.
 tool-browser-error-zero-timeout = browser.timeout_secs must be > 0
 tool-browser-error-action-timeout = agent-browser '{ $action }' timed out after { $seconds }s (browser.timeout_secs); the subprocess was killed
+tool-browser-error-probe-timeout = browser.backend='{ $backend }': agent-browser did not answer '--version' within { $seconds }s, so it was treated as unavailable. Check that `agent-browser --version` returns promptly on this host.
+tool-browser-error-auto-probe-timeout = browser.backend='auto' found no usable backend: agent-browser did not answer '--version' within { $seconds }s, and neither rust-native nor computer-use is available. Check that `agent-browser --version` returns promptly on this host.
+tool-browser-error-auto-probe-timeout-computer-use = browser.backend='auto' found no usable backend: agent-browser did not answer '--version' within { $seconds }s, rust-native is unavailable and computer-use is invalid ({ $error }). Check that `agent-browser --version` returns promptly on this host.
 
 tool-browser-delegate = Delegate browser-based tasks to a browser-capable CLI for interacting with web applications like Teams, Outlook, Jira, Confluence
 
 tool-browser-open = Open an approved HTTPS URL in the system browser. Security constraints: allowlist-only domains, no local/private hosts, no scraping.
 
+tool-canvas-rendered = Rendered { $content_type } content to canvas '{ $canvas_id }' (frame: { $frame_id })
+tool-canvas-cleared = Canvas '{ $canvas_id }' cleared
+tool-canvas-already-empty = Canvas '{ $canvas_id }' was already empty
+tool-canvas-eval-sent = Eval request sent to canvas '{ $canvas_id }' (frame: { $frame_id }). Result will be available to connected viewers.
+tool-canvas-snapshot-empty = Canvas '{ $canvas_id }' has no content: it was never rendered or has been cleared, so nothing is displayed. Render it again to show something.
+tool-canvas-render-not-saved = Canvas '{ $canvas_id }' shows content that could not be saved, so after a restart it may be empty or show older content.
+tool-canvas-clear-not-saved = Canvas '{ $canvas_id }' is empty now, but its saved copy could not be removed, so the old content may come back after a restart.
 tool-calculator-error-non-finite = Result is not a finite number ({ $value }); the inputs overflow or are outside the function's domain
 
 tool-channel-room = Create rooms and invite users through an active channel. Provide a channel key such as 'matrix.default', action 'create_room' or 'invite_user', and the action-specific room fields.
@@ -53,13 +63,14 @@ tool-composio = Execute actions on 1000+ apps via Composio (Gmail, Notion, GitHu
 
 tool-content-search = Search file contents by regex pattern within the workspace. Supports ripgrep (rg) with grep or internal fallback. Output modes: 'content' (matching lines with context), 'files_with_matches' (file paths only), 'count' (match counts per file). Example: pattern='fn main', include='*.rs', output_mode='content'.
 
-tool-cron-add = Create a scheduled cron job (shell or agent) with cron/at/every schedules. Use job_type='agent' with a prompt to run the AI agent on schedule. To deliver output to a channel (Discord, Telegram, Slack, Mattermost, Matrix), set delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}. This is the preferred tool for sending scheduled/delayed messages to users via channels.
+tool-cron-add = Create a scheduled cron job (shell or agent) with cron/at/after/every schedules. Use job_type='agent' with a prompt to run the AI agent on schedule. For relative one-shot reminders such as 'in 10 minutes' or 'after 2 hours', use schedule={"{"}"kind":"after","after_seconds":...{"}"}; the runtime resolves it with the live clock when the tool executes. To deliver output to a configured channel, set delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}. For webhook deliveries that must thread through the originating conversation, also set delivery.thread_id="<reply_target>". Omitted delivery defaults to the current conversation only in supported channel turns with a reply target; otherwise it keeps mode 'none'. When delivery.mode is 'none', output is recorded in run history and no channel delivery is attempted. Do not say a reminder has a delivery destination unless the created job output has delivery_configured=true. This is the preferred tool for sending scheduled/delayed messages to users via channels.
+tool-cron-add-param-delivery = Optional delivery config to send job output to a channel after each run. When created from a supported channel turn with a reply target, omitted fields default to announcing back to that conversation. Otherwise omitted delivery keeps mode 'none': output is recorded in run history but no channel delivery is attempted.
 
-tool-cron-list = List all scheduled cron jobs
+tool-cron-list = List the scheduled cron jobs owned by this agent, including delivery configuration. delivery_configured=false means job output is recorded but no delivery channel destination is configured.
 
 tool-cron-remove = Remove a cron job by id
 
-tool-cron-run = Force-run a cron job immediately and record run history
+tool-cron-run = Force-run a cron job immediately and record run history. The output field is execution output, not proof of delivery; do not treat reminder text there as evidence that the user received or will receive a message. Use delivery, output_delivered, and delivery_configured to describe delivery accurately.
 
 tool-cron-runs = List recent run history for a cron job
 
@@ -68,6 +79,14 @@ tool-cron-update = Patch an existing cron job (schedule, command, prompt, enable
 tool-data-management = Shared data directory retention preview and storage statistics
 
 tool-delegate = Delegate a subtask to a specialized agent. Use when: a task benefits from a different model (e.g. fast summarization, deep reasoning, code generation). The sub-agent runs a single prompt by default; a target whose runtime profile is agentic can iterate with a filtered tool-call loop.
+
+tool-escalate-to-human = Escalate a situation to a human operator. Send a structured message to the active channel. High and critical urgency also notify the channels in `[escalation] alert_channels`, which can serve as a fallback if the active channel cannot deliver. The active channel never receives a duplicate alert. When alerts are requested without waiting, `alerted_to` lists the channels that accepted the alert. An empty list means only the active channel received it. Set `wait_for_response` to wait for a human reply. A successful wait returns only the reply. If only alternate channels accepted the escalation, the result lists them and no reply can be collected this turn. Do not resend the escalation in that case.
+tool-escalate-to-human-error-send-failed = Failed to send escalation to channel '{ $channel }': { $error }.
+tool-escalate-to-human-error-send-failed-alerts-failed = Failed to send escalation to channel '{ $channel }': { $error }. The configured `[escalation] alert_channels` could not deliver it either.
+tool-escalate-to-human-error-no-reply-origin-failed = Channel '{ $channel }' could not take the escalation ({ $error }), so it was sent to `[escalation] alert_channels` instead, and { $alerted } accepted it. Those channels cannot return a reply to this turn, so `wait_for_response` cannot be honored. The escalation has been delivered; do not send it again.
+tool-escalate-to-human-error-no-reply-undeliverable-origin = Channel '{ $channel }' cannot deliver an escalation message, so it was sent to `[escalation] alert_channels` instead, and { $delivered } accepted it. Those channels cannot return a reply to this turn, so `wait_for_response` cannot be honored. The escalation has been delivered; do not send it again.
+tool-escalate-to-human-note-delivered-via-alerts = Channel '{ $channel }' could not take the escalation; it was delivered to the configured alert channels instead.
+tool-escalate-to-human-note-no-alert-accepted = No configured `[escalation] alert_channels` accepted this alert; only the origin channel received it.
 
 tool-file-edit = Edit a file by replacing an exact string match with new content
 
@@ -112,6 +131,7 @@ tool-file-write-error-parent-binding = Failed to resolve the file-write parent p
 tool-file-write-error-missing-name = Invalid path: missing file name
 tool-file-write-error-runtime-config = Runtime configuration files cannot be changed with file_write: '{ $path }'
 tool-file-write-error-capability-binding = Failed to bind the file-write parent to an authorized directory
+tool-identity-history-unavailable = Cannot preserve identity history. The file was not replaced.
 tool-file-write-error-symlink = Refusing to write through a symlink: '{ $path }'
 tool-filesystem-boundary-error-symlink = Refusing to follow a symlink at '{ $path }'
 tool-filesystem-boundary-error-contained = Path must be relative and contained: '{ $path }'
@@ -199,6 +219,7 @@ tool-model-routing-config-error-shared-runtime-profile = runtime profile `{$prof
 tool-model-routing-config-error-runtime-profile-collision = runtime profile `{$profile}` already exists; refusing to overwrite it while isolating agent `{$agent}`
 
 tool-notion = Interact with Notion: query databases, read/create/update pages, and search the workspace.
+tool-notion-error-response-too-large = Notion { $operation } response exceeded the { $limit } byte limit
 
 
 tool-project-intel = Project delivery intelligence: generate status reports, detect risks, draft client updates, summarize sprints, and estimate effort. Read-only analysis tool.
@@ -276,10 +297,43 @@ tool-web-fetch = Fetch a web page and return its content as clean plain text. HT
 tool-web-fetch-error-provenance = web_fetch refused: {$host} was not named by the user, this exact link did not appear earlier in the conversation (a message, a search result or a fetched page), and the host is not on the known-sites list. Search for the page and open a result link.
 tool-web-fetch-error-provenance-url = web_fetch refused: the URL could not be parsed
 
-tool-web-search-tool = Search the web for information. Returns relevant search results with titles, URLs, and descriptions. Use this to find current information, news, or research topics.
+tool-web-search-tool = Search the web for information. Returns search results, or a cited answer and source URLs with the Codex backend. Use this to find current information, news, or research topics.
+tool-web-search-tool-error-http-summary = { $provider } search failed
+tool-web-search-tool-error-codex-http = Codex search returned HTTP { $status }
+tool-web-search-tool-error-codex-not-found = The configured Codex search profile was not found.
+tool-web-search-tool-error-codex-unreadable = Codex search could not read the local account store.
+tool-web-search-tool-error-codex-mismatch = The Codex search token and the stored account ID belong to different accounts.
+tool-web-search-tool-error-codex-credentials = Codex search needs an OAuth profile with an access token and an account ID.
+tool-web-search-tool-error-codex-query = Codex search requires a query of 1–8192 bytes.
+tool-web-search-tool-error-codex-endpoint = Codex search requires the native Codex endpoint.
+tool-web-search-tool-error-codex-client = Codex search could not initialize the HTTP client.
+tool-web-search-tool-error-codex-request = Codex search could not prepare the request.
+tool-web-search-tool-error-codex-transport = The Codex search request failed or timed out.
+tool-web-search-tool-error-codex-interrupted = The Codex search response stream was interrupted.
+tool-web-search-tool-error-codex-too-large = The Codex search response exceeded the size limit.
+tool-web-search-tool-error-codex-invalid-response = Codex search returned an invalid response.
+tool-web-search-tool-error-codex-incomplete = Codex search did not complete.
+tool-web-search-tool-error-codex-uncited = Codex did not return a completed search with a cited answer.
+tool-web-search-tool-error-codex-failed = Codex search failed.
+tool-web-search-tool-error-codex-reload = The Codex billing profile changed. Reload before searching; no request was sent.
+tool-web-search-tool-error-codex-external = Codex search cannot use a 1Password access-token reference. Select a profile with a locally stored OAuth access token.
+tool-web-search-tool-error-codex-expired = The research token expired. Run `zeroclaw auth refresh --model-provider openai-codex --profile PROFILE` with the configured profile. If refresh does not renew it, sign in again with `zeroclaw auth login --model-provider openai-codex --profile NAME`. For login use the short name without the `openai-codex:` prefix. Login activates that profile; restore your chat profile with `zeroclaw auth use` if needed.
+tool-web-search-tool-error-codex-reauth = The research access token expired before its stored expiry. Sign in again with `zeroclaw auth login --model-provider openai-codex --profile NAME`. Use the short name without the `openai-codex:` prefix. Login activates that profile; restore your chat profile with `zeroclaw auth use` if needed.
+tool-web-search-tool-error-codex-changed = Codex search settings changed before dispatch; no request was sent.
+tool-web-search-tool-error-codex-revoked = Codex search is no longer enabled
+tool-web-search-tool-error-codex-model = Codex search requires [web_search] codex_model
+tool-web-search-tool-error-codex-profile = Codex search requires [web_search] codex_auth_profile
+tool-web-search-tool-error-codex-store = Codex search requires the configured auth store
+tool-web-search-tool-error-codex-budget = Codex search requires an action budget
+tool-web-search-tool-error-codex-rate-limited = Rate limit exceeded: too many actions in the last hour
 tool-web-search-tool-error-duckduckgo-blocked = DuckDuckGo is rate-limiting this machine. Do not retry or rephrase the search; wait a few minutes, fetch known URLs directly with web_fetch, or configure SearXNG, Brave, or Tavily as the web_search provider.
 tool-web-search-tool-error-rate-limited = The search provider is rate-limiting these searches. Do not retry or rephrase the search in this turn; answer from the results you already have, or fetch known URLs directly with web_fetch.
 tool-web-search-tool-error-searxng-not-configured = SearXNG instance URL not configured. Set [web_search] searxng_instance_url in config.toml, or override it with the ZEROCLAW_web_search__searxng_instance_url environment variable.
+tool-web-search-tool-error-deepseek-query-length = DeepSeek search queries can contain at most { $limit } Unicode characters. Shorten the query and try again.
+tool-web-search-tool-error-deepseek-key-missing = Set [web_search] deepseek_api_key in config.toml or supply ZEROCLAW_web_search__deepseek_api_key.
+tool-web-search-tool-error-deepseek-config-read = Could not read config.toml for the DeepSeek search API key.
+tool-web-search-tool-error-deepseek-config-parse = Check the TOML syntax and field types in config.toml before retrying DeepSeek search.
+tool-web-search-tool-error-deepseek-key-resolve = Could not resolve the DeepSeek search API key. Check [web_search] deepseek_api_key in config.toml.
 tool-web-search-tool-note-truncated-results = (further results omitted)
 tool-web-search-tool-error-anysearch-config-parse = Failed to parse config file { $path } for AnySearch API key ({ $error_code }{ $location })
 tool-web-search-tool-error-anysearch-config-parse-line = , line { $line }
@@ -306,6 +360,13 @@ tool-web-search-tool-error-specstream-config-read = Failed to read config file {
 tool-web-search-tool-error-specstream-config-parse = Failed to parse config file { $path } for SpecStream API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
 tool-web-search-tool-error-specstream-config-parse-line = , line={ $line }
 tool-web-search-tool-error-specstream-invalid-response = Invalid SpecStream API response
+tool-web-search-tool-error-exa-api-key-not-configured = Exa API key not configured. Set [web_search] exa_api_key in config.toml (or ZEROCLAW_web_search__exa_api_key). Create one at https://dashboard.exa.ai/api-keys
+tool-web-search-tool-error-exa-api-key-decrypted-empty = Exa API key not configured (decrypted value is empty)
+tool-web-search-tool-error-exa-config-read = Failed to read config file { $path } for Exa API key: { $error }
+tool-web-search-tool-error-exa-config-parse = Failed to parse config file { $path } for Exa API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-exa-config-parse-line = , line={ $line }
+tool-web-search-tool-error-exa-invalid-response = Invalid Exa API response
+tool-web-search-tool-error-exa-invalid-search-type = Invalid [web_search] exa_search_type { $value }: expected "auto" or "lite"
 tool-web-search-tool-error-autom-api-key-not-configured = Autom API key not configured. Set [web_search] autom_api_key in config.toml (or ZEROCLAW_web_search__autom_api_key). Obtain one at https://autom.dev
 tool-web-search-tool-error-autom-api-key-decrypted-empty = Autom API key not configured (decrypted value is empty)
 tool-web-search-tool-error-autom-config-read = Failed to read config file { $path } for Autom API key: { $error }
@@ -322,6 +383,14 @@ tool-web-search-tool-error-sofya-config-parse = Failed to parse config file { $p
 tool-web-search-tool-error-sofya-config-parse-line = , line={ $line }
 tool-web-search-tool-error-sofya-invalid-response = Invalid Sofya API response
 tool-web-search-tool-sofya-no-title = No title
+tool-web-search-tool-error-searchapi-api-key-not-configured = SearchApi API key not configured. Set [web_search] searchapi_api_key in config.toml (or ZEROCLAW_web_search__searchapi_api_key). Obtain one at https://www.searchapi.io
+tool-web-search-tool-error-searchapi-api-key-decrypted-empty = SearchApi API key not configured (decrypted value is empty)
+tool-web-search-tool-error-searchapi-config-read = Failed to read config file { $path } for SearchApi API key: { $error }
+tool-web-search-tool-error-searchapi-config-parse = Failed to parse config file { $path } for SearchApi API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-searchapi-config-parse-line = , line={ $line }
+tool-web-search-tool-error-searchapi-invalid-response = Invalid SearchApi API response
+tool-web-search-tool-error-searchapi-api = SearchApi returned an error: { $message }
+tool-web-search-tool-searchapi-no-title = No title
 tool-web-search-tool-error-perplexity-api-key-not-configured = Perplexity API key not configured. Set [web_search] perplexity_api_key in config.toml (or ZEROCLAW_web_search__perplexity_api_key). Obtain one at https://console.perplexity.ai
 tool-web-search-tool-error-perplexity-api-key-decrypted-empty = Perplexity API key not configured (decrypted value is empty)
 tool-web-search-tool-error-perplexity-config-read = Failed to read config file { $path } for Perplexity API key: { $error }
@@ -334,6 +403,22 @@ tool-workspace = Manage multi-client workspaces. Subcommands: list, switch, crea
 
 tool-weather = Get current weather conditions and forecast for any location worldwide. Supports city names (in any language or script), IATA airport codes (e.g. 'LAX'), GPS coordinates (e.g. '51.5,-0.1'), postal/zip codes, and domain-based geolocation. Returns temperature, feels-like, humidity, wind speed/direction, precipitation, visibility, pressure, UV index, and cloud cover. Optional 0-3 day forecast with hourly breakdown. Units default to metric (°C, km/h, mm) but can be set to imperial (°F, mph, inches) per request. No API key required.
 
+tool-session-prompt-list = List persistent prompt attachments for the chat session currently running this agent.
+tool-session-prompt-set = Create or replace one persistent prompt attachment for the current chat session.
+tool-session-prompt-delete = Delete one persistent prompt attachment from the current chat session.
+tool-session-prompt-param-id = Lowercase symbolic ID: [a-z][a-z0-9_.-]{"{"}0,63{"}"}.
+tool-session-prompt-param-content = Prompt text, up to 2048 UTF-8 bytes.
+tool-session-prompt-error-no-context = No active chat-session context. This tool is unavailable to auxiliary calls.
+tool-session-prompt-error-no-backend = No active chat-session backend. This tool is unavailable to auxiliary calls.
+tool-session-prompt-error-missing-id = Missing 'id' parameter.
+tool-session-prompt-error-missing-content = Missing 'content' parameter.
+tool-session-prompt-error-list = Failed to list session prompts: { $err }
+tool-session-prompt-error-set = Failed to set session prompt: { $err }
+tool-session-prompt-error-delete = Failed to delete session prompt: { $err }
+tool-session-prompt-set-created = Session prompt '{ $id }' created; it applies on the next top-level turn.
+tool-session-prompt-set-updated = Session prompt '{ $id }' updated; it applies on the next top-level turn.
+tool-session-prompt-delete-success = Session prompt '{ $id }' deleted; the change applies on the next top-level turn.
+tool-session-prompt-error-missing = Session prompt '{ $id }' does not exist.
 tool-a2a-discover = List available remote A2A peer agents and their advertised capabilities. Call with no peer to list all configured peers, or a specific peer to fetch its Agent Card (name, description, skills). Use before a2a_send to find the right peer and agent for a task.
 tool-a2a-discover-desc-peer = Peer name to fetch the Agent Card for. Omit to list all configured peers.
 tool-a2a-discover-desc-filter-tags = Optional tags to filter peers by (e.g. ["production"]).
@@ -353,10 +438,70 @@ tool-a2a-cancel-desc-peer = Configured peer name hosting the task.
 tool-a2a-cancel-desc-task-id = The task id to cancel.
 tool-a2a-cancel-desc-agent = Optional agent alias or tenant that created the task (from a2a_send). Helps route the cancel to the correct interface when discovery is re-run (the cached route is used first).
 
+# Scoped HTTP credentials
+tool-http-credential-store = Credential store unavailable
+tool-http-credential-missing = Scoped HTTP credential unavailable
+tool-http-credential-invalid = Invalid stored HTTP credential
+tool-http-credential-origin = Scoped HTTP credential does not allow this HTTPS origin
+tool-http-credential-argument = 'credential' must be a string
+tool-http-credential-host = A custom Host header is forbidden when using a scoped credential.
+tool-http-credential-alias = Credential alias must contain 1 to 64 ASCII letters, numbers, underscores, or hyphens.
+tool-http-credential-not-granted = HTTP Request is not authorized to use this credential
+tool-http-request-authenticated-response-truncated = [Truncated authenticated response omitted]
+tool-http-credential-exclusive = Choose credential or auth_secret, not both
+
+# Task-owned SSH transport lifecycle
+tool-ssh-task-start-failed = Cannot start the task SSH owner
+tool-ssh-task-stderr-pipe = Task SSH owner has no diagnostic pipe
+tool-ssh-task-readiness-pipe = Task SSH owner has no readiness pipe
+tool-ssh-task-readiness-timeout = Task SSH owner readiness timed out
+tool-ssh-task-readiness-invalid = Invalid task SSH readiness
+tool-ssh-task-readiness-failed = Task SSH owner exited without readiness
+tool-ssh-task-state-directory = Task SSH owner omitted state directory
+tool-native-ssh-arguments = Use a configured SSH destination and an explicit noninteractive command.
+tool-native-ssh-denied = Task SSH could not authorize or open the requested transport.
+tool-native-ssh-capacity = Task SSH is at capacity (64 active or pending commands). Wait for a command to finish before retrying; this command was not started.
+tool-native-ssh-cleanup = Task SSH cleanup failed. Verify that the task's SSH processes have stopped before continuing.
+tool-ssh-task-unsupported = The task SSH broker requires Linux.
+tool-native-ssh-connection = The managed SSH connection could not be established.
+tool-native-ssh-exit-255 = SSH returned status 255; this may be a remote command status or a transport failure. Verify the remote result before retrying.
+tool-native-ssh-latched = This SSH transport already failed in this task and will not reconnect.
+tool-native-ssh-host-key = SSH host-key verification failed. Check the operator-managed known-hosts configuration.
+tool-native-ssh-authentication = SSH authentication failed. Check the configured service agent and identity.
+
+tool-send-via-param-attachments = Workspace file paths to attach to an immediate send. Only accepted together with body and target; refused for routing instructions. Paths follow the same read policy as file_read. The target channel must support attachments and the recipient's peer group must enable them. At most { $max_attachments } files, { $max_attachment_bytes } bytes per file, { $max_total_attachment_bytes } bytes in total; any refused file means nothing is sent.
+tool-send-via-error-attachments-not-array = `attachments` must be an array of file path strings
+tool-send-via-error-attachments-need-immediate-send = `attachments` need an immediate send: pass `body` and `target` with them; a routing instruction cannot carry files
+tool-send-via-error-channel-no-attachments = Channel '{ $channel }' cannot deliver file attachments; send without `attachments` or pick a channel that supports them
+tool-send-via-error-attachments-disabled = Attachments are not enabled for peer group '{ $peer_group }'; the operator must set `attachments_enabled = true` on it
+tool-send-via-error-too-many-attachments = Too many attachments: { $count } (limit: { $limit } per call)
+tool-send-via-error-attachments-total-too-large = Attachments exceed the combined limit of { $limit } bytes per call (reached at '{ $path }')
+tool-send-via-error-attachments-load-failed = Attachments could not be loaded ({ $err }); nothing was sent
+tool-outbound-attachment-error-empty-path = attachment path is empty
+tool-outbound-attachment-error-nul-byte = attachment '{ $path }' is not allowed: the path contains a NUL byte
+tool-outbound-attachment-error-parent-dir = attachment '{ $path }' is not allowed: '..' path components are refused
+tool-outbound-attachment-error-policy = attachment '{ $path }' is not allowed by security policy
+tool-outbound-attachment-error-resolve = attachment '{ $path }' cannot be resolved: { $err }
+tool-outbound-attachment-error-outside-readable = attachment '{ $path }' is outside the readable workspace
+tool-outbound-attachment-error-runtime-config = attachment '{ $path }' is a runtime configuration file and cannot be sent
+tool-outbound-attachment-error-pattern-not-allowed = attachment '{ $path }' is not allowed by the file_read allowed patterns
+tool-outbound-attachment-error-inspect = attachment '{ $path }' cannot be inspected: { $err }
+tool-outbound-attachment-error-not-regular = attachment '{ $path }' is not a regular file
+tool-outbound-attachment-error-too-large = attachment '{ $path }' is too large: { $len } bytes (limit: { $limit } bytes per file)
+tool-outbound-attachment-error-no-file-name = attachment '{ $path }' has no file name
+tool-outbound-attachment-error-open = attachment '{ $path }' cannot be opened: { $err }
+tool-outbound-attachment-error-symlink = attachment '{ $path }' was refused: a symlink appeared on its path while it was opened
+tool-outbound-attachment-error-read = attachment '{ $path }' cannot be read: { $err }
+# send_via: external-peer routes
+tool-send-via-error-no-routed-peer = Peer group '{ $group }' has no routed external peer on '{ $channel }'. This channel identifies external peers by user, not by a place to post, so delivery needs an explicit route: add [peer_groups.{ $group }.routes."<peer>"] with destination = "<where to post>"
+tool-send-via-error-routes-unsupported = Peer group '{ $group }' sets routes, but '{ $channel }' does not support peer routes; remove [peer_groups.{ $group }.routes] or use a channel that supports them
+tool-send-via-error-several-routed-peers = Peer group '{ $group }' has several routed external peers on '{ $channel }' ({ $peers }), so send_via cannot choose one; use send_message_to_peer to address one peer
+tool-send-via-error-route-conflict = External peer '{ $peer }' is routed differently on '{ $channel }' by peer groups { $groups }; make those routes agree or keep the route in one group
+
 tool-send-via-error-no-active-reply = No active channel reply to redirect. To start or resume a conversation, call send_via with both `target` and a non-empty `body`.
 
 tool-send-via-description-background =
-    Send a message immediately to a configured channel peer. Both `target` and a non-empty `body` are required: this task has no active channel reply to redirect. Sending starts or resumes the recipient's conversation; no inbound message is required. The target must be a channel alias or a peer group the active agent belongs to. `modality` defaults to the peer group's output modality.
+    Send a message immediately to a configured channel peer. Both `target` and a non-empty `body` are required: this task has no active channel reply to redirect. Sending starts or resumes the recipient's conversation; no inbound message is required. The target must be a channel alias or a peer group the active agent belongs to. `modality` defaults to the peer group's output modality. To attach workspace files, pass `attachments` with the send.
 
 tool-send-via-description-routing =
     Control where and how this turn's reply is delivered, or send an extra message to another channel.
@@ -373,7 +518,8 @@ tool-send-via-description-routing =
 
     With `body` (immediate fanout — main reply still goes to originating channel):
     - `send_via(target: "email.default", body: "...")` — send separate content elsewhere
-    `target` is required when `body` is present.
+    - `send_via(target: "email.default", body: "...", attachments: ["out/report.pdf"])` — also attach workspace files
+    `target` is required when `body` is present. `attachments` is accepted only here.
 
     `target` must be a channel alias (e.g. `telegram.default`) or a peer group name the active agent belongs to. `modality` defaults to the peer group's output_modality.
 
@@ -391,3 +537,5 @@ tool-send-via-param-background-target =
 
 tool-send-via-param-background-body =
     Required non-empty message content to send immediately.
+
+tool-http-credential-param-description = Operator-managed credential alias bound to this HTTPS origin. Supports Bearer tokens, X-API-Key, Authorization: Token, and HTTP Basic. Pass only the alias.
