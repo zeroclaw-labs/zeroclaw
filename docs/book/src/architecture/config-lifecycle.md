@@ -136,8 +136,8 @@ reported setting and retry. If preflight outlasts `gateway.request_timeout_secs`
 (for example, waiting for a secret resolver), the gateway returns HTTP 408
 without scheduling a reload. Once the resolver is responsive, retry. The supervisor still reads the file again after
 drain: do not edit it between an accepted request and the new gateway becoming
-ready. The new gateway listens on the port in that file, unless `--port` or the
-environment sets it.
+ready. The new gateway listens on the host and port in that file, except where
+`--host`, `--port` or the environment sets them.
 This preflight does not change cold-start recovery or other reload triggers.
 
 Gateway config writes call `persist_and_swap()`: validate the staged authorization
