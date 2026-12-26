@@ -109,6 +109,5 @@ wiremock = "0.6"
 zeroclaw-tools = { workspace = true, features = ["test-helpers"] }
 zeroclaw-config = { workspace = true, features = ["test-helpers"] }
 zeroclaw-security = { workspace = true, features = ["test-util"] }
-
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(zeroclaw_root_crate)'] }
