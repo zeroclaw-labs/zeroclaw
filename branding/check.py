@@ -24,6 +24,9 @@ def check(out):
                  "web/src/lib/auth.ts", "crates/zeroclaw-kernel/src/agent/system_prompt.rs"):
         original = subprocess.check_output(["git", "show", f"HEAD:{file}"], cwd=ROOT)
         assert original == (out / file).read_bytes(), file
+    i18n = "crates/zeroclaw-i18n/src/lib.rs"
+    original = subprocess.check_output(["git", "show", f"HEAD:{i18n}"], cwd=ROOT)
+    assert original.split(b"#[cfg(test)]")[0] == (out / i18n).read_bytes().split(b"#[cfg(test)]")[0]
     assert "ZeroClawEnrollmentTls" in (out / "apps/zerorelay/src/frontdoor_assets.rs").read_text()
     desktop = json.loads((out / "apps/tauri/tauri.conf.json").read_text())
     assert desktop["productName"] == name and desktop["identifier"] == "ai.zeroclawlabs.desktop"

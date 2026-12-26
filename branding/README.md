@@ -90,3 +90,9 @@ A manual run on master also builds a Linux x86-64 archive and SHA-256 checksum
 for review. It does not publish a release or upload a container. The inherited
 stable release, crate publication, Pages deployment and announcement jobs
 are restricted to upstream for live publishing. No fork domain is assumed.
+
+## Interface previews
+
+The exported [dashboard](previews/dashboard.png) and [mobile login](previews/mobile.png)
+show the pairing screen with a simulated signed-out gateway. The
+[desktop splash](previews/splash.png) shows its initial state before daemon startup.

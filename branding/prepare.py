@@ -70,6 +70,14 @@ def dashboard(out, brand):
                  "src/components/auth/SignInScreen.tsx", "src/components/SettingsModal.tsx",
                  "src/pages/AcpConsole.tsx"]:
         replace(web / path, {"ZeroClaw": name})
+    replace(web / "src/components/auth/SignInScreen.tsx", {
+        'className="min-h-screen flex items-center justify-center"':
+            'className="min-h-screen flex items-center justify-center p-4"',
+        "surface-panel p-8 w-full": "surface-panel p-5 sm:p-8 w-full",
+        "mb-2 text-gradient-blue": "mb-2 text-pc-accent",
+    })
+    for path in ("src/hooks/useAuth.test.ts", "src/components/auth/SignInScreen.test.ts"):
+        replace(web / path, {"signed out of ZeroClaw.": f"signed out of {name}."})
     colors = brand["colors"]
     themes = web / "src/contexts/themes.json"
     data = json.loads(themes.read_text())
@@ -82,6 +90,7 @@ def dashboard(out, brand):
               "--pc-accent": primary, "--pc-accent-light": colors["secondary"],
               "--pc-accent-rgb": rgb, "--pc-accent-dim": f"rgba({rgb},0.3)",
               "--pc-accent-glow": f"rgba({rgb},0.1)"}
+    values["--pc-text-muted"] = "#9caabd"
     dark["vars"].update(values)
     themes.write_text(json.dumps(data, ensure_ascii=False))
     with (web / "src/index.css").open("a") as css:
@@ -97,6 +106,14 @@ def applications(out, brand):
             updated = text.replace("ZeroClaw", name).replace("ZeroCode", name + " Code")
             if updated != text:
                 path.write_text(updated)
+    # Match the exported catalogue in the upstream presentation assertions only.
+    replace(out / "crates/zeroclaw-i18n/src/lib.rs", {
+        'success.contains("ZeroClaw")': f'success.contains("{name}")',
+        '["WeChat", "ZeroClaw"]': f'["WeChat", "{name}"]',
+        '&["ZeroClaw"][..]': f'&["{name}"][..]',
+        'contains("ZeroClaw gateway is already running")':
+            f'contains("{name} gateway is already running")',
+    })
     apps = out / "apps"
     for path in ("tauri/tauri.conf.json", "tauri/src/lib.rs", "tauri/src/tray/icon.rs",
                  "tauri/src/tray/menu.rs", "tauri/src/tray/mod.rs", "zerocode/src/main.rs",
