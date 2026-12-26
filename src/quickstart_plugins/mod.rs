@@ -1145,6 +1145,7 @@ async fn agent_step_dry_run(
         submission.clone(),
         &mut staged,
         Surface::Cli,
+        zeroclaw_channels::listing::is_channel_type_compiled,
         &refuse,
     ))
     .await

@@ -722,6 +722,7 @@ cli-quickstart-error-no-profile = プロファイル `{$alias}` は設定され�
 cli-quickstart-error-unknown-risk-preset = 不明なリスクプリセット `{$preset}`
 cli-quickstart-error-unknown-runtime-preset = 不明なランタイムプリセット `{$preset}`
 cli-quickstart-error-channel-bound = チャンネル `{$reference}` は既にエージェント `{$owner}` に割り当てられています
+cli-quickstart-error-channel-not-compiled = このバイナリにはチャンネルタイプ `{$kind}` が含まれていません
 cli-quickstart-error-channel-required = チャンネルタイプとエイリアスが必要です
 cli-quickstart-error-channel-field-not-advertised = チャンネルフィールド `{$field}` は Quickstart では使用できません
 cli-quickstart-error-channel-token-required = Telegram Bot トークンが必要です
