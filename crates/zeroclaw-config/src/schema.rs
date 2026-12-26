@@ -14756,7 +14756,11 @@ pub struct MemoryConfig {
     /// How heavily BM25 (keyword) overlap counts when `search_mode = hybrid`. Raise toward 1.0 for exact-term matching; lower it when paraphrases should still score well.
     #[serde(default = "default_keyword_weight")]
     pub keyword_weight: f64,
-    /// How memories are retrieved: `bm25` = keyword-only (no embeddings, cheapest); `embedding` = vector similarity only (needs an embedding model_provider); `hybrid` = blended keyword + vector score using the weights above (most robust).
+    /// Default search mode. `bm25` uses keywords only, `embedding` uses vector similarity,
+    /// and `hybrid` combines both using the weights above.
+    /// On shared SQLite memory, `memory_recall` can override this default for one query.
+    /// Even with `bm25` as the default, an explicit `embedding` or `hybrid` request
+    /// may send the query text to the configured embedding provider.
     #[serde(default)]
     pub search_mode: SearchMode,
     /// When there are no embeddings (`embedding_provider = "none"` or `search_mode = bm25`), let a conversation's recall also find saved memories that belong to no conversation: `core` and `daily` rows such as `memory_store` saves and consolidated notes. With embeddings these rows are always found; without them, and with this off, a conversation only finds its own rows. Keyword overlap alone also finds loosely related rows, so pair this with a relevance gate on what is injected. SQLite backend only; other backends ignore it. Default: off.
