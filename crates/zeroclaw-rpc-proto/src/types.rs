@@ -565,6 +565,12 @@ rpc_type! {
         /// sessions omit this field because they have no runtime plan owner.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub plan: Option<Vec<zeroclaw_api::plan::PlanEntry>>,
+        /// Active ACP TodoWrite plan-persistence failure state for the live
+        /// session. Omitted when durable plan storage is healthy or no failure
+        /// is active, so clients resynchronizing after notification loss can
+        /// recover or clear failure notices without a new RPC method.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub plan_persistence: Option<PlanPersistenceState>,
     }
 }
 
@@ -1795,6 +1801,34 @@ rpc_type! {
 // ── Session update notifications ─────────────────────────────────────
 // ══════════════════════════════════════════════════════════════════════
 
+/// ACP plan-store operation whose durable projection failed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PlanPersistenceOperation {
+    Load,
+    Write,
+}
+
+/// Stable status reported when ACP plan persistence is unavailable.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PlanPersistenceStatus {
+    Unavailable,
+}
+
+/// Active ACP plan-persistence failure state projected on `session/state`.
+/// Omitted when durable plan storage is healthy or no failure is active for
+/// the live session.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct PlanPersistenceState {
+    pub operation: PlanPersistenceOperation,
+    pub status: PlanPersistenceStatus,
+}
+
 /// Typed session update events pushed via `session/update` notifications.
 /// Replaces the hand-built `notification_for_turn_event` function.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1869,6 +1903,15 @@ pub enum SessionUpdateEvent {
         session_id: String,
         #[serde(flatten)]
         activity: zeroclaw_api::agent::DelegateActivity,
+    },
+    /// Emitted when the TodoWrite plan remains live in memory, but the ACP
+    /// durable store could not load or save the persisted projection. The
+    /// details stay in logs; the client gets a stable status it can present
+    /// without parsing storage errors.
+    PlanPersistence {
+        session_id: String,
+        operation: PlanPersistenceOperation,
+        status: PlanPersistenceStatus,
     },
     /// Terminal event for a turn. Replaces the response of `session/prompt`.
     /// `outcome` distinguishes a clean finish from a user-initiated cancel.
@@ -2653,5 +2696,51 @@ mod tests {
 
         let sign_out = OidcSignOutResult {};
         assert_eq!(serde_json::to_value(&sign_out).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn session_state_plan_persistence_is_optional_and_stable() {
+        let healthy = SessionStateResult {
+            session_id: "sess-1".into(),
+            state: "idle".into(),
+            turn_id: None,
+            turn_started_at: None,
+            plan: None,
+            plan_persistence: None,
+        };
+        let wire_healthy = serde_json::to_value(&healthy).unwrap();
+        assert!(
+            wire_healthy.get("plan_persistence").is_none(),
+            "healthy session/state must omit plan_persistence: {wire_healthy}"
+        );
+
+        let legacy: SessionStateResult = serde_json::from_value(json!({
+            "session_id": "sess-1",
+            "state": "idle"
+        }))
+        .unwrap();
+        assert_eq!(legacy.plan_persistence, None);
+
+        let failed = SessionStateResult {
+            session_id: "sess-1".into(),
+            state: "running".into(),
+            turn_id: Some("1".into()),
+            turn_started_at: None,
+            plan: None,
+            plan_persistence: Some(PlanPersistenceState {
+                operation: PlanPersistenceOperation::Write,
+                status: PlanPersistenceStatus::Unavailable,
+            }),
+        };
+        let wire_failed = serde_json::to_value(&failed).unwrap();
+        assert_eq!(
+            wire_failed["plan_persistence"],
+            json!({
+                "operation": "write",
+                "status": "unavailable"
+            })
+        );
+        let round: SessionStateResult = serde_json::from_value(wire_failed).unwrap();
+        assert_eq!(round.plan_persistence, failed.plan_persistence);
     }
 }

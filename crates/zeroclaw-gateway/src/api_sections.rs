@@ -650,8 +650,9 @@ fn storage_rank(key: &str) -> usize {
     match key {
         "sqlite" => 0,
         "postgres" => 1,
-        "qdrant" => 2,
-        "markdown" => 3,
+        "mariadb" => 2,
+        "qdrant" => 3,
+        "markdown" => 4,
         _ => 99,
     }
 }
@@ -664,6 +665,10 @@ fn storage_description(key: &str) -> Option<&'static str> {
         "postgres" => {
             Some("Shared or multi-instance deployments that need durable server-backed storage.")
         }
+        "mariadb" => Some(
+            "MariaDB/MySQL deployments: durable server-backed storage with keyword recall \
+             (no vector search).",
+        ),
         "qdrant" => {
             Some("Vector database backend for semantic search when you already run Qdrant.")
         }
@@ -1643,6 +1648,10 @@ mod tests {
             linq: std::collections::HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: std::collections::HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: std::collections::HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: std::collections::HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: std::collections::HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -1894,6 +1903,10 @@ mod tests {
         // Mirrors zeroclaw_memory::selectable_memory_backends() exactly.
         let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
         assert!(keys.contains(&"sqlite"));
+        assert!(
+            !keys.contains(&"mariadb"),
+            "MariaDB is config-driven and must stay out of the fresh memory picker: {keys:?}"
+        );
         assert!(keys.contains(&"none"));
         // Fresh onboarding should not imply the user selected the default.
         let active = items.iter().find(|i| i.badge.as_deref() == Some("active"));
@@ -2574,7 +2587,7 @@ mod tests {
         let cfg = empty_cfg();
         let items = storage_picker(&cfg);
         let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
-        for expected in ["sqlite", "postgres", "qdrant", "markdown"] {
+        for expected in ["sqlite", "postgres", "mariadb", "qdrant", "markdown"] {
             assert!(
                 keys.contains(&expected),
                 "storage picker must list `{expected}`, got: {keys:?}",

@@ -184,6 +184,7 @@ jsonwebtoken = { version = "10", optional = true, default-features = false, feat
   "use_pem",
 ] }
 thiserror = { version = "2.0", optional = true }
+zeroclaw-gemini-live = { workspace = true, optional = true }
 
 [features]
 default = ["default-channels"]
@@ -207,6 +208,7 @@ channels-full = [
   "channel-lark",
   "channel-line",
   "channel-linq",
+  "channel-sendblue",
   "channel-mattermost",
   "channel-zulip",
   "channel-mochat",
@@ -219,6 +221,7 @@ channels-full = [
   "channel-reddit",
   "channel-signal",
   "channel-slack",
+  "channel-speech-to-speech",
   "channel-twitter",
   "channel-voice-call",
   "channel-wecom",
@@ -302,6 +305,7 @@ channel-mqtt = ["dep:rumqttc"]
 channel-filesystem = ["dep:notify", "dep:glob"]
 channel-amqp = ["dep:lapin", "dep:tokio-executor-trait", "dep:tokio-reactor-trait", "dep:async-reactor-trait", "dep:p12-keystore", "dep:rustls-pemfile"]
 channel-linq = []
+channel-sendblue = []
 channel-nextcloud = []
 channel-mochat = []
 channel-wechat = [
@@ -317,6 +321,7 @@ channel-clawdtalk = []
 channel-webhook = ["dep:axum"]
 channel-whatsapp-cloud = []
 channel-voice-call = ["dep:axum"]
+channel-speech-to-speech = ["dep:zeroclaw-gemini-live"]
 channel-acp-server = ["dep:zeroclaw-tools"]
 channel-matrix = ["dep:matrix-sdk", "dep:mime_guess", "dep:zeroclaw-tools"]
 voice-wake = ["dep:cpal"]

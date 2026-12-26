@@ -356,7 +356,7 @@ impl ShellSandboxChoice {
 }
 
 /// What an agent's policy tells its sandbox besides the workspace: the extra
-/// roots it opens, and the paths it forbids with a leading `~` expanded.
+/// roots it opens, and the paths it forbids, each as an absolute path.
 fn sandbox_roots(security: &SecurityPolicy) -> crate::security::SandboxExtraRoots {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -374,7 +374,9 @@ fn sandbox_roots(security: &SecurityPolicy) -> crate::security::SandboxExtraRoot
                 home.clone()
                     .unwrap_or_else(|| std::path::PathBuf::from(raw))
             } else {
-                std::path::PathBuf::from(raw)
+                // Relative deny entries resolve against the workspace, as
+                // the application-layer policy resolves them.
+                security.workspace_dir.join(raw)
             }
         })
         .collect();
@@ -399,6 +401,10 @@ pub fn agent_shell_sandbox(
 ) -> Arc<dyn Sandbox> {
     let sandbox = crate::security::create_sandbox(
         &risk_profile.sandbox_config(),
+        &crate::security::policy::SandboxPolicy::from_risk_profile(
+            risk_profile,
+            &security.workspace_dir,
+        ),
         runtime_kind,
         Some(&security.workspace_dir),
         &sandbox_roots(security),
