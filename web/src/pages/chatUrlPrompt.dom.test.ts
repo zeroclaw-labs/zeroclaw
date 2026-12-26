@@ -188,6 +188,94 @@ async function dictateThenPause(context: test.TestContext, pane: ParentNode, wor
   }
 }
 
+async function mountFiles(context: test.TestContext, files: Record<string, object>) {
+  const original = globalThis.fetch;
+  const root = `${prefix}/api/agents/ops/workspace`;
+  const reads: string[] = [];
+  context.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), dom.location.href);
+    if (url.pathname === `${root}/list`) {
+      return Response.json({ path: '', entries: Object.keys(files).map(name => ({ kind: 'file', name })) });
+    }
+    if (url.pathname === `${root}/read`) {
+      const path = url.searchParams.get('path')!;
+      reads.push(path);
+      return Response.json({ path, ...await files[path] });
+    }
+    if (url.pathname === `${root}/path` && init?.method === 'DELETE') {
+      const { path } = JSON.parse(String(init.body));
+      delete files[path];
+      return Response.json({ removed: path });
+    }
+    if (url.pathname === `${root}/move` && init?.method === 'POST') {
+      const { from, to } = JSON.parse(String(init.body));
+      files[to] = files[from]!;
+      delete files[from];
+      return Response.json({ from, to });
+    }
+    return original(input, init);
+  });
+  const page = await mountChatRoute('/agent/ops/workspace');
+  const select = async (name: string) => {
+    const entry = Array.from(document.querySelectorAll<HTMLButtonElement>('main li button'))
+      .find(button => button.textContent?.trim() === name);
+    assert.ok(entry);
+    await act(async () => { entry.click(); });
+    await settle();
+  };
+  const mutate = async (name: string, renameTo?: string) => {
+    const row = Array.from(document.querySelectorAll('main li')).find(li => li.querySelector('span')?.textContent === name);
+    const label = renameTo ? t('workspace.rename_move_title') : t('common.delete');
+    const action = row?.querySelector<HTMLButtonElement>(`button[title="${label}"]`);
+    assert.ok(action);
+    await act(async () => { action.click(); });
+    if (renameTo) {
+      const input = document.querySelector<HTMLInputElement>('[role="dialog"] input');
+      assert.ok(input);
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, renameTo);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    }
+    const buttons = document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button');
+    const confirm = buttons[buttons.length - 1];
+    assert.ok(confirm);
+    await act(async () => { confirm.click(); });
+    await settle();
+  };
+  return { page, reads, select, mutate };
+}
+
+test('Files ignores late reads, refuses invalid payloads and clears a deleted selection', async context => {
+  const text = { is_text: true, encoding: 'utf8', content: 'note', size: 4 };
+  let finish!: (value: object) => void;
+  const files = {
+    'late.txt': new Promise<object>(resolve => { finish = resolve; }),
+    'valid.txt': text,
+    'invalid.txt': { ...text, content: { data: 'not a string' } },
+    'mismatch.txt': { ...text, path: 'unrelated.txt' },
+  };
+  const { page, select, mutate } = await mountFiles(context, files);
+  try {
+    await select('late.txt');
+    await select('valid.txt');
+    await act(async () => { finish({ ...text, content: 'late' }); });
+    await settle();
+    assert.equal(document.querySelector('main pre')?.textContent, 'note');
+    for (const name of ['invalid.txt', 'mismatch.txt']) {
+      await select(name);
+      assert.equal(document.querySelector('main [role="alert"]')?.textContent, t('workspace.invalid_file'));
+      assert.equal(document.querySelector('main pre, main a[download]'), null);
+    }
+    await select('valid.txt');
+    await mutate('valid.txt', 'renamed.txt');
+    assert.equal(document.querySelector('main pre')?.textContent, 'note');
+    assert.ok(document.querySelector('main')?.textContent?.includes('renamed.txt'));
+    await mutate('renamed.txt');
+    assert.equal(document.querySelector('main pre, main a[download], main [role="alert"]'), null);
+  } finally { await page.unmount(); }
+});
+
 async function pressEnter(field: HTMLTextAreaElement) {
   await act(async () => {
     field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
@@ -548,6 +636,32 @@ async function mountChatRoute(path: string, options: Partial<Pick<RouteGateway, 
     },
   };
 }
+
+test('Files previews a raster from the selected read and falls back on decoder failure', async context => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgNC4HAADkAKwvz/QAAAAAAElFTkSuQmCC';
+  const files: Record<string, object> = {
+    'chart.dat': { is_text: false, encoding: 'base64', content: png, size: atob(png).length },
+    'fake.jpg': { is_text: true, encoding: 'utf8', content: '<svg/>', size: 6 },
+  };
+  const { page, reads, select } = await mountFiles(context, files);
+  try {
+    const image = () => document.querySelector<HTMLImageElement>('main img[alt="chart.dat"]');
+    await select('chart.dat');
+    const first = image();
+    assert.equal(first?.getAttribute('src'), `data:image/png;base64,${png}`);
+    await act(async () => { first!.dispatchEvent(new Event('error')); });
+    assert.equal(image(), null);
+    assert.ok(document.querySelector('main')?.textContent?.includes(t('workspace.binary_file_prefix')));
+    await select('fake.jpg');
+    assert.equal(document.querySelector('main pre')?.textContent, '<svg/>');
+    await select('chart.dat');
+    assert.ok(image());
+    await page.go('/agent/docs/workspace');
+    assert.equal(image(), null);
+    assert.deepEqual(reads, ['chart.dat', 'fake.jpg', 'chart.dat']);
+    assert.deepEqual(page.writes, []);
+  } finally { await page.unmount(); }
+});
 
 test('a fresh link reuses the mounted pane and puts q in the fresh draft once it switches', async () => {
   const chat = await mountChatRoute('/agent/ops');

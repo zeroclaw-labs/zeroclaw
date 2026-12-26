@@ -1,5 +1,5 @@
 import { Suspense } from 'react';
-import { Navigate, Route, Routes } from 'react-router-dom';
+import { Navigate, Route, Routes, useParams } from 'react-router-dom';
 import Layout from '../components/layout/Layout';
 import {
   AcpConsole,
@@ -36,6 +36,13 @@ function RouteFallback() {
   );
 }
 
+// A parameter-only navigation would otherwise retain the previous agent's
+// selected file and any reads still in flight.
+function WorkspaceRoute() {
+  const { alias } = useParams();
+  return <AgentWorkspaceExplorer key={alias} />;
+}
+
 export const Router = () => (
   <Suspense fallback={<RouteFallback />}>
     <Routes>
@@ -45,7 +52,7 @@ export const Router = () => (
         <Route path="/agents" element={<AgentsList />} />
         <Route path="/agent/:alias" element={<AgentChat />} />
         <Route path="/agent/:alias/new" element={<AgentChat />} />
-        <Route path="/agent/:alias/workspace" element={<AgentWorkspaceExplorer />} />
+        <Route path="/agent/:alias/workspace" element={<WorkspaceRoute />} />
         <Route path="/tools" element={<Tools />} />
         <Route path="/cron" element={<Cron />} />
         <Route path="/skills" element={<Skills />} />
