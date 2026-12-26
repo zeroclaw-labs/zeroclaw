@@ -145,33 +145,40 @@ impl ConfigApplicationLedger {
         target: ConfigApplicationTarget,
         refreshed: bool,
         installed: bool,
+        memory_live: bool,
     ) {
-        let path: Vec<String> = vec!["knowledge".into(), "enabled".into()];
-        let key = (path.clone(), target);
-        if refreshed
-            && let Some(published) = self.records.get(&(path, ConfigApplicationTarget::Daemon))
-        {
-            let revision = published.revision;
-            self.records.insert(
-                key.clone(),
-                ApplicationResult {
-                    revision,
-                    outcome: ConfigApplicationOutcome::Pending,
-                    reason: Some(ConfigApplicationReason::AwaitingAcknowledgement),
-                },
-            );
-            self.enforce_limit();
-        }
-        if let Some(result) = self.records.get_mut(&key)
-            && result.outcome == ConfigApplicationOutcome::Pending
-            && (observed == result.revision || observed.succeeds_within_epoch(&result.revision))
-        {
-            if installed {
-                result.outcome = ConfigApplicationOutcome::AppliedLive;
-                result.reason = None;
-            } else {
-                result.outcome = ConfigApplicationOutcome::QueuedForReload;
-                result.reason = Some(ConfigApplicationReason::DaemonReloadRequired);
+        for (section, field, applied) in [
+            ("knowledge", "enabled", installed),
+            ("memory", "backend", memory_live),
+        ] {
+            let path: Vec<String> = vec![section.into(), field.into()];
+            let key = (path.clone(), target.clone());
+            if refreshed
+                && applied
+                && let Some(published) = self.records.get(&(path, ConfigApplicationTarget::Daemon))
+            {
+                let revision = published.revision;
+                self.records.insert(
+                    key.clone(),
+                    ApplicationResult {
+                        revision,
+                        outcome: ConfigApplicationOutcome::Pending,
+                        reason: Some(ConfigApplicationReason::AwaitingAcknowledgement),
+                    },
+                );
+                self.enforce_limit();
+            }
+            if let Some(result) = self.records.get_mut(&key)
+                && result.outcome == ConfigApplicationOutcome::Pending
+                && (observed == result.revision || observed.succeeds_within_epoch(&result.revision))
+            {
+                if applied {
+                    result.outcome = ConfigApplicationOutcome::AppliedLive;
+                    result.reason = None;
+                } else {
+                    result.outcome = ConfigApplicationOutcome::QueuedForReload;
+                    result.reason = Some(ConfigApplicationReason::DaemonReloadRequired);
+                }
             }
         }
     }
@@ -360,18 +367,18 @@ mod tests {
                 .map(|record| (record.outcome, record.revision))
         };
         let mut ledger = ConfigApplicationLedger::default();
-        ledger.registry_admission(toggled, session(0), true, true);
+        ledger.registry_admission(toggled, session(0), true, true, false);
         assert_eq!(receipt(&ledger, session(0)), None, "nothing was published");
 
         let named = [(session(0), vec![path.clone()])];
         ledger.published(toggled, Some(std::slice::from_ref(&path)), &named);
-        ledger.registry_admission(toggled, session(0), false, false);
+        ledger.registry_admission(toggled, session(0), false, false, false);
         assert_eq!(
             receipt(&ledger, session(0)),
             Some((ConfigApplicationOutcome::QueuedForReload, toggled.into()))
         );
         for installed in [true, false] {
-            ledger.registry_admission(toggled, session(1), false, installed);
+            ledger.registry_admission(toggled, session(1), false, installed, false);
             assert_eq!(receipt(&ledger, session(1)), None, "nothing was refreshed");
         }
         // A refresh also replaces an earlier refusal of the same toggle.
@@ -380,14 +387,14 @@ mod tests {
             (1, toggled, ConfigApplicationOutcome::AppliedLive),
             (2, before, ConfigApplicationOutcome::Pending),
         ] {
-            ledger.registry_admission(observed, session(index), true, true);
+            ledger.registry_admission(observed, session(index), true, true, false);
             assert_eq!(
                 receipt(&ledger, session(index)),
                 Some((outcome, toggled.into()))
             );
         }
         for index in 3..=MAX_APPLICATION_RECORDS {
-            ledger.registry_admission(toggled, session(index), true, true);
+            ledger.registry_admission(toggled, session(index), true, true, false);
         }
         let status = ledger.status(toggled, |_| true);
         assert_eq!(status.records.len(), MAX_APPLICATION_RECORDS);

@@ -143,10 +143,15 @@ impl LiveConfigAuthority {
         target: ConfigApplicationTarget,
         refreshed: bool,
         installed: bool,
+        memory_live: bool,
     ) {
-        self.application_results
-            .lock()
-            .registry_admission(observed, target, refreshed, installed);
+        self.application_results.lock().registry_admission(
+            observed,
+            target,
+            refreshed,
+            installed,
+            memory_live,
+        );
     }
 
     #[doc(hidden)]

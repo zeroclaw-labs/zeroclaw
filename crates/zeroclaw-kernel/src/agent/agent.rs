@@ -3763,8 +3763,8 @@ impl Agent {
             && canvas_store.is_none()
             && sop_engine.is_none()
             && sop_audit.is_none()
-            && config.tools.is_enabled("knowledge")
-            && security.is_tool_allowed("knowledge")
+            && ((config.tools.is_enabled("knowledge") && security.is_tool_allowed("knowledge"))
+                || (live_registry::local_backend(config, agent_alias) && memory.name() == "sqlite"))
         {
             live_registry::RegistryRecipe::capture(
                 &tool_request,
