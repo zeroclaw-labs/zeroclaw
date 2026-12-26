@@ -12,9 +12,9 @@
 //! when it should wait.
 //!
 //! The responder accepts on the already-bound listener during that window and
-//! answers `GET {prefix}/health` with the same body as the real handler
-//! (including the runtime health components), closing the connection after
-//! the response. Every other plain-HTTP connection is left unread and handed
+//! answers `GET {prefix}/health` with the runtime health and pairing fields,
+//! closing the connection after the response. The full router also reports
+//! its chat transport. Every other plain-HTTP connection is left unread and handed
 //! to the gateway's accept loop ([`DeferredConnections`]), so a request for a
 //! real route waits for the real router exactly as it waited in the listen
 //! backlog before, instead of failing. Over TLS the request path is only

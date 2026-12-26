@@ -109,11 +109,14 @@ pub enum ChannelKind {
     Mattermost,
     #[strum(serialize = "mochat")]
     MoChat,
+    #[strum(serialize = "msteams")]
+    MsTeams,
     NextcloudTalk,
     Nostr,
     Notion,
     Qq,
     Reddit,
+    Sendblue,
     Signal,
     Slack,
     Telegram,
@@ -135,6 +138,7 @@ pub enum ChannelKind {
     Wechat,
     WhatsappBusiness,
     WhatsappWeb,
+    Zulip,
     Plugin,
     Xmpp,
 }
@@ -382,6 +386,7 @@ pub enum MemoryKind {
     AgentScoped,
     Qdrant,
     Postgres,
+    Mariadb,
     None,
     Plugin,
 }

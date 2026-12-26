@@ -2,7 +2,7 @@ import { displayMessageText } from '@/lib/chatMessageText';
 import BrowserVoiceControls from '@/components/BrowserVoiceControls';
 import { memo, useState, useEffect, useRef, useCallback, useMemo, useId } from 'react';
 import { Link, Navigate, useParams } from 'react-router-dom';
-import { Send, Square, Bot, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, BarChart2, FolderOpen, ImagePlus, Loader2 } from 'lucide-react';
+import { Send, Square, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, BarChart2, FolderOpen, ImagePlus, Loader2 } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useAgent, type ChatMessage } from '@/contexts/AgentContext';
@@ -10,6 +10,7 @@ import { ApiError, uploadChatImage } from '@/lib/api';
 import { useDraft } from '@/hooks/useDraft';
 import { useAvailableAgents, useNavAccess } from '@/hooks/useNavAccess';
 import { t } from '@/lib/i18n';
+import { visibleStreamText } from '@/contexts/turnStream.logic';
 import {
   commandsFor,
   helpText,
@@ -29,6 +30,8 @@ import { CONTEXT_BAR_WIDTH, resolveContextBarState } from '@/lib/contextBar';
 import SessionPicker from '@/components/SessionPicker';
 import { chatInputFocusOwner, nextChatInputRefocus } from '@/pages/chatInputRefocus.logic';
 import { isNearBottom } from './agentChatScroll';
+import CodexUsage from '@/components/CodexUsage';
+import { AvatarIcon, useAgentAvatar } from '@/components/AgentAvatar';
 
 const DRAFT_KEY_PREFIX = 'agent-chat';
 
@@ -203,10 +206,12 @@ export function AgentChatInner({
   agentAlias,
   onStatus,
   urlRequest,
+  visible = true,
 }: {
   agentAlias: string;
   onStatus?: (s: AgentChatStatus) => void;
   urlRequest?: ChatUrlRequest;
+  visible?: boolean;
 }) {
   const {
     messages,
@@ -225,6 +230,9 @@ export function AgentChatInner({
     currentModel,
     availableModels,
     switchModel,
+    checkCodexUsage,
+    codexUsageAvailable,
+    modelInfoVersion,
     modelLoading,
     deleteMessage,
     clearAllMessages,
@@ -244,6 +252,7 @@ export function AgentChatInner({
   // agent's model (that rewrites its config for everyone), upload, or open the
   // agent's workspace.
   const operator = useNavAccess().operatorPages;
+  const avatar = useAgentAvatar(agentAlias);
   const commands = useMemo(() => commandsFor(operator), [operator]);
   // The command popover shows while the box holds only a command token (a
   // single leading '/' with no space yet) that matches at least one command.
@@ -256,6 +265,9 @@ export function AgentChatInner({
   // Nothing can be typed while the conversation is connecting, still loading,
   // or mid-turn.
   const composerDisabled = !canSend || typing || !hydrated;
+  // The live bubble shows only visible prose. A model can stream blank lines
+  // (or nothing but blank lines) around a tool call.
+  const liveContent = visibleStreamText(streamingContent);
 
   // Keyed by conversation, not just alias: with the same agent open in two
   // panes an alias-only key would make both share one draft, so typing in one
@@ -604,6 +616,7 @@ export function AgentChatInner({
 
   const [voiceSubmitRequested, setVoiceSubmitRequested] = useState<string | null>(null);
   const cancelVoiceCapture = useRef<(() => void) | null>(null);
+  const cancelVoiceAutoSend = useRef<(() => void) | null>(null);
   const handleSend = () => {
     const trimmed = input.trim();
     if (!trimmed) return;
@@ -730,6 +743,8 @@ export function AgentChatInner({
 
   const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
+    // Typing takes the draft back from dictation; it must not be sent without a click.
+    cancelVoiceAutoSend.current?.();
     applyInput(value);
     // Hide the command popover once the user moves to arguments or the token
     // no longer matches any command.
@@ -891,7 +906,7 @@ export function AgentChatInner({
           pane's header. */}
       <div className="@container/chat-header relative z-10 has-[[aria-expanded=true]]:z-20 flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2 border-b border-pc-border bg-pc-surface">
         <div className="flex items-center gap-2 min-w-0">
-          <Bot className="h-4 w-4 shrink-0 text-pc-accent" />
+          <AvatarIcon src={avatar} className="h-4 w-4 shrink-0 text-pc-accent" imageClassName="h-6 w-6 shrink-0" />
           <span className="text-sm font-medium text-pc-text truncate">{agentAlias}</span>
           {operator && (
             <Link
@@ -905,9 +920,22 @@ export function AgentChatInner({
           )}
         </div>
 
-        <div className="flex items-center justify-between gap-2 min-w-0 w-full @xl/chat-header:w-auto ms-auto">
+        <div className="relative flex items-center justify-between gap-2 min-w-0 w-full @xl/chat-header:w-auto ms-auto">
           {/* Nothing to list or reopen when each socket is its own conversation. */}
           {!conversationPerSocket && <SessionPicker agentAlias={agentAlias} />}
+
+          {/* Operator-only: the shared server account's usage, on demand. */}
+          {operator && visible && !conversationPerSocket && codexUsageAvailable && (
+            <CodexUsage
+              agentAlias={agentAlias}
+              modelInfoVersion={modelInfoVersion}
+              switching={modelLoading}
+              connected={connected}
+              busy={typing}
+              sessionId={sessionId}
+              fetchUsage={checkCodexUsage}
+            />
+          )}
 
           {operator ? (
             <div className="relative min-w-0" ref={modelDropdownRef}>
@@ -1033,12 +1061,12 @@ export function AgentChatInner({
       <div
         ref={messagesContainerRef}
         onScroll={handleMessagesScroll}
-        className={`flex-1 overflow-y-auto p-4 ${compact ? 'space-y-1.5' : 'space-y-4'}`}
+        className={`flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 ${compact ? 'space-y-1.5' : 'space-y-4'}`}
       >
         {messages.length === 0 && (
           <div className="flex flex-col items-center justify-center h-full text-center animate-fade-in text-pc-text-muted">
             <div className="h-14 w-14 rounded-[var(--radius-lg)] flex items-center justify-center mb-4 bg-pc-accent/10">
-              <Bot className="h-7 w-7 text-pc-accent" />
+              <AvatarIcon src={avatar} className="h-7 w-7 text-pc-accent" imageClassName="h-full w-full" />
             </div>
             {/* Until the transcript lands, an empty list means "still loading",
                 not "empty conversation" — saying the latter misreports a
@@ -1066,6 +1094,7 @@ export function AgentChatInner({
             <MessageItem
               key={msg.id}
               msg={msg}
+              avatar={avatar}
               idx={idx}
               compact={compact}
               isCopied={copiedId === msg.id}
@@ -1077,17 +1106,17 @@ export function AgentChatInner({
         {typing && (
           <div className="flex items-start gap-3 animate-fade-in">
             <div className="flex-shrink-0 w-8 h-8 rounded-[var(--radius-md)] flex items-center justify-center border border-pc-border bg-pc-elevated">
-              <Bot className="h-4 w-4 text-pc-accent" />
+              <AvatarIcon src={avatar} className="h-4 w-4 text-pc-accent" imageClassName="h-full w-full" />
             </div>
-            {streamingContent || streamingThinking ? (
+            {liveContent || streamingThinking ? (
               <div className="rounded-[var(--radius-lg)] px-4 py-3 border border-pc-border bg-pc-elevated text-pc-text max-w-[75%]">
                 {streamingThinking && (
-                  <details className="mb-2" open={keepThinkingCollapsed ? undefined : !streamingContent}>
-                    <summary className="text-xs cursor-pointer select-none text-pc-text-muted">{t('agentchat.thinking')}{!streamingContent && '...'}</summary>
+                  <details className="mb-2" open={keepThinkingCollapsed ? undefined : !liveContent}>
+                    <summary className="text-xs cursor-pointer select-none text-pc-text-muted">{t('agentchat.thinking')}{!liveContent && '...'}</summary>
                     <pre className="text-xs mt-1 whitespace-pre-wrap break-words leading-relaxed overflow-auto max-h-60 p-2 rounded-[var(--radius-sm)] text-pc-text-muted bg-pc-code">{streamingThinking}</pre>
                   </details>
                 )}
-                {streamingContent && <p className="text-sm whitespace-pre-wrap break-words leading-relaxed">{streamingContent}</p>}
+                {liveContent && <p className="text-sm whitespace-pre-wrap break-words leading-relaxed">{liveContent}</p>}
               </div>
             ) : (
               <div className="rounded-[var(--radius-lg)] px-4 py-3 border border-pc-border bg-pc-elevated flex items-center gap-1.5">
@@ -1105,7 +1134,7 @@ export function AgentChatInner({
         <ApprovalBanner pending={pendingApproval} onRespond={respondToApproval} />
       )}
 
-      <div className="border-t border-pc-border bg-pc-surface p-4">
+      <div className="shrink-0 border-t border-pc-border bg-pc-surface p-4">
         {/* Slash-command autocomplete popover */}
         {showCommandHint && matchedCommands.length > 0 && (
           <div className="relative max-w-4xl mx-auto">
@@ -1137,7 +1166,7 @@ export function AgentChatInner({
           </div>
         )}
         <div className="flex items-end gap-3 max-w-4xl mx-auto">
-          <BrowserVoiceControls key={draftKey} captureRef={cancelVoiceCapture} onSilence={() => setVoiceSubmitRequested(draftKey)} messages={messages} hydrated={hydrated} typing={typing} onTranscript={text => applyInput(prev => `${prev}${prev && !/\s$/.test(prev) ? ' ' : ''}${text}`)} />
+          <BrowserVoiceControls key={draftKey} captureRef={cancelVoiceCapture} autoSendCancelRef={cancelVoiceAutoSend} onSilence={() => setVoiceSubmitRequested(draftKey)} messages={messages} hydrated={hydrated} typing={typing} onTranscript={text => applyInput(prev => `${prev}${prev && !/\s$/.test(prev) ? ' ' : ''}${text}`)} />
           {operator && (
             <>
               <input
@@ -1251,6 +1280,7 @@ export function AgentChatInner({
 // row re-renders when the copy indicator flips.
 interface MessageItemProps {
   msg: ChatMessage;
+  avatar: string | null;
   idx: number;
   compact: boolean;
   isCopied: boolean;
@@ -1260,6 +1290,7 @@ interface MessageItemProps {
 
 const MessageItem = memo(function MessageItem({
   msg,
+  avatar,
   idx,
   compact,
   isCopied,
@@ -1294,7 +1325,7 @@ const MessageItem = memo(function MessageItem({
           ) : msg.role === 'user' ? (
             <User className="h-4 w-4 text-pc-accent" />
           ) : (
-            <Bot className="h-4 w-4 text-pc-accent" />
+            <AvatarIcon src={avatar} className="h-4 w-4 text-pc-accent" imageClassName="h-full w-full" />
           )}
         </div>
       )}

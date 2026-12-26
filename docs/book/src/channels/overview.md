@@ -34,12 +34,15 @@ Real-time messaging where the agent can hold a conversation, get notified of new
 | Discord | `channel-discord` | [Discord](./discord.md) |
 | Slack | `channel-slack` | [Slack](./slack.md) |
 | Mattermost | `channel-mattermost` | [Mattermost](./mattermost.md) |
+| Microsoft Teams | `channel-msteams` | [Microsoft Teams](./msteams.md) |
+| Zulip | `channel-zulip` | [Zulip](./zulip.md) |
 | LINE | `channel-line` | [LINE](./line.md) |
 | Nextcloud Talk | `channel-nextcloud` | [Nextcloud Talk](./nextcloud-talk.md) |
 | Signal | `channel-signal` | [Signal](./signal.md) |
 | WhatsApp Cloud API | `channel-whatsapp-cloud` | [WhatsApp](./whatsapp.md) |
 | WhatsApp Web | `whatsapp-web` | [WhatsApp](./whatsapp.md) |
 | WeCom (Bot Webhook / AI Bot WS) | `channel-wecom`, `channel-wecom-ws` | [Other chat platforms](./chat-others.md) |
+| Sendblue (iMessage/SMS) | `channel-sendblue` | [Other chat platforms](./chat-others.md#sendblue-imessagesms-any-os) |
 | iMessage, WeChat personal iLink Bot, DingTalk, Lark, QQ, Mochat, Notion | per channel | [Other chat platforms](./chat-others.md) |
 
 ### Social & broadcast
@@ -166,6 +169,18 @@ Secrets (bot tokens, API keys, passwords) are stored encrypted; set them through
 
 Inbound senders are gated through [peer groups](./peer-groups.md). Some channels also expose explicit channel-level grants, such as Telegram's `trusted_groups` and `trusted_dm_users`, which admit members of listed groups or topics, or listed direct-message senders, without replacing the sender allowlist or granting approval authority. When a group has only topic entries, those topics become the group's complete allowlist and all other messages in that group are ignored; the exact `"*"` group wildcard admits every group and topic.
 
+### Tool-round progress status
+
+`channels.tool_status_mode` controls the draft progress status emitted after the model requests tool calls. It applies globally to the shared channel orchestrator and CLI streaming status output, and is read from the live config at turn start. Gateway web chat, ZeroCode, RPC, and ACP agent turns do not emit this channel draft status and are unchanged.
+
+| Mode | Draft status |
+|---|---|
+| `thinking` (default) | Liveness-only `🤔 Thinking...` / `🤔 Thinking (round N)...` line |
+| `detailed` | Legacy tool-call summary with the tool-call count and elapsed seconds |
+| `off` | No tool-round status line |
+
+`off` suppresses only this tool-round status line; tool start/completion progress, other draft updates, and the final reply are unchanged. Channel draft policies still apply: Telegram drops raw progress status text and renders typed lifecycle/reasoning progress according to its own settings, so `detailed` does not expose the tool-call count there; Slack normalizes legacy status lines to its lifecycle labels, so `detailed` appears as its standard planning status rather than the tool-call count; Lark, Matrix, and ordinary draft surfaces render the emitted status text subject to their own scrubbing and limits. `channels.show_tool_calls` still controls separate observer tool-notification messages, not this draft status. Set the mode with `zeroclaw config set channels.tool_status_mode thinking`.
+
 ### Model fallback notices
 
 `channels.model_fallback_notice` controls notices for ordinary fallback to a different model within the same provider family. The default is `off`. Cross-family fallback notices and safeguard notices keep their existing behavior in every mode.
@@ -189,6 +204,35 @@ zeroclaw config set channels.model_fallback_notice redacted
 The orchestrator reads the current live config when it delivers the reply, so a published mode change can affect a turn already in progress. Saving a file alone does not update a running daemon's live config. Use the existing config publication and reload paths described in [Config lifecycle](../architecture/config-lifecycle.md#saved-vs-applied); standalone CLI writes take effect on the next load or reload.
 
 These notices are added only to outbound delivery. Stored assistant history keeps the model's response without the notice, so later turns do not receive this delivery metadata as conversation content. Attribution must identify a successful fallback to a different model before a notice is added; same-family, same-model profile changes remain indistinguishable in the current attribution record.
+
+### Acknowledgement reactions
+
+`channels.ack_reactions` (default `true`) controls whether the shared channel orchestrator reacts to an inbound message while the agent works. The emoji themselves are configurable under `[channels]`:
+
+| Key | Default | What it does |
+|---|---|---|
+| `ack_reaction_in_progress` | 👀 | Added to the inbound message while the agent works. An empty string disables the in-progress acknowledgement. |
+| `ack_reaction_done` | ✅ | Replaces the in-progress acknowledgement once the turn completes. An empty string withdraws the acknowledgement and adds nothing. |
+| `ack_reaction_error` | ⚠️ | Replaces the in-progress acknowledgement when the turn fails. An empty string withdraws the acknowledgement and adds nothing. |
+
+Slack, Matrix, and Lark instances override each value per alias; an override that is left out keeps the global value.
+
+```toml
+[channels]
+ack_reaction_in_progress = "👀"
+
+[channels.slack.work]
+ack_reaction_in_progress = "⏳"
+ack_reaction_done = ""
+```
+
+With that config the Slack `work` instance shows ⏳ while the turn runs and leaves no reaction behind when it finishes.
+
+On Slack the value is either a Unicode emoji (`⏳`) or a Slack short name (`:hourglass_flowing_sand:`). Names outside the built-in Unicode-to-name map are passed to the Slack reactions API with their colons trimmed, so workspace emoji work too. Channels that translate acknowledgement emoji into their own vocabulary, such as the Git forge channels, skip a configured emoji they cannot express.
+
+Telegram is not covered by these emoji settings. It posts its own acknowledgement from the fixed set Telegram accepts (⚡️, 👌, 👀, 🔥, 👍) and honours `ack_reactions` only as an on/off switch, because a Telegram bot has one reaction slot per message and a narrower allowed emoji set than Slack or Matrix. Because that reaction is posted by the channel rather than the orchestrator, cleanup still clears it when `ack_reaction_in_progress` is empty: an empty value means the orchestrator adds nothing, not that Telegram has nothing to withdraw. `ack_reactions = false` is the only way to leave a Telegram message reaction-free.
+
+Lark's inbound fast-ack uses the same resolved in-progress emoji, so the reaction the channel adds is the one the orchestrator later withdraws.
 
 ### Provider fallback footer
 

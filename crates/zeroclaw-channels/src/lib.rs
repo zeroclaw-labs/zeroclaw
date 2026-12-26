@@ -67,6 +67,8 @@ pub mod matrix;
 pub mod mattermost;
 #[cfg(feature = "channel-mochat")]
 pub mod mochat;
+#[cfg(feature = "channel-msteams")]
+pub mod msteams;
 #[cfg(feature = "channel-nextcloud")]
 pub mod nextcloud_talk;
 #[cfg(feature = "channel-nostr")]
@@ -77,6 +79,8 @@ pub mod notion;
 pub mod qq;
 #[cfg(feature = "channel-reddit")]
 pub mod reddit;
+#[cfg(feature = "channel-sendblue")]
+pub mod sendblue;
 #[cfg(feature = "channel-signal")]
 pub mod signal;
 #[cfg(feature = "channel-slack")]
@@ -108,3 +112,5 @@ pub mod xmpp;
 
 #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
 mod xmpp_omemo;
+#[cfg(feature = "channel-zulip")]
+pub mod zulip;

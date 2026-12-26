@@ -3,6 +3,7 @@ members = [
   ".",
   "crates/zeroclaw-api",
   "crates/zeroclaw-buildinfo",
+  "crates/zeroclaw-desktop-proto",
   "crates/zeroclaw-rpc-proto",
   "crates/zeroclaw-rpc-client",
   "crates/zeroclaw-infra",
@@ -28,6 +29,7 @@ members = [
   "crates/zeroclaw-sop-graph",
   "crates/zeroclaw-kernel",
   "crates/zeroclaw-runtime",
+  "crates/zeroclaw-goal",
   "crates/zeroclaw-eval",
   "apps/zerocode",
   "crates/zeroclaw-plugins",
@@ -89,12 +91,14 @@ zeroclaw-providers = { path = "crates/zeroclaw-providers", version = "0.9.1" }
 zeroclaw-memory = { path = "crates/zeroclaw-memory", version = "0.9.1" }
 zeroclaw-channels = { path = "crates/zeroclaw-channels", version = "0.9.1", default-features = false }
 zeroclaw-tools = { path = "crates/zeroclaw-tools", version = "0.9.1" }
+zeroclaw-a2a = { path = "crates/zeroclaw-a2a", version = "0.9.1" }
 zeroclaw-sop-graph = { path = "crates/zeroclaw-sop-graph", version = "0.9.1", default-features = false }
 zeroclaw-kernel = { path = "crates/zeroclaw-kernel", version = "0.9.1", default-features = false }
 zeroclaw-runtime = { path = "crates/zeroclaw-runtime", version = "0.9.1", default-features = false }
 zeroclaw-eval = { path = "crates/zeroclaw-eval", version = "0.9.1" }
 zeroclaw-plugins = { path = "crates/zeroclaw-plugins", version = "0.9.1" }
 zeroclaw-gateway = { path = "crates/zeroclaw-gateway", version = "0.9.1" }
+zeroclaw-goal = { path = "crates/zeroclaw-goal", version = "0.9.1" }
 zeroclaw-hardware = { path = "crates/zeroclaw-hardware", version = "0.9.1" }
 zeroclaw-tool-call-parser = { path = "crates/zeroclaw-tool-call-parser", version = "0.9.1" }
 zeroclaw-macros = { path = "crates/zeroclaw-macros", version = "0.9.1" }
@@ -240,6 +244,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 
 # Interactive CLI prompts (memory CLI uses dialoguer unconditionally)
 dialoguer = { version = "0.12", features = ["fuzzy-select"] }
+shell-words = { version = "1.1", optional = true }
+similar = { version = "3.2", optional = true, default-features = false, features = ["text", "std"] }
+zeroize = { version = "1.8", optional = true }
 console = "0.16"
 crossterm = { version = "0.29", optional = true }
 
@@ -320,13 +327,17 @@ dist_extra_features = [
     "tools-compat",
 ]
 
-# Features whose build needs system C libraries or tooling the minimal static
-# container image (StageX, no system package manager) does not provide. Excluded
-# from the container kitchen-sink (Selection::All) so the all-features image
-# builds; still available via source --features or a nix override. Not derivable
-# from the feature graph, so it lives in the canonical registry.
+# Features kept out of the container kitchen-sink (Selection::All) and the
+# generated all-features install presets. `voice-wake` needs system C libraries
+# or tooling the minimal static container image (StageX, no system package
+# manager) does not provide. `memory-mariadb` is config-driven for now and is
+# not exposed through release presets until fresh onboarding can collect a
+# `db_url` and verify the compiled feature. Both remain available via source
+# `--features`, a nix override, and the `ci-all` build. Not derivable from the
+# feature graph, so the list lives in the canonical registry.
 container_excluded_features = [
     "voice-wake",
+    "memory-mariadb",
 ]
 
 # Features left out of the CLI-only build: the same features as the standard
@@ -368,10 +379,11 @@ default = [
 # Channels are opt-in via the lean `default-channels` bundle, `channels-full`,
 # or individual `channel-*` features.
 agent-runtime = [
-    "dep:zeroclaw-i18n",
+    "dep:zeroclaw-i18n", "dep:similar", "dep:zeroize",
     "dep:zeroclaw-runtime", "dep:zeroclaw-eval", "dep:zeroclaw-channels", "dep:zeroclaw-tools",
     "dep:rusqlite",
     "dep:which",
+    "dep:shell-words",
     "dep:glob",
     "dep:regex",
     "dep:crossterm",
@@ -395,10 +407,10 @@ channels-full = [
     "default-channels", "zeroclaw-channels/channels-full", "channel-lark",
     "channel-line",
     "channel-slack", "channel-signal",
-    "channel-mattermost", "channel-xmpp", "channel-imessage",
+    "channel-mattermost", "channel-msteams", "channel-xmpp", "channel-zulip", "channel-imessage",
     "channel-dingtalk", "channel-qq", "channel-bluesky", "channel-git",
     "channel-twitter", "channel-reddit", "channel-notion", "channel-mqtt", "channel-amqp",
-    "channel-linq", "channel-nextcloud",
+    "channel-linq", "channel-sendblue", "channel-nextcloud",
     "channel-mochat", "channel-wecom", "channel-wecom-ws", "channel-clawdtalk",
     "channel-whatsapp-cloud", "channel-voice-call",
 ]
@@ -462,7 +474,9 @@ channel-discord = ["zeroclaw-channels/channel-discord"]
 channel-slack = ["zeroclaw-channels/channel-slack"]
 channel-signal = ["zeroclaw-channels/channel-signal"]
 channel-mattermost = ["zeroclaw-channels/channel-mattermost"]
+channel-msteams = ["zeroclaw-channels/channel-msteams"]
 channel-xmpp = ["zeroclaw-channels/channel-xmpp"]
+channel-zulip = ["zeroclaw-channels/channel-zulip"]
 channel-imessage = ["zeroclaw-channels/channel-imessage"]
 channel-dingtalk = ["zeroclaw-channels/channel-dingtalk"]
 channel-qq = ["zeroclaw-channels/channel-qq"]
@@ -477,6 +491,7 @@ channel-mqtt = ["zeroclaw-channels/channel-mqtt"]
 channel-filesystem = ["zeroclaw-channels/channel-filesystem"]
 channel-amqp = ["zeroclaw-channels/channel-amqp"]
 channel-linq = ["zeroclaw-channels/channel-linq", "zeroclaw-gateway?/channel-linq"]
+channel-sendblue = ["zeroclaw-channels/channel-sendblue", "zeroclaw-gateway?/channel-sendblue"]
 channel-nextcloud = ["zeroclaw-channels/channel-nextcloud", "zeroclaw-gateway?/channel-nextcloud"]
 channel-mochat = ["zeroclaw-channels/channel-mochat"]
 channel-wechat = ["zeroclaw-channels/channel-wechat", "zeroclaw-gateway?/channel-wechat"]
@@ -494,6 +509,7 @@ channel-feishu = ["channel-lark"]
 whatsapp-web = ["zeroclaw-channels/whatsapp-web", "zeroclaw-gateway?/whatsapp-web"]
 voice-wake = ["zeroclaw-channels/voice-wake"]
 memory-postgres = ["zeroclaw-memory/memory-postgres"]
+memory-mariadb = ["zeroclaw-memory/memory-mariadb"]
 
 # Backends and platform flags — each forwards to ONE crate
 observability-prometheus = [
@@ -573,7 +589,7 @@ ci-all = [
     "sandbox-landlock", "sandbox-bubblewrap",
     "browser-native", "probe",
     "plugins-wasm", "plugins-wasm-cranelift",
-    "webauthn", "memory-postgres",
+    "webauthn", "memory-postgres", "memory-mariadb",
     "tools-saas", "tools-coding-cli", "tools-external",
 ]
 
@@ -620,7 +636,7 @@ tokio-tungstenite = "0.29"
 criterion = { version = "0.8", features = ["async_tokio"] }
 wiremock = "0.6"
 scopeguard = "1.2"
-rcgen = "0.13"
+rcgen = "0.14"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", features = ["full", "visit"] }
 # Also used by tests in builds without the relay CLI feature.

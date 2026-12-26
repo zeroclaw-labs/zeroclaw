@@ -21,8 +21,8 @@ use crate::attachment::{
     CleanupReport, PendingAttachment, build_attachments_json, cleanup_attachment_temps,
 };
 use crate::client::{
-    ApprovalDecision, RpcClient, RpcNotification, SessionEntry, SessionStateResult, SessionUpdate,
-    TurnEndOutcome, method, parse_session_update,
+    ApprovalDecision, PlanPersistenceOperation, PlanPersistenceState, RpcClient, RpcNotification,
+    SessionEntry, SessionStateResult, SessionUpdate, TurnEndOutcome, method, parse_session_update,
 };
 use crate::diff;
 use crate::file_explorer::{ExplorerAction, FileExplorerState};
@@ -58,9 +58,12 @@ use message_queue::{AdmissionError, MessageQueue, QueuePauseReason};
 pub(crate) use message_queue::{QueueItemStatus, QueuedMessage};
 use transcript_layout::{EntryLayoutInput, LinesDirty, TranscriptLayoutCache};
 
-// Height of the approval popup anchored to the bottom of the content area.
-// Used both in render_approval_overlay and to pad diffs so they aren't covered.
-const APPROVAL_OVERLAY_HEIGHT: u16 = 7;
+// The strict approval body scrolls while its decision footer stays visible. Reserve
+// its largest supported footprint in the transcript so the full binding never
+// obscures conversation content beneath the modal.
+const APPROVAL_OVERLAY_MAX_HEIGHT: u16 = 16;
+// Ordinary approvals retain the existing compact, non-scrolling presentation.
+const ORDINARY_APPROVAL_OVERLAY_HEIGHT: u16 = 7;
 
 /// How often the cwd line re-polls the daemon for the current git branch.
 const GIT_BRANCH_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
@@ -446,6 +449,7 @@ pub(crate) struct FocusedRuntimeContext<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SidebarSessionSummary {
     pub session_id: String,
+    pub session_name: Option<String>,
     pub agent_alias: String,
     /// Durable projected conversation-entry count, not visible bubbles.
     pub message_count: usize,
@@ -453,6 +457,15 @@ pub(crate) struct SidebarSessionSummary {
     pub pane_kind: PaneKind,
     /// Whether this session is the pane's focused (rendered) session.
     pub focused: bool,
+}
+
+impl SidebarSessionSummary {
+    pub(crate) fn label(&self) -> &str {
+        self.session_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(&self.agent_alias)
+    }
 }
 
 /// One session to re-attach after a reconnect rebuild, captured from the
@@ -788,6 +801,8 @@ struct SessionResyncSnapshot {
     messages: Vec<crate::client::MessageEntry>,
     message_count: usize,
     plan: Option<Vec<crate::wire::PlanEntry>>,
+    /// Active ACP plan-persistence failure state reported by `session/state`.
+    plan_persistence: Option<PlanPersistenceState>,
     /// `Reattach` only: the daemon reported a live turn in the one
     /// `session/state` read that precedes the transcript snapshot. The
     /// daemon persists a turn's messages only at its terminal frame
@@ -1271,6 +1286,7 @@ impl Chat {
         let summarize = |out: &mut Vec<SidebarSessionSummary>, state: &ChatState, focused: bool| {
             out.push(SidebarSessionSummary {
                 session_id: state.session_id.clone(),
+                session_name: state.session_name.clone(),
                 agent_alias: state.agent_alias.clone(),
                 message_count: state.message_count,
                 status: state.sidebar_status(),
@@ -1291,6 +1307,7 @@ impl Chat {
             {
                 out.push(SidebarSessionSummary {
                     session_id: entry.session_id.clone(),
+                    session_name: None,
                     agent_alias: entry.agent_alias.clone(),
                     message_count: entry.message_count,
                     status: SidebarStatus::Errored,
@@ -1570,6 +1587,7 @@ impl Chat {
                     // terminal frames can no longer be matched by generation.
                     self.begin_session_resync(resumed_id, SessionResyncMode::Cancel);
                 }
+                self.restore_chat_session_names().await;
                 self.pump_all_queues();
                 true
             }
@@ -1961,6 +1979,9 @@ impl Chat {
             if agents.iter().any(|a| a == &prior) {
                 self.pick_or_start_session_inner(&prior, cancellation, phase)
                     .await;
+                if !is_cancelled(cancellation) {
+                    self.restore_chat_session_names().await;
+                }
                 return Ok(ChatInitOutcome::Other);
             }
             self.phase = ChatPhase::Error(crate::i18n::t_args(
@@ -2001,6 +2022,34 @@ impl Chat {
 
         self.show_agent_picker(agents);
         Ok(ChatInitOutcome::Other)
+    }
+
+    // session/new and session/messages do not return display names. Fetch
+    // the authoritative list once for the entire rebuilt pane, never once
+    // per background session. Listing is optional metadata on older daemons.
+    async fn restore_chat_session_names(&mut self) {
+        if self.pane_kind != PaneKind::Chat
+            || (self.background.is_empty() && !matches!(self.phase, ChatPhase::Active(_)))
+        {
+            return;
+        }
+        let Ok(Ok(list)) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            self.rpc.session_list(None),
+        )
+        .await
+        else {
+            return;
+        };
+        for entry in list.sessions {
+            // Gateway rows can have the same stripped ID as an RPC chat.
+            if entry.channel_id.is_none()
+                && entry.session_key.strip_prefix("rpc_") == Some(entry.session_id.as_str())
+                && let Some(state) = self.state_for_session_mut(&entry.session_id)
+            {
+                state.session_name = entry.name;
+            }
+        }
     }
 
     /// When the focused resume's agent is no longer enabled, focus the first
@@ -3126,17 +3175,23 @@ impl Chat {
                             attempt.invalidated = true;
                         }
                         let mut terminal_reconcile = false;
-                        if !self.session_resync_in_flight.contains_key(&sid)
-                            && let Some(state) = self.state_for_session_mut(&sid)
-                            && state.last_error != Some(SessionError::ResyncFailed)
-                        {
-                            // A re-attached own turn streamed entries into
-                            // the durable store while the resync gate was
-                            // closed; its terminal frame is the signal to
-                            // reload the transcript once more instead of
-                            // trusting the frame alone (`lag_reattach`).
-                            // Stale generations keep the regular ignore path.
-                            if state
+                        let resync_gated = self.session_resync_in_flight.contains_key(&sid);
+                        if let Some(state) = self.state_for_session_mut(&sid) {
+                            if resync_gated || state.last_error == Some(SessionError::ResyncFailed)
+                            {
+                                // Retain notices that arrive while gated so a
+                                // failure emitted after `session/state` ran
+                                // (and before the gate drops) is reconciled
+                                // once resynchronization finishes.
+                                if let SessionUpdate::PlanPersistence {
+                                    operation, status, ..
+                                } = update
+                                {
+                                    state.record_pending_plan_persistence_notice(
+                                        PlanPersistenceState { operation, status },
+                                    );
+                                }
+                            } else if state
                                 .lag_reattach
                                 .as_ref()
                                 .is_some_and(|lag| lag.generation == state.turn_generation)
@@ -3426,13 +3481,13 @@ impl Chat {
         // terminal confirmation in either case.
         let _ = rpc.session_cancel(session_id).await;
         let deadline = Instant::now() + SESSION_RECOVERY_TERMINAL_TIMEOUT;
-        let plan = loop {
+        let (plan, plan_persistence) = loop {
             let state = rpc
                 .session_state(session_id)
                 .await
                 .map_err(|error| format!("terminal-state check failed: {error}"))?;
             if state.state != "running" && state.turn_id.is_none() {
-                break state.plan;
+                break (state.plan, state.plan_persistence);
             }
             if Instant::now() >= deadline {
                 return Err(format!(
@@ -3450,6 +3505,7 @@ impl Chat {
                 message_count: messages.total,
                 messages: messages.messages,
                 plan,
+                plan_persistence,
                 turn_running: false,
             })
             .map_err(|error| format!("transcript reload failed: {error}"))?;
@@ -3500,6 +3556,7 @@ impl Chat {
             message_count: messages.total,
             messages: messages.messages,
             plan: state.plan,
+            plan_persistence: state.plan_persistence,
             turn_running,
         })
     }
@@ -3544,6 +3601,15 @@ impl Chat {
                         if let Some(plan) = snapshot.plan {
                             state.todo_tracker.set_plan(plan);
                         }
+                        // Reconcile the daemon's `session/state` persistence
+                        // status and any notice received while gated against
+                        // notices already visible in the kept transcript so a
+                        // dropped failure surfaces immediately without
+                        // duplicating across repeated running-turn reattaches.
+                        state.reconcile_plan_persistence_after_resync(
+                            snapshot.plan_persistence,
+                            true,
+                        );
                     } else if snapshot.turn_running
                         && in_flight.is_some_and(|entry| entry.owned_turn.is_some())
                     {
@@ -3605,6 +3671,10 @@ impl Chat {
                         if let Some(plan) = snapshot.plan {
                             state.todo_tracker.set_plan(plan);
                         }
+                        state.reconcile_plan_persistence_after_resync(
+                            snapshot.plan_persistence,
+                            false,
+                        );
                     }
                 }
                 if own_turn_ended {
@@ -3721,6 +3791,7 @@ impl Chat {
                     messages: messages.messages,
                     message_count: messages.total,
                     plan: after.plan,
+                    plan_persistence: after.plan_persistence,
                     turn_running: false,
                 })
             })
@@ -3766,6 +3837,9 @@ impl Chat {
                             if state.todo_tracker.is_visible() != visible {
                                 state.todo_tracker.toggle();
                             }
+                        }
+                        if let Some(plan_persistence) = snapshot.plan_persistence {
+                            state.push_plan_persistence_notice(plan_persistence);
                         }
                         crate::widgets::InfoMessage::note(crate::i18n::t("zc-chat-refreshed"))
                     }
@@ -5292,6 +5366,10 @@ impl Chat {
                     Self::open_pane_session_picker(&self.rpc, self.pane_kind, state).await;
                     return false;
                 }
+                InputBarAction::RenameSession(name) => {
+                    Self::rename_session(&self.rpc, self.pane_kind, state, &name).await;
+                    return false;
+                }
                 InputBarAction::LoadSession(query) => {
                     self.load_session_by_query(&query).await;
                     return false;
@@ -5384,6 +5462,38 @@ impl Chat {
                     }
                 }
             }
+            Some(
+                ChatTabAction::BrowseUp | ChatTabAction::BrowseUpVim | ChatTabAction::ScrollUp,
+            ) if state
+                .pending_approval()
+                .is_some_and(PendingApproval::is_strict_session_prompt) =>
+            {
+                state.scroll_pending_approval(-1);
+            }
+            Some(
+                ChatTabAction::BrowseDown
+                | ChatTabAction::BrowseDownVim
+                | ChatTabAction::ScrollDown,
+            ) if state
+                .pending_approval()
+                .is_some_and(PendingApproval::is_strict_session_prompt) =>
+            {
+                state.scroll_pending_approval(1);
+            }
+            Some(ChatTabAction::PageUp)
+                if state
+                    .pending_approval()
+                    .is_some_and(PendingApproval::is_strict_session_prompt) =>
+            {
+                state.scroll_pending_approval(-5);
+            }
+            Some(ChatTabAction::PageDown)
+                if state
+                    .pending_approval()
+                    .is_some_and(PendingApproval::is_strict_session_prompt) =>
+            {
+                state.scroll_pending_approval(5);
+            }
             Some(ChatTabAction::ApprovalApprove) if state.pending_approval().is_some() => {
                 if let Some(pa) = state.take_pending_approval() {
                     let _ = self
@@ -5409,7 +5519,11 @@ impl Chat {
                 }
             }
             Some(ChatTabAction::ApprovalApproveAll) if state.pending_approval().is_some() => {
-                if let Some(pa) = state.take_pending_approval() {
+                let allow_always = state
+                    .pending_approval()
+                    .map(|pa| pa.allow_always)
+                    .unwrap_or(false);
+                if allow_always && let Some(pa) = state.take_pending_approval() {
                     let _ = self
                         .rpc
                         .session_approve(
@@ -5590,6 +5704,47 @@ impl Chat {
                 }
             }
             _ => {}
+        }
+    }
+
+    async fn rename_session(rpc: &RpcClient, pane: PaneKind, state: &mut ChatState, name: &str) {
+        use zeroclaw_api::session_keys::MAX_SESSION_NAME_CHARS;
+
+        // The daemon's session/rename only owns the Chat store.
+        if pane != PaneKind::Chat {
+            state.set_info_notice(crate::i18n::t("zc-chat-rename-chat-only"));
+            return;
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            let current = state.session_name.as_deref().unwrap_or_default();
+            state
+                .input_bar
+                .insert_text(&format!("/rename-session {current}"));
+            state.set_info_notice(crate::i18n::t("zc-chat-help-rename-session"));
+            return;
+        }
+        if name.chars().count() > MAX_SESSION_NAME_CHARS || name.chars().any(char::is_control) {
+            state.set_info_notice(crate::i18n::t_args(
+                "zc-chat-rename-invalid",
+                &[("limit", &MAX_SESSION_NAME_CHARS.to_string())],
+            ));
+            return;
+        }
+        if state.session_name.as_deref() == Some(name) {
+            state.set_info_notice(crate::i18n::t("zc-chat-rename-unchanged"));
+            return;
+        }
+
+        // The active state is borrowed throughout the request. Only publish
+        // the confirmed name for this exact session.
+        match rpc.session_rename(&state.session_id, name).await {
+            Ok(reply) if reply.session_id == state.session_id && reply.name == name => {
+                state.session_name = Some(reply.name);
+                state.mark_dirty_full();
+                state.set_info_notice(crate::i18n::t("zc-chat-rename-done"));
+            }
+            _ => state.set_info_notice(crate::i18n::t("zc-chat-rename-failed")),
         }
     }
 
@@ -6978,25 +7133,7 @@ impl crate::widgets::HelpContext for Chat {
                     return HelpNode::entries(entries);
                 }
                 if state.pending_approval().is_some() {
-                    use crate::keymap::{ChatTabAction as C, action_key_labels};
-                    return HelpNode::entries(vec![
-                        E::new(
-                            action_key_labels(C::ApprovalApprove),
-                            crate::i18n::t("zc-chat-help-approve"),
-                        ),
-                        E::new(
-                            action_key_labels(C::ApprovalApproveAll),
-                            crate::i18n::t("zc-chat-help-always-approve"),
-                        ),
-                        E::new(
-                            action_key_labels(C::CancelTurn),
-                            crate::i18n::t("zc-chat-help-deny"),
-                        ),
-                        E::new(
-                            action_key_labels(C::CancelTurn),
-                            crate::i18n::t("zc-chat-help-cancel-turn"),
-                        ),
-                    ]);
+                    return HelpNode::entries(pending_approval_help_entries(state));
                 }
                 if state.in_browse_mode() {
                     use crate::keymap::{ChatTabAction as C, action_key_labels};
@@ -7094,6 +7231,9 @@ impl crate::widgets::HelpContext for Chat {
                 ];
                 pane_entries.extend(queue_sidebar_help_entries());
                 pane_entries.push(E::desc(crate::i18n::t("zc-chat-help-load-session")));
+                if self.pane_kind == PaneKind::Chat {
+                    pane_entries.push(E::desc(crate::i18n::t("zc-chat-help-rename-session")));
+                }
                 // Code owns a session root the user can re-select; Chat
                 // sessions keep the root they started with, so the hint is
                 // scoped to this pane.
@@ -7800,14 +7940,8 @@ fn file_ext(input: &serde_json::Value) -> Option<&str> {
 /// Return a prefix of `s` no longer than `max_bytes`, guaranteed to end on a
 /// valid UTF-8 char boundary. Never panics on multi-byte characters.
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    s.get(..s.floor_char_boundary(max_bytes))
+        .unwrap_or_default()
 }
 
 fn terminal_safe_tool_text_limited(
@@ -7953,7 +8087,7 @@ fn delegate_response_parts<'a>(
     let agent = input.get("agent")?.as_str()?;
     // Only separate the matching synchronous runtime envelope; never infer an outcome.
     let newline = truncate_utf8(result, TOOL_EXPANDED_MAX_BYTES).find('\n')?;
-    let header = &result[..newline];
+    let (header, body) = result.split_at_checked(newline)?;
     let details = header
         .strip_prefix(&format!("[Agent '{agent}' ("))?
         .strip_suffix(")]")?;
@@ -7967,7 +8101,7 @@ fn delegate_response_parts<'a>(
     {
         return None;
     }
-    Some((&result[newline + 1..], details))
+    Some((body.strip_prefix('\n')?, details))
 }
 
 fn bounded_tool_output(raw_output: String) -> String {
@@ -8928,16 +9062,22 @@ fn url_line_regions_with_path_links(
             // actual wrapping and alignment; these colors are never displayed.
             let mut spans = Vec::new();
             let mut offset = 0;
+            // Link ranges are sorted, disjoint and on char boundaries of `text`.
             for (idx, (start, end, _)) in urls.iter().enumerate() {
-                spans.push(Span::raw(text[offset..*start].to_owned()));
+                spans.push(Span::raw(
+                    text.get(offset..*start).unwrap_or_default().to_owned(),
+                ));
                 let tag = u32::try_from(idx).ok().filter(|tag| *tag <= 0x00ff_ffff);
                 let style = tag.map_or_else(Style::default, |tag| {
                     Style::default().fg(Color::Rgb((tag >> 16) as u8, (tag >> 8) as u8, tag as u8))
                 });
-                spans.push(Span::styled(text[*start..*end].to_owned(), style));
+                spans.push(Span::styled(
+                    text.get(*start..*end).unwrap_or_default().to_owned(),
+                    style,
+                ));
                 offset = *end;
             }
-            spans.push(Span::raw(text[offset..].to_owned()));
+            spans.push(Span::raw(text.get(offset..).unwrap_or_default().to_owned()));
             let mut tagged = Line::from(spans);
             tagged.alignment = line.alignment;
 
@@ -9069,7 +9209,9 @@ fn append_wrapped_hit_rects(
         if screen_row < scroll || screen_row >= scroll.saturating_add(body.height) {
             continue;
         }
-        let width = crate::display_width::display_width(&text[visual_line.start..visual_line.end])
+        let width = text
+            .get(visual_line.start..visual_line.end)
+            .map_or(0, crate::display_width::display_width)
             .min(usize::from(body.width));
         if width > 0 {
             regions.push((
@@ -9247,7 +9389,9 @@ fn pinned_preview_source(message: &str, width: u16) -> &str {
         // One positive-width lookahead lets the existing wrapper settle the first
         // row's word boundary without laying out the invisible message tail.
         if cells >= usize::from(width) && grapheme_width > 0 {
-            return &message[..offset + grapheme.len()];
+            return message
+                .split_at_checked(offset + grapheme.len())
+                .map_or(message, |(source, _)| source);
         }
         cells += grapheme_width;
     }
@@ -9775,41 +9919,61 @@ fn render_copied_label(f: &mut Frame, label: &str, rect: Rect) {
     );
 }
 
-fn render_approval_overlay(f: &mut Frame, state: &ChatState, area: Rect) {
+fn pending_approval_help_entries(state: &ChatState) -> Vec<crate::widgets::HelpEntry> {
+    use crate::keymap::{ChatTabAction as C, action_key_labels};
+    use crate::widgets::HelpEntry as E;
+
+    let mut entries = vec![E::new(
+        action_key_labels(C::ApprovalApprove),
+        crate::i18n::t("zc-chat-help-approve"),
+    )];
+    let allow_always = state
+        .pending_approval()
+        .map(|pa| pa.allow_always)
+        .unwrap_or(false);
+    if allow_always {
+        entries.push(E::new(
+            action_key_labels(C::ApprovalApproveAll),
+            crate::i18n::t("zc-chat-help-always-approve"),
+        ));
+    }
+    entries.extend([
+        E::new(
+            action_key_labels(C::CancelTurn),
+            crate::i18n::t("zc-chat-help-deny"),
+        ),
+        E::new(
+            action_key_labels(C::CancelTurn),
+            crate::i18n::t("zc-chat-help-cancel-turn"),
+        ),
+    ]);
+    entries
+}
+
+fn render_approval_overlay(f: &mut Frame, state: &mut ChatState, area: Rect) {
     let pa = match state.pending_approval() {
-        Some(p) => p,
+        Some(p) => p.clone(),
         None => return,
     };
-
-    // Anchor to the bottom of the given area.
-    let vert = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(0),
-            Constraint::Length(APPROVAL_OVERLAY_HEIGHT),
-        ])
-        .split(area);
-    let overlay_area = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(5),
-            Constraint::Min(60),
-            Constraint::Percentage(5),
-        ])
-        .split(vert[1])[1];
-
-    f.render_widget(Clear, overlay_area);
 
     let is_edit_tool = matches!(pa.tool_name.as_str(), "file_edit" | "file_write");
     let allow = crate::i18n::t("zc-chat-approval-action-allow");
     let always = crate::i18n::t("zc-chat-approval-action-always");
     let reject = crate::i18n::t("zc-chat-approval-action-reject");
     let edit = crate::i18n::t("zc-chat-approval-action-edit");
-    let keys = if is_edit_tool {
+    let keys = if is_edit_tool && pa.allow_always {
         format!("Enter={allow}  a={always}  Ctrl+D={reject}  e={edit}")
-    } else {
+    } else if is_edit_tool {
+        format!("Enter={allow}  Ctrl+D={reject}  e={edit}")
+    } else if pa.allow_always {
         format!("Enter={allow}  a={always}  Ctrl+D={reject}")
+    } else {
+        // Required session-prompt approval is deliberately single-use. Keep
+        // ZeroCode from advertising an Always action that the daemon rejects.
+        format!("Enter={allow}  Ctrl+D={reject}")
     };
+    let scroll_hint = crate::i18n::t("zc-chat-approval-scroll-hint");
+    let footer = format!("↑/↓ {scroll_hint} · {keys}");
 
     // For file_edit/file_write, strip bulk content fields already shown by
     // the conversation's edit diff or supplied-content preview.
@@ -9824,24 +9988,122 @@ fn render_approval_overlay(f: &mut Frame, state: &ChatState, area: Rect) {
         "zc-chat-approval-title",
         &[("tool", &pa.tool_name), ("secs", &secs)],
     );
-    let text = if summary.is_empty() {
-        format!("{title}\n\n  {keys}")
+    let text = if !pa.is_strict_session_prompt() {
+        if summary.is_empty() {
+            format!("{title}\n\n  {keys}")
+        } else {
+            format!("{title}\n\n  {summary}\n\n  {keys}")
+        }
+    } else if summary.is_empty() {
+        title
     } else {
-        format!("{title}\n\n  {summary}\n\n  {keys}")
+        format!("{title}\n\n{summary}")
     };
 
+    // Only required session-prompt previews own a scrollable body. Ordinary
+    // approvals keep their existing footprint and transcript navigation.
+    // Anchor both presentations to the bottom of the given area. Strict
+    // approvals keep their action footer visible above a scrollable binding.
+    let overlay_height = if pa.is_strict_session_prompt() {
+        let overlay_columns = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(5),
+                Constraint::Min(60),
+                Constraint::Percentage(5),
+            ])
+            .split(Rect::new(area.x, area.y, area.width, 1));
+        let estimated_inner_width = overlay_columns[1].width.saturating_sub(2).max(1);
+        let estimated_footer_height = Paragraph::new(footer.as_str())
+            .wrap(Wrap { trim: true })
+            .line_count(estimated_inner_width)
+            .max(1) as u16;
+        let content_height = Paragraph::new(text.as_str())
+            .wrap(Wrap { trim: false })
+            .line_count(estimated_inner_width) as u16;
+        let desired_height = content_height
+            .saturating_add(estimated_footer_height)
+            .saturating_add(2);
+        let max_height = area.height.saturating_sub(2).max(3);
+        desired_height
+            .clamp(3, APPROVAL_OVERLAY_MAX_HEIGHT)
+            .min(max_height)
+    } else {
+        ORDINARY_APPROVAL_OVERLAY_HEIGHT
+    };
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(overlay_height)])
+        .split(area);
+    let overlay_area = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(5),
+            Constraint::Min(60),
+            Constraint::Percentage(5),
+        ])
+        .split(vert[1])[1];
+
+    f.render_widget(Clear, overlay_area);
+
     let fill = theme::fill_style();
-    let p = Paragraph::new(text)
-        .style(fill)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(Span::styled(" Approval Required ", theme::warn_style()))
-                .border_style(theme::approval_border_style())
-                .style(fill),
-        )
-        .wrap(Wrap { trim: true });
-    f.render_widget(p, overlay_area);
+    if !pa.is_strict_session_prompt() {
+        f.render_widget(
+            Paragraph::new(text)
+                .style(fill)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(Span::styled(" Approval Required ", theme::warn_style()))
+                        .border_style(theme::approval_border_style())
+                        .style(fill),
+                )
+                .wrap(Wrap { trim: true }),
+            overlay_area,
+        );
+        return;
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(" Approval Required ", theme::warn_style()))
+        .border_style(theme::approval_border_style())
+        .style(fill);
+    let inner = block.inner(overlay_area);
+    f.render_widget(block, overlay_area);
+    // The footer is fixed, but it must still wrap on narrow terminals so every
+    // approval action remains visible rather than clipping the reject affordance.
+    let footer_height = Paragraph::new(footer.as_str())
+        .wrap(Wrap { trim: true })
+        .line_count(inner.width.max(1))
+        .clamp(1, overlay_height.saturating_sub(1) as usize) as u16;
+    let body_and_footer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(footer_height)])
+        .split(inner);
+    let body_area = body_and_footer[0];
+    let max_scroll = Paragraph::new(text.clone())
+        .wrap(Wrap { trim: false })
+        .line_count(body_area.width.max(1))
+        .saturating_sub(body_area.height as usize) as u16;
+    // Rendering establishes the authoritative viewport bound for the current
+    // terminal geometry. Keep stored state in sync so one Up key immediately
+    // moves from the visible bottom after any number of Down/PageDown inputs.
+    let scroll_offset = pa.scroll_offset.min(max_scroll);
+    if let Some(approval) = state.pending_approval.as_mut() {
+        approval.scroll_offset = scroll_offset;
+    }
+    f.render_widget(
+        Paragraph::new(text)
+            .style(fill)
+            // Retain leading spaces after normal word-wrap boundary handling.
+            .wrap(Wrap { trim: false })
+            .scroll((scroll_offset, 0)),
+        body_area,
+    );
+    f.render_widget(
+        Paragraph::new(footer).style(fill).wrap(Wrap { trim: true }),
+        body_and_footer[1],
+    );
 }
 
 fn render_elicitation_overlay(f: &mut Frame, state: &ChatState, area: Rect) {
@@ -9951,8 +10213,8 @@ fn strip_content_fields(summary: &str) -> String {
     let mut s = summary;
     for key in &["old_string", "new_string", "content"] {
         // Key appears mid-string as ", key: …"
-        if let Some(i) = s.find(&format!(", {key}:")) {
-            s = &s[..i];
+        if let Some((head, _)) = s.split_once(&format!(", {key}:")) {
+            s = head;
         } else if s.starts_with(&format!("{key}:")) {
             s = "";
         }
@@ -10414,7 +10676,17 @@ fn markdown_with_fences(
                 }
             }
             MdEvent::Code(t) => {
-                current_spans.push(Span::styled(t.to_string(), theme::code_inline_style()));
+                let mut style = theme::code_inline_style();
+                if in_bold {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                if in_italic {
+                    style = style.add_modifier(Modifier::ITALIC);
+                }
+                if in_strike {
+                    style = style.add_modifier(Modifier::CROSSED_OUT);
+                }
+                current_spans.push(Span::styled(t.to_string(), style));
             }
             MdEvent::SoftBreak => {
                 current_spans.push(Span::raw(" "));
@@ -10456,8 +10728,11 @@ fn recognized_url_ranges(text: &str) -> Vec<(usize, usize, String)> {
         .collect::<Vec<_>>();
     starts.sort_by_key(|(start, _)| *start);
     for (start, _) in starts {
+        let Some((preceding, rest)) = text.split_at_checked(start) else {
+            continue;
+        };
         let has_left_boundary = start == 0
-            || text[..start].chars().next_back().is_some_and(|ch| {
+            || preceding.chars().next_back().is_some_and(|ch| {
                 ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '<' | '\'' | '"')
             });
         if !has_left_boundary {
@@ -10466,16 +10741,17 @@ fn recognized_url_ranges(text: &str) -> Vec<(usize, usize, String)> {
         if ranges.last().is_some_and(|(_, end, _)| start < *end) {
             continue;
         }
-        let end = text[start..]
-            .char_indices()
-            .find_map(|(offset, ch)| ch.is_whitespace().then_some(start + offset))
-            .unwrap_or(text.len());
-        let mut candidate_end = end;
-        while let Some((offset, ch)) = text[start..candidate_end].char_indices().last() {
+        let mut candidate = rest
+            .split_once(char::is_whitespace)
+            .map_or(rest, |(token, _)| token);
+        while let Some(ch) = candidate.chars().next_back() {
             let trim = match ch {
                 '.' | ',' | ';' | ':' | '\'' | '"' | '>' => true,
                 '!' | '?' => {
-                    let before = text[start..start + offset].trim_end_matches(['!', '?']);
+                    let before = candidate
+                        .strip_suffix(ch)
+                        .unwrap_or_default()
+                        .trim_end_matches(['!', '?']);
                     match before.chars().next_back() {
                         Some('>' | '\'' | '"') => true,
                         Some(')') => before.matches('(').count() < before.matches(')').count(),
@@ -10484,26 +10760,17 @@ fn recognized_url_ranges(text: &str) -> Vec<(usize, usize, String)> {
                         _ => false,
                     }
                 }
-                ')' => {
-                    text[start..candidate_end].matches('(').count()
-                        < text[start..candidate_end].matches(')').count()
-                }
-                ']' => {
-                    text[start..candidate_end].matches('[').count()
-                        < text[start..candidate_end].matches(']').count()
-                }
-                '}' => {
-                    text[start..candidate_end].matches('{').count()
-                        < text[start..candidate_end].matches('}').count()
-                }
+                ')' => candidate.matches('(').count() < candidate.matches(')').count(),
+                ']' => candidate.matches('[').count() < candidate.matches(']').count(),
+                '}' => candidate.matches('{').count() < candidate.matches('}').count(),
                 _ => false,
             };
             if !trim {
                 break;
             }
-            candidate_end = start + offset;
+            candidate = candidate.strip_suffix(ch).unwrap_or_default();
         }
-        let candidate = &text[start..candidate_end];
+        let candidate_end = start + candidate.len();
         if !candidate.is_empty()
             && !candidate.contains('\u{2026}')
             && crate::url_open::validate_url(candidate).is_ok()
@@ -10622,16 +10889,23 @@ fn style_recognized_links(lines: &mut [Line<'static>], path_links: bool) {
                 if overlap_end <= overlap_start {
                     continue;
                 }
+                // Link ranges and span edges are char boundaries of the line text.
                 let local_start = overlap_start - span_start;
                 let local_end = overlap_end - span_start;
                 if local_start > cursor {
                     styled.push(Span::styled(
-                        content[cursor..local_start].to_string(),
+                        content
+                            .get(cursor..local_start)
+                            .unwrap_or_default()
+                            .to_string(),
                         span.style,
                     ));
                 }
                 styled.push(Span::styled(
-                    content[local_start..local_end].to_string(),
+                    content
+                        .get(local_start..local_end)
+                        .unwrap_or_default()
+                        .to_string(),
                     span.style
                         .fg(theme::active().accent)
                         .add_modifier(Modifier::UNDERLINED),
@@ -10639,7 +10913,10 @@ fn style_recognized_links(lines: &mut [Line<'static>], path_links: bool) {
                 cursor = local_end;
             }
             if cursor < content.len() {
-                styled.push(Span::styled(content[cursor..].to_string(), span.style));
+                styled.push(Span::styled(
+                    content.get(cursor..).unwrap_or_default().to_string(),
+                    span.style,
+                ));
             }
             line_offset = span_end;
         }
@@ -10805,7 +11082,8 @@ fn wrap_table_cell(text: &str, budget: usize) -> Vec<TableCellLine<'_>> {
         .into_iter()
         .zip(disabled_url_ranges)
         .map(|((start, end), disabled_url_ranges)| TableCellLine {
-            text: &text[start..end],
+            // Fragment edges are grapheme boundaries of `text`.
+            text: text.get(start..end).unwrap_or_default(),
             disabled_url_ranges,
         })
         .collect()
@@ -10939,7 +11217,9 @@ fn render_table(
                     if let Some(fragment) = cell_lines.get(line_index) {
                         let content_range = table_fragment_content_range(fragment.text);
                         let text_start = content_range.start;
-                        let text = &fragment.text[content_range];
+                        // Content and disabled-link edges are char boundaries
+                        // of the fragment, measured by the wrapper above.
+                        let text = fragment.text.get(content_range).unwrap_or_default();
                         let (left_padding, right_padding) =
                             cell_padding(text, widths[index], align);
                         spans.push(Span::raw(" ".repeat(outer_left_padding + left_padding)));
@@ -10948,17 +11228,19 @@ fn render_table(
                             let start = start.saturating_sub(text_start).min(text.len());
                             let end = end.saturating_sub(text_start).min(text.len());
                             if start > cursor {
-                                spans.push(Span::raw(text[cursor..start].to_string()));
+                                spans.push(Span::raw(
+                                    text.get(cursor..start).unwrap_or_default().to_string(),
+                                ));
                             }
                             spans.push(Span::styled(
-                                text[start..end].to_string(),
+                                text.get(start..end).unwrap_or_default().to_string(),
                                 disabled_url_actions_style(),
                             ));
                             cursor = end;
                         }
                         spans.push(Span::raw(format!(
                             "{}{}{}",
-                            &text[cursor..],
+                            text.get(cursor..).unwrap_or_default(),
                             " ".repeat(right_padding),
                             " ".repeat(outer_right_padding),
                         )));
@@ -10996,6 +11278,31 @@ pub struct PendingApproval {
     pub tool_name: String,
     pub arguments_summary: String,
     pub timeout_secs: u64,
+    /// Daemon-owned policy marker. `false` hides the persistent action; it
+    /// must not be inferred from the tool name because the explicit
+    /// `session_prompt_approval = "disabled"` override keeps the ordinary
+    /// action for these tools.
+    pub allow_always: bool,
+    /// Ephemeral viewport offset for the approval details. It is client-local:
+    /// the daemon owns the approval request and never needs presentation state.
+    pub scroll_offset: u16,
+}
+
+impl PendingApproval {
+    // The tool family identifies the strict preview format, while the daemon
+    // marker excludes disabled-policy prompts and unrelated ordinary approvals.
+    fn is_strict_session_prompt(&self) -> bool {
+        !self.allow_always
+            && zeroclaw_api::SESSION_PROMPT_MUTATION_TOOL_NAMES.contains(&self.tool_name.as_str())
+    }
+
+    fn reserved_height(&self) -> u16 {
+        if self.is_strict_session_prompt() {
+            APPROVAL_OVERLAY_MAX_HEIGHT
+        } else {
+            ORDINARY_APPROVAL_OVERLAY_HEIGHT
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -11569,6 +11876,13 @@ pub struct ChatState {
     /// reload finishes (success or failure) and when a fresh `Reattach` or
     /// `Cancel` resync supersedes it.
     lag_reattach: Option<LagReattach>,
+    /// Plan-persistence failure notices received via `session/update` while
+    /// this session was gated by an in-flight resync. Merged with
+    /// `session/state.plan_persistence` when the resync completes so a failure
+    /// emitted after `session/state` ran (and before the gate drops) is not
+    /// lost. Cleared when a new resync begins, when a resync completes, and on
+    /// `reset_for_session`.
+    pending_plan_persistence_notices: Vec<PlanPersistenceState>,
     show_thoughts: bool,
     /// Browse mode cursor (most-recently moved position).
     browse_cursor: Option<usize>,
@@ -11722,6 +12036,7 @@ impl ChatState {
             turn_status: TurnStatus::Idle,
             turn_started_at: Instant::now(),
             lag_reattach: None,
+            pending_plan_persistence_notices: Vec::new(),
             show_thoughts: true,
             browse_cursor: None,
             browse_anchor: None,
@@ -12988,8 +13303,8 @@ impl ChatState {
                 Span::styled(self.streaming_thought.clone(), theme::dim_style()),
             ]));
         }
-        if self.pending_approval.is_some() {
-            for _ in 0..APPROVAL_OVERLAY_HEIGHT {
+        if let Some(approval) = &self.pending_approval {
+            for _ in 0..approval.reserved_height() {
                 lines.push(Line::default());
             }
         }
@@ -13398,6 +13713,18 @@ impl ChatState {
         self.pending_approval.take()
     }
 
+    fn scroll_pending_approval(&mut self, delta: i16) {
+        let Some(approval) = self.pending_approval.as_mut() else {
+            return;
+        };
+        approval.scroll_offset = if delta.is_negative() {
+            approval.scroll_offset.saturating_sub(delta.unsigned_abs())
+        } else {
+            approval.scroll_offset.saturating_add(delta as u16)
+        };
+        self.mark_dirty_full();
+    }
+
     pub fn pending_elicitation(&self) -> Option<&PendingElicitation> {
         self.pending_elicitation.as_ref()
     }
@@ -13561,7 +13888,8 @@ impl ChatState {
             | SessionUpdate::TurnComplete { session_id, .. }
             | SessionUpdate::Plan { session_id, .. }
             | SessionUpdate::DelegateActivity { session_id, .. }
-            | SessionUpdate::BudgetWarning { session_id, .. } => session_id.as_str(),
+            | SessionUpdate::BudgetWarning { session_id, .. }
+            | SessionUpdate::PlanPersistence { session_id, .. } => session_id.as_str(),
         };
         if update_sid != self.session_id {
             return;
@@ -13690,6 +14018,7 @@ impl ChatState {
                 tool_name,
                 arguments_summary,
                 timeout_secs,
+                allow_always,
                 ..
             } => {
                 self.pending_approval = Some(PendingApproval {
@@ -13697,6 +14026,8 @@ impl ChatState {
                     tool_name,
                     arguments_summary,
                     timeout_secs,
+                    allow_always,
+                    scroll_offset: 0,
                 });
                 self.set_turn_activity(TurnStatus::WaitingForApproval);
             }
@@ -13919,6 +14250,65 @@ impl ChatState {
             // already enforced by the session_id check above.
             SessionUpdate::Plan { entries, .. } => {
                 self.todo_tracker.set_plan(entries);
+            }
+            SessionUpdate::PlanPersistence {
+                operation, status, ..
+            } => {
+                self.push_plan_persistence_notice(PlanPersistenceState { operation, status });
+            }
+        }
+    }
+
+    fn plan_persistence_notice_text(notice: PlanPersistenceState) -> String {
+        let key = match (notice.operation, notice.status) {
+            (PlanPersistenceOperation::Load, crate::client::PlanPersistenceStatus::Unavailable) => {
+                "zc-chat-plan-persistence-load-unavailable"
+            }
+            (
+                PlanPersistenceOperation::Write,
+                crate::client::PlanPersistenceStatus::Unavailable,
+            ) => "zc-chat-plan-persistence-write-unavailable",
+        };
+        crate::i18n::t(key)
+    }
+
+    fn has_displayed_plan_persistence_notice(&self, notice: PlanPersistenceState) -> bool {
+        let text = Self::plan_persistence_notice_text(notice);
+        self.entries.iter().any(|entry| {
+            matches!(entry, ChatEntry::SystemMessage(existing) if existing.as_ref() == text.as_str())
+        })
+    }
+
+    fn push_plan_persistence_notice(&mut self, notice: PlanPersistenceState) {
+        self.entries.push(ChatEntry::SystemMessage(Arc::<str>::from(
+            Self::plan_persistence_notice_text(notice),
+        )));
+        self.mark_dirty_append();
+    }
+
+    fn record_pending_plan_persistence_notice(&mut self, notice: PlanPersistenceState) {
+        if !self.pending_plan_persistence_notices.contains(&notice) {
+            self.pending_plan_persistence_notices.push(notice);
+        }
+    }
+
+    fn reconcile_plan_persistence_after_resync(
+        &mut self,
+        snapshot_state: Option<PlanPersistenceState>,
+        dedupe_displayed: bool,
+    ) {
+        let mut notices = Vec::new();
+        if let Some(state) = snapshot_state {
+            notices.push(state);
+        }
+        for gated in std::mem::take(&mut self.pending_plan_persistence_notices) {
+            if !notices.contains(&gated) {
+                notices.push(gated);
+            }
+        }
+        for notice in notices {
+            if !dedupe_displayed || !self.has_displayed_plan_persistence_notice(notice) {
+                self.push_plan_persistence_notice(notice);
             }
         }
     }
@@ -14544,6 +14934,7 @@ impl ChatState {
         // A fresh cancel supersedes any reload a kept turn still owed; the
         // new snapshot decides the outcome instead.
         self.lag_reattach = None;
+        self.pending_plan_persistence_notices.clear();
         self.set_info_notice(crate::i18n::t("zc-chat-resyncing"));
     }
 
@@ -14561,6 +14952,7 @@ impl ChatState {
         if mode == SessionResyncMode::Reattach {
             self.lag_reattach = None;
         }
+        self.pending_plan_persistence_notices.clear();
         self.set_info_notice(crate::i18n::t("zc-chat-resyncing"));
     }
 
@@ -15230,6 +15622,7 @@ impl ChatState {
         // Budget warnings shown are per-session too: a new session gets its
         // own first notice.
         self.budget_warnings_shown.clear();
+        self.pending_plan_persistence_notices.clear();
         // The TodoWrite plan is per-session; drop it (and its show/hide state)
         // so a switched-to session doesn't inherit the previous plan's tasks.
         // Rebuilding from freshly resolved settings also applies any Config-pane
@@ -15253,10 +15646,10 @@ fn strip_enrichment_prefix(content: &str) -> &str {
     let Some(rest) = content.strip_prefix("[CURRENT DATE & TIME:") else {
         return content;
     };
-    let Some(bracket_end) = rest.find(']') else {
+    let Some((_, message)) = rest.split_once(']') else {
         return content;
     };
-    rest[bracket_end + 1..].trim_start()
+    message.trim_start()
 }
 
 /// Strip the runtime envelope without discarding authored whitespace.
@@ -15264,13 +15657,11 @@ fn strip_refresh_enrichment_prefix(content: &str) -> &str {
     let Some(rest) = content.strip_prefix("[CURRENT DATE & TIME:") else {
         return content;
     };
-    let Some(bracket_end) = rest.find(']') else {
+    let Some((_, message)) = rest.split_once(']') else {
         return content;
     };
     // The runtime inserts exactly two newlines. Authored whitespace is identity.
-    rest[bracket_end + 1..]
-        .strip_prefix("\n\n")
-        .unwrap_or(content)
+    message.strip_prefix("\n\n").unwrap_or(content)
 }
 
 /// Body-only clipboard text.
@@ -15910,6 +16301,67 @@ mod tests {
         assert_eq!(
             entry.created_at.as_deref(),
             Some("2026-10-08T17:00:00+00:00")
+        );
+    }
+
+    #[test]
+    fn recognized_urls_keep_byte_ranges_around_non_ascii_text() {
+        let text = "見て https://example.com/a), 終わり (https://example.com/b(c))! \
+                    🙂 https://example.com/🙂. x日https://example.com/e";
+        let ranges = recognized_url_ranges(text);
+        let urls = ranges
+            .iter()
+            .map(|(_, _, url)| url.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/a",
+                "https://example.com/b(c)",
+                "https://example.com/🙂",
+            ]
+        );
+        for (start, end, url) in &ranges {
+            assert_eq!(text.get(*start..*end), Some(url.as_str()));
+        }
+    }
+
+    #[test]
+    fn truncate_utf8_cuts_on_a_char_boundary() {
+        assert_eq!(truncate_utf8("abc", 10), "abc");
+        assert_eq!(truncate_utf8("abc", 3), "abc");
+        assert_eq!(truncate_utf8("日本語", 4), "日");
+        assert_eq!(truncate_utf8("日本語", 2), "");
+        assert_eq!(truncate_utf8("日本語", 0), "");
+    }
+
+    #[test]
+    fn strip_content_fields_cuts_at_the_first_bulk_field() {
+        assert_eq!(
+            strip_content_fields("path: 日本.rs, old_string: é, new_string: 語"),
+            "path: 日本.rs"
+        );
+        assert_eq!(strip_content_fields("content: 日本"), "");
+        assert_eq!(strip_content_fields("path: é, "), "path: é");
+    }
+
+    #[test]
+    fn enrichment_prefix_strippers_keep_non_ascii_bodies() {
+        assert_eq!(
+            strip_enrichment_prefix("[CURRENT DATE & TIME: 日本]  語 "),
+            "語 "
+        );
+        assert_eq!(
+            strip_enrichment_prefix("[CURRENT DATE & TIME: 日本"),
+            "[CURRENT DATE & TIME: 日本"
+        );
+        assert_eq!(
+            strip_refresh_enrichment_prefix("[CURRENT DATE & TIME: é]\n\n 語"),
+            " 語"
+        );
+        assert_eq!(
+            strip_refresh_enrichment_prefix("[CURRENT DATE & TIME: é] 語"),
+            "[CURRENT DATE & TIME: é] 語"
         );
     }
 
@@ -19859,6 +20311,8 @@ mod tests {
             tool_name: "shell".into(),
             arguments_summary: "pwd".into(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         prior.pending_elicitation = Some(single_elicitation());
         chat.phase = ChatPhase::Active(Box::new(prior));
@@ -20130,6 +20584,7 @@ mod tests {
                     priority: crate::wire::PlanPriority::Medium,
                     active_form: None,
                 }]),
+                plan_persistence: None,
                 turn_running: false,
             }))
             .unwrap();
@@ -20420,6 +20875,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "ls".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         }
     }
 
@@ -20453,7 +20910,7 @@ mod tests {
             slice.len()
         );
         assert!(
-            local_scroll < height + APPROVAL_OVERLAY_HEIGHT,
+            local_scroll < height + ORDINARY_APPROVAL_OVERLAY_HEIGHT,
             "local scroll ({local_scroll}) must land inside the visible window"
         );
     }
@@ -20685,7 +21142,7 @@ mod tests {
             "overlay-only history renders the overlay verbatim"
         );
         assert_eq!(local_scroll, 0);
-        assert!(total_rows >= APPROVAL_OVERLAY_HEIGHT);
+        assert!(total_rows >= ORDINARY_APPROVAL_OVERLAY_HEIGHT);
     }
 
     #[test]
@@ -21953,6 +22410,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         prior.pending_elicitation = Some(PendingElicitation {
             request_id: serde_json::json!("elicitation-r"),
@@ -22143,6 +22602,8 @@ mod tests {
             tool_name: "shell".into(),
             arguments_summary: "ls".into(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         assert_eq!(
             s.sidebar_status(),
@@ -22839,6 +23300,9 @@ mod tests {
                                     "total": 2
                                 }),
                             ),
+                            Some(method::SESSION_LIST) => respond_err(
+                                &reconnect_rpc, &frame, -32601, "listing unavailable",
+                            ),
                             other => panic!("unexpected reconnect frame: {other:?}"),
                         }
                     }
@@ -23074,6 +23538,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         active.pending_elicitation = Some(PendingElicitation {
             request_id: serde_json::json!("elicitation-lag"),
@@ -25905,6 +26371,7 @@ mod tests {
         assert_eq!(request["method"], method::SESSION_MESSAGES);
         respond_ok(&rpc, &request, serde_json::json!({ "messages": [] }));
 
+        respond_to_name_refresh(&rpc, &mut rx).await;
         let (chat, focused) = tokio::time::timeout(Duration::from_secs(2), retry)
             .await
             .expect("explicit retry should finish")
@@ -26374,6 +26841,12 @@ mod tests {
         chat
     }
 
+    async fn respond_to_name_refresh(rpc: &RpcOutbound, rx: &mut mpsc::Receiver<String>) {
+        let list = next_rpc_request(rx, "restore refreshes saved Chat names once").await;
+        assert_eq!(list["method"], method::SESSION_LIST);
+        respond_ok(rpc, &list, serde_json::json!({"sessions": []}));
+    }
+
     fn listed_session(id: &str, name: Option<&str>, channel: Option<&str>) -> serde_json::Value {
         serde_json::json!({
             "session_id": id,
@@ -26810,6 +27283,178 @@ mod tests {
                 )]
             )
         );
+    }
+
+    #[tokio::test]
+    async fn rename_session_updates_the_confirmed_chat_only() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
+        let mut chat = Chat::new(client, PaneKind::Chat);
+        chat.session_order = vec!["session-a".into(), "session-b".into()];
+        chat.background.push(state_for("session-b", "alpha"));
+        chat.phase = ChatPhase::Active(Box::new(state_for("session-a", "alpha")));
+        let state = active_state(&mut chat);
+        state.session_name = Some("Previous".into());
+        state.input_bar.insert_text("/rename-session");
+        chat.handle_key(
+            KeyEvent::from(crossterm::event::KeyCode::Enter),
+            &mut headless_term(),
+        )
+        .await;
+        let state = active_state(&mut chat);
+        assert_eq!(state.input_bar.take_input(), "/rename-session Previous");
+        state.input_bar.insert_text("/rename-session Release audit");
+
+        let task = tokio::spawn(async move {
+            chat.handle_key(
+                KeyEvent::from(crossterm::event::KeyCode::Enter),
+                &mut headless_term(),
+            )
+            .await;
+            chat
+        });
+        let request = next_rpc_request(&mut rx, "rename the active chat").await;
+        assert_eq!(request["method"], "session/rename");
+        assert_eq!(
+            request["params"],
+            serde_json::json!({"session_id":"session-a","name":"Release audit"})
+        );
+        respond_ok(&rpc, &request, request["params"].clone());
+        let mut chat = task.await.unwrap();
+        let rows = chat.session_summaries();
+        assert_eq!(rows[0].label(), "Release audit");
+        assert_eq!(rows[0].agent_alias, "alpha");
+        assert_eq!(rows[1].label(), "alpha");
+        assert_eq!(chat.current_session_id(), Some("session-a"));
+        assert_eq!(
+            active_info_notice(&chat),
+            crate::i18n::t("zc-chat-rename-done")
+        );
+
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        let mut sidebar = crate::agent_sidebar::AgentSidebar::new();
+        let ctx = crate::agent_sidebar::SidebarCtx {
+            active_pane: Some(PaneKind::Chat),
+            quickstart_active: false,
+            connected: true,
+        };
+        term.draw(|frame| {
+            sidebar.draw(frame, Rect::new(0, 0, 26, 24), &rows, &ctx);
+            chat.draw(frame, Rect::new(26, 0, 74, 24));
+        })
+        .unwrap();
+        let cells = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert_eq!(
+            cells.matches("Release audit").count(),
+            2,
+            "sidebar and title"
+        );
+        assert!(cells.contains("alpha"));
+        assert!(chat.focus_session("session-b").await);
+        assert_eq!(chat.session_summaries()[0].label(), "Release audit");
+        assert_eq!(active_state(&mut chat).session_name, None);
+
+        // Rebuild after changing focus. A fresh process has only IDs and
+        // aliases, while reconnect carries queue state but no name cache.
+        for entries in [
+            chat.resume_entries(),
+            vec![
+                ResumeEntry::saved("session-a".into(), "alpha".into(), false),
+                ResumeEntry::saved("session-b".into(), "alpha".into(), true),
+            ],
+        ] {
+            let (tx, mut rx) = mpsc::channel::<String>(16);
+            let rpc = Arc::new(RpcOutbound::new(tx));
+            let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
+            let mut rebuilt = Chat::new(client, PaneKind::Chat);
+            rebuilt.set_resume_sessions(entries);
+            let task = tokio::spawn(async move {
+                rebuilt.init().await.unwrap();
+                rebuilt
+            });
+            let agents = next_rpc_request(&mut rx, "agents").await;
+            respond_ok(
+                &rpc,
+                &agents,
+                serde_json::json!({"agents":[{"alias":"alpha","enabled":true}]}),
+            );
+            for id in ["session-b", "session-a"] {
+                let attach = next_rpc_request(&mut rx, "reattach").await;
+                assert_eq!(attach["params"]["session_id"], id);
+                respond_ok(&rpc, &attach, serde_json::json!({"session_id":id}));
+                let config = next_rpc_request(&mut rx, "config").await;
+                respond_ok(&rpc, &config, serde_json::json!([]));
+                let history = next_rpc_request(&mut rx, "messages").await;
+                respond_ok(&rpc, &history, serde_json::json!({"messages":[],"total":0}));
+            }
+            let list = next_rpc_request(&mut rx, "reload both names").await;
+            assert_eq!(list["method"], method::SESSION_LIST);
+            let mut a = listed_session("session-a", Some("Release audit"), None);
+            a["session_key"] = serde_json::json!("rpc_session-a");
+            let mut b = listed_session("session-b", Some("Second"), None);
+            b["session_key"] = serde_json::json!("rpc_session-b");
+            let mut other = listed_session("session-a", Some("Unrelated"), None);
+            other["session_key"] = serde_json::json!("gw_session-a");
+            respond_ok(&rpc, &list, serde_json::json!({"sessions":[b,a,other]}));
+            let mut rebuilt = task.await.unwrap();
+            assert_eq!(
+                active_state(&mut rebuilt).session_name.as_deref(),
+                Some("Second")
+            );
+            assert_eq!(rebuilt.session_summaries()[0].label(), "Release audit");
+            assert!(rebuilt.focus_session("session-a").await);
+            assert_eq!(
+                active_state(&mut rebuilt).session_name.as_deref(),
+                Some("Release audit")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rename_session_rejects_invalid_input_and_unconfirmed_changes() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
+        let mut state = state_for("session-a", "alpha");
+        state.session_name = Some("Old".into());
+        for name in ["Old", "one\ntwo", &"x".repeat(201)] {
+            Chat::rename_session(&client, PaneKind::Chat, &mut state, name).await;
+        }
+        Chat::rename_session(&client, PaneKind::Acp, &mut state, "Other").await;
+        assert!(rx.try_recv().is_err());
+
+        for failed in [false, true] {
+            let client = client.clone();
+            let task = tokio::spawn(async move {
+                Chat::rename_session(&client, PaneKind::Chat, &mut state, "New").await;
+                state
+            });
+            let request = next_rpc_request(&mut rx, "rename request").await;
+            if failed {
+                respond_err(&rpc, &request, -32603, "unavailable");
+            } else {
+                respond_ok(
+                    &rpc,
+                    &request,
+                    serde_json::json!({"session_id":"session-b","name":"New"}),
+                );
+            }
+            state = task.await.unwrap();
+            assert_eq!(state.session_name.as_deref(), Some("Old"));
+        }
     }
 
     #[tokio::test]
@@ -28489,6 +29134,7 @@ mod tests {
                 let rows: Vec<_> = (0..=cap)
                     .map(|i| SidebarSessionSummary {
                         session_id: format!("saved-{i}"),
+                        session_name: None,
                         agent_alias: "alpha".into(),
                         message_count: 0,
                         status: SidebarStatus::Ready,
@@ -28538,6 +29184,9 @@ mod tests {
                     let request = next_rpc_request(&mut rx, "restore reloads the transcript").await;
                     assert_eq!(request["method"], method::SESSION_MESSAGES);
                     respond_ok(&rpc, &request, serde_json::json!({ "messages": [] }));
+                }
+                if pane == PaneKind::Chat {
+                    respond_to_name_refresh(&rpc, &mut rx).await;
                 }
                 let chat = tokio::time::timeout(Duration::from_secs(2), task)
                     .await
@@ -28607,6 +29256,7 @@ mod tests {
         let rows = [
             SidebarSessionSummary {
                 session_id: "saved-bg".into(),
+                session_name: None,
                 agent_alias: "beta".into(),
                 message_count: 2,
                 status: SidebarStatus::Ready,
@@ -28615,6 +29265,7 @@ mod tests {
             },
             SidebarSessionSummary {
                 session_id: "saved-focused".into(),
+                session_name: None,
                 agent_alias: "alpha".into(),
                 message_count: 3,
                 status: SidebarStatus::Ready,
@@ -28670,6 +29321,9 @@ mod tests {
                 assert_eq!(request["method"], method::SESSION_MESSAGES);
                 respond_ok(&rpc, &request, serde_json::json!({"messages": []}));
             }
+        }
+        if pane == PaneKind::Chat {
+            respond_to_name_refresh(&rpc, &mut rx).await;
         }
         let chat = tokio::time::timeout(Duration::from_secs(2), task)
             .await
@@ -28917,6 +29571,7 @@ mod tests {
                 };
                 let other_row = SidebarSessionSummary {
                     session_id: "other-pane".into(),
+                    session_name: None,
                     agent_alias: "gamma".into(),
                     message_count: 0,
                     status: SidebarStatus::Ready,
@@ -30459,6 +31114,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         chat.phase = ChatPhase::Active(Box::new(active));
         let approve = tokio::spawn(async move {
@@ -31578,6 +32235,8 @@ mod tests {
         assert_eq!(request["method"], method::SESSION_MESSAGES);
         respond_ok(&rpc, &request, serde_json::json!({"messages": []}));
 
+        respond_to_name_refresh(&rpc, &mut rx).await;
+
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 chat.drain_entry_retry_results();
@@ -31693,6 +32352,7 @@ mod tests {
             assert_eq!(request["method"], method::SESSION_MESSAGES);
             respond_ok(&rpc, &request, serde_json::json!({"messages": []}));
 
+            respond_to_name_refresh(&rpc, &mut rx).await;
             tokio::time::timeout(Duration::from_secs(2), async {
                 while !chat
                     .entry_retry_attempt
@@ -32188,6 +32848,1043 @@ mod tests {
                     && text.contains("4 older turns dropped")
                     && text.contains("3")
         ));
+    }
+
+    #[test]
+    fn plan_persistence_update_adds_visible_system_notice() {
+        let mut s = state();
+        s.apply_update(SessionUpdate::PlanPersistence {
+            session_id: "sess-1".to_string(),
+            operation: PlanPersistenceOperation::Load,
+            status: crate::client::PlanPersistenceStatus::Unavailable,
+        });
+
+        assert!(matches!(
+            s.entries().last(),
+            Some(ChatEntry::SystemMessage(text))
+                if text.contains("TodoWrite plan storage is unavailable")
+                    && text.contains("No saved plan could be loaded")
+        ));
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_failure_routes_through_client_and_renders() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (tx, _rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(rpc));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        let mut active = state();
+        active.turn_in_flight = true;
+        chat.phase = ChatPhase::Active(Box::new(active));
+
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "plan_persistence",
+                "session_id": "sess-1",
+                "operation": "write",
+                "status": "unavailable",
+            }),
+        );
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "agent_message_chunk",
+                "session_id": "sess-1",
+                "text": "final answer still arrives",
+            }),
+        );
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "turn_complete",
+                "session_id": "sess-1",
+                "outcome": "completed",
+                "content": "",
+            }),
+        );
+        chat.drain_notifications();
+
+        let state = active_state(&mut chat);
+        assert!(!state.turn_in_flight, "completion must settle the turn");
+        assert_eq!(state.turn_status, TurnStatus::Idle);
+        assert_eq!(state.last_error, None);
+
+        let area = Rect::new(0, 0, 120, 18);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| render(frame, state, area, PaneKind::Acp))
+            .expect("render Code pane");
+        let buffer = terminal.backend().buffer();
+        let rendered = buffer
+            .content
+            .chunks(usize::from(buffer.area.width))
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            rendered.contains("TodoWrite plan storage is unavailable"),
+            "plan persistence failure notice must reach the rendered Code pane: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("final answer still arrives"),
+            "a storage notice must not hide the completed turn output: {rendered:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_load_failure_survives_interrupted_session_recovery() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(outbound.clone()));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        let mut interrupted = resume_entry("sess-1", "alpha", true);
+        interrupted.interrupted = true;
+        chat.resume_focused = Some(interrupted);
+
+        let responder_outbound = outbound.clone();
+        let responder_client = chat.rpc.clone();
+        let responder = tokio::spawn(async move {
+            let new_req = next_rpc_request(&mut writer_rx, "resume sends session/new").await;
+            assert_eq!(new_req["method"], method::SESSION_NEW);
+            // Daemon emits the plan load-failure notice during `session/new`
+            // before ZeroCode installs the interrupted-session recovery gate.
+            responder_client.push_notification_for_test(
+                "session/update",
+                serde_json::json!({
+                    "type": "plan_persistence",
+                    "session_id": "sess-1",
+                    "operation": "load",
+                    "status": "unavailable",
+                }),
+            );
+            respond_ok(
+                &responder_outbound,
+                &new_req,
+                serde_json::json!({
+                    "session_id": "sess-1",
+                    "agent": "alpha",
+                    "message_count": 2,
+                    "workspace_dir": "/tmp/work",
+                }),
+            );
+
+            let cfg_req = next_rpc_request(
+                &mut writer_rx,
+                "start refreshes model identity via config/list",
+            )
+            .await;
+            assert_eq!(cfg_req["method"], method::CONFIG_LIST);
+            respond_ok(
+                &responder_outbound,
+                &cfg_req,
+                serde_json::json!({ "entries": [] }),
+            );
+
+            let msgs_req = next_rpc_request(
+                &mut writer_rx,
+                "resume replays transcript via session/messages",
+            )
+            .await;
+            assert_eq!(msgs_req["method"], method::SESSION_MESSAGES);
+            respond_ok(
+                &responder_outbound,
+                &msgs_req,
+                serde_json::json!({
+                    "messages": [
+                        { "role": "user", "content": "prior prompt" },
+                        { "role": "assistant", "content": "prior answer" }
+                    ],
+                    "total": 2,
+                }),
+            );
+
+            writer_rx
+        });
+
+        let outcome = chat.start_session("alpha", None).await;
+        assert_eq!(outcome, SessionStartOutcome::Started);
+        let mut writer_rx = responder.await.expect("resume responder task");
+        assert!(
+            chat.session_resync_in_flight.contains_key("sess-1"),
+            "interrupted resume must install the recovery gate before draining notifications"
+        );
+
+        // Drain the queued load-failure notification while the recovery gate is active.
+        chat.drain_notifications();
+
+        let cancel_req =
+            next_rpc_request(&mut writer_rx, "recovery cancels the interrupted turn").await;
+        assert_eq!(cancel_req["method"], method::SESSION_CANCEL);
+        respond_ok(
+            &outbound,
+            &cancel_req,
+            serde_json::json!({ "session_id": "sess-1", "cancelled": true }),
+        );
+        let state_req =
+            next_rpc_request(&mut writer_rx, "recovery checks terminal session/state").await;
+        assert_eq!(state_req["method"], method::SESSION_STATE);
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({ "session_id": "sess-1", "state": "idle" }),
+        );
+        let reload_msgs =
+            next_rpc_request(&mut writer_rx, "recovery reloads session/messages").await;
+        assert_eq!(reload_msgs["method"], method::SESSION_MESSAGES);
+        respond_ok(
+            &outbound,
+            &reload_msgs,
+            serde_json::json!({
+                "messages": [
+                    { "role": "user", "content": "prior prompt" },
+                    { "role": "assistant", "content": "prior answer" }
+                ],
+                "total": 2,
+            }),
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("interrupted-session recovery must finish");
+        chat.tick_transport_events();
+
+        assert!(!chat.session_resync_in_flight.contains_key("sess-1"));
+        let state = active_state(&mut chat);
+        assert!(
+            state.entries().iter().any(|entry| matches!(
+                entry,
+                ChatEntry::SystemMessage(text)
+                    if text.contains("TodoWrite plan storage is unavailable")
+                        && text.contains("No saved plan could be loaded")
+            )),
+            "load-failure notice must survive interrupted-session recovery: {:?}",
+            state.entries()
+        );
+
+        let area = Rect::new(0, 0, 120, 20);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| render(frame, state, area, PaneKind::Acp))
+            .expect("render recovered Code pane");
+        let buffer = terminal.backend().buffer();
+        let rendered = buffer
+            .content
+            .chunks(usize::from(buffer.area.width))
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("No saved plan could be loaded"),
+            "load-failure notice must render after recovery: {rendered:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_write_failure_survives_active_resync_gate() {
+        let (tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(outbound.clone()));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        let mut active = state();
+        active.push_user_message(Some("update plan".to_string()), Vec::new());
+        chat.phase = ChatPhase::Active(Box::new(active));
+        chat.session_order = vec!["sess-1".to_string()];
+
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::Reattach);
+        assert!(chat.session_resync_in_flight.contains_key("sess-1"));
+
+        // Write-failure notice arrives while the resync gate is active (twice
+        // to verify client-side retention also avoids duplicating it).
+        for _ in 0..2 {
+            chat.rpc.push_notification_for_test(
+                "session/update",
+                serde_json::json!({
+                    "type": "plan_persistence",
+                    "session_id": "sess-1",
+                    "operation": "write",
+                    "status": "unavailable",
+                }),
+            );
+        }
+        chat.drain_notifications();
+
+        let state_req = next_rpc_request(&mut writer_rx, "reattach checks session/state").await;
+        assert_eq!(state_req["method"], method::SESSION_STATE);
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({ "session_id": "sess-1", "state": "idle" }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "reattach reloads session/messages").await;
+        assert_eq!(msgs_req["method"], method::SESSION_MESSAGES);
+        respond_ok(
+            &outbound,
+            &msgs_req,
+            serde_json::json!({
+                "messages": [
+                    { "role": "user", "content": "update plan" },
+                    { "role": "assistant", "content": "plan updated in memory" }
+                ],
+                "total": 2,
+            }),
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reattach resync must finish");
+        chat.tick_transport_events();
+
+        assert!(!chat.session_resync_in_flight.contains_key("sess-1"));
+        let state = active_state(&mut chat);
+        let write_notices = state
+            .entries()
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    ChatEntry::SystemMessage(text)
+                        if text.contains("TodoWrite plan storage is unavailable")
+                            && text.contains("could not be saved")
+                )
+            })
+            .count();
+        assert_eq!(
+            write_notices,
+            1,
+            "write-failure notice received while gated must appear once after recovery: {:?}",
+            state.entries()
+        );
+    }
+
+    #[test]
+    fn reset_for_session_clears_pending_plan_persistence_notices() {
+        let mut s = state();
+        s.record_pending_plan_persistence_notice(PlanPersistenceState {
+            operation: PlanPersistenceOperation::Write,
+            status: crate::client::PlanPersistenceStatus::Unavailable,
+        });
+        assert_eq!(s.pending_plan_persistence_notices.len(), 1);
+
+        s.reset_for_session(
+            "sess-2".to_string(),
+            None,
+            crate::todo_tracker::TodoTrackerSettings::default(),
+        );
+        assert!(
+            s.pending_plan_persistence_notices.is_empty(),
+            "session reset must not leak queued plan-persistence notices into a new session"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_notice_does_not_repeat_across_multiple_running_reattaches() {
+        let (tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(outbound.clone()));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        let mut active = state();
+        active.turn_in_flight = true;
+        active.turn_generation = 7;
+        chat.phase = ChatPhase::Active(Box::new(active));
+        chat.session_order = vec!["sess-1".to_string()];
+
+        // First running-turn reattach with a gated write-failure notice and
+        // matching `session/state.plan_persistence` projection.
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::Reattach);
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "plan_persistence",
+                "session_id": "sess-1",
+                "operation": "write",
+                "status": "unavailable",
+            }),
+        );
+        chat.drain_notifications();
+
+        let state_req = next_rpc_request(&mut writer_rx, "first reattach session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "running",
+                "turn_id": "turn-1",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "first reattach session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req,
+            serde_json::json!({ "messages": [], "total": 0 }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first reattach must finish");
+        chat.tick_transport_events();
+
+        let count_write_notices = |chat: &mut Chat| {
+            active_state(chat)
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry,
+                        ChatEntry::SystemMessage(text)
+                            if text.contains("TodoWrite plan storage is unavailable")
+                                && text.contains("could not be saved")
+                    )
+                })
+                .count()
+        };
+        assert_eq!(count_write_notices(&mut chat), 1);
+
+        // Second notification overflow while the same turn is still running:
+        // must not append a duplicate warning onto the kept transcript.
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::Reattach);
+        let state_req2 = next_rpc_request(&mut writer_rx, "second reattach session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req2,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "running",
+                "turn_id": "turn-1",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req2 = next_rpc_request(&mut writer_rx, "second reattach session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req2,
+            serde_json::json!({ "messages": [], "total": 0 }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second reattach must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            1,
+            "a second running-turn reattach must not repeat an already displayed notice"
+        );
+
+        // Terminal follow-up reloads the transcript wholesale and restores the
+        // notice exactly once while the failure remains active.
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::ReattachTerminal);
+        let state_req3 = next_rpc_request(&mut writer_rx, "terminal reload session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req3,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "idle",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req3 = next_rpc_request(&mut writer_rx, "terminal reload session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req3,
+            serde_json::json!({
+                "messages": [{ "role": "assistant", "content": "done" }],
+                "total": 1,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("terminal reload must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            1,
+            "wholesale terminal reload must re-apply the retained notice once"
+        );
+        assert!(
+            active_state(&mut chat)
+                .pending_plan_persistence_notices
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_warning_before_resync_survives_until_recovery_and_resets_cleanly() {
+        let (tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(outbound.clone()));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        let mut active = state();
+        active.push_user_message(Some("update plan".to_string()), Vec::new());
+        chat.phase = ChatPhase::Active(Box::new(active));
+        chat.session_order = vec!["sess-1".to_string()];
+
+        let count_write_notices = |chat: &mut Chat| {
+            active_state(chat)
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry,
+                        ChatEntry::SystemMessage(text)
+                            if text.contains("TodoWrite plan storage is unavailable")
+                                && text.contains("could not be saved")
+                    )
+                })
+                .count()
+        };
+
+        // Normal live operation surfaces the write-failure warning before any
+        // resync exists.
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "plan_persistence",
+                "session_id": "sess-1",
+                "operation": "write",
+                "status": "unavailable",
+            }),
+        );
+        chat.drain_notifications();
+        assert_eq!(count_write_notices(&mut chat), 1);
+
+        // Subsequent idle `Reattach` reloads the transcript wholesale: while
+        // the failure remains active on the daemon, `session/state` keeps the
+        // warning visible exactly once.
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::Reattach);
+        let state_req = next_rpc_request(&mut writer_rx, "idle reattach session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "idle",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "idle reattach session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req,
+            serde_json::json!({
+                "messages": [{ "role": "user", "content": "update plan" }],
+                "total": 1,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("idle reattach must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            1,
+            "warning shown before idle resync must remain visible once while still active"
+        );
+
+        // Now exercise a running turn where the warning is already shown before
+        // overflow, reattaches while running (no duplicate), and finishes with
+        // a wholesale `ReattachTerminal` reload (still visible once).
+        {
+            let state = active_state(&mut chat);
+            state.turn_in_flight = true;
+            state.turn_generation = 4;
+        }
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::Reattach);
+        let state_req = next_rpc_request(&mut writer_rx, "running reattach session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "running",
+                "turn_id": "turn-4",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "running reattach session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req,
+            serde_json::json!({ "messages": [], "total": 0 }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("running reattach must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            1,
+            "running reattach must not duplicate an already displayed warning"
+        );
+
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::ReattachTerminal);
+        let state_req = next_rpc_request(&mut writer_rx, "terminal reload session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "idle",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "terminal reload session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req,
+            serde_json::json!({
+                "messages": [{ "role": "assistant", "content": "finished" }],
+                "total": 1,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("terminal reload must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            1,
+            "warning must survive wholesale terminal reload while failure persists"
+        );
+
+        // Once a later durable write succeeds, `session/state` omits
+        // `plan_persistence`; the next reload clears the stale warning.
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::Reattach);
+        let state_req = next_rpc_request(&mut writer_rx, "post-recovery session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({ "session_id": "sess-1", "state": "idle" }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "post-recovery session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req,
+            serde_json::json!({
+                "messages": [{ "role": "assistant", "content": "recovered" }],
+                "total": 1,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("post-recovery resync must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            0,
+            "stale warning must not persist after storage recovery clears session/state"
+        );
+
+        // Re-introducing a warning and switching sessions must not leak it.
+        active_state(&mut chat).apply_update(SessionUpdate::PlanPersistence {
+            session_id: "sess-1".to_string(),
+            operation: PlanPersistenceOperation::Write,
+            status: crate::client::PlanPersistenceStatus::Unavailable,
+        });
+        assert_eq!(count_write_notices(&mut chat), 1);
+        active_state(&mut chat).reset_for_session(
+            "sess-2".to_string(),
+            None,
+            crate::todo_tracker::TodoTrackerSettings::default(),
+        );
+        assert_eq!(count_write_notices(&mut chat), 0);
+        assert!(
+            active_state(&mut chat)
+                .pending_plan_persistence_notices
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_dropped_in_broadcast_overflow_recovers_via_session_state() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(outbound.clone()));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        let active = state();
+        chat.phase = ChatPhase::Active(Box::new(active));
+        chat.session_order = vec!["sess-1".to_string()];
+
+        let count_write_notices = |chat: &mut Chat| {
+            active_state(chat)
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry,
+                        ChatEntry::SystemMessage(text)
+                            if text.contains("TodoWrite plan storage is unavailable")
+                                && text.contains("could not be saved")
+                    )
+                })
+                .count()
+        };
+
+        // Emit `PlanPersistence(Write, Unavailable)` first, then overflow the
+        // 64-slot bounded broadcast channel with 65 subsequent frames so the
+        // persistence-failure frame is genuinely evicted before `notif_rx` reads.
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "plan_persistence",
+                "session_id": "sess-1",
+                "operation": "write",
+                "status": "unavailable",
+            }),
+        );
+        for index in 0..65 {
+            chat.rpc.push_notification_for_test(
+                "session/update",
+                serde_json::json!({
+                    "type": "agent_message_chunk",
+                    "session_id": "sess-1",
+                    "text": format!("chunk-{index}"),
+                }),
+            );
+        }
+
+        chat.drain_notifications();
+        assert!(
+            chat.session_resync_in_flight.contains_key("sess-1"),
+            "broadcast Lagged must start a Reattach resync"
+        );
+        assert!(
+            active_state(&mut chat)
+                .pending_plan_persistence_notices
+                .is_empty(),
+            "the dropped PlanPersistence frame must never have reached pending_plan_persistence_notices"
+        );
+        assert_eq!(
+            count_write_notices(&mut chat),
+            0,
+            "the dropped PlanPersistence frame must not be visible before resync"
+        );
+
+        // Resync recovers the active failure state from `session/state`.
+        let state_req = next_rpc_request(&mut writer_rx, "overflow resync session/state").await;
+        assert_eq!(state_req["method"], method::SESSION_STATE);
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "idle",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "overflow resync session/messages").await;
+        assert_eq!(msgs_req["method"], method::SESSION_MESSAGES);
+        respond_ok(
+            &outbound,
+            &msgs_req,
+            serde_json::json!({
+                "messages": [
+                    { "role": "user", "content": "save plan" },
+                    { "role": "assistant", "content": "plan active in memory" }
+                ],
+                "total": 2,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("overflow resync must finish");
+        chat.tick_transport_events();
+
+        assert_eq!(
+            count_write_notices(&mut chat),
+            1,
+            "dropped PlanPersistence frame must recover once from session/state"
+        );
+
+        let area = Rect::new(0, 0, 120, 20);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let rendered_state = active_state(&mut chat);
+        terminal
+            .draw(|frame| render(frame, rendered_state, area, PaneKind::Acp))
+            .expect("render recovered Code pane");
+        let buffer = terminal.backend().buffer();
+        let rendered = buffer
+            .content
+            .chunks(usize::from(buffer.area.width))
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("TodoWrite plan storage is unavailable")
+                && rendered.contains("could not be saved"),
+            "recovered failure notice must render visibly: {rendered:?}"
+        );
+
+        // After a subsequent write succeeds, `session/state` omits
+        // `plan_persistence` and the next resync clears the notice.
+        for _ in 0..65 {
+            chat.rpc
+                .push_notification_for_test("session/update", serde_json::Value::Null);
+        }
+        chat.drain_notifications();
+        let state_req2 =
+            next_rpc_request(&mut writer_rx, "post-recovery overflow session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req2,
+            serde_json::json!({ "session_id": "sess-1", "state": "idle" }),
+        );
+        let msgs_req2 =
+            next_rpc_request(&mut writer_rx, "post-recovery overflow session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req2,
+            serde_json::json!({
+                "messages": [
+                    { "role": "user", "content": "save plan" },
+                    { "role": "assistant", "content": "plan persisted" }
+                ],
+                "total": 2,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("post-recovery overflow resync must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            0,
+            "recovered storage must clear the prior failure notice on reload"
+        );
+
+        // A later failure episode after recovery surfaces normally again.
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "plan_persistence",
+                "session_id": "sess-1",
+                "operation": "write",
+                "status": "unavailable",
+            }),
+        );
+        chat.drain_notifications();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            1,
+            "a fresh failure after recovery must notify again"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_dropped_during_running_turn_recovers_and_clears_on_terminal_reload() {
+        let (tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(outbound.clone()));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        let mut active = state();
+        active.turn_in_flight = true;
+        active.turn_generation = 9;
+        chat.phase = ChatPhase::Active(Box::new(active));
+        chat.session_order = vec!["sess-1".to_string()];
+
+        let count_write_notices = |chat: &mut Chat| {
+            active_state(chat)
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry,
+                        ChatEntry::SystemMessage(text)
+                            if text.contains("TodoWrite plan storage is unavailable")
+                                && text.contains("could not be saved")
+                    )
+                })
+                .count()
+        };
+
+        // Drop the write-failure notification in a real broadcast overflow
+        // while the pane's own turn is still running.
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "plan_persistence",
+                "session_id": "sess-1",
+                "operation": "write",
+                "status": "unavailable",
+            }),
+        );
+        for index in 0..65 {
+            chat.rpc.push_notification_for_test(
+                "session/update",
+                serde_json::json!({
+                    "type": "agent_message_chunk",
+                    "session_id": "sess-1",
+                    "text": format!("stream-{index}"),
+                }),
+            );
+        }
+        chat.drain_notifications();
+        assert!(
+            active_state(&mut chat)
+                .pending_plan_persistence_notices
+                .is_empty()
+        );
+        assert_eq!(count_write_notices(&mut chat), 0);
+
+        // First running-turn reattach recovers the dropped notice immediately.
+        let state_req = next_rpc_request(&mut writer_rx, "running overflow session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "running",
+                "turn_id": "turn-9",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "running overflow session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req,
+            serde_json::json!({ "messages": [], "total": 0 }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first running overflow reattach must finish");
+        chat.tick_transport_events();
+        assert_eq!(count_write_notices(&mut chat), 1);
+
+        // Second overflow while still running must not duplicate the notice.
+        for _ in 0..65 {
+            chat.rpc
+                .push_notification_for_test("session/update", serde_json::Value::Null);
+        }
+        chat.drain_notifications();
+        let state_req2 = next_rpc_request(&mut writer_rx, "second running session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req2,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "running",
+                "turn_id": "turn-9",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req2 = next_rpc_request(&mut writer_rx, "second running session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req2,
+            serde_json::json!({ "messages": [], "total": 0 }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second running overflow reattach must finish");
+        chat.tick_transport_events();
+        assert_eq!(count_write_notices(&mut chat), 1);
+
+        // Storage recovers before the turn ends: `ReattachTerminal` sees no
+        // active failure in `session/state` and leaves no stale warning.
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::ReattachTerminal);
+        let state_req3 = next_rpc_request(&mut writer_rx, "terminal session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req3,
+            serde_json::json!({ "session_id": "sess-1", "state": "idle" }),
+        );
+        let msgs_req3 = next_rpc_request(&mut writer_rx, "terminal session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req3,
+            serde_json::json!({
+                "messages": [{ "role": "assistant", "content": "done and persisted" }],
+                "total": 1,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("terminal reload must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            0,
+            "recovered storage must not leave a stale notice after ReattachTerminal"
+        );
     }
 
     #[test]
@@ -33321,6 +35018,24 @@ mod tests {
     }
 
     #[test]
+    fn delegate_response_parts_split_at_the_first_newline_within_the_limit() {
+        let input = serde_json::json!({"agent": "fable"});
+        assert_eq!(
+            delegate_response_parts(&input, "[Agent 'fable' (anthropic/model)]\n日本\n語"),
+            Some(("日本\n語", "anthropic/model"))
+        );
+        assert_eq!(
+            delegate_response_parts(&input, "[Agent 'fable' (anthropic/model)]"),
+            None
+        );
+        let long_header = format!(
+            "[Agent 'fable' (anthropic/{})]\nbody",
+            "m".repeat(TOOL_EXPANDED_MAX_BYTES)
+        );
+        assert_eq!(delegate_response_parts(&input, &long_header), None);
+    }
+
+    #[test]
     fn tool_entry_disclosure_shows_full_retained_content_only_when_expanded() {
         let input = format!(r#"{{"command":"{}"}}"#, "x".repeat(180));
         let result = format!(
@@ -34171,11 +35886,84 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "rm -rf /".to_string(),
             timeout_secs: 30,
+            allow_always: true,
         });
         assert!(s.pending_approval().is_some());
         let pa = s.pending_approval().unwrap();
         assert_eq!(pa.request_id, "req-1");
         assert_eq!(pa.tool_name, "shell");
+    }
+
+    // Key overrides are process-global; keep default bindings stable while
+    // exercising the production asynchronous key dispatcher.
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
+    #[tokio::test]
+    async fn approval_scroll_keys_preserve_ordinary_transcript_navigation() {
+        use crossterm::event::KeyCode;
+
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+
+        for (tool_name, allow_always, strict) in [
+            ("file_edit", true, false),
+            ("shell", false, false),
+            ("session_prompt_set", true, false),
+            ("session_prompt_set", false, true),
+            ("session_prompt_delete", false, true),
+        ] {
+            for (code, transcript_delta, approval_delta) in [
+                (KeyCode::Up, -1_i16, -1_i16),
+                (KeyCode::Down, 1, 1),
+                (KeyCode::PageUp, -10, -5),
+                (KeyCode::PageDown, 10, 5),
+            ] {
+                let (tx, mut rx) = mpsc::channel::<String>(16);
+                let client = Arc::new(RpcClient::with_rpc(Arc::new(RpcOutbound::new(tx))));
+                let mut chat = Chat::new(client, PaneKind::Chat);
+                let mut active = state();
+                active.scroll_offset = 30;
+                active.last_total_rows = 100;
+                active.last_inner_height = 10;
+                active.pinned_to_bottom = false;
+                active.pending_approval = Some(PendingApproval {
+                    tool_name: tool_name.into(),
+                    allow_always,
+                    scroll_offset: 10,
+                    ..approval()
+                });
+                chat.phase = ChatPhase::Active(Box::new(active));
+                chat.handle_key(KeyEvent::from(code), &mut key_term()).await;
+
+                let active = active_state(&mut chat);
+                assert_eq!(
+                    active.scroll_offset,
+                    if strict {
+                        30
+                    } else {
+                        (30_i16 + transcript_delta) as u16
+                    },
+                    "transcript route for {tool_name}, always={allow_always}, {code:?}"
+                );
+                assert_eq!(
+                    active.pending_approval().unwrap().scroll_offset,
+                    if strict {
+                        (10_i16 + approval_delta) as u16
+                    } else {
+                        10
+                    },
+                    "approval route for {tool_name}, always={allow_always}, {code:?}"
+                );
+                assert!(
+                    rx.try_recv().is_err(),
+                    "scrolling must not resolve approval"
+                );
+            }
+        }
     }
 
     #[test]
@@ -34197,6 +35985,7 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "command: pwd".to_string(),
             timeout_secs: 120,
+            allow_always: true,
         });
 
         let area = Rect::new(0, 0, 100, 30);
@@ -34204,7 +35993,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
             .draw(|frame| {
-                render_approval_overlay(frame, &s, area);
+                render_approval_overlay(frame, &mut s, area);
             })
             .expect("draw approval overlay");
 
@@ -34213,6 +36002,281 @@ mod tests {
             cell.style().bg,
             Some(expected_bg),
             "approval overlay interior must use the active ZeroCode theme background"
+        );
+    }
+
+    #[test]
+    fn ordinary_approval_overlay_preserves_its_fixed_height_and_footer() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut s = state();
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-1".to_string(),
+            tool_name: "shell".to_string(),
+            arguments_summary: "command: pwd".to_string(),
+            timeout_secs: 120,
+            allow_always: true,
+        });
+
+        let area = Rect::new(0, 0, 100, 30);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| render_approval_overlay(frame, &mut s, area))
+            .expect("draw approval overlay");
+
+        let top_border = (0..area.height)
+            .find(|&y| (0..area.width).any(|x| terminal.backend().buffer()[(x, y)].symbol() == "┌"))
+            .expect("approval overlay has a top border");
+        assert_eq!(top_border, area.height - ORDINARY_APPROVAL_OVERLAY_HEIGHT);
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains("a=Always"));
+        assert!(!rendered.contains("↑/↓"));
+        assert_eq!(
+            s.build_overlay_lines(100).len(),
+            ORDINARY_APPROVAL_OVERLAY_HEIGHT as usize
+        );
+    }
+
+    #[test]
+    fn approval_overlay_scroll_is_ephemeral_and_bounded_at_zero() {
+        let mut s = state();
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-1".to_string(),
+            tool_name: "session_prompt_set".to_string(),
+            arguments_summary: "content_escaped: a long exact binding".to_string(),
+            timeout_secs: 30,
+            allow_always: false,
+        });
+
+        s.scroll_pending_approval(5);
+        assert_eq!(s.pending_approval().unwrap().scroll_offset, 5);
+        s.scroll_pending_approval(-9);
+        assert_eq!(
+            s.pending_approval().unwrap().scroll_offset,
+            0,
+            "scrolling above the first exact detail must clamp to its start"
+        );
+    }
+
+    #[test]
+    fn strict_approval_overlay_preserves_spaces_at_soft_wraps() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let area = Rect::new(0, 0, 60, 30);
+        // The strict body is 58 columns wide here. Keep a short word after
+        // enough spaces to leave indentation after the normal wrap separator.
+        let summary = format!("{}    b", "a".repeat(56));
+        let mut s = state();
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".into(),
+            request_id: "strict-spaces".into(),
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: summary,
+            timeout_secs: 30,
+            allow_always: false,
+        });
+        let mut terminal =
+            Terminal::new(TestBackend::new(area.width, area.height)).expect("test terminal");
+        terminal
+            .draw(|frame| render_approval_overlay(frame, &mut s, area))
+            .expect("spaced overlay");
+        let buffer = terminal.backend().buffer();
+        let b_row = (0..area.height)
+            .find(|&y| (1..area.width - 1).any(|x| buffer[(x, y)].symbol() == "b"))
+            .expect("wrapped word");
+        assert_eq!(buffer[(1, b_row)].symbol(), " ");
+        assert_eq!(buffer[(2, b_row)].symbol(), "b");
+    }
+
+    #[test]
+    fn strict_approval_overlay_renders_markers_and_markup_literally() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut s = state();
+        let summary = "[FILE:report.txt] **literal** <b>text</b> @room";
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".into(),
+            request_id: "strict-test".into(),
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: summary.into(),
+            timeout_secs: 30,
+            allow_always: false,
+        });
+        assert_eq!(
+            s.pending_approval().expect("approval").arguments_summary,
+            summary
+        );
+        let area = Rect::new(0, 0, 120, 30);
+        let mut terminal =
+            Terminal::new(TestBackend::new(area.width, area.height)).expect("test terminal");
+        terminal
+            .draw(|frame| render_approval_overlay(frame, &mut s, area))
+            .expect("literal overlay");
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains(summary));
+        assert!(rendered.contains("Enter=Allow") && rendered.contains("Ctrl+D=Reject"));
+        assert!(!rendered.contains("Always"));
+    }
+
+    #[test]
+    fn approval_overlay_renders_scrolled_exact_details_with_fixed_actions() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut s = state();
+        let details = (0..28)
+            .map(|line| format!("exact detail line {line}"))
+            .chain(std::iter::once("BOTTOM_DETAILS_VISIBLE".to_string()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-1".to_string(),
+            tool_name: "session_prompt_set".to_string(),
+            arguments_summary: details,
+            timeout_secs: 30,
+            allow_always: false,
+        });
+        s.scroll_pending_approval(24);
+
+        for width in [60, 80, 100] {
+            let area = Rect::new(0, 0, width, 30);
+            let backend = TestBackend::new(area.width, area.height);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            terminal
+                .draw(|frame| render_approval_overlay(frame, &mut s, area))
+                .expect("draw scrolled approval overlay");
+
+            let rendered = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(
+                rendered.contains("BOTTOM_DETAILS_VISIBLE"),
+                "the terminal viewport must expose the tail of a long exact binding at {width} columns"
+            );
+            assert!(
+                rendered.contains("↑/↓ scroll · Enter=Allow"),
+                "the current translated scroll affordance must remain visible at {width} columns"
+            );
+            assert!(
+                rendered.contains("Enter=Allow") && rendered.contains("Ctrl+D=Reject"),
+                "all approval actions must remain visible while details scroll at {width} columns"
+            );
+            assert!(
+                !rendered.contains("Always"),
+                "single-use session-prompt approval must not advertise an Always action at {width} columns"
+            );
+        }
+    }
+
+    #[test]
+    fn approval_help_hides_always_for_session_prompt_mutations() {
+        let mut session_prompt_state = state();
+        session_prompt_state.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-1".to_string(),
+            tool_name: "session_prompt_set".to_string(),
+            arguments_summary: "id: rule".to_string(),
+            timeout_secs: 30,
+            allow_always: false,
+        });
+
+        let session_prompt_entries = pending_approval_help_entries(&session_prompt_state);
+        assert!(
+            !session_prompt_entries
+                .iter()
+                .any(|entry| entry.keys.iter().any(|key| key == "a")),
+            "help must not advertise approve-all for one-shot session-prompt approval"
+        );
+
+        let mut ordinary_state = state();
+        ordinary_state.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-2".to_string(),
+            tool_name: "shell".to_string(),
+            arguments_summary: "command: true".to_string(),
+            timeout_secs: 30,
+            allow_always: true,
+        });
+        let ordinary_entries = pending_approval_help_entries(&ordinary_state);
+        assert!(
+            ordinary_entries
+                .iter()
+                .any(|entry| entry.keys.iter().any(|key| key == "a")),
+            "ordinary approval must retain the approve-all help action"
+        );
+
+        let mut disabled_state = state();
+        disabled_state.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-3".to_string(),
+            tool_name: "session_prompt_set".to_string(),
+            arguments_summary: "id: rule".to_string(),
+            timeout_secs: 30,
+            allow_always: true,
+        });
+        assert!(
+            pending_approval_help_entries(&disabled_state)
+                .iter()
+                .any(|entry| entry.keys.iter().any(|key| key == "a")),
+            "the disabled session-prompt policy must retain the approve-all action"
+        );
+    }
+
+    #[test]
+    fn approval_scroll_clamps_to_the_rendered_viewport_before_the_next_keypress() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut s = state();
+        let details = (0..80)
+            .map(|line| format!("exact detail line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-1".to_string(),
+            tool_name: "session_prompt_set".to_string(),
+            arguments_summary: details,
+            timeout_secs: 30,
+            allow_always: false,
+        });
+        s.scroll_pending_approval(200);
+
+        let area = Rect::new(0, 0, 80, 20);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| render_approval_overlay(frame, &mut s, area))
+            .expect("draw approval overlay");
+
+        let rendered_bottom = s.pending_approval().unwrap().scroll_offset;
+        assert!(
+            rendered_bottom < 200,
+            "rendering stores the viewport ceiling"
+        );
+        s.scroll_pending_approval(-1);
+        assert_eq!(
+            s.pending_approval().unwrap().scroll_offset,
+            rendered_bottom.saturating_sub(1),
+            "one Up key must move immediately from the visible bottom"
         );
     }
 
@@ -36948,6 +39012,44 @@ mod tests {
     }
 
     #[test]
+    fn md_bold_code_span_carries_bold_modifier() {
+        // **`foo`** should render as bold-fixed-width: the code span must
+        // inherit the enclosing Strong modifier, not just code_inline_style.
+        let lines = markdown_to_lines("**`foo`**\n", 80);
+        let span = &lines[0].spans[0];
+        assert_eq!(span.content.as_ref(), "foo");
+        assert!(
+            span.style.add_modifier.contains(Modifier::BOLD),
+            "bold code span must carry BOLD modifier: {:?}",
+            span.style
+        );
+    }
+
+    #[test]
+    fn md_italic_code_span_carries_italic_modifier() {
+        let lines = markdown_to_lines("*``bar``*\n", 80);
+        let span = &lines[0].spans[0];
+        assert_eq!(span.content.as_ref(), "bar");
+        assert!(
+            span.style.add_modifier.contains(Modifier::ITALIC),
+            "italic code span must carry ITALIC modifier: {:?}",
+            span.style
+        );
+    }
+
+    #[test]
+    fn md_strike_code_span_carries_strike_modifier() {
+        let lines = markdown_to_lines("~~`baz`~~\n", 80);
+        let span = &lines[0].spans[0];
+        assert_eq!(span.content.as_ref(), "baz");
+        assert!(
+            span.style.add_modifier.contains(Modifier::CROSSED_OUT),
+            "strikethrough code span must carry CROSSED_OUT modifier: {:?}",
+            span.style
+        );
+    }
+
+    #[test]
     fn md_task_list_renders_checkbox_glyphs() {
         let out = rendered("- [x] done\n- [ ] todo\n", 80);
         assert!(out.contains('\u{2611}'), "expected checked glyph: {out}");
@@ -38123,6 +40225,7 @@ mod tests {
                 tool_name: "shell".to_string(),
                 arguments_summary: "ls".to_string(),
                 timeout_secs: 30,
+                allow_always: true,
             },
         ];
         for update in late {
@@ -38352,6 +40455,7 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "ls".to_string(),
             timeout_secs: 30,
+            allow_always: true,
         });
         active.cancel_started_at = Some(Instant::now() - CANCEL_WATCHDOG);
         chat.phase = ChatPhase::Active(Box::new(active));
@@ -39190,6 +41294,7 @@ mod tests {
                 messages: Vec::new(),
                 message_count: 0,
                 plan: None,
+                plan_persistence: None,
                 turn_running: false,
             }),
         });
@@ -39311,6 +41416,7 @@ mod tests {
                 messages: Vec::new(),
                 message_count: 0,
                 plan: None,
+                plan_persistence: None,
                 turn_running: false,
             }),
         });
@@ -39726,7 +41832,9 @@ mod tests {
                             "tool_result" => params["raw_output"].as_str().unwrap(),
                             _ => unreachable!(),
                         };
-                        if !token.contains(notice) {
+                        // Whitespace-only chunks are separator boundaries; the
+                        // rendered whitespace collapse cannot retain them.
+                        if !token.contains(notice) && !token.trim().is_empty() {
                             ordered.push(token);
                         }
                         let rendered = overlay_text(&terminal, area);
@@ -41203,6 +43311,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
 
         chat.handle_paste(" must not reach the composer");
@@ -41358,6 +43468,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         assert!(!chat.claims_pane_navigation(&word_left));
 
@@ -41402,6 +43514,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         assert!(
             chat.claims_session_shortcut(&shortcut),

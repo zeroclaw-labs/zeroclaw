@@ -30,6 +30,9 @@ const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 const OIDC_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 const OUTBOUND_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 const OUTBOUND_RETIRE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The daemon may need one queue wait (30 seconds) after it interrupts an ACP
+/// turn, plus a small allowance for durable tombstoning and its response.
+const SESSION_KILL_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// ONE absolute budget for the entire client-side relay setup: the TCP connect,
 /// the outer TLS and WebSocket upgrade, the route request, the relay's `Opened`
@@ -97,6 +100,7 @@ pub mod method {
     pub const AUTH_SIGN_OUT: &str = "auth/sign_out";
     pub const CONFIG_LIST: &str = "config/list";
     pub const CONFIG_SET: &str = "config/set";
+    pub const CONFIG_VALIDATE: &str = "config/validate";
     pub const CONFIG_STATUS: &str = "config/status";
     pub const CONFIG_DELETE: &str = "config/delete";
     pub const CONFIG_RELOAD: &str = "config/reload";
@@ -139,6 +143,7 @@ pub mod method {
     pub const DOCTOR_RUN: &str = "doctor/run";
     pub const COST_QUERY: &str = "cost/query";
     pub const COST_ORG: &str = "cost/org";
+    pub const SESSION_RENAME: &str = "session/rename";
     pub const SESSION_LIST: &str = "session/list";
     pub const SESSION_LIST_ACP: &str = "session/list-acp";
     pub const AGENTS_STATUS: &str = "agents/status";
@@ -299,6 +304,11 @@ pub enum SessionUpdate {
         tool_name: String,
         arguments_summary: String,
         timeout_secs: u64,
+        /// Whether the parked request accepts the persistent `always` action.
+        /// This is daemon-owned policy metadata; clients must not infer it
+        /// from the tool name because the explicit `disabled` override keeps
+        /// ordinary approval semantics for session-prompt mutations.
+        allow_always: bool,
     },
     /// Emitted once per LLM call with current context size and configured limit.
     /// `max_context_tokens` is the preemptive-trim budget the bar fills toward;
@@ -369,6 +379,13 @@ pub enum SessionUpdate {
         session_id: String,
         activity: zeroclaw_api::agent::DelegateActivity,
     },
+    /// TodoWrite plan durability is best-effort, but storage failures are
+    /// explicit so the UI can distinguish them from a legitimately empty plan.
+    PlanPersistence {
+        session_id: String,
+        operation: PlanPersistenceOperation,
+        status: PlanPersistenceStatus,
+    },
 }
 
 impl SessionUpdate {
@@ -387,9 +404,30 @@ impl SessionUpdate {
             | SessionUpdate::TurnComplete { session_id, .. }
             | SessionUpdate::Plan { session_id, .. }
             | SessionUpdate::DelegateActivity { session_id, .. }
-            | SessionUpdate::BudgetWarning { session_id, .. } => session_id,
+            | SessionUpdate::BudgetWarning { session_id, .. }
+            | SessionUpdate::PlanPersistence { session_id, .. } => session_id,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanPersistenceOperation {
+    Load,
+    Write,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanPersistenceStatus {
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PlanPersistenceState {
+    pub operation: PlanPersistenceOperation,
+    pub status: PlanPersistenceStatus,
 }
 
 /// Wire mirror of the daemon's `TurnCompletionOutcome`. Decoded straight from
@@ -449,6 +487,10 @@ pub fn parse_session_update(params: &serde_json::Value) -> Option<SessionUpdate>
             tool_name: params.get("tool_name")?.as_str()?.to_string(),
             arguments_summary: params.get("arguments_summary")?.as_str()?.to_string(),
             timeout_secs: params.get("timeout_secs")?.as_u64().unwrap_or(30),
+            allow_always: params
+                .get("allow_always")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
         }),
         "context_usage" => Some(SessionUpdate::ContextUsage {
             session_id: sid,
@@ -512,6 +554,11 @@ pub fn parse_session_update(params: &serde_json::Value) -> Option<SessionUpdate>
         "delegate_activity" => Some(SessionUpdate::DelegateActivity {
             session_id: sid,
             activity: serde_json::from_value(params.clone()).ok()?,
+        }),
+        "plan_persistence" => Some(SessionUpdate::PlanPersistence {
+            session_id: sid,
+            operation: serde_json::from_value(params.get("operation")?.clone()).ok()?,
+            status: serde_json::from_value(params.get("status")?.clone()).ok()?,
         }),
         _ => None,
     }
@@ -3199,18 +3246,25 @@ impl RpcClient {
         Ok(result.entries)
     }
 
-    pub async fn config_set(
-        &self,
-        prop: &str,
-        value: Value,
-    ) -> Result<Option<crate::wire::PublishedConfigRevision>> {
+    pub async fn config_set(&self, prop: &str, value: Value) -> Result<ConfigSetOutcome> {
         let result: ConfigSetResult = self
             .call(
                 method::CONFIG_SET,
                 serde_json::json!({ "prop": prop, "value": value }),
             )
             .await?;
-        Ok(result.revision)
+        Ok(ConfigSetOutcome {
+            revision: result.revision,
+            pre_existing_validation_error: result.pre_existing_validation_error,
+        })
+    }
+
+    pub async fn config_validate(&self, agent: Option<&str>) -> Result<ConfigValidateResult> {
+        self.call(
+            method::CONFIG_VALIDATE,
+            serde_json::json!({ "agent": agent }),
+        )
+        .await
     }
 
     pub async fn config_delete(&self, prop: &str) -> Result<ConfigDeleteResult> {
@@ -3826,14 +3880,13 @@ impl RpcClient {
         }
     }
 
-    pub async fn session_kill(&self, session_id: &str) -> Result<()> {
-        let _: serde_json::Value = self
-            .call(
-                method::SESSION_KILL,
-                serde_json::json!({ "session_id": session_id }),
-            )
-            .await?;
-        Ok(())
+    pub async fn session_kill(&self, session_id: &str) -> Result<SessionKillResult> {
+        self.call_with_timeout(
+            method::SESSION_KILL,
+            serde_json::json!({ "session_id": session_id }),
+            SESSION_KILL_TIMEOUT,
+        )
+        .await
     }
 
     // ── Dashboard helpers ────────────────────────────────────────
@@ -3885,6 +3938,18 @@ impl RpcClient {
         self.call(
             method::COST_QUERY,
             serde_json::json!({ "from": from, "to": to, "agent": agent }),
+        )
+        .await
+    }
+
+    pub async fn session_rename(
+        &self,
+        session_id: &str,
+        name: &str,
+    ) -> Result<SessionRenameResult> {
+        self.call(
+            method::SESSION_RENAME,
+            serde_json::json!({ "session_id": session_id, "name": name }),
         )
         .await
     }
@@ -4166,6 +4231,20 @@ pub struct ConfigListResult {
 pub struct ConfigSetResult {
     #[serde(default)]
     pub revision: Option<crate::wire::PublishedConfigRevision>,
+    /// A pre-existing validation error on an unrelated section that did not
+    /// block this write; absent when the whole config validates after the
+    /// write.
+    #[serde(default)]
+    pub pre_existing_validation_error: Option<String>,
+}
+
+/// Outcome of one `config/set` write: the committed publication revision
+/// (when the daemon reports one) plus any pre-existing validation error on an
+/// unrelated section that did not block the write.
+#[derive(Debug, Clone, Default)]
+pub struct ConfigSetOutcome {
+    pub revision: Option<crate::wire::PublishedConfigRevision>,
+    pub pre_existing_validation_error: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -4269,6 +4348,35 @@ mod initialize_version_tests {
 }
 
 #[cfg(test)]
+mod config_set_result_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_pre_existing_validation_error_alongside_revision() {
+        let parsed: ConfigSetResult = serde_json::from_value(json!({
+            "revision": {"epoch": "e", "sequence": 1},
+            "pre_existing_validation_error": "agents.other.model_provider: dangling reference"
+        }))
+        .unwrap();
+        assert!(parsed.revision.is_some());
+        assert_eq!(
+            parsed.pre_existing_validation_error.as_deref(),
+            Some("agents.other.model_provider: dangling reference")
+        );
+    }
+
+    #[test]
+    fn missing_pre_existing_validation_error_defaults_to_none() {
+        let parsed: ConfigSetResult = serde_json::from_value(json!({
+            "revision": {"epoch": "e", "sequence": 1}
+        }))
+        .unwrap();
+        assert!(parsed.pre_existing_validation_error.is_none());
+    }
+}
+
+#[cfg(test)]
 mod initialize_timeout_tests {
     use super::*;
 
@@ -4330,6 +4438,13 @@ pub struct ConfigDeletePlan {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ConfigReloadResult {}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ConfigValidateResult {
+    pub valid: bool,
+    pub error: Option<String>,
+}
 
 /// One selectable locale (`locales/list`).
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -5448,6 +5563,18 @@ pub struct SessionStateResult {
     /// compatibility with older daemons that do not expose plan state.
     #[serde(default)]
     pub plan: Option<Vec<crate::wire::PlanEntry>>,
+    /// Active ACP TodoWrite plan-persistence failure state for the live
+    /// session, or `None` when durable plan storage is healthy or omitted by
+    /// older daemons.
+    #[serde(default)]
+    pub plan_persistence: Option<PlanPersistenceState>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SessionKillResult {
+    pub session_id: String,
+    pub killed: bool,
 }
 
 /// Session-scoped overrides mirror of
@@ -5596,6 +5723,12 @@ pub struct SessionEntry {
     pub channel_id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct SessionRenameResult {
+    pub session_id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -6428,6 +6561,35 @@ mod session_method_tests {
             .expect("client.session_cancel must resolve after the response is dispatched")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_kill_returns_the_daemon_outcome() {
+        let (rpc, mut write_rx) = make_rpc();
+        let client = RpcClient::with_rpc(rpc.clone());
+
+        let task = tokio::spawn(async move { client.session_kill("s1").await });
+
+        let line = tokio::time::timeout(std::time::Duration::from_secs(2), write_rx.recv())
+            .await
+            .expect("client.session_kill must send a wire request")
+            .unwrap();
+        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["method"], "session/kill");
+        assert_eq!(req["params"]["session_id"], "s1");
+
+        let id = req["id"].as_str().unwrap().to_string();
+        rpc.dispatch_response(&id, Some(json!({"session_id":"s1","killed":false})), None);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("client.session_kill must resolve after the response is dispatched")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.session_id, "s1");
+        assert!(
+            !result.killed,
+            "the UI needs the durable outcome, not just RPC success"
+        );
     }
 
     #[tokio::test]
@@ -7428,10 +7590,17 @@ mod notification_tests {
             "request_id": "req-1",
             "tool_name": "shell",
             "arguments_summary": "ls /tmp",
-            "timeout_secs": 60
+            "timeout_secs": 60,
+            "allow_always": false
         });
         let update = parse_session_update(&params).unwrap();
-        assert!(matches!(update, SessionUpdate::ApprovalRequest { .. }));
+        assert!(matches!(
+            update,
+            SessionUpdate::ApprovalRequest {
+                allow_always: false,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
@@ -7826,6 +7995,52 @@ mod plan_parse_tests {
             }
             other => panic!("expected BudgetWarning, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_plan_persistence_status_update() {
+        let params = serde_json::json!({
+            "type": "plan_persistence",
+            "session_id": "sess-2",
+            "operation": "load",
+            "status": "unavailable"
+        });
+        assert!(matches!(
+            parse_session_update(&params),
+            Some(SessionUpdate::PlanPersistence {
+                session_id,
+                operation: PlanPersistenceOperation::Load,
+                status: PlanPersistenceStatus::Unavailable,
+            }) if session_id == "sess-2"
+        ));
+    }
+
+    #[test]
+    fn parses_session_state_with_optional_plan_persistence() {
+        let healthy: SessionStateResult = serde_json::from_value(serde_json::json!({
+            "session_id": "sess-2",
+            "state": "idle"
+        }))
+        .unwrap();
+        assert_eq!(healthy.plan_persistence, None);
+
+        let failed: SessionStateResult = serde_json::from_value(serde_json::json!({
+            "session_id": "sess-2",
+            "state": "running",
+            "turn_id": "turn-1",
+            "plan_persistence": {
+                "operation": "write",
+                "status": "unavailable"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            failed.plan_persistence,
+            Some(PlanPersistenceState {
+                operation: PlanPersistenceOperation::Write,
+                status: PlanPersistenceStatus::Unavailable,
+            })
+        );
     }
 
     #[test]

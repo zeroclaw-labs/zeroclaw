@@ -46,6 +46,8 @@ pub use crate::linq::LinqChannel;
 pub use crate::mattermost::MattermostChannel;
 #[cfg(feature = "channel-mochat")]
 pub use crate::mochat::MochatChannel;
+#[cfg(feature = "channel-msteams")]
+pub use crate::msteams::MsTeamsChannel;
 #[cfg(feature = "channel-nextcloud")]
 pub use crate::nextcloud_talk::NextcloudTalkChannel;
 #[cfg(feature = "channel-nostr")]
@@ -56,6 +58,9 @@ pub use crate::notion::NotionChannel;
 pub use crate::qq::QQChannel;
 #[cfg(feature = "channel-reddit")]
 pub use crate::reddit::RedditChannel;
+#[cfg(feature = "channel-sendblue")]
+pub use crate::sendblue::SendblueChannel;
+
 #[cfg(feature = "channel-signal")]
 pub use crate::signal::SignalChannel;
 #[cfg(feature = "channel-slack")]
@@ -78,6 +83,8 @@ pub use crate::wecom_ws::WeComWsChannel;
 use crate::wecom_ws::WeComWsRuntimePolicy;
 #[cfg(feature = "channel-whatsapp-cloud")]
 pub use crate::whatsapp::WhatsAppChannel;
+#[cfg(feature = "channel-zulip")]
+pub use crate::zulip::ZulipChannel;
 pub use zeroclaw_api::channel::{
     Channel, ChannelMessage, DraftProgress, DraftProgressKind, ListenerHealth, SendMessage,
 };
@@ -249,14 +256,11 @@ type HistoryCrumbMap = Arc<Mutex<lru::LruCache<String, bool>>>;
 type PendingNewSessionSet = Arc<Mutex<HashSet<String>>>;
 /// Maximum conversation senders kept in memory (LRU eviction beyond this).
 const MAX_CONVERSATION_SENDERS: usize = 1000;
-/// Maximum history messages to keep per sender. Shared with the gateway's
-/// direct webhook ingress so durable transcripts trim identically across the
-/// orchestrated and gateway-direct paths.
+/// Fixed cap on a sender's history hydrated from the durable store at
+/// startup. Independent of the runtime profile's `max_history_messages`.
+/// Shared with the gateway's direct webhook ingress so durable transcripts
+/// trim identically across the orchestrated and gateway-direct paths.
 pub const MAX_CHANNEL_HISTORY: usize = 50;
-/// Minimum user-message length (in chars) for auto-save to memory.
-/// Messages shorter than this (e.g. "ok", "thanks") are not stored,
-/// reducing noise in memory recall.
-const AUTOSAVE_MIN_MESSAGE_CHARS: usize = 20;
 const CURRENT_DATE_HEADING: &str = "## Current Date\n\n";
 const LEGACY_CURRENT_DATE_TIME_HEADING: &str = "## Current Date & Time\n\n";
 const WHATSAPP_OBSERVED_GROUP_MESSAGE_LABEL: &str = "Observed WhatsApp group message";
@@ -601,9 +605,11 @@ const OPENRC_RESTART_ARGS: [&str; 2] = ["zeroclaw", "restart"];
 #[derive(Clone, Copy)]
 struct InterruptOnNewMessageConfig {
     telegram: bool,
+    sendblue: bool,
     slack: bool,
     discord: bool,
     mattermost: bool,
+    msteams: bool,
     matrix: bool,
     whatsapp: bool,
 }
@@ -612,9 +618,11 @@ impl InterruptOnNewMessageConfig {
     fn enabled_for_channel(self, channel: &str) -> bool {
         match channel {
             "telegram" => self.telegram,
+            "sendblue" => self.sendblue,
             "slack" => self.slack,
             "discord" => self.discord,
             "mattermost" => self.mattermost,
+            "msteams" => self.msteams,
             "matrix" => self.matrix,
             "whatsapp" => self.whatsapp,
             _ => false,
@@ -633,6 +641,10 @@ fn interrupt_on_new_message_config(
             .telegram
             .values()
             .any(|tg| tg.interrupt_on_new_message),
+        sendblue: channels
+            .sendblue
+            .values()
+            .any(|sb| sb.interrupt_on_new_message),
         slack: channels
             .slack
             .values()
@@ -645,6 +657,10 @@ fn interrupt_on_new_message_config(
             .mattermost
             .values()
             .any(|mm| mm.interrupt_on_new_message),
+        msteams: channels
+            .msteams
+            .values()
+            .any(|ms| ms.interrupt_on_new_message),
         matrix: channels
             .matrix
             .values()
@@ -677,6 +693,12 @@ fn interrupt_on_new_message_enabled(
             .telegram
             .get(alias)
             .is_some_and(|config| config.interrupt_on_new_message),
+        "sendblue" => ctx
+            .prompt_config
+            .channels
+            .sendblue
+            .get(alias)
+            .is_some_and(|config| config.interrupt_on_new_message),
         "slack" => ctx
             .prompt_config
             .channels
@@ -693,6 +715,12 @@ fn interrupt_on_new_message_enabled(
             .prompt_config
             .channels
             .mattermost
+            .get(alias)
+            .is_some_and(|config| config.interrupt_on_new_message),
+        "msteams" => ctx
+            .prompt_config
+            .channels
+            .msteams
             .get(alias)
             .is_some_and(|config| config.interrupt_on_new_message),
         "matrix" => ctx
@@ -742,7 +770,6 @@ struct ChannelRuntimeContext {
     temperature: Option<f64>,
     auto_save_memory: bool,
     max_tool_iterations: usize,
-    min_relevance_score: f64,
     conversation_histories: ConversationHistoryMap,
     history_crumb_flags: HistoryCrumbMap,
     pending_new_sessions: PendingNewSessionSet,
@@ -871,6 +898,14 @@ impl ModelPickerDispatchOwnership {
     fn release(self) {}
 }
 
+#[cfg(not(feature = "channel-telegram"))]
+// This deliberate no-op Drop keeps the feature-neutral ownership guard
+// non-movable, matching the Telegram-backed guard's scope semantics and
+// satisfying the feature-specific clippy/ownership contract.
+impl Drop for ModelPickerDispatchOwnership {
+    fn drop(&mut self) {}
+}
+
 /// A turn waiting for its conversation lane.
 struct PendingTurn {
     ctx: Arc<ChannelRuntimeContext>,
@@ -916,6 +951,9 @@ enum InboundSlot {
     Ready(InboundTurn),
     Debounced {
         turn: InboundTurn,
+        /// Combined content, follow-up attachments, and the IDs of the
+        /// follow-up messages merged into this turn, so per-message ack
+        /// reactions clear them all.
         content: tokio::sync::oneshot::Receiver<DebouncedContent>,
     },
 }
@@ -1557,6 +1595,7 @@ async fn route_inbound_slot(
                     .msg
                     .attachments
                     .extend(combined.follow_up_attachments);
+                turn.turn.msg.merged_message_ids = combined.merged_message_ids;
                 turn
             }
             Err(_) => return,
@@ -1658,6 +1697,9 @@ fn spawn_inbound_routing(
 struct DebouncedContent {
     text: String,
     follow_up_attachments: Vec<zeroclaw_api::media::MediaAttachment>,
+    /// IDs of the follow-up messages merged into this turn, carried to
+    /// completion so their ack reactions clear with the merged turn.
+    merged_message_ids: Vec<String>,
 }
 
 /// Each re-arm replaces the receiver. Keep the follow-up's original media
@@ -1665,6 +1707,9 @@ struct DebouncedContent {
 type DebounceBucketExtension = (
     tokio::sync::oneshot::Receiver<String>,
     tokio::sync::OwnedSemaphorePermit,
+    // Inbound ID of the follow-up that extended the bucket, carried to
+    // completion so its ack reaction is cleared with the merged turn.
+    String,
     Vec<zeroclaw_api::media::MediaAttachment>,
 );
 
@@ -1716,20 +1761,23 @@ fn spawn_debounce_forwarder(
         // aggregate budget just like queued and active turns, and a sustained
         // flood is refused at receive time instead of growing the bucket.
         let mut extension_permits = Vec::new();
+        let mut merged_message_ids = Vec::new();
         loop {
             match pending.await {
                 Ok(combined) => {
                     let _ = slot_tx.send(DebouncedContent {
                         text: combined,
                         follow_up_attachments,
+                        merged_message_ids,
                     });
                     drop(extension_permits);
                     return;
                 }
                 Err(_) => match updates_rx.recv().await {
-                    Some((next, permit, attachments)) => {
+                    Some((next, permit, merged_id, attachments)) => {
                         follow_up_attachments.extend(attachments);
                         extension_permits.push(permit);
+                        merged_message_ids.push(merged_id);
                         pending = next;
                     }
                     // No replacement is coming: the dispatch loop dropped the
@@ -1847,6 +1895,9 @@ fn conversation_history_key_in_scope(
     {
         return matrix_thread_history_key(msg, channel_scope, root);
     }
+    if msg.channel == "zulip" {
+        return zulip_history_key(msg, channel_scope);
+    }
     let thread_scope = match msg.thread_ts.as_deref() {
         // Matrix thread_ts is a delivery anchor, not a topic boundary: root
         // and follow-ups share one sender+room session unless the alias opted
@@ -1894,6 +1945,50 @@ fn matrix_thread_history_key(
     );
     let digest = hex::encode(Sha256::digest(identity.as_bytes()));
     sanitize_session_key(&format!("{channel_scope}_thread_{digest}"))
+}
+
+/// Live resolver for a Zulip alias's `agent_topic_prefixes`, so a prefix
+/// removed from the config stops applying without a restart.
+#[cfg(feature = "channel-zulip")]
+fn zulip_agent_topic_prefixes(
+    config_arc: &zeroclaw_config::live::LiveConfigHandle,
+    alias: &str,
+) -> Arc<dyn Fn() -> Vec<String> + Send + Sync> {
+    let cfg_arc = config_arc.clone();
+    let alias = alias.to_string();
+    Arc::new(move || {
+        cfg_arc
+            .read()
+            .channels
+            .zulip
+            .get(&alias)
+            .map(|zc| zc.agent_topic_prefixes.clone())
+            .unwrap_or_default()
+    })
+}
+
+/// History key for a Zulip conversation.
+///
+/// A Zulip topic is free text carried in `reply_target`
+/// (`stream:<id>:<topic>`), and sanitizing maps its punctuation to `_`, so
+/// topics `deploy/v1` and `deploy_v1` would share one transcript. Like
+/// [`matrix_thread_history_key`], this hashes the length-prefixed raw
+/// components; delivery keeps using the raw `reply_target`.
+fn zulip_history_key(msg: &zeroclaw_api::channel::ChannelMessage, channel_scope: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let target = &msg.reply_target;
+    let sender = match msg.conversation_scope {
+        zeroclaw_api::channel::ChannelConversationScope::Sender => msg.sender.as_str(),
+        zeroclaw_api::channel::ChannelConversationScope::ReplyTarget => "",
+    };
+    let identity = format!(
+        "{}:{channel_scope}:{}:{target}:{}:{sender}",
+        channel_scope.len(),
+        target.len(),
+        sender.len()
+    );
+    let digest = hex::encode(Sha256::digest(identity.as_bytes()));
+    sanitize_session_key(&format!("{channel_scope}_conv_{digest}"))
 }
 
 /// History key with every channel's default thread semantics. Runtime paths
@@ -2500,6 +2595,18 @@ fn build_channel_system_prompt_for_message_with_signal(
         // no-op. Preserves byte-stability for non-default startup prompts.
         prompt
     }
+}
+
+fn append_session_prompts_to_channel_system_prompt(
+    system_prompt: &mut String,
+    attachments: &str,
+    max_system_prompt_chars: usize,
+) -> anyhow::Result<()> {
+    ::zeroclaw_runtime::agent::prompt::append_required_session_prompt_attachments(
+        system_prompt,
+        attachments,
+        max_system_prompt_chars,
+    )
 }
 
 fn strip_channel_prompt_volatile_date_sections(prompt: &mut String) {
@@ -3285,6 +3392,21 @@ fn runtime_config_path(ctx: &ChannelRuntimeContext) -> Option<PathBuf> {
         .map(|dir| dir.join("config.toml"))
 }
 
+/// The memory-injection settings of one channel turn, all read from the turn's
+/// config snapshot, so an accepted reload reaches the next turn: one relevance
+/// floor for the rerank stage and the renderer, the recall limit, the rerank
+/// stage, and the external rerank endpoint with its guard settings.
+fn turn_memory_inject_config(
+    snapshot: &ChannelRuntimeDefaultsSnapshot,
+    agent_alias: &str,
+) -> zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig {
+    zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig::from_memory_config(
+        &snapshot.config.memory,
+        snapshot.config.effective_memory_recall_limit(agent_alias),
+        &snapshot.config.security.nat64_prefixes,
+    )
+}
+
 fn runtime_defaults_snapshot(ctx: &ChannelRuntimeContext) -> ChannelRuntimeDefaultsSnapshot {
     if let Some(runtime_override) = ctx
         .runtime_defaults_override
@@ -3371,8 +3493,9 @@ async fn maybe_apply_runtime_config_update(ctx: &ChannelRuntimeContext) -> Resul
         }
     }
 
-    let (next_config, next_defaults) =
+    let (mut next_config, next_defaults) =
         load_runtime_config_and_defaults(&config_path, ctx.agent_alias.as_str()).await?;
+    next_config.data_dir.clone_from(&ctx.prompt_config.data_dir);
     let next_config = Arc::new(next_config);
     let next_options = zeroclaw_providers::options_for_provider_ref(
         next_config.as_ref(),
@@ -4464,6 +4587,21 @@ fn append_sender_turn(
     sender_key: &str,
     turn: ChatMessage,
 ) -> Option<Vec<ChatMessage>> {
+    append_sender_turn_admitted(ctx, sender_key, turn, false).map(|admitted| admitted.history)
+}
+
+/// The history prefix and owner captured by the same inbound persistence write.
+struct AdmittedSenderTurn {
+    history: Vec<ChatMessage>,
+    prompt_owner: Option<zeroclaw_infra::session_backend::SessionPromptOwner>,
+}
+
+fn append_sender_turn_admitted(
+    ctx: &ChannelRuntimeContext,
+    sender_key: &str,
+    turn: ChatMessage,
+    admit_prompt_owner: bool,
+) -> Option<AdmittedSenderTurn> {
     // Serialize per-sender persistence to prevent interleaving across concurrent
     // workers that share the same conversation_history_key
     let persist_lock = acquire_persist_lock(ctx, sender_key);
@@ -4475,16 +4613,30 @@ fn append_sender_turn(
     let crumb_present = reconcile_breadcrumb_flag_with_cache(ctx, sender_key);
 
     // Persist to JSONL before adding to in-memory history.
-    if let Some(ref store) = ctx.session_store
-        && let Err(e) = store.append(sender_key, &turn)
-    {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-            "Failed to persist session turn"
-        );
+    let mut prompt_owner = None;
+    if let Some(ref store) = ctx.session_store {
+        let persisted = if admit_prompt_owner && ctx.prompt_config.channels.session_prompts_enabled
+        {
+            store
+                .append_with_session_prompt_owner(sender_key, &turn)
+                .map(|owner| {
+                    prompt_owner = Some(owner);
+                })
+        } else {
+            store.append(sender_key, &turn)
+        };
+        if let Err(e) = persisted {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                "Failed to persist session turn"
+            );
+            if admit_prompt_owner && ctx.prompt_config.channels.session_prompts_enabled {
+                return None;
+            }
+        }
     }
 
     let max_history = channel_history_cap(ctx);
@@ -4498,7 +4650,10 @@ fn append_sender_turn(
     let cached = turns.clone();
     drop(histories);
     lower_crumb_record_when_marker_left_the_cache(ctx, sender_key, crumb_present, marker_in_cache);
-    Some(cached)
+    Some(AdmittedSenderTurn {
+        history: cached,
+        prompt_owner,
+    })
 }
 
 /// Whether `message` is the synthetic trim breadcrumb row.
@@ -4607,14 +4762,14 @@ fn reconcile_breadcrumb_flag_with_cache(ctx: &ChannelRuntimeContext, sender_key:
     false
 }
 
-/// The user-configured max_history_messages, falling back to
-/// MAX_CHANNEL_HISTORY when the config value is 0 or absent.
+/// The user-configured max_history_messages, falling back to the runtime
+/// default when the config value is 0.
 fn channel_history_cap(ctx: &ChannelRuntimeContext) -> usize {
     let configured = ctx.agent_cfg.resolved.max_history_messages;
     if configured > 0 {
         configured
     } else {
-        MAX_CHANNEL_HISTORY
+        zeroclaw_config::runtime_defaults::MAX_HISTORY_MESSAGES
     }
 }
 
@@ -4622,12 +4777,15 @@ fn channel_history_cap(ctx: &ChannelRuntimeContext) -> usize {
 /// serialized write, so no concurrent turn lands between its messages.
 ///
 /// Unlike [`append_sender_turn`], a failed durable write is an error: the
-/// caller records whether the exchange was persisted. The exchange lands
-/// whole or not at all: when the store rejects a message part-way, the
-/// messages it had already accepted are taken back, under the same lock,
-/// before anything reaches the cache. If even that fails, what the store
-/// kept is mirrored into the cache, so the two never disagree, and the error
-/// says how much of the exchange stayed behind.
+/// caller records whether the exchange was persisted. The store is asked to
+/// land the exchange whole or not at all (`append_exchange`: one transaction
+/// on SQLite, best effort elsewhere). A store that declares the write atomic
+/// (`append_exchange_is_atomic`) kept nothing when it reports a failure, so
+/// nothing is read and nothing is mirrored. Otherwise the durable transcript
+/// is read back on a failure, and its growth since the read taken just before
+/// the write says how much of the exchange landed; the cache mirrors exactly
+/// that. A transcript that cannot be read back is evicted from the cache, so
+/// the next turn rehydrates instead of building on a guess.
 fn append_bound_exchange(
     ctx: &ChannelRuntimeContext,
     sender_key: &str,
@@ -4641,25 +4799,53 @@ fn append_bound_exchange(
     }
     let crumb_present = reconcile_breadcrumb_flag_with_cache(ctx, sender_key);
 
-    let mut kept = messages.len();
-    let mut failure = None;
-    if let Some(ref store) = ctx.session_store {
-        kept = 0;
-        for message in messages {
-            if let Err(e) = store.append(sender_key, message) {
-                failure = Some(e);
-                break;
-            }
-            kept += 1;
-        }
-        if failure.is_some() {
-            // The persist lock is held, so the rows just written are still
-            // the last ones of this history.
-            while kept > 0 && matches!(store.remove_last(sender_key), Ok(true)) {
-                kept -= 1;
-            }
-        }
-    }
+    // The transcript's length before the write is the only sound baseline
+    // for what a failed write leaves behind: the cache is capped shorter than
+    // the transcript, and a cron exchange can repeat an earlier one word for
+    // word, so neither the cache's length nor the transcript's tail can say
+    // what this write added. The persist lock is held from here to the end,
+    // so no other writer moves the baseline. An atomic store needs none.
+    let atomic = ctx
+        .session_store
+        .as_ref()
+        .is_some_and(|store| store.append_exchange_is_atomic());
+    let durable_before = match ctx.session_store {
+        Some(ref store) if !atomic => store
+            .try_load(sender_key)
+            .map_err(|error| {
+                anyhow::Error::new(error)
+                    .context("conversation history could not be read before the write")
+            })?
+            .len(),
+        _ => 0,
+    };
+
+    let (kept, failure) = match ctx.session_store {
+        None => (messages.len(), None),
+        Some(ref store) => match store.append_exchange(sender_key, messages) {
+            Ok(()) => (messages.len(), None),
+            Err(error) if atomic => (0, Some(anyhow::Error::new(error))),
+            Err(error) => match store.try_load(sender_key) {
+                Ok(durable) => (
+                    durable
+                        .len()
+                        .saturating_sub(durable_before)
+                        .min(messages.len()),
+                    Some(anyhow::Error::new(error)),
+                ),
+                Err(read_error) => {
+                    ctx.conversation_histories
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pop(sender_key);
+                    return Err(anyhow::Error::new(error).context(format!(
+                        "failed to persist bound exchange, and the transcript could not be \
+                         read back to reconcile ({read_error}); cache evicted"
+                    )));
+                }
+            },
+        },
+    };
 
     if kept > 0 {
         let max_history = channel_history_cap(ctx);
@@ -4681,11 +4867,11 @@ fn append_bound_exchange(
     }
 
     match failure {
-        Some(e) if kept == 0 => {
-            Err(anyhow::Error::new(e).context("failed to persist bound exchange; nothing kept"))
+        Some(error) if kept == 0 => {
+            Err(error.context("failed to persist bound exchange; nothing kept"))
         }
-        Some(e) => Err(anyhow::Error::new(e).context(format!(
-            "failed to persist bound exchange; its first {kept} message(s) could not be taken back"
+        Some(error) => Err(error.context(format!(
+            "failed to persist bound exchange; the store kept its first {kept} message(s)"
         ))),
         None => Ok(()),
     }
@@ -4927,6 +5113,9 @@ fn turns_appended_after<'a>(
 /// concurrent worker's append can rotate `known_prefix`'s own earliest
 /// messages out of the live cache without changing its length, or even
 /// shrinking it below `known_prefix.len()`.
+/// Project the complete merged state through the shared export helper before
+/// either durable replacement or cache publication, without modifying the
+/// provider's working history.
 ///
 /// Returns `true` once the durable write (if any) has succeeded and the
 /// in-memory cache and `history_crumb_flags` now match the published state.
@@ -4964,6 +5153,10 @@ fn resync_sender_history_after_trim(
             published_turns.extend_from_slice(turns_appended_after(known_prefix, live));
         }
     }
+    let published_turns = zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+        &published_turns,
+        ctx.prompt_config.channels.session_prompts_enabled,
+    );
 
     if let Some(ref store) = ctx.session_store {
         // One call, not two independent best-effort writes: if the transcript
@@ -6181,26 +6374,49 @@ async fn handle_runtime_command_for_delivery(
             // Serialize per-sender persistence to prevent interleaving
             let persist_lock = acquire_persist_lock(ctx, &sender_key);
             let _lock = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-            clear_sender_history(ctx, &sender_key);
-            ctx.thinking_overrides
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&sender_key);
-            if let Some(ref store) = ctx.session_store
-                && let Err(e) = store.delete_session(&sender_key)
-            {
+            let delete_error = ctx
+                .session_store
+                .as_ref()
+                .map(|store| store.delete_session(&sender_key))
+                .transpose()
+                .err();
+            let missing_required_store =
+                ctx.prompt_config.channels.session_prompts_enabled && ctx.session_store.is_none();
+            if let Some(ref error) = delete_error {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                         .with_attrs(
-                            ::serde_json::json!({"error": format!("{}", e), "sender_key": sender_key})
+                            ::serde_json::json!({"error": error.to_string(), "sender_key": sender_key})
                         ),
                     "Failed to delete persisted session for"
                 );
             }
-            mark_sender_for_new_session(ctx, &sender_key);
-            channel_runtime_cli_string("channel-runtime-new-session")
+            if missing_required_store {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"sender_key": sender_key})),
+                    "Session prompts are enabled but the persisted session backend is unavailable"
+                );
+            }
+            // Keep the live session when the backend reports a deletion error.
+            // Legacy JSONL may report inaccessible transcripts as absent.
+            // Without an attached backend, prompt-disabled sessions retain
+            // the existing ephemeral reset behavior.
+            if delete_error.is_some() || missing_required_store {
+                channel_runtime_cli_string("channel-runtime-new-session-failed")
+            } else {
+                clear_sender_history(ctx, &sender_key);
+                ctx.thinking_overrides
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&sender_key);
+                mark_sender_for_new_session(ctx, &sender_key);
+                channel_runtime_cli_string("channel-runtime-new-session")
+            }
         }
         ChannelRuntimeCommand::SetThinking(level) => match level {
             Some(level) => {
@@ -7210,14 +7426,29 @@ async fn run_draft_updater_with_leak_detection(
     // Derive the current phase from the canonical accumulation rather than
     // retaining a second text buffer for speculative speech.
     let mut speech_phase_start = 0;
+    let multi_message_streaming = channel.supports_multi_message_streaming();
+    // A non-empty hook runner may mutate or cancel outbound messages. When it
+    // is present, unprocessed MultiMessage paragraphs must wait for outbound
+    // policy instead of reaching the adapter before the hook can see them.
+    let outbound_hooks_active = outbound_hooks
+        .as_ref()
+        .is_some_and(|hooks| !hooks.is_empty());
+    // MultiMessage narration seen since the last round boundary.
+    let mut pending_multi_narration = false;
+    // Byte offset of the first unprocessed MultiMessage text in `accumulated`.
+    // Text after it is the live draft tail; at a Status boundary it becomes a
+    // completed narration turn and crosses outbound policy before its paragraph
+    // is promoted.
+    let mut multi_message_turn_start = 0usize;
     // Watermark of narration already run through outbound policy this stream, so
     // a completed turn crosses the (non-idempotent) hook exactly once across the
     // `Status` and `FlushBarrier` events.
     let mut last_flushed = String::new();
-    // The guarded narration already owned + flushed this stream: each completed
-    // turn's policy-checked text, concatenated. The channel is handed this (never
-    // the raw accumulation) so a later turn cannot re-guard or rewrite an earlier
-    // one.
+    // The guarded narration already owned this stream: each completed turn's
+    // policy-checked text, concatenated. Turn-flush channels are handed this
+    // snapshot; MultiMessage paragraph channels use it as the approved base of
+    // each frame so a later Text delta cannot revert a hook rewrite or resurrect
+    // a cancelled turn.
     let mut owned_guarded = String::new();
     // Model reasoning surfaced in the draft when the channel opted in. It is
     // display-only and never enters the finalized reply.
@@ -7264,10 +7495,11 @@ async fn run_draft_updater_with_leak_detection(
                 )
                 .await;
             }
-            StreamDelta::Status(text) => {
+            event @ (StreamDelta::NarrationBoundary | StreamDelta::Status(_)) => {
                 // Publish the completed narration turn through outbound policy
-                // before the progress edit, so the permanent send crosses the same
-                // hook + leak-detection boundary as the final reply.
+                // before any progress edit, so the permanent send crosses the same
+                // hook + leak-detection boundary as the final reply. A narration
+                // boundary owns this flush even when status text is suppressed.
                 if turn_flush_narration {
                     // Permanent narration crosses an external channel boundary,
                     // so it must get the same registered-tool-protocol
@@ -7287,19 +7519,76 @@ async fn run_draft_updater_with_leak_detection(
                         &mut owned_guarded,
                     )
                     .await;
+                } else if multi_message_streaming && pending_multi_narration {
+                    pending_multi_narration = false;
+                    // The runtime closes the round with a single line break and
+                    // the draft sanitizer trims trailing whitespace, so build
+                    // the paragraph boundary the adapters flush on explicitly,
+                    // after the completed turn crosses outbound policy.
+                    let raw_turn = accumulated
+                        .get(multi_message_turn_start..)
+                        .unwrap_or_default();
+                    let new_turn = sanitize_streaming_draft_text(raw_turn, &known_tool_names);
+                    if !new_turn.is_empty() {
+                        let prior_tail = bounded_char_suffix(
+                            owned_guarded.as_str(),
+                            NARRATION_LEAK_CONTEXT_CHARS,
+                        )
+                        .to_string();
+                        if let Some(mut guarded_turn) = apply_multi_message_narration_policy(
+                            outbound_hooks.as_deref(),
+                            &leak_detection,
+                            content_format,
+                            &outbound_channel,
+                            &reply_target,
+                            &prior_tail,
+                            new_turn,
+                        )
+                        .await
+                        {
+                            while guarded_turn.ends_with(['\n', '\r', ' ', '\t']) {
+                                guarded_turn.pop();
+                            }
+                            if !guarded_turn.is_empty() {
+                                owned_guarded.push_str(&guarded_turn);
+                                owned_guarded.push_str("\n\n");
+                            }
+                        }
+                    }
+                    multi_message_turn_start = accumulated.len();
+                    let frame = owned_guarded.clone();
+                    *streamed_text.lock().unwrap_or_else(|e| e.into_inner()) = frame.clone();
+                    if !frame.is_empty()
+                        && let Err(e) = channel.update_draft(&reply_target, &draft_id, &frame).await
+                    {
+                        ::zeroclaw_log::record!(
+                            DEBUG,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            "Draft update failed"
+                        );
+                    }
                 }
                 speech_phase_start = accumulated.len();
-                let visible = sanitize_streaming_draft_text(&text, &known_tool_names);
-                if let Err(e) = channel
-                    .update_draft_progress(&reply_target, &draft_id, &visible)
-                    .await
-                {
-                    ::zeroclaw_log::record!(
-                        DEBUG,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                if let StreamDelta::Status(text) = event {
+                    let visible = sanitize_streaming_draft_text(&text, &known_tool_names);
+                    if let Err(e) = channel
+                        .update_draft_progress(&reply_target, &draft_id, &visible)
+                        .await
+                    {
+                        ::zeroclaw_log::record!(
+                            DEBUG,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
                             .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                        "Draft progress update failed"
-                    );
+                            "Draft progress update failed"
+                        );
+                    }
                 }
             }
             // Structured tool events remain visible to ordinary draft
@@ -7427,11 +7716,51 @@ async fn run_draft_updater_with_leak_detection(
                         );
                     }
                 }
-                let visible = redact_channel_outbound_leaks(
-                    &sanitize_streaming_draft_text(&accumulated, &known_tool_names),
-                    &leak_detection,
-                    content_format,
-                );
+                if multi_message_streaming && !turn_flush_narration && !text.trim().is_empty() {
+                    pending_multi_narration = true;
+                }
+                let visible = if multi_message_streaming && !turn_flush_narration {
+                    if outbound_hooks_active {
+                        // Unprocessed text may contain paragraph breaks that the
+                        // adapter would send permanently without crossing
+                        // `on_message_sending`. Only the approved narration prefix
+                        // is safe to hand to the adapter; completed turns cross
+                        // policy at Status and the final answer crosses policy
+                        // before finalization.
+                        owned_guarded.clone()
+                    } else {
+                        let raw_tail = accumulated
+                            .get(multi_message_turn_start..)
+                            .unwrap_or_default();
+                        let mut tail = sanitize_streaming_draft_text(raw_tail, &known_tool_names);
+                        if !tail.is_empty() {
+                            let prior_tail = bounded_char_suffix(
+                                owned_guarded.as_str(),
+                                NARRATION_LEAK_CONTEXT_CHARS,
+                            )
+                            .to_string();
+                            tail = redact_channel_outbound_leaks_with_prior_context(
+                                &prior_tail,
+                                &tail,
+                                &leak_detection,
+                                content_format,
+                            );
+                        }
+                        // The approved prefix is the cumulative frame coordinate
+                        // base; the unprocessed tail may still be withheld or
+                        // rewritten by the sanitizer without moving that prefix.
+                        let mut frame = String::with_capacity(owned_guarded.len() + tail.len());
+                        frame.push_str(&owned_guarded);
+                        frame.push_str(&tail);
+                        frame
+                    }
+                } else {
+                    redact_channel_outbound_leaks(
+                        &sanitize_streaming_draft_text(&accumulated, &known_tool_names),
+                        &leak_detection,
+                        content_format,
+                    )
+                };
                 // Keep the exact visible frame used for MultiMessage offsets;
                 // retaining the raw accumulation here could reintroduce a
                 // protocol payload during finalization.
@@ -8259,7 +8588,10 @@ fn is_tool_call_payload(value: &serde_json::Value, known_tool_names: &HashSet<St
         return false;
     };
 
-    has_args && known_tool_names.contains(&name.to_ascii_lowercase())
+    // Alias-aware, like the envelope branch above, which delegates to the
+    // parser: otherwise a line-isolated `{"name":"bash",...}` survives
+    // stripping while the identical payload naming `shell` is removed.
+    has_args && zeroclaw_tool_call_parser::names_known_tool(name, known_tool_names)
 }
 
 fn is_tool_result_payload(
@@ -8803,6 +9135,22 @@ fn is_non_retryable_channel_listener_error(channel_name: &str, error: &anyhow::E
             }
             zeroclaw_providers::reliable::is_non_retryable(error)
         }
+        // Exact match: the channel's `name()` is this constant regardless of
+        // alias, and the supervisor composes the alias into the component name
+        // rather than the channel name.
+        "msteams" => {
+            #[cfg(feature = "channel-msteams")]
+            if error
+                .downcast_ref::<crate::msteams::MsTeamsListenerFatalError>()
+                .is_some()
+            {
+                return true;
+            }
+            // Everything else the Teams listener can fail on — a port already
+            // in use, an unreachable Entra endpoint — is transient, so it
+            // stays on the retry path.
+            false
+        }
         _ => false,
     }
 }
@@ -9238,6 +9586,7 @@ pub(super) fn channel_ingress_context(
     };
     // Adapter authentication and allowlist admission do not establish content trust.
     ingress.trust = TrustClass::Untrusted;
+    ingress.thread_ts = msg.thread_ts.clone();
     ingress
 }
 
@@ -10070,7 +10419,10 @@ fn matrix_progress_text(
         StreamDelta::Reasoning(text) => Some(DraftProgress::reasoning(matrix_scrub_progress_text(
             &format!("{REASONING_FULL_PREFIX}{text}"),
         ))),
-        StreamDelta::Text(_) | StreamDelta::Lifecycle(_) | StreamDelta::FlushBarrier(_) => None,
+        StreamDelta::Text(_)
+        | StreamDelta::Lifecycle(_)
+        | StreamDelta::NarrationBoundary
+        | StreamDelta::FlushBarrier(_) => None,
     }?;
 
     // Every dynamic component has its own presentation/structured redaction,
@@ -10237,12 +10589,135 @@ fn resolve_channel_ack_reactions(
     }
 }
 
-async fn reconcile_early_ack(
+/// Acknowledgement emoji lifecycle resolved for one channel message.
+///
+/// The in-progress emoji is added on receipt; on completion it is withdrawn and
+/// the outcome emoji takes its place. An empty string disables that step, so
+/// `ack_reaction_done = ""` withdraws the acknowledgement and adds nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChannelAckEmojis {
+    in_progress: String,
+    done: String,
+    error: String,
+}
+
+/// Which configured outcome emoji to leave behind once the in-progress
+/// acknowledgement is withdrawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AckCompletion {
+    /// The turn completed successfully.
+    Done,
+    /// The turn failed.
+    Error,
+    /// A classifier intent supplies its own reaction.
+    NoReply(NoReplyKind),
+}
+
+/// Resolve the effective acknowledgement emoji set for a channel message.
+///
+/// Alias-scoped overrides (`[channels.slack.<alias>]`,
+/// `[channels.matrix.<alias>]`, `[channels.lark.<alias>]`) win field by field
+/// over the global `[channels]` values, which in turn fall back to the
+/// documented defaults. An unset override inherits the global value.
+fn resolve_channel_ack_emojis(
+    config: &zeroclaw_config::schema::Config,
+    channel: &str,
+    alias: Option<&str>,
+) -> ChannelAckEmojis {
+    let channels = &config.channels;
+    let overrides = match (channel, alias) {
+        ("slack", Some(alias)) => channels.slack.get(alias).map(|c| {
+            (
+                c.ack_reaction_in_progress.as_deref(),
+                c.ack_reaction_done.as_deref(),
+                c.ack_reaction_error.as_deref(),
+            )
+        }),
+        ("matrix", Some(alias)) => channels.matrix.get(alias).map(|c| {
+            (
+                c.ack_reaction_in_progress.as_deref(),
+                c.ack_reaction_done.as_deref(),
+                c.ack_reaction_error.as_deref(),
+            )
+        }),
+        ("lark" | "feishu", Some(alias)) => channels.lark.get(alias).map(|c| {
+            (
+                c.ack_reaction_in_progress.as_deref(),
+                c.ack_reaction_done.as_deref(),
+                c.ack_reaction_error.as_deref(),
+            )
+        }),
+        _ => None,
+    }
+    .unwrap_or((None, None, None));
+    let pick = |override_value: Option<&str>, global: &str| -> String {
+        override_value.unwrap_or(global).to_string()
+    };
+    ChannelAckEmojis {
+        in_progress: pick(overrides.0, &channels.ack_reaction_in_progress),
+        done: pick(overrides.1, &channels.ack_reaction_done),
+        error: pick(overrides.2, &channels.ack_reaction_error),
+    }
+}
+
+/// Withdraw an acknowledgement reaction. A configured empty emoji means the
+/// orchestrator added nothing, so it skips the remove - except on a channel
+/// that posted its own native acknowledgement (`posts_native_ack`, e.g.
+/// Telegram), where the clear is still the only thing that withdraws it.
+async fn withdraw_ack(channel: &dyn Channel, target: &str, message_id: &str, emoji: &str) {
+    if emoji.is_empty() && !channel.posts_native_ack() {
+        return;
+    }
+    let _ = channel.remove_reaction(target, message_id, emoji).await;
+}
+
+/// Add the outcome reaction. A configured empty emoji is the "withdraw and add
+/// nothing" mode.
+async fn add_outcome_ack(channel: &dyn Channel, target: &str, message_id: &str, emoji: &str) {
+    if emoji.is_empty() {
+        return;
+    }
+    let _ = channel.add_reaction(target, message_id, emoji).await;
+}
+
+async fn finish_ack(
+    channel: &dyn Channel,
+    target: &str,
+    message_id: &str,
+    emojis: &ChannelAckEmojis,
+    completion: AckCompletion,
+) {
+    withdraw_ack(channel, target, message_id, &emojis.in_progress).await;
+    let outcome = match completion {
+        AckCompletion::Done => &emojis.done,
+        AckCompletion::Error => &emojis.error,
+        AckCompletion::NoReply(kind) => {
+            let emoji = kind.emoji();
+            if let Err(e) = channel.add_reaction(target, message_id, emoji).await {
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    &format!(
+                        "Failed to add {emoji} no-reply reaction on {}: {e}",
+                        channel.name()
+                    )
+                );
+            }
+            return;
+        }
+    };
+    add_outcome_ack(channel, target, message_id, outcome).await;
+}
+
+async fn reconcile_ack(
     ctx: &ChannelRuntimeContext,
     msg: &ChannelMessage,
     target_channel: Option<&Arc<dyn Channel>>,
     early_ack_task: Option<tokio::task::JoinHandle<()>>,
-    done_emoji: Option<&str>,
+    inbound_ack_completion: Option<tokio::task::JoinHandle<()>>,
+    emojis: &ChannelAckEmojis,
+    completion: AckCompletion,
+    cancellation_token: &CancellationToken,
 ) {
     if !resolve_channel_ack_reactions(ctx, msg) {
         return;
@@ -10250,19 +10725,34 @@ async fn reconcile_early_ack(
     let Some(channel) = target_channel else {
         return;
     };
-    // Wait for the spawned 👀 add to land first; otherwise a fast early-return
-    // path could remove before the add runs and strand the ack.
-    if let Some(task) = early_ack_task {
-        let _ = task.await;
+    let mut adds = [early_ack_task, inbound_ack_completion]
+        .into_iter()
+        .flatten();
+    while let Some(mut add) = adds.next() {
+        tokio::select! {
+            // Keep cleanup inline when the add has already finished, even
+            // if the turn was cancelled at the same time.
+            biased;
+            _ = &mut add => {}
+            () = cancellation_token.cancelled() => {
+                // Dropping the handle would detach the add. Lark cannot
+                // withdraw it until the add has recorded the reaction ID.
+                // Hand off only the outstanding work, leaving the turn free.
+                let channel = Arc::clone(channel);
+                let target = msg.reply_target.clone();
+                let message_id = msg.id.clone();
+                let emojis = emojis.clone();
+                zeroclaw_spawn::spawn!(async move {
+                    for pending in std::iter::once(add).chain(adds) {
+                        let _ = pending.await;
+                    }
+                    finish_ack(&*channel, &target, &message_id, &emojis, completion).await;
+                });
+                return;
+            }
+        }
     }
-    let _ = channel
-        .remove_reaction(&msg.reply_target, &msg.id, "\u{1F440}")
-        .await;
-    if let Some(emoji) = done_emoji {
-        let _ = channel
-            .add_reaction(&msg.reply_target, &msg.id, emoji)
-            .await;
-    }
+    finish_ack(&**channel, &msg.reply_target, &msg.id, emojis, completion).await;
 }
 
 /// Stamp routing metadata (channel, room, sender) onto the session record.
@@ -10516,12 +11006,41 @@ async fn process_channel_message_body(
 
     // The early ack is spawned (fire-and-forget) so it lands before the
     // enrichment/model pipeline without blocking it. The join handle is kept so
-    // any early-return reconciliation can await the add before removing the 👀,
+    // any early-return reconciliation can await the add before withdrawing it,
     // making the swap deterministic instead of racing the spawned add.
+    // Resolve the acknowledgement emoji lifecycle from the canonical live
+    // config (not a startup snapshot), so a published change reaches the next
+    // message without rebuilding the channels. The resolved set is kept for
+    // this message only, so its cleanup withdraws exactly the in-progress
+    // emoji that was added.
+    let mut ack_emojis = resolve_channel_ack_emojis(
+        &ctx.live_config.read(),
+        msg.channel.as_str(),
+        msg.channel_alias.as_deref(),
+    );
+    // When the channel already posted the in-progress acknowledgement on
+    // receipt (Lark's inbound fast-ack), withdraw exactly the emoji it added
+    // instead of the value resolved now: a configured value that changed
+    // between receipt and cleanup would otherwise withdraw a different emoji
+    // and strand the reaction the channel left on the message. The channel is
+    // the canonical source for what it added. Its add task is carried forward
+    // and awaited only during cleanup, never here, so a stalled reaction
+    // endpoint can never delay the reply.
+    let mut inbound_ack_completion: Option<tokio::task::JoinHandle<()>> = None;
+    let inbound_ack = match target_channel.as_ref() {
+        Some(channel) => channel.inbound_ack(&msg.id).await,
+        None => None,
+    };
+    if let Some(ack) = inbound_ack {
+        ack_emojis.in_progress = ack.emoji;
+        inbound_ack_completion = ack.completion;
+    }
     let early_ack_task: Option<tokio::task::JoinHandle<()>> =
         if resolve_channel_ack_reactions(&ctx, &msg)
+            && !ack_emojis.in_progress.is_empty()
             && let Some(channel) = target_channel.clone()
         {
+            let ack_emoji = ack_emojis.in_progress.clone();
             let reply_target = msg.reply_target.clone();
             let message_id = msg.id.clone();
             let message_id_label = message_id.clone();
@@ -10540,7 +11059,7 @@ async fn process_channel_message_body(
                 => async move {
                     let _lease = ack_lease;
                     if let Err(e) = channel
-                        .add_reaction(&reply_target, &message_id, "\u{1F440}")
+                        .add_reaction(&reply_target, &message_id, &ack_emoji)
                         .await
                     {
                         ::zeroclaw_log::record!(
@@ -10657,12 +11176,15 @@ async fn process_channel_message_body(
         // miss) never looks applied. No-op for ordinary messages.
         #[cfg(feature = "channel-telegram")]
         crate::model_picker_delivery::confirm(&delivery_message_id);
-        reconcile_early_ack(
+        reconcile_ack(
             ctx.as_ref(),
             &msg,
             target_channel.as_ref(),
             early_ack_task,
-            Some("\u{2705}"),
+            inbound_ack_completion,
+            &ack_emojis,
+            AckCompletion::Done,
+            &cancellation_token,
         )
         .await;
         return;
@@ -10707,12 +11229,15 @@ async fn process_channel_message_body(
                         )
                         .await;
                 }
-                reconcile_early_ack(
+                reconcile_ack(
                     ctx.as_ref(),
                     &msg,
                     target_channel.as_ref(),
                     early_ack_task,
-                    Some("\u{26A0}\u{FE0F}"),
+                    inbound_ack_completion,
+                    &ack_emojis,
+                    AckCompletion::Error,
+                    &cancellation_token,
                 )
                 .await;
                 return;
@@ -10776,12 +11301,15 @@ async fn process_channel_message_body(
                     .send(&SendMessage::reply_to(&msg, message).suppress_voice())
                     .await;
             }
-            reconcile_early_ack(
+            reconcile_ack(
                 ctx.as_ref(),
                 &msg,
                 target_channel.as_ref(),
                 early_ack_task,
-                Some("\u{26A0}\u{FE0F}"),
+                inbound_ack_completion,
+                &ack_emojis,
+                AckCompletion::Error,
+                &cancellation_token,
             )
             .await;
             return;
@@ -10794,7 +11322,7 @@ async fn process_channel_message_body(
     // collapse_inline_image_payloads downstream.
     let autosave_content = strip_inline_data_image_markers(&history_user_content);
     if ctx.auto_save_memory
-        && autosave_content.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS
+        && zeroclaw_memory::meets_autosave_min_length(&autosave_content)
         && !zeroclaw_memory::should_skip_autosave_content(&autosave_content)
     {
         let autosave_key = runtime_conversation_memory_key(ctx.as_ref(), &msg);
@@ -10826,7 +11354,6 @@ async fn process_channel_message_body(
         let _lock = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         clear_sender_history(ctx.as_ref(), &history_key);
     }
-
     let had_prior_history = if force_fresh_session {
         false
     } else {
@@ -10849,10 +11376,11 @@ async fn process_channel_message_body(
     // write that landed in between and silently shifting what "this turn's
     // own prefix" means once the post-loop resync tries to reconcile against
     // it (see `turns_appended_after`).
-    let Some(known_prefix) = append_sender_turn(
+    let Some(admitted_turn) = append_sender_turn_admitted(
         ctx.as_ref(),
         &history_key,
         ChatMessage::user(&timestamped_content),
+        true,
     ) else {
         // The durable transcript and its breadcrumb provenance could not both
         // be verified (see `append_sender_turn`). Running this turn anyway
@@ -10873,6 +11401,8 @@ async fn process_channel_message_body(
         );
         return;
     };
+    let known_prefix = admitted_turn.history;
+    let session_prompt_owner = admitted_turn.prompt_owner;
 
     // Build history from per-sender conversation cache.
     let mut prior_turns = provider_ready_cached_turns(known_prefix.clone());
@@ -10943,6 +11473,51 @@ async fn process_channel_message_body(
         target_channel.as_ref(),
         per_turn_native_tool_specs_present,
     );
+    let session_prompt_attachments = if ctx.prompt_config.channels.session_prompts_enabled {
+        let prompt_result = match (ctx.session_store.as_ref(), session_prompt_owner.as_ref()) {
+            (Some(backend), Some(owner)) => {
+                zeroclaw_infra::session_prompts::load_session_prompt_snapshot(
+                    backend.as_ref(),
+                    owner,
+                )
+            }
+            _ => Err(std::io::Error::other(
+                "persistent session prompts are enabled but the session backend is unavailable",
+            )),
+        };
+        match prompt_result {
+            Ok(snapshot) => snapshot.rendered,
+            Err(error) => {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                    "Persistent session prompts could not be loaded; refusing to dispatch without them"
+                );
+                if let Some(channel) = target_channel.as_ref() {
+                    let message =
+                        channel_runtime_cli_string("channel-runtime-session-prompt-load-failed");
+                    let _ = channel.send(&SendMessage::reply_to(&msg, message)).await;
+                }
+                rollback_orphan_user_turn(ctx.as_ref(), &history_key, &timestamped_content);
+                reconcile_ack(
+                    ctx.as_ref(),
+                    &msg,
+                    target_channel.as_ref(),
+                    early_ack_task,
+                    inbound_ack_completion,
+                    &ack_emojis,
+                    AckCompletion::Error,
+                    &cancellation_token,
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        String::new()
+    };
     if send_message_to_peer_tool_available(ctx.as_ref(), &msg)
         && let Some(current_channel_ref) = peer_prompt_channel_ref(ctx.as_ref(), &msg)
     {
@@ -10963,6 +11538,64 @@ async fn process_channel_message_body(
     if let Some(ref prefix) = thinking.params.system_prompt_prefix {
         system_prompt = format!("{prefix}\n\n{system_prompt}");
     }
+    // Attachments are loaded before this turn begins, but appended only after
+    // every host-authored channel addition so they remain a complete trailing
+    // section inside the final provider-bound budget.
+    let max = ctx.agent_cfg.resolved.max_system_prompt_chars;
+    if ctx.prompt_config.channels.session_prompts_enabled && session_prompt_attachments.is_empty() {
+        // Channel-specific host context is assembled after the agent's initial
+        // finalizer. With no mutable tail to reserve, this owner performs the
+        // canonical final character-budget pass over its completed host prompt.
+        system_prompt =
+            zeroclaw_runtime::agent::system_prompt::finalize_system_prompt(system_prompt, max);
+    }
+    let session_prompt_budget = zeroclaw_infra::session_backend::SessionPromptBudget::new(
+        system_prompt.chars().count(),
+        max,
+    );
+    // The auxiliary classifier may use a different provider. Preserve the
+    // assembled host input before appending private primary-turn context;
+    // neither the classifier nor a heading-based projection owns that tail.
+    let classifier_host_prompt =
+        (!session_prompt_attachments.is_empty()).then(|| system_prompt.clone());
+    if append_session_prompts_to_channel_system_prompt(
+        &mut system_prompt,
+        &session_prompt_attachments,
+        max,
+    )
+    .is_err()
+    {
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"max_system_prompt_chars": max})),
+            "Persistent session prompts exceed the system prompt budget; refusing to dispatch without them"
+        );
+        if let Some(channel) = target_channel.as_ref() {
+            let message =
+                channel_runtime_cli_string("channel-runtime-session-prompt-budget-exceeded");
+            let _ = channel.send(&SendMessage::reply_to(&msg, message)).await;
+        }
+        rollback_orphan_user_turn(ctx.as_ref(), &history_key, &timestamped_content);
+        reconcile_ack(
+            ctx.as_ref(),
+            &msg,
+            target_channel.as_ref(),
+            early_ack_task,
+            inbound_ack_completion,
+            &ack_emojis,
+            AckCompletion::Error,
+            &cancellation_token,
+        )
+        .await;
+        return;
+    }
+    // The admitted snapshot remains the source of truth for this turn. Move
+    // its rendered section into the loop scope, including same-agent steps;
+    // independent transcripts withhold it rather than borrowing this context.
+    let required_session_prompt_section = (!session_prompt_attachments.is_empty())
+        .then(|| std::sync::Arc::<str>::from(session_prompt_attachments));
     // Captured before the tool-call loop can drop whole turns, so the
     // post-loop resync below can detect that a trim happened.
     let prior_turns_len_before_loop = prior_turns.len();
@@ -11115,7 +11748,7 @@ async fn process_channel_message_body(
                 };
                 let precheck_future = classify_channel_reply_intent(
                     &classifier_access,
-                    history[0].content.as_str(),
+                    classifier_host_prompt.as_deref().unwrap_or(history[0].content.as_str()),
                     &history,
                 );
                 let precheck_future =
@@ -11250,32 +11883,17 @@ async fn process_channel_message_body(
         if let Some(scope) = matrix_single_message_typing_scope.take() {
             stop_matrix_single_message_typing_scope(scope).await;
         }
-        reconcile_early_ack(
+        reconcile_ack(
             ctx.as_ref(),
             &msg,
             target_channel.as_ref(),
             early_ack_task,
-            None,
+            inbound_ack_completion,
+            &ack_emojis,
+            AckCompletion::NoReply(kind),
+            &cancellation_token,
         )
         .await;
-        if resolve_channel_ack_reactions(&ctx, &msg)
-            && let Some(channel) = target_channel.as_ref()
-        {
-            let emoji = kind.emoji();
-            if let Err(e) = channel
-                .add_reaction(&msg.reply_target, &msg.id, emoji)
-                .await
-            {
-                ::zeroclaw_log::record!(
-                    DEBUG,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-                    &format!(
-                        "Failed to add {emoji} no-reply reaction on {}: {e}",
-                        channel.name()
-                    )
-                );
-            }
-        }
         // A refusal or failure deserves a short explanation, not just a
         // reaction. The sender otherwise has no idea why nothing happened.
         // Informational no-replies stay silent (reaction only, above), and
@@ -11607,7 +12225,10 @@ async fn process_channel_message_body(
             collector: std::sync::Arc::clone(&tool_receipts_collector),
         }
     });
-    let mut loop_knobs = LoopKnobs::default();
+    let mut loop_knobs = LoopKnobs {
+        tool_status_mode: ctx.live_config.read().channels.tool_status_mode,
+        ..LoopKnobs::default()
+    };
     if matrix_single_message_streaming {
         loop_knobs.draft_reasoning = matrix_stream_reasoning(ctx.as_ref(), &msg);
     } else if stream_reasoning != zeroclaw_config::schema::StreamReasoningMode::Off {
@@ -11687,6 +12308,7 @@ async fn process_channel_message_body(
                         temperature: thinking.effective_temperature,
                     },
                     ResolvedIo {
+                        live_sop_interactive: false,
                         tools_registry: ctx.tools_registry.as_ref(),
                         observer: notify_observer.as_ref() as &dyn Observer,
                         silent: true,
@@ -11746,19 +12368,10 @@ async fn process_channel_message_body(
                     suppress: !runtime_defaults
                         .config
                         .effective_memory_auto_recall(&ctx.agent_alias),
-                    // The relevance floor stays the context's resolved copy, and
-                    // the rerank stage settings come from the startup config. The
-                    // recall limit comes from this turn's config snapshot, which
-                    // includes an accepted reload.
-                    cfg: zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig {
-                        min_relevance_score: ctx.min_relevance_score,
-                        ..zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig::from_memory_config(
-                            &ctx.prompt_config.memory,
-                            runtime_defaults
-                                .config
-                                .effective_memory_recall_limit(&ctx.agent_alias),
-                        )
-                    },
+                    // From this turn's config snapshot, so an accepted reload
+                    // (endpoint removed, guard tightened, floor changed)
+                    // reaches the next turn without a restart.
+                    cfg: turn_memory_inject_config(&runtime_defaults, &ctx.agent_alias),
                 }),
                 ingress: channel_ingress_context(&msg),
                 agent_alias: Some(ctx.agent_alias.as_str()),
@@ -11798,6 +12411,21 @@ async fn process_channel_message_body(
             let tool_loop = zeroclaw_runtime::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT
                 .scope(cost_tracking_context.clone(), tool_loop);
             let tool_loop = scope_session_key(Some(history_key.clone()), tool_loop);
+            let tool_loop = zeroclaw_runtime::agent::loop_::scope_required_session_prompt_section(
+                required_session_prompt_section.clone(),
+                tool_loop,
+            );
+            use zeroclaw_infra::session_backend::SessionPromptTurn;
+            let context = ctx.session_store.clone().map(|backend| SessionPromptTurn {
+                backend,
+                owner: session_prompt_owner.clone(),
+                budget: Some(session_prompt_budget),
+            });
+            let tool_loop = SessionPromptTurn::scope(
+                ctx.prompt_config.channels.session_prompts_enabled && context.is_some(),
+                context,
+                tool_loop,
+            );
             let tool_loop = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION.scope(
                 Some(zeroclaw_api::conversation_binding::ActiveConversation {
                     surface: zeroclaw_api::conversation_binding::ConversationSurface::Channel,
@@ -12041,17 +12669,18 @@ async fn process_channel_message_body(
         outgoing_user_turn_composed_content.as_deref(),
     );
 
-    let turn_tokens_used = cost_tracking_context.as_ref().and_then(|ctx| {
-        let usage = ctx.snapshot_turn_usage();
-        (usage.input_tokens > 0 || usage.output_tokens > 0).then_some(
-            zeroclaw_api::observability_traits::TurnTokenUsage {
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-            },
-        )
-    });
+    let turn_usage = cost_tracking_context
+        .as_ref()
+        .map(|ctx| ctx.snapshot_turn_usage())
+        .filter(|usage| !usage.is_zero());
+    let turn_tokens_used =
+        turn_usage.map(|usage| zeroclaw_api::observability_traits::TurnTokenUsage {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+        });
+    let turn_cost_usd = turn_usage.and_then(|usage| usage.complete_cost());
     turn_guard.set_model_route(route.model_provider.clone(), route.model.clone());
-    turn_guard.set_usage(turn_tokens_used, None);
+    turn_guard.set_usage(turn_tokens_used, turn_cost_usd);
     turn_guard.finish();
 
     // Drop all senders so updater tasks can exit (rx.recv() returns None).
@@ -12110,6 +12739,10 @@ async fn process_channel_message_body(
                 .cloned()
                 .collect()
         };
+        let messages = zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+            &messages,
+            ctx.prompt_config.channels.session_prompts_enabled,
+        );
         if let Err(error) = append_bound_exchange(ctx.as_ref(), &history_key, &messages) {
             // A partial durable checkpoint must not be followed by a success
             // reply or a terminal marker that implies all results were saved.
@@ -12129,10 +12762,9 @@ async fn process_channel_message_body(
         }
     }
 
-    let reaction_done_emoji = match &llm_result {
-        LlmExecutionResult::Completed(Ok(_)) => "\u{2705}", // ✅
-        _ => "\u{26A0}\u{FE0F}",                            // ⚠️
-    };
+    // Selects which configured outcome emoji replaces the in-progress
+    // acknowledgement once the turn ends.
+    let reaction_succeeded = matches!(&llm_result, LlmExecutionResult::Completed(Ok(_)));
 
     match llm_result {
         LlmExecutionResult::Cancelled => {
@@ -12360,18 +12992,21 @@ async fn process_channel_message_body(
             );
 
             if !history_resync_failed {
-                append_sender_turn(
-                    ctx.as_ref(),
-                    &history_key,
-                    ChatMessage::assistant(&history_response),
-                );
+                let retained_messages =
+                    zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+                        &[ChatMessage::assistant(&history_response)],
+                        ctx.prompt_config.channels.session_prompts_enabled,
+                    );
+                for message in retained_messages {
+                    append_sender_turn(ctx.as_ref(), &history_key, message);
+                }
             }
 
             // Fire-and-forget LLM-driven memory consolidation. Passes the
             // agent's resolved temperature through unchanged — `None`
             // means the provider sends no `temperature` field (necessary
             // for models that reject it, e.g. claude-opus-4-7).
-            if ctx.auto_save_memory && msg.content.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS {
+            if ctx.auto_save_memory && zeroclaw_memory::meets_autosave_min_length(&msg.content) {
                 let memory_strategy = Arc::clone(&ctx.memory_strategy);
                 let model_provider = Arc::clone(&ctx.model_provider);
                 let model = ctx.model.to_string();
@@ -12483,8 +13118,13 @@ async fn process_channel_message_body(
                         let _ = orig_ch.cancel_draft(&msg.reply_target, draft_id).await;
                     }
                     let suppress = suppress_voice_override.unwrap_or(false);
+                    // A reply redirected to an external peer's route is posted
+                    // for that peer; the channel renders the mention.
                     let mut send_msg = SendMessage::new(&delivered_response, &delivery_recipient)
-                        .in_thread(msg.thread_ts.clone());
+                        .in_thread(msg.thread_ts.clone())
+                        .with_routed_peer(
+                            turn_route.as_ref().and_then(|route| route.routed_peer()),
+                        );
                     if suppress {
                         send_msg = send_msg.suppress_voice();
                     } else if force_voice_override {
@@ -12803,7 +13443,11 @@ async fn process_channel_message_body(
                         let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
                     }
                     let _ = channel
-                        .send(&SendMessage::reply_to(&msg, error_text).suppress_voice())
+                        .send(
+                            &SendMessage::reply_to(&msg, error_text)
+                                .suppress_voice()
+                                .error_notice(),
+                        )
                         .await;
                 }
             } else {
@@ -12915,7 +13559,11 @@ async fn process_channel_message_body(
                         let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
                     }
                     let _ = channel
-                        .send(&SendMessage::reply_to(&msg, user_msg).suppress_voice())
+                        .send(
+                            &SendMessage::reply_to(&msg, user_msg)
+                                .suppress_voice()
+                                .error_notice(),
+                        )
                         .await;
                 }
             }
@@ -12972,27 +13620,32 @@ async fn process_channel_message_body(
                     let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
                 }
                 let _ = channel
-                    .send(&SendMessage::reply_to(&msg, error_text).suppress_voice())
+                    .send(
+                        &SendMessage::reply_to(&msg, error_text)
+                            .suppress_voice()
+                            .error_notice(),
+                    )
                     .await;
             }
         }
     }
 
-    // Swap 👀 → ✅ (or ⚠️ on error) to signal processing is complete. Await the
-    // spawned ack add first so the remove can never race ahead of it.
-    if resolve_channel_ack_reactions(&ctx, &msg)
-        && let Some(channel) = target_channel.as_ref()
-    {
-        if let Some(task) = early_ack_task {
-            let _ = task.await;
-        }
-        let _ = channel
-            .remove_reaction(&msg.reply_target, &msg.id, "\u{1F440}")
-            .await;
-        let _ = channel
-            .add_reaction(&msg.reply_target, &msg.id, reaction_done_emoji)
-            .await;
-    }
+    let completion = if reaction_succeeded {
+        AckCompletion::Done
+    } else {
+        AckCompletion::Error
+    };
+    reconcile_ack(
+        ctx.as_ref(),
+        &msg,
+        target_channel.as_ref(),
+        early_ack_task,
+        inbound_ack_completion,
+        &ack_emojis,
+        completion,
+        &cancellation_token,
+    )
+    .await;
 }
 
 /// Claim the sender's interruption slot for a message that is about to be
@@ -14212,7 +14865,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                     let mut msg = msg;
                     let (rx, pending_work) = match debounce_buckets.get(&debounce_key) {
                         Some(bucket) if extended => {
-                            match bucket.send((rx, pending_work, msg.attachments)) {
+                            match bucket.send((rx, pending_work, msg.id.clone(), msg.attachments)) {
                                 Ok(()) => continue,
                                 // An extended bucket always has a live forwarder
                                 // (it can only retire after consuming the bucket's
@@ -14233,7 +14886,10 @@ async fn run_message_dispatch_loop_until_cancelled(
                                         "debounce forwarder retired before its bucket was delivered"
                                     );
                                     debounce_buckets.remove(&debounce_key);
-                                    let (rx, permit, attachments) = returned.0;
+                                    // The follow-up becomes its own turn:
+                                    // restore its attachments; its own ID
+                                    // needs no merged-ID carry.
+                                    let (rx, permit, _merged_id, attachments) = returned.0;
                                     msg.attachments = attachments;
                                     (rx, permit)
                                 }
@@ -14719,6 +15375,27 @@ fn one_shot_channel_workspace_dir(config: &Config, channel_type: &str, alias: &s
     config.channel_workspace_dir(&format!("{channel_type}.{alias}"))
 }
 
+/// `html_image_domains` of `[channels.email.<alias>]`, read from the live
+/// config at each send. An alias that is no longer configured allows no
+/// remote images.
+#[cfg(feature = "channel-email")]
+fn live_email_image_domains(
+    config_arc: &zeroclaw_config::live::LiveConfigHandle,
+    alias: &str,
+) -> Arc<dyn Fn() -> Vec<String> + Send + Sync> {
+    let cfg_arc = config_arc.clone();
+    let alias = alias.to_string();
+    Arc::new(move || {
+        cfg_arc
+            .read()
+            .channels
+            .email
+            .get(&alias)
+            .map(|email| email.html_image_domains.clone())
+            .unwrap_or_default()
+    })
+}
+
 #[cfg(feature = "channel-slack")]
 fn slack_thread_context_max_messages_resolver(
     config_arc: &zeroclaw_config::live::LiveConfigHandle,
@@ -14769,8 +15446,9 @@ impl std::fmt::Display for UnknownChannelId {
         write!(
             f,
             "Unknown channel '{channel_id}'. Supported: telegram, discord, slack, mattermost, \
-            signal, matrix, whatsapp, qq, lark, feishu, dingtalk, wecom, wecom_ws, nextcloud_talk, \
-            linq, email, gmail_push, git, twitter, mochat, imessage, line, voice-call"
+            msteams, zulip, signal, matrix, whatsapp, qq, lark, feishu, dingtalk, wecom, wecom_ws, \
+            nextcloud_talk, linq, sendblue, email, gmail_push, git, twitter, mochat, imessage, line, \
+            voice-call"
         )
     }
 }
@@ -14808,7 +15486,9 @@ fn build_channel_by_id(
             feature = "channel-mattermost",
             feature = "channel-mochat",
             feature = "channel-nextcloud",
+            feature = "channel-msteams",
             feature = "channel-qq",
+            feature = "channel-sendblue",
             feature = "channel-signal",
             feature = "channel-slack",
             feature = "channel-telegram",
@@ -14818,6 +15498,7 @@ fn build_channel_by_id(
             feature = "channel-wechat",
             feature = "channel-wecom",
             feature = "channel-wecom-ws",
+            feature = "channel-zulip",
             feature = "whatsapp-web"
         )),
         expect(
@@ -14896,7 +15577,8 @@ fn build_channel_by_id(
                 .with_workspace_dir(workspace_dir)
                 .with_per_user_session(tg.per_user_session)
                 .with_approval_timeout_secs(tg.approval_timeout_secs)
-                .with_rich_messages(tg.rich_messages),
+                .with_rich_messages(tg.rich_messages)
+                .with_send_transcript(tg.send_transcript),
             ))
         }
         #[cfg(not(feature = "channel-telegram"))]
@@ -15022,6 +15704,7 @@ fn build_channel_by_id(
                     mm.mention_only.unwrap_or(false),
                 )
                 .with_team_ids(mm.team_ids.clone())
+                .with_attachment_config(config_arc.clone(), &config)
                 .with_discover_dms(mm.discover_dms.unwrap_or(true))
                 .with_listen_mode(mm.listen_mode)
                 .with_approval_timeout_secs(mm.approval_timeout_secs)
@@ -15031,6 +15714,68 @@ fn build_channel_by_id(
         #[cfg(not(feature = "channel-mattermost"))]
         "mattermost" => {
             anyhow::bail!("Mattermost channel requires the `channel-mattermost` feature");
+        }
+        #[cfg(feature = "channel-msteams")]
+        "msteams" => {
+            config
+                .channels
+                .msteams
+                .get("default")
+                .context("Microsoft Teams channel is not configured")?;
+            let alias = "default".to_string();
+            let config_resolver: crate::msteams::ConfigResolver = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.clone();
+                Arc::new(move || cfg_arc.read().channels.msteams.get(&alias).cloned())
+            };
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.clone();
+                Arc::new(move || cfg_arc.read().channel_external_peers("msteams", &alias))
+            };
+            Ok(Arc::new(MsTeamsChannel::new(
+                alias,
+                config_resolver,
+                peer_resolver,
+            )))
+        }
+        #[cfg(not(feature = "channel-msteams"))]
+        "msteams" => {
+            anyhow::bail!("Microsoft Teams channel requires the `channel-msteams` feature");
+        }
+        #[cfg(feature = "channel-zulip")]
+        "zulip" => {
+            let zc = config
+                .channels
+                .zulip
+                .get("default")
+                .context("Zulip channel is not configured")?;
+            let alias = "default".to_string();
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.clone();
+                Arc::new(move || cfg_arc.read().channel_external_peers("zulip", &alias))
+            };
+            Ok(Arc::new(
+                ZulipChannel::new(
+                    zc.site.clone(),
+                    zc.email.clone(),
+                    zc.api_key.clone(),
+                    alias,
+                    peer_resolver,
+                    zc.mention_only.unwrap_or(false),
+                )
+                .with_stream_ids(&zc.stream_ids)?
+                .with_proxy_url(zc.proxy_url.clone())
+                .with_dm_enabled(zc.dm_enabled.unwrap_or(true))
+                .with_agent_topic_prefixes(zulip_agent_topic_prefixes(config_arc, "default"))
+                .with_tls_ca_cert_path(zc.tls_ca_cert_path.as_deref())?
+                .with_approval_timeout_secs(zc.approval_timeout_secs),
+            ))
+        }
+        #[cfg(not(feature = "channel-zulip"))]
+        "zulip" => {
+            anyhow::bail!("Zulip channel requires the `channel-zulip` feature");
         }
         #[cfg(feature = "channel-signal")]
         "signal" => {
@@ -15111,7 +15856,7 @@ fn build_channel_by_id(
                             if !config.tts.enabled {
                                 return None;
                             }
-                            let owner = resolve_agent_tts_owner(&config, &tts_channel_key);
+                            let owner = resolve_channel_owner(&config, &tts_channel_key);
                             Some(zeroclaw_providers::tts::TtsManager::from_config_for_agent(
                                 &config,
                                 owner.as_deref(),
@@ -15212,6 +15957,31 @@ fn build_channel_by_id(
                     let alias = alias.clone();
                     Arc::new(move || cfg_arc.read().channel_external_peers("lark", &alias))
                 };
+                let ack_emoji_resolver: Arc<dyn Fn() -> String + Send + Sync> = {
+                    let cfg_arc = config_arc.clone();
+                    let alias = alias.clone();
+                    Arc::new(move || {
+                        resolve_channel_ack_emojis(&cfg_arc.read(), "lark", Some(&alias))
+                            .in_progress
+                    })
+                };
+                let attachment_limits_resolver: Arc<
+                    dyn Fn() -> crate::lark::LarkAttachmentLimits + Send + Sync,
+                > = {
+                    let cfg_arc = config_arc.clone();
+                    let alias = alias.clone();
+                    Arc::new(move || {
+                        let guard = cfg_arc.read();
+                        match guard.channels.lark.get(&alias) {
+                            Some(cfg) => crate::lark::LarkAttachmentLimits::from_optional(
+                                cfg.max_image_bytes,
+                                cfg.max_file_bytes,
+                                cfg.max_audio_bytes,
+                            ),
+                            None => crate::lark::LarkAttachmentLimits::default(),
+                        }
+                    })
+                };
                 Ok(Arc::new(
                     LarkChannel::from_config(lk, alias, peer_resolver)
                         .with_workspace_dir(one_shot_channel_workspace_dir(
@@ -15222,6 +15992,8 @@ fn build_channel_by_id(
                         .with_ack_reactions(
                             lk.ack_reactions.unwrap_or(config.channels.ack_reactions),
                         )
+                        .with_ack_emoji_resolver(ack_emoji_resolver)
+                        .with_attachment_limits_resolver(attachment_limits_resolver)
                         .with_streaming(lk.stream_mode, lk.draft_update_interval_ms),
                 ))
             }
@@ -15250,7 +16022,11 @@ fn build_channel_by_id(
                     alias,
                     peer_resolver,
                 )
-                .with_proxy_url(dt.proxy_url.clone()),
+                .with_proxy_url(dt.proxy_url.clone())
+                .with_ack_reactions_resolver({
+                    let cfg_arc = config_arc.clone();
+                    Arc::new(move || cfg_arc.read().channels.ack_reactions)
+                }),
             ))
         }
         #[cfg(not(feature = "channel-dingtalk"))]
@@ -15347,7 +16123,7 @@ fn build_channel_by_id(
                     peer_resolver,
                     wc.api_base_url.clone(),
                     wc.cdn_base_url.clone(),
-                    Some(WeChatChannel::resolve_state_dir(wc.state_dir.as_deref())),
+                    Some(WeChatChannel::instance_state_dir(&config, "default")),
                     wc.text_format,
                 )?
                 .with_persistence_authority(authority.clone())
@@ -15446,6 +16222,62 @@ fn build_channel_by_id(
         x if x.starts_with("linq") => {
             anyhow::bail!("Linq channel requires the `channel-linq` feature");
         }
+        #[cfg(feature = "channel-sendblue")]
+        "sendblue" => {
+            let sb = config
+                .channels
+                .sendblue
+                .get("default")
+                .context("Sendblue channel is not configured")?;
+            let alias = "default".to_string();
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.clone();
+                Arc::new(move || cfg_arc.read().channel_external_peers("sendblue", &alias))
+            };
+            Ok(Arc::new(
+                SendblueChannel::with_poll_interval(
+                    sb.api_key_id.clone(),
+                    sb.api_secret_key.clone(),
+                    sb.from_number.clone(),
+                    alias,
+                    peer_resolver,
+                    SendblueChannel::poll_interval_from_secs(sb.poll_interval_secs),
+                )
+                .with_read_receipts(sb.read_receipts),
+            ))
+        }
+        #[cfg(feature = "channel-sendblue")]
+        x if x.starts_with("sendblue.") => {
+            let alias = x
+                .strip_prefix("sendblue.")
+                .context("invalid sendblue channel id")?;
+            let sb = config
+                .channels
+                .sendblue
+                .get(alias)
+                .with_context(|| format!("Sendblue alias '{alias}' not configured"))?;
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.to_string();
+                Arc::new(move || cfg_arc.read().channel_external_peers("sendblue", &alias))
+            };
+            Ok(Arc::new(
+                SendblueChannel::with_poll_interval(
+                    sb.api_key_id.clone(),
+                    sb.api_secret_key.clone(),
+                    sb.from_number.clone(),
+                    alias.to_string(),
+                    peer_resolver,
+                    SendblueChannel::poll_interval_from_secs(sb.poll_interval_secs),
+                )
+                .with_read_receipts(sb.read_receipts),
+            ))
+        }
+        #[cfg(not(feature = "channel-sendblue"))]
+        x if x.starts_with("sendblue") => {
+            anyhow::bail!("Sendblue channel requires the `channel-sendblue` feature");
+        }
         #[cfg(feature = "channel-email")]
         "email" => {
             let em = config
@@ -15459,11 +16291,11 @@ fn build_channel_by_id(
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("email", &alias))
             };
-            Ok(Arc::new(EmailChannel::new(
-                em.clone(),
-                alias,
-                peer_resolver,
-            )))
+            let image_domains = live_email_image_domains(config_arc, &alias);
+            Ok(Arc::new(
+                EmailChannel::new(em.clone(), alias, peer_resolver)
+                    .with_html_image_domains_resolver(image_domains),
+            ))
         }
         #[cfg(not(feature = "channel-email"))]
         "email" => {
@@ -15704,9 +16536,16 @@ pub async fn send_channel_message(
         Err(err)
             if channel_id.contains('.') && err.downcast_ref::<UnknownChannelId>().is_some() =>
         {
-            deliver_announcement(config, channel_id, recipient, None, message)
-                .await
-                .with_context(|| format!("Failed to send message via {channel_id}"))?;
+            deliver_announcement(
+                config,
+                channel_id,
+                recipient,
+                None,
+                zeroclaw_api::channel::LinkUnfurl::default(),
+                message,
+            )
+            .await
+            .with_context(|| format!("Failed to send message via {channel_id}"))?;
             println!("Message sent via {channel_id}.");
             return Ok(());
         }
@@ -16271,19 +17110,15 @@ fn build_configured_discord_channel(
     configure_discord_transcription(channel, config, &channel_key)
 }
 
-/// Resolve the enabled agent that owns `channel_key`, for binding that agent's
-/// `tts_provider`. Shares [`build_owner_by_channel_key`] with message dispatch
-/// and with [`resolve_agent_transcription_provider`], so synthesis can never
-/// select a different owner than the one the router delivers to: with two
-/// enabled agents bound to the same channel, sorted last-writer-wins picks one
-/// answer for both.
+/// Use the same ownership decision as dispatch for both bound and legacy
+/// channels, including sorted last-writer-wins for duplicate bindings.
 ///
 /// Returns `None` when no enabled agent owns the channel, which
 /// [`zeroclaw_providers::tts::TtsManager::from_config_for_agent`] treats as "fall back to
 /// the runtime-active agent" — collapsing that to an empty string would
 /// silently drop the fallback.
-#[cfg(feature = "channel-matrix")]
-fn resolve_agent_tts_owner(config: &Config, channel_key: &str) -> Option<String> {
+#[cfg(any(feature = "channel-matrix", feature = "channel-mattermost"))]
+pub(crate) fn resolve_channel_owner(config: &Config, channel_key: &str) -> Option<String> {
     let enabled_agents = enabled_agent_aliases(config);
     build_owner_by_channel_key(config, &enabled_agents, &[channel_key.to_string()])
         .get(channel_key)
@@ -16363,7 +17198,7 @@ pub(crate) fn build_configured_matrix_channel(
             if !config.tts.enabled {
                 return None;
             }
-            let owner = resolve_agent_tts_owner(&config, &tts_channel_key);
+            let owner = resolve_channel_owner(&config, &tts_channel_key);
             Some(zeroclaw_providers::tts::TtsManager::from_config_for_agent(
                 &config,
                 owner.as_deref(),
@@ -16389,6 +17224,8 @@ fn collect_configured_channels(
     collect_configured_channels_with_authority(
         config_arc,
         &authority,
+        #[cfg(feature = "channel-mattermost")]
+        None,
         matrix_skip_context,
         tool_specs,
         sop_engine,
@@ -16400,6 +17237,7 @@ fn collect_configured_channels(
 fn collect_configured_channels_with_authority(
     config_arc: &zeroclaw_config::live::LiveConfigHandle,
     authority: &zeroclaw_runtime::LiveConfigAuthority,
+    #[cfg(feature = "channel-mattermost")] dispatch_config: Option<&Config>,
     matrix_skip_context: &str,
     tool_specs: &[(String, String)],
     sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
@@ -16429,8 +17267,10 @@ fn collect_configured_channels_with_authority(
             feature = "channel-mochat",
             feature = "channel-nextcloud",
             feature = "channel-notion",
+            feature = "channel-msteams",
             feature = "channel-qq",
             feature = "channel-reddit",
+            feature = "channel-sendblue",
             feature = "channel-signal",
             feature = "channel-slack",
             feature = "channel-telegram",
@@ -16442,6 +17282,7 @@ fn collect_configured_channels_with_authority(
             feature = "channel-wecom-ws",
             feature = "channel-whatsapp-cloud",
             feature = "channel-xmpp",
+            feature = "channel-zulip",
             feature = "voice-wake",
             feature = "whatsapp-web"
         )),
@@ -16547,7 +17388,8 @@ fn collect_configured_channels_with_authority(
                     .with_tool_command_specs(tool_specs.to_vec())
                     .with_per_user_session(tg.per_user_session)
                     .with_approval_timeout_secs(tg.approval_timeout_secs)
-                    .with_rich_messages(tg.rich_messages),
+                    .with_rich_messages(tg.rich_messages)
+                    .with_send_transcript(tg.send_transcript),
                 ),
                 tg,
             ),
@@ -16732,6 +17574,9 @@ fn collect_configured_channels_with_authority(
                         mm.mention_only.unwrap_or(false),
                     )
                     .with_team_ids(mm.team_ids.clone())
+                    // Supervised dispatch selected its workspace before provider
+                    // warmup. A one-shot collector has only the current guard.
+                    .with_attachment_config(config_arc.clone(), dispatch_config.unwrap_or(&config))
                     .with_discover_dms(mm.discover_dms.unwrap_or(true))
                     .with_proxy_url(mm.proxy_url.clone())
                     .with_transcription_manager(
@@ -16747,6 +17592,67 @@ fn collect_configured_channels_with_authority(
         });
     }
 
+    #[cfg(feature = "channel-zulip")]
+    for (alias, zc) in &config.channels.zulip {
+        if !active_channel_aliases.contains(&format!("zulip.{alias}")) {
+            continue;
+        }
+        if !zc.enabled {
+            continue;
+        }
+        let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || cfg_arc.read().channel_external_peers("zulip", &alias))
+        };
+        let built = ZulipChannel::new(
+            zc.site.clone(),
+            zc.email.clone(),
+            zc.api_key.clone(),
+            alias.clone(),
+            peer_resolver,
+            zc.mention_only.unwrap_or(false),
+        )
+        .with_stream_ids(&zc.stream_ids)
+        .map(|c| {
+            c.with_proxy_url(zc.proxy_url.clone())
+                .with_dm_enabled(zc.dm_enabled.unwrap_or(true))
+                .with_agent_topic_prefixes(zulip_agent_topic_prefixes(config_arc, alias))
+        })
+        .and_then(|c| c.with_tls_ca_cert_path(zc.tls_ca_cert_path.as_deref()));
+        let channel = match built {
+            Ok(channel) => channel.with_approval_timeout_secs(zc.approval_timeout_secs),
+            Err(error) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(
+                            ::serde_json::json!({"alias": alias, "error": format!("{error:#}")})
+                        ),
+                    "Zulip channel skipped: invalid configuration"
+                );
+                continue;
+            }
+        };
+        channels.push(ConfiguredChannel {
+            display_name: "Zulip",
+            alias: Some(alias.clone()),
+            channel: crate::paced_channel::PacedChannel::wrap(Arc::new(channel), zc),
+        });
+    }
+
+    #[cfg(not(feature = "channel-zulip"))]
+    if !config.channels.zulip.is_empty() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            "Zulip channel is configured but this build was compiled without \
+             `channel-zulip`; skipping Zulip."
+        );
+    }
+
     #[cfg(not(feature = "channel-mattermost"))]
     if !config.channels.mattermost.is_empty() {
         ::zeroclaw_log::record!(
@@ -16755,6 +17661,49 @@ fn collect_configured_channels_with_authority(
                 .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
             "Mattermost channel is configured but this build was compiled without \
              `channel-mattermost`; skipping Mattermost."
+        );
+    }
+
+    #[cfg(feature = "channel-msteams")]
+    for (alias, ms) in &config.channels.msteams {
+        if !active_channel_aliases.contains(&format!("msteams.{alias}")) {
+            continue;
+        }
+        if !ms.enabled {
+            continue;
+        }
+        let config_resolver: crate::msteams::ConfigResolver = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || cfg_arc.read().channels.msteams.get(&alias).cloned())
+        };
+        let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || cfg_arc.read().channel_external_peers("msteams", &alias))
+        };
+        channels.push(ConfiguredChannel {
+            display_name: "Microsoft Teams",
+            alias: Some(alias.clone()),
+            channel: crate::paced_channel::PacedChannel::wrap(
+                Arc::new(MsTeamsChannel::new(
+                    alias.clone(),
+                    config_resolver,
+                    peer_resolver,
+                )),
+                ms,
+            ),
+        });
+    }
+
+    #[cfg(not(feature = "channel-msteams"))]
+    if !config.channels.msteams.is_empty() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            "Microsoft Teams channel is configured but this build was compiled without \
+             `channel-msteams`; skipping Microsoft Teams."
         );
     }
 
@@ -17088,6 +18037,47 @@ fn collect_configured_channels_with_authority(
         );
     }
 
+    #[cfg(feature = "channel-sendblue")]
+    for (alias, sb) in &config.channels.sendblue {
+        if !active_channel_aliases.contains(&format!("sendblue.{alias}")) {
+            continue;
+        }
+        if !sb.enabled {
+            continue;
+        }
+        let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || cfg_arc.read().channel_external_peers("sendblue", &alias))
+        };
+        channels.push(ConfiguredChannel {
+            display_name: "Sendblue",
+            alias: Some(alias.clone()),
+            channel: Arc::new(
+                SendblueChannel::with_poll_interval(
+                    sb.api_key_id.clone(),
+                    sb.api_secret_key.clone(),
+                    sb.from_number.clone(),
+                    alias.clone(),
+                    peer_resolver,
+                    SendblueChannel::poll_interval_from_secs(sb.poll_interval_secs),
+                )
+                .with_read_receipts(sb.read_receipts),
+            ),
+        });
+    }
+
+    #[cfg(not(feature = "channel-sendblue"))]
+    if !config.channels.sendblue.is_empty() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            "Sendblue channel is configured but this build was compiled without \
+             `channel-sendblue`; skipping Sendblue."
+        );
+    }
+
     #[cfg(feature = "channel-nextcloud")]
     for (alias, nc) in &config.channels.nextcloud_talk {
         if !active_channel_aliases.contains(&format!("nextcloud_talk.{alias}")) {
@@ -17156,6 +18146,7 @@ fn collect_configured_channels_with_authority(
                 Arc::new(move || cfg_arc.read().channel_external_peers("email", &alias))
             };
             let mut channel = EmailChannel::new(email_cfg.clone(), alias.clone(), peer_resolver)
+                .with_html_image_domains_resolver(live_email_image_domains(config_arc, alias))
                 .with_workspace_dir(config.channel_workspace_dir(&format!("email.{alias}")));
             if email_cfg.oauth2.is_some() {
                 channel = channel.with_auth_service(auth_service.clone());
@@ -17324,7 +18315,37 @@ fn collect_configured_channels_with_authority(
             let alias = alias.clone();
             Arc::new(move || cfg_arc.read().channel_external_peers("lark", &alias))
         };
+        // Resolve the inbound fast-ack emoji from the canonical live config
+        // per message, so a published change reaches the channel without a
+        // rebuild and the orchestrator withdraws exactly what it added.
+        let ack_emoji_resolver: Arc<dyn Fn() -> String + Send + Sync> = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || {
+                resolve_channel_ack_emojis(&cfg_arc.read(), "lark", Some(&alias)).in_progress
+            })
+        };
         let display_name = if lk.use_feishu { "Feishu" } else { "Lark" };
+        // Resolve inbound attachment byte limits from canonical live config
+        // per download, matching `ack_emoji_resolver`, so published changes
+        // take effect without rebuilding or restarting the channel handle.
+        let attachment_limits_resolver: Arc<
+            dyn Fn() -> crate::lark::LarkAttachmentLimits + Send + Sync,
+        > = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || {
+                let guard = cfg_arc.read();
+                match guard.channels.lark.get(&alias) {
+                    Some(cfg) => crate::lark::LarkAttachmentLimits::from_optional(
+                        cfg.max_image_bytes,
+                        cfg.max_file_bytes,
+                        cfg.max_audio_bytes,
+                    ),
+                    None => crate::lark::LarkAttachmentLimits::default(),
+                }
+            })
+        };
         channels.push(ConfiguredChannel {
             display_name,
             alias: Some(alias.clone()),
@@ -17334,6 +18355,8 @@ fn collect_configured_channels_with_authority(
                     .with_approval_timeout_secs(lk.approval_timeout_secs)
                     .with_per_user_session(lk.per_user_session)
                     .with_ack_reactions(lk.ack_reactions.unwrap_or(config.channels.ack_reactions))
+                    .with_ack_emoji_resolver(ack_emoji_resolver)
+                    .with_attachment_limits_resolver(attachment_limits_resolver)
                     .with_streaming(lk.stream_mode, lk.draft_update_interval_ms)
                     .with_transcription_manager(
                         config.transcription.clone(),
@@ -17426,7 +18449,11 @@ fn collect_configured_channels_with_authority(
                     alias.clone(),
                     peer_resolver,
                 )
-                .with_proxy_url(dt.proxy_url.clone()),
+                .with_proxy_url(dt.proxy_url.clone())
+                .with_ack_reactions_resolver({
+                    let cfg_arc = config_arc.clone();
+                    Arc::new(move || cfg_arc.read().channels.ack_reactions)
+                }),
             ),
         });
     }
@@ -17733,9 +18760,7 @@ fn collect_configured_channels_with_authority(
             peer_resolver,
             wechat.api_base_url.clone(),
             wechat.cdn_base_url.clone(),
-            Some(WeChatChannel::resolve_state_dir(
-                wechat.state_dir.as_deref(),
-            )),
+            Some(WeChatChannel::instance_state_dir(&config, alias)),
             text_format_resolver,
         ) {
             Ok(channel) => {
@@ -18371,6 +19396,9 @@ async fn assemble_channel_agent_tools(
             => async {
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::assemble(
                     zeroclaw_runtime::tools::scoped::ScopedAssembly {
+                        // Channel ingress: unattended by definition, even
+                        // when the daemon runs in a foreground terminal.
+                        interactive: false,
                         config,
                         agent_alias,
                         security,
@@ -18568,7 +19596,12 @@ fn hydrate_session_transcript(
 
     let mut orphan_closed = false;
     if msgs.last().is_some_and(|msg| msg.role == "user") {
-        let closure = ChatMessage::assistant("[Session interrupted — not continuing this request]");
+        // The existing user row remains the authoritative request. This records
+        // the missing final result; it does not establish whether tools ran,
+        // replay the turn, or claim a notification was delivered to the channel.
+        let closure = ChatMessage::assistant(zeroclaw_runtime::i18n::get_required_cli_string(
+            "channel-runtime-interrupted-request",
+        ));
         if let Err(e) = store.append(session_key, &closure) {
             ::zeroclaw_log::record!(
                 DEBUG,
@@ -19169,6 +20202,8 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                 collect_configured_channels_with_authority(
                     &config_arc,
                     &authority,
+                    #[cfg(feature = "channel-mattermost")]
+                    Some(&config),
                     "runtime startup",
                     &tool_specs,
                     sop_engine.clone(),
@@ -19210,6 +20245,19 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                                 .is_some_and(|ns| ns.effective_ack_reactions())
                         })
                     };
+                    let inbox_relays: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                        let cfg_arc = config_arc.clone();
+                        let alias = alias.clone();
+                        Arc::new(move || {
+                            cfg_arc
+                                .read()
+                                .channels
+                                .nostr
+                                .get(&alias)
+                                .map(|ns| ns.inbox_relays.clone())
+                                .unwrap_or_default()
+                        })
+                    };
                     configured_channels.push(ConfiguredChannel {
                         display_name: "Nostr",
                         alias: Some(alias.clone()),
@@ -19217,6 +20265,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                             NostrChannel::new(&private_key, relays, alias, peer_resolver)
                                 .await?
                                 .with_ack_reactions(ack_reactions)
+                                .with_inbox_relays(inbox_relays)
                                 .with_data_dir(nostr_data_dir.clone()),
                         ),
                     });
@@ -19389,7 +20438,6 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             temperature,
             auto_save_memory: config.memory.auto_save,
             max_tool_iterations: config.effective_max_tool_iterations(agent_alias.as_str()),
-            min_relevance_score: config.memory.min_relevance_score,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
@@ -19695,7 +20743,36 @@ pub async fn deliver_announcement(
     channel: &str,
     target: &str,
     thread_id: Option<String>,
+    unfurl: zeroclaw_api::channel::LinkUnfurl,
     output: &str,
+) -> anyhow::Result<()> {
+    deliver_announcement_addressed(
+        config,
+        channel,
+        target,
+        thread_id,
+        unfurl,
+        output,
+        zeroclaw_api::channel::PeerAddressing::Direct,
+    )
+    .await
+}
+
+/// [`deliver_announcement`] for a recipient that is, or stands in for, an
+/// external peer. The delivering channel's
+/// [`Channel::supports_peer_routes`]
+/// declaration is checked before anything is sent; a refusal is returned as a
+/// [`PeerRouteError`](zeroclaw_api::channel::PeerRouteError) the caller can
+/// downcast. A routed message is posted for its peer, and the channel renders
+/// the mention.
+pub async fn deliver_announcement_addressed(
+    config: &zeroclaw_config::schema::Config,
+    channel: &str,
+    target: &str,
+    thread_id: Option<String>,
+    unfurl: zeroclaw_api::channel::LinkUnfurl,
+    output: &str,
+    addressing: zeroclaw_api::channel::PeerAddressing,
 ) -> anyhow::Result<()> {
     use zeroclaw_api::channel::SendMessage;
 
@@ -19706,7 +20783,13 @@ pub async fn deliver_announcement(
     );
     let safe_output = ensure_nonempty_channel_reply(safe_output, output, channel, target);
 
-    let make_msg = |s: &str| SendMessage::new(s, target).in_thread(thread_id.clone());
+    let make_msg = |ch: &dyn Channel, s: &str| -> anyhow::Result<SendMessage> {
+        let routed = addressing.check(ch.supports_peer_routes())?;
+        Ok(SendMessage::new(s, target)
+            .in_thread(thread_id.clone())
+            .with_unfurl(unfurl)
+            .with_routed_peer(routed))
+    };
 
     // Snapshot out of the sync RwLock before awaiting. Use the live
     // channel instance when available — critical for Matrix E2EE which
@@ -19719,7 +20802,7 @@ pub async fn deliver_announcement(
     if let Some(registry) = registry_snapshot
         && let Some(ch) = registry.get(channel.to_ascii_lowercase().as_str())
     {
-        return ch.send(&make_msg(&safe_output)).await;
+        return ch.send(&make_msg(ch.as_ref(), &safe_output)?).await;
     }
 
     let (raw_type, alias) = channel.split_once('.').ok_or_else(|| {
@@ -19754,7 +20837,7 @@ pub async fn deliver_announcement(
                     .with_api_base(tg.api_base_url.clone())
                     .with_rich_messages(tg.rich_messages)
                     .with_workspace_dir(config.channel_workspace_dir(channel));
-            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&ch, &safe_output)?).await?;
         }
         #[cfg(not(feature = "channel-telegram"))]
         "telegram" => {
@@ -19780,7 +20863,7 @@ pub async fn deliver_announcement(
             )
             .with_channel_ids(dc.channel_ids.clone())
             .with_workspace_dir(config.channel_workspace_dir(channel));
-            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&ch, &safe_output)?).await?;
         }
         #[cfg(not(feature = "channel-discord"))]
         "discord" => {
@@ -19811,7 +20894,7 @@ pub async fn deliver_announcement(
                 peer_resolver,
             )
             .with_workspace_dir(config.channel_workspace_dir(channel));
-            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&ch, &safe_output)?).await?;
         }
         #[cfg(not(feature = "channel-slack"))]
         "slack" => {
@@ -19838,7 +20921,7 @@ pub async fn deliver_announcement(
                 sg.ignore_stories,
             )
             .with_workspace_dir(config.channel_workspace_dir(channel));
-            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&ch, &safe_output)?).await?;
         }
         #[cfg(not(feature = "channel-signal"))]
         "signal" => {
@@ -19859,11 +20942,11 @@ pub async fn deliver_announcement(
                 peer_resolver,
                 wc.api_base_url.clone(),
                 wc.cdn_base_url.clone(),
-                Some(WeChatChannel::resolve_state_dir(wc.state_dir.as_deref())),
+                Some(WeChatChannel::instance_state_dir(config, alias)),
                 wc.text_format,
             )?
             .with_workspace_dir(config.channel_workspace_dir(channel));
-            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&ch, &safe_output)?).await?;
         }
         #[cfg(not(feature = "channel-wechat"))]
         "wechat" => {
@@ -19883,11 +20966,39 @@ pub async fn deliver_announcement(
             )
             .with_proxy_url(qq.proxy_url.clone())
             .with_workspace_dir(config.channel_workspace_dir(channel));
-            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&ch, &safe_output)?).await?;
         }
         #[cfg(not(feature = "channel-qq"))]
         "qq" => {
             anyhow::bail!("QQ channel requires the `channel-qq` feature");
+        }
+        #[cfg(feature = "channel-zulip")]
+        "zulip" => {
+            let zc = config
+                .channels
+                .zulip
+                .get(alias)
+                .ok_or_else(not_configured)?;
+            let peers = config.channel_external_peers("zulip", alias);
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
+                Arc::new(move || peers.clone());
+            let ch = ZulipChannel::new(
+                zc.site.clone(),
+                zc.email.clone(),
+                zc.api_key.clone(),
+                alias,
+                peer_resolver,
+                zc.mention_only.unwrap_or(false),
+            )
+            .with_stream_ids(&zc.stream_ids)?
+            .with_proxy_url(zc.proxy_url.clone())
+            .with_dm_enabled(zc.dm_enabled.unwrap_or(true))
+            .with_tls_ca_cert_path(zc.tls_ca_cert_path.as_deref())?;
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&ch, &safe_output)?).await?;
+        }
+        #[cfg(not(feature = "channel-zulip"))]
+        "zulip" => {
+            anyhow::bail!("Zulip channel requires the `channel-zulip` feature");
         }
         #[cfg(feature = "channel-lark")]
         "lark" | "feishu" => {
@@ -19938,7 +21049,7 @@ pub async fn deliver_announcement(
                 .with_per_user_session(lk.per_user_session)
                 .with_ack_reactions(lk.ack_reactions.unwrap_or(config.channels.ack_reactions))
                 .with_streaming(lk.stream_mode, lk.draft_update_interval_ms);
-            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&ch, &safe_output)?).await?;
         }
         #[cfg(not(feature = "channel-lark"))]
         "lark" | "feishu" => {
@@ -19963,7 +21074,7 @@ pub async fn deliver_announcement(
                 wh.retry_base_delay_ms,
                 wh.retry_max_delay_ms,
             );
-            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&ch, &safe_output)?).await?;
         }
         #[cfg(not(feature = "channel-webhook"))]
         "webhook" => {
@@ -19988,7 +21099,7 @@ pub async fn deliver_announcement(
             let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
                 Arc::new(move || peers.clone());
             let ch = EmailChannel::new(em.clone(), alias.to_string(), peer_resolver);
-            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&ch, &safe_output)?).await?;
         }
         #[cfg(not(feature = "channel-email"))]
         "email" => {
@@ -20019,11 +21130,34 @@ pub async fn deliver_announcement(
                 allowed_groups_resolver,
             )
             .with_workspace_dir(config.channel_workspace_dir(&format!("whatsapp.{alias}")));
-            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&ch, &safe_output)?).await?;
         }
         #[cfg(not(feature = "whatsapp-web"))]
         "whatsapp" | "whatsapp-web" | "whatsapp_web" => {
             anyhow::bail!("WhatsApp channel requires the `whatsapp-web` feature");
+        }
+        #[cfg(feature = "channel-msteams")]
+        "msteams" => {
+            let ms = config
+                .channels
+                .msteams
+                .get(alias)
+                .ok_or_else(not_configured)?
+                .clone();
+            // One-shot delivery from a `&Config`, so the resolver serves this
+            // snapshot rather than reading a live handle the caller does not
+            // have. The listening channel keeps its own live resolver.
+            let config_resolver: crate::msteams::ConfigResolver =
+                Arc::new(move || Some(ms.clone()));
+            let peers = config.channel_external_peers("msteams", alias);
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
+                Arc::new(move || peers.clone());
+            let ch = MsTeamsChannel::new(alias.to_string(), config_resolver, peer_resolver);
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&ch, &safe_output)?).await?;
+        }
+        #[cfg(not(feature = "channel-msteams"))]
+        "msteams" => {
+            anyhow::bail!("Microsoft Teams channel requires the `channel-msteams` feature");
         }
         other => anyhow::bail!("unsupported delivery channel: {other}"),
     }
@@ -20032,12 +21166,14 @@ pub async fn deliver_announcement(
             feature = "channel-discord",
             feature = "channel-email",
             feature = "channel-lark",
+            feature = "channel-msteams",
             feature = "channel-qq",
             feature = "channel-signal",
             feature = "channel-slack",
             feature = "channel-telegram",
             feature = "channel-webhook",
             feature = "channel-wechat",
+            feature = "channel-zulip",
             feature = "whatsapp-web"
         )),
         expect(
@@ -20122,7 +21258,6 @@ fn concurrent_persist_lock_serialization() {
         temperature: Some(0.0),
         auto_save_memory: false,
         max_tool_iterations: 5,
-        min_relevance_score: 0.0,
         conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
             std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
         ))),
@@ -20137,10 +21272,12 @@ fn concurrent_persist_lock_serialization() {
         scope_overrides: Arc::new(Mutex::new(HashMap::new())),
         reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
         interrupt_on_new_message: InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: false,
             slack: false,
             discord: false,
             mattermost: false,
+            msteams: false,
             matrix: false,
             whatsapp: false,
         },
@@ -20305,7 +21442,6 @@ fn test_channel_ctx_with_backend(
         temperature: Some(0.0),
         auto_save_memory: false,
         max_tool_iterations: 5,
-        min_relevance_score: 0.0,
         conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
             std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
         ))),
@@ -20320,10 +21456,12 @@ fn test_channel_ctx_with_backend(
         scope_overrides: Arc::new(Mutex::new(HashMap::new())),
         reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
         interrupt_on_new_message: InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: false,
             slack: false,
             discord: false,
             mattermost: false,
+            msteams: false,
             matrix: false,
             whatsapp: false,
         },
@@ -20429,7 +21567,6 @@ fn test_channel_ctx_with_backend_channel_and_provider(
         temperature: Some(0.0),
         auto_save_memory: false,
         max_tool_iterations: 5,
-        min_relevance_score: 0.0,
         conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
             std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
         ))),
@@ -20444,10 +21581,12 @@ fn test_channel_ctx_with_backend_channel_and_provider(
         scope_overrides: Arc::new(Mutex::new(HashMap::new())),
         reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
         interrupt_on_new_message: InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: false,
             slack: false,
             discord: false,
             mattermost: false,
+            msteams: false,
             matrix: false,
             whatsapp: false,
         },
@@ -22398,6 +23537,275 @@ fn bound_load_reports_an_unverifiable_history() {
     );
 }
 
+/// A store can fail after it has already changed the transcript. The cache
+/// then mirrors what the transcript holds, learned by reading it back, and
+/// the error says how much stayed. The transcript is longer than the cache
+/// throughout, and the exchange repeats one already recorded, so neither the
+/// cache's length nor the transcript's tail could be the measure.
+#[cfg(test)]
+#[test]
+fn bound_exchange_reconciles_a_failure_after_mutation() {
+    use std::sync::Mutex as StdMutex;
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_providers::ChatMessage;
+
+    /// Writes the reply of an exchange, then reports a failure anyway (a
+    /// metadata update failing after the insert). A lone message is refused
+    /// before anything is written.
+    struct MutatesThenFails {
+        messages: StdMutex<Vec<ChatMessage>>,
+    }
+    impl SessionBackend for MutatesThenFails {
+        fn load(&self, _key: &str) -> Vec<ChatMessage> {
+            self.messages.lock().unwrap().clone()
+        }
+        fn append(&self, _key: &str, msg: &ChatMessage) -> std::io::Result<()> {
+            if msg.role == "user" && msg.content.starts_with("[cron:job-2") {
+                return Err(std::io::Error::other("write refused"));
+            }
+            let mut messages = self.messages.lock().unwrap();
+            messages.push(msg.clone());
+            if msg.role == "assistant" {
+                return Err(std::io::Error::other(
+                    "metadata update failed after the insert",
+                ));
+            }
+            Ok(())
+        }
+        fn append_exchange(&self, key: &str, messages: &[ChatMessage]) -> std::io::Result<()> {
+            // No transaction: the default's take-back is refused too, so
+            // both messages stay although the second reported an error.
+            for message in messages {
+                self.append(key, message)?;
+            }
+            Ok(())
+        }
+        fn remove_last(&self, _key: &str) -> std::io::Result<bool> {
+            Err(std::io::Error::other("delete refused"))
+        }
+        fn list_sessions(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn get_session_trim_breadcrumb(&self, _key: &str) -> std::io::Result<Option<bool>> {
+            Ok(Some(false))
+        }
+    }
+
+    fn older_transcript() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::user("older"),
+            ChatMessage::assistant("older reply"),
+            ChatMessage::user("recent"),
+        ]
+    }
+
+    // The transcript already holds more than the cache does, as it does once
+    // the cache has been capped.
+    let backend = Arc::new(MutatesThenFails {
+        messages: StdMutex::new(older_transcript()),
+    });
+    let ctx = test_channel_ctx_with_backend(backend.clone());
+    let sender = "bound_exchange_after_mutation_key";
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(sender.to_string(), vec![ChatMessage::user("recent")]);
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(sender.to_string(), false);
+
+    let result = append_bound_exchange(
+        ctx.as_ref(),
+        sender,
+        &[
+            ChatMessage::user("[cron:job-1 reminder] Remind me"),
+            ChatMessage::assistant("Reminder sent."),
+        ],
+    );
+    let error = result.expect_err("the failure must be reported");
+    assert!(error.to_string().contains("kept its first 2"), "{error:#}");
+
+    let durable = backend.load(sender);
+    let cached = ctx
+        .conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(sender)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(durable.len(), 5);
+    assert_eq!(
+        cached.len(),
+        3,
+        "the cache gained exactly what the store kept"
+    );
+    assert_eq!(cached[1].content, "[cron:job-1 reminder] Remind me");
+    assert_eq!(cached[2].content, "Reminder sent.");
+
+    // A store that kept nothing of the exchange leaves the cache as it was,
+    // although the transcript is longer than the cache and already ends with
+    // this very exchange, recorded by an earlier firing of the same job.
+    let mut transcript = older_transcript();
+    transcript.push(ChatMessage::user("[cron:job-2 reminder] Remind me"));
+    transcript.push(ChatMessage::assistant("Reminder sent."));
+    let backend = Arc::new(MutatesThenFails {
+        messages: StdMutex::new(transcript),
+    });
+    let ctx = test_channel_ctx_with_backend(backend.clone());
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(sender.to_string(), vec![ChatMessage::user("recent")]);
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(sender.to_string(), false);
+
+    let error = append_bound_exchange(
+        ctx.as_ref(),
+        sender,
+        &[
+            ChatMessage::user("[cron:job-2 reminder] Remind me"),
+            ChatMessage::assistant("Reminder sent."),
+        ],
+    )
+    .expect_err("the failure must be reported");
+    assert!(error.to_string().contains("nothing kept"), "{error:#}");
+    assert_eq!(backend.load(sender).len(), 5);
+    let cached = ctx
+        .conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(sender)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(cached.len(), 1, "nothing landed, so nothing is mirrored");
+}
+
+/// A store that declares its exchange write atomic is never read around it:
+/// success mirrors the whole exchange, and a failure means nothing landed, so
+/// nothing is mirrored and the error says so.
+#[cfg(test)]
+#[test]
+fn bound_exchange_on_an_atomic_store_skips_the_read_back() {
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_providers::ChatMessage;
+
+    /// Lands an exchange whole, or refuses it before writing anything, and
+    /// counts every read of the transcript.
+    struct AtomicStore {
+        messages: StdMutex<Vec<ChatMessage>>,
+        reads: AtomicUsize,
+        refuse: AtomicBool,
+    }
+    impl SessionBackend for AtomicStore {
+        fn load(&self, _key: &str) -> Vec<ChatMessage> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.messages.lock().unwrap().clone()
+        }
+        fn try_load(&self, _key: &str) -> std::io::Result<Vec<ChatMessage>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.messages.lock().unwrap().clone())
+        }
+        fn append(&self, _key: &str, msg: &ChatMessage) -> std::io::Result<()> {
+            self.messages.lock().unwrap().push(msg.clone());
+            Ok(())
+        }
+        fn append_exchange(&self, _key: &str, messages: &[ChatMessage]) -> std::io::Result<()> {
+            if self.refuse.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("transaction rolled back"));
+            }
+            self.messages.lock().unwrap().extend_from_slice(messages);
+            Ok(())
+        }
+        fn append_exchange_is_atomic(&self) -> bool {
+            true
+        }
+        fn remove_last(&self, _key: &str) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn list_sessions(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn get_session_trim_breadcrumb(&self, _key: &str) -> std::io::Result<Option<bool>> {
+            Ok(Some(false))
+        }
+    }
+
+    let backend = Arc::new(AtomicStore {
+        messages: StdMutex::new(vec![
+            ChatMessage::user("older"),
+            ChatMessage::assistant("older reply"),
+            ChatMessage::user("recent"),
+        ]),
+        reads: AtomicUsize::new(0),
+        refuse: AtomicBool::new(false),
+    });
+    let ctx = test_channel_ctx_with_backend(backend.clone());
+    let sender = "bound_exchange_atomic_store_key";
+    ctx.conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(sender.to_string(), vec![ChatMessage::user("recent")]);
+    ctx.history_crumb_flags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(sender.to_string(), false);
+    let durable_len = || backend.messages.lock().unwrap().len();
+    let cached = || {
+        ctx.conversation_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peek(sender)
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    append_bound_exchange(
+        ctx.as_ref(),
+        sender,
+        &[
+            ChatMessage::user("[cron:job-1 reminder] Remind me"),
+            ChatMessage::assistant("Reminder sent."),
+        ],
+    )
+    .expect("the exchange lands");
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(durable_len(), 5);
+    let mirrored = cached();
+    assert_eq!(mirrored.len(), 3, "the cache mirrors the whole exchange");
+    assert_eq!(mirrored[1].content, "[cron:job-1 reminder] Remind me");
+    assert_eq!(mirrored[2].content, "Reminder sent.");
+
+    backend.refuse.store(true, Ordering::SeqCst);
+    let error = append_bound_exchange(
+        ctx.as_ref(),
+        sender,
+        &[
+            ChatMessage::user("[cron:job-2 reminder] Remind me"),
+            ChatMessage::assistant("Reminder sent."),
+        ],
+    )
+    .expect_err("the failure must be reported");
+    assert!(error.to_string().contains("nothing kept"), "{error:#}");
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(durable_len(), 5);
+    let contents = |messages: &[ChatMessage]| {
+        messages
+            .iter()
+            .map(|m| m.content.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        contents(&cached()),
+        contents(&mirrored),
+        "nothing landed, so nothing is mirrored"
+    );
+}
+
 /// An exchange lands whole or not at all. When the store rejects its second
 /// message, the first is taken back; when even that is impossible, the cache
 /// keeps exactly what the store kept. Either way the failure is reported.
@@ -22843,6 +24251,20 @@ fixture output",
         assert_eq!(ingress.source_class, SourceClass::External);
         assert_eq!(ingress.trust, TrustClass::Untrusted);
         assert_eq!(ingress.origin, TurnOrigin::Channel);
+        assert_eq!(ingress.thread_ts, None);
+    }
+
+    #[test]
+    fn channel_ingress_context_keeps_the_inbound_thread() {
+        let msg = ChannelMessage {
+            channel: "matrix".into(),
+            thread_ts: Some("$root:server".into()),
+            ..ChannelMessage::default()
+        };
+        assert_eq!(
+            channel_ingress_context(&msg).thread_ts.as_deref(),
+            Some("$root:server")
+        );
     }
 
     #[test]
@@ -23732,6 +25154,7 @@ fixture output",
             raw_estimated_tokens: 65_537,
             system_tokens: 0,
             tool_schema_tokens: 0,
+            window_is_compatibility_fallback: false,
         })
         .context("maximum context length; private provider diagnostics");
         assert!(!is_context_window_overflow_error(&error));
@@ -25076,6 +26499,7 @@ temperature = 0.3
             "wecom_ws.removed",
             "recipient",
             None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
             "message",
         )
         .await
@@ -25107,6 +26531,51 @@ temperature = 0.3
             .agents
             .insert("sales".into(), daemon_factory_agent(bindings, true));
         config
+    }
+
+    #[tokio::test]
+    async fn deliver_announcement_carries_unfurl_to_the_live_channel() {
+        let _serial = STARTUP_REGISTRY_TEST_LOCK.lock().await;
+        let previous = CRON_CHANNEL_REGISTRY
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let _restore = CronChannelRegistryRestore(previous);
+
+        let slack = Arc::new(SendMessageRecordingChannel {
+            channel_name: "slack",
+            ..SendMessageRecordingChannel::default()
+        });
+        let live: Arc<dyn Channel> = slack.clone();
+        let (_published, _lease) = publish_cron_channel_registry(&[ConfiguredChannel {
+            display_name: "Slack",
+            alias: Some("default".to_string()),
+            channel: live,
+        }]);
+        let unfurl = zeroclaw_api::channel::LinkUnfurl {
+            links: Some(false),
+            media: None,
+        };
+
+        deliver_announcement(
+            &Config::default(),
+            "slack.default",
+            "U123",
+            None,
+            unfurl,
+            "digest with https://example.com/page",
+        )
+        .await
+        .expect("delivery through the live channel succeeds");
+
+        let sent = slack.sent_messages.lock().await;
+        assert_eq!(
+            sent.len(),
+            1,
+            "exactly one message reaches the live channel"
+        );
+        assert_eq!(sent[0].recipient, "U123");
+        assert_eq!(sent[0].unfurl, unfurl);
     }
 
     #[tokio::test]
@@ -25158,6 +26627,96 @@ temperature = 0.3
             "channels the agent is not bound to stay out of its map"
         );
         assert!(live_channel_map_for_agent(&config, "unknown").is_empty());
+    }
+
+    /// Publish `recorder` as the live `chat.main` channel for the duration of a
+    /// test and deliver through it with `addressing`.
+    async fn deliver_addressed_via(
+        recorder: &Arc<SendMessageRecordingChannel>,
+        addressing: zeroclaw_api::channel::PeerAddressing,
+    ) -> anyhow::Result<()> {
+        let (_published, _lease) = publish_cron_channel_registry(&[ConfiguredChannel {
+            display_name: "Chat",
+            alias: Some("main".to_string()),
+            channel: Arc::clone(recorder) as Arc<dyn Channel>,
+        }]);
+        deliver_announcement_addressed(
+            &Config::default(),
+            "chat.main",
+            "333",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "body",
+            addressing,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn announcement_delivery_checks_the_channel_peer_route_declaration() {
+        use zeroclaw_api::channel::{PeerAddressing, PeerRouteError, RoutedPeer};
+        let _serial = STARTUP_REGISTRY_TEST_LOCK.lock().await;
+        let previous = CRON_CHANNEL_REGISTRY
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let _restore = CronChannelRegistryRestore(previous);
+        let routed = RoutedPeer {
+            peer: "111".to_string(),
+            mention: true,
+        };
+
+        let routes = Arc::new(SendMessageRecordingChannel {
+            channel_name: "chat",
+            peer_routes: true,
+            ..SendMessageRecordingChannel::default()
+        });
+        deliver_addressed_via(&routes, PeerAddressing::Routed(routed.clone()))
+            .await
+            .unwrap();
+        let err = deliver_addressed_via(&routes, PeerAddressing::Peer)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<PeerRouteError>(),
+            Some(&PeerRouteError::RouteRequired)
+        );
+        deliver_addressed_via(&routes, PeerAddressing::Direct)
+            .await
+            .unwrap();
+        {
+            let sent = routes.sent_messages.lock().await;
+            assert_eq!(sent.len(), 2, "the refused delivery sent nothing");
+            assert_eq!(sent[0].recipient, "333");
+            assert_eq!(sent[0].content, "body", "the channel renders the mention");
+            assert_eq!(sent[0].routed_peer, Some(routed.clone()));
+            assert_eq!(sent[0].allowed_mentions, Some(vec!["111".to_string()]));
+            assert_eq!(sent[1].routed_peer, None);
+            assert_eq!(
+                sent[1].allowed_mentions, None,
+                "an ordinary announcement keeps the channel's default handling"
+            );
+        }
+
+        let plain = Arc::new(SendMessageRecordingChannel {
+            channel_name: "chat",
+            ..SendMessageRecordingChannel::default()
+        });
+        let err = deliver_addressed_via(&plain, PeerAddressing::Routed(routed))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<PeerRouteError>(),
+            Some(&PeerRouteError::RoutesUnsupported),
+            "a route is never silently ignored"
+        );
+        deliver_addressed_via(&plain, PeerAddressing::Peer)
+            .await
+            .unwrap();
+        let sent = plain.sent_messages.lock().await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].recipient, "333");
+        assert_eq!(sent[0].routed_peer, None);
     }
 
     #[tokio::test]
@@ -25647,7 +27206,6 @@ temperature = 0.3
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 0,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -25662,10 +27220,12 @@ temperature = 0.3
             scope_overrides: Arc::new(Mutex::new(HashMap::new())),
             reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -26670,7 +28230,6 @@ temperature = 0.3
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -26685,10 +28244,12 @@ temperature = 0.3
             scope_overrides: Arc::new(Mutex::new(HashMap::new())),
             reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -26739,6 +28300,63 @@ temperature = 0.3
         }
     }
 
+    /// The external rerank endpoint, its guard and the relevance floor follow
+    /// an accepted reload, as the channel turn reads them: once the operator
+    /// removes the endpoint, the next turn has no external call to make, both
+    /// floor checks use the reloaded floor, and the startup copy is not read.
+    #[test]
+    fn a_reload_reaches_the_external_rerank_settings_of_the_next_turn() {
+        let turn_cfg = |ctx: &ChannelRuntimeContext| {
+            turn_memory_inject_config(&runtime_defaults_snapshot(ctx), &ctx.agent_alias)
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut ctx = channel_runtime_context_for_defaults_test(
+            tmp.path(),
+            "agent_a",
+            "openrouter.default",
+            "startup-a",
+        );
+        let mut startup = (*ctx.prompt_config).clone();
+        startup.memory.rerank_enabled = true;
+        startup.memory.rerank_strategy = "external".into();
+        startup.memory.external_rerank.endpoint = "https://rerank.example.test/v1/rerank".into();
+        startup.memory.external_rerank.allow_private_endpoint = true;
+        startup.memory.min_relevance_score = 0.6;
+        ctx.prompt_config = Arc::new(startup.clone());
+
+        let first = turn_cfg(&ctx);
+        let settings = first
+            .external_rerank
+            .expect("the startup config sets an endpoint");
+        assert!(settings.allow_private_endpoint);
+        assert!((first.min_relevance_score - 0.6).abs() < f64::EPSILON);
+
+        let mut reloaded = startup;
+        reloaded.memory.external_rerank.endpoint = String::new();
+        reloaded.memory.min_relevance_score = 0.3;
+        let defaults = runtime_defaults_snapshot(&ctx).defaults;
+        *ctx.runtime_defaults_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(ChannelRuntimeOverride {
+            config: Arc::new(reloaded),
+            defaults,
+            generation: 1,
+        }));
+
+        let next = turn_cfg(&ctx);
+        assert!(
+            next.external_rerank.is_none(),
+            "the reloaded config removed the endpoint"
+        );
+        // One floor for the turn: the rerank stage and the renderer both
+        // apply the reloaded value, so a memory the stage keeps at 0.4 is not
+        // dropped again by the renderer against the startup 0.6.
+        assert!((next.min_relevance_score - 0.3).abs() < f64::EPSILON);
+        assert!((next.rerank.min_relevance_score - 0.3).abs() < f64::EPSILON);
+        // The startup copy still names it; the turn does not read it.
+        assert!(!ctx.prompt_config.memory.external_rerank.endpoint.is_empty());
+    }
+
     #[test]
     fn runtime_defaults_are_scoped_by_runtime_context() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -26785,6 +28403,52 @@ temperature = 0.3
         assert_eq!(route_b.model_provider, "anthropic.default");
         assert_eq!(route_b.model, "startup-b");
         assert!(!runtime_defaults_snapshot(&agent_b).hot);
+    }
+
+    #[tokio::test]
+    async fn channel_runtime_reload_preserves_resolved_data_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_dir = tmp.path().join("config");
+        let data_dir = tmp.path().join("instance-data");
+        tokio::fs::create_dir(&config_dir).await.unwrap();
+
+        let server = wiremock::MockServer::start().await;
+        tokio::fs::write(
+            config_dir.join("config.toml"),
+            format!(
+                r#"
+schema_version = 4
+
+[agents.agent_a]
+model_provider = "anthropic.hot"
+
+[providers.models.anthropic.hot]
+model = "hot-model"
+api_key = "test-key"
+uri = "{}"
+"#,
+                server.uri()
+            ),
+        )
+        .await
+        .unwrap();
+
+        let mut context = channel_runtime_context_for_defaults_test(
+            &config_dir,
+            "agent_a",
+            "anthropic.default",
+            "startup-model",
+        );
+        Arc::make_mut(&mut context.prompt_config)
+            .data_dir
+            .clone_from(&data_dir);
+
+        maybe_apply_runtime_config_update(&context).await.unwrap();
+
+        let snapshot = runtime_defaults_snapshot(&context);
+        assert!(snapshot.hot);
+        assert_eq!(snapshot.defaults.model, "hot-model");
+        assert_eq!(snapshot.config.data_dir, data_dir);
     }
 
     #[tokio::test]
@@ -27217,7 +28881,6 @@ api_key = "anthropic-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(histories)),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
@@ -27230,10 +28893,12 @@ api_key = "anthropic-key"
             scope_overrides: Arc::new(Mutex::new(HashMap::new())),
             reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -27324,7 +28989,6 @@ api_key = "anthropic-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -27339,10 +29003,12 @@ api_key = "anthropic-key"
             scope_overrides: Arc::new(Mutex::new(HashMap::new())),
             reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -27404,6 +29070,80 @@ api_key = "anthropic-key"
     }
 
     #[test]
+    fn channel_session_prompt_owner_is_captured_with_the_inbound_message() {
+        use zeroclaw_api::conversation_binding::ConversationBindingOwner;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let base = test_channel_ctx_with_backend(backend.clone());
+        let mut config = (*base.prompt_config).clone();
+        config.channels.session_prompts_enabled = true;
+        let ctx = Arc::new(ChannelRuntimeContext {
+            prompt_config: Arc::new(config),
+            ..(*base).clone()
+        });
+        let admitted =
+            append_sender_turn_admitted(&ctx, "channel-owner", ChatMessage::user("original"), true)
+                .unwrap();
+        assert_eq!(admitted.history.last().unwrap().content, "original");
+        let owner = admitted.prompt_owner.unwrap();
+        backend
+            .set_session_prompt_for_owner(&owner, "task", "original prompt", None)
+            .unwrap();
+        // An internal history append uses the same persist lock, but neither
+        // replaces the attachment owner nor grants prompt-tool capability.
+        let bound_owner = test_conversation_owner(&ctx);
+        bound_owner
+            .append(
+                &test_conversation_binding("channel-owner"),
+                &[
+                    ChatMessage::user("bound request"),
+                    ChatMessage::assistant("bound answer"),
+                ],
+            )
+            .unwrap();
+        let next = append_sender_turn_admitted(
+            &ctx,
+            "channel-owner",
+            ChatMessage::user("next primary turn"),
+            true,
+        )
+        .unwrap();
+        assert!(
+            next.prompt_owner.as_ref() == Some(&owner),
+            "bound exchange changed the admitted prompt owner"
+        );
+        assert_eq!(
+            backend.list_session_prompts_for_owner(&owner).unwrap()[0].content,
+            "original prompt"
+        );
+        assert!(
+            zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+                .try_with(|v| *v)
+                .is_err()
+        );
+        backend.delete_session("channel-owner").unwrap();
+        let successor = backend
+            .append_with_session_prompt_owner("channel-owner", &ChatMessage::user("replacement"))
+            .unwrap();
+        backend
+            .set_session_prompt_for_owner(&successor, "task", "replacement prompt", None)
+            .unwrap();
+        assert!(backend.list_session_prompts_for_owner(&owner).is_err());
+        assert!(
+            backend
+                .set_session_prompt_for_owner(&owner, "task", "stale", None)
+                .is_err()
+        );
+        assert_eq!(
+            backend.list_session_prompts_for_owner(&successor).unwrap()[0].content,
+            "replacement prompt"
+        );
+    }
+
+    #[test]
     fn timestamp_channel_user_content_adds_wall_clock_prefix() {
         let stamped = timestamp_channel_user_content("hello");
 
@@ -27415,6 +29155,338 @@ api_key = "anthropic-key"
             stamped.contains("] hello"),
             "timestamped content should preserve the user message after the timestamp: {stamped}"
         );
+    }
+
+    const RETENTION_PRIVATE_MARKER: &str = "session-prompt-private-marker";
+
+    struct SessionPromptRetentionProvider {
+        requests: Mutex<Vec<Vec<ChatMessage>>>,
+        fail_after_set: bool,
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for SessionPromptRetentionProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "SessionPromptRetentionProvider"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for SessionPromptRetentionProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("retention fixture requires history requests")
+        }
+
+        async fn chat_with_history(
+            &self,
+            messages: &[ChatMessage],
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(messages.to_vec());
+            match requests.len() {
+                1 => Ok(format!(
+                    "<tool_call>{{\"name\":\"session_prompt_set\",\"arguments\":{{\"id\":\"task\",\"content\":\"{RETENTION_PRIVATE_MARKER}\"}}}}</tool_call>"
+                )),
+                _ if self.fail_after_set => anyhow::bail!("retention fixture transport failure"),
+                2 => Ok(
+                    "<tool_call>{\"name\":\"session_prompt_list\",\"arguments\":{}}</tool_call>"
+                        .to_string(),
+                ),
+                _ => Ok("Session context saved and listed.".to_string()),
+            }
+        }
+    }
+
+    async fn run_session_prompt_retention_turn(
+        fail_after_set: bool,
+        trim_prior_turn: bool,
+        max_tool_result_chars: usize,
+    ) {
+        use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
+        use zeroclaw_tools::sessions::{SessionPromptListTool, SessionPromptSetTool};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        let provider = Arc::new(SessionPromptRetentionProvider {
+            requests: Mutex::new(Vec::new()),
+            fail_after_set,
+        });
+        let base = test_channel_ctx_with_backend(backend.clone());
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            ..SecurityPolicy::default()
+        });
+        let mut config = (*base.prompt_config).clone();
+        config.channels.session_prompts_enabled = true;
+        config.session_prompt_approval = zeroclaw_config::schema::SessionPromptApproval::Disabled;
+        let profile = zeroclaw_config::schema::RiskProfileConfig {
+            level: AutonomyLevel::Full,
+            auto_approve: vec!["session_prompt_set".into(), "session_prompt_list".into()],
+            ..Default::default()
+        };
+        config
+            .risk_profiles
+            .insert("default".into(), profile.clone());
+        let mut agent = (*base.agent_cfg).clone();
+        agent.resolved.keep_tool_context_turns = 2;
+        if trim_prior_turn {
+            agent.runtime_profile =
+                zeroclaw_config::providers::RuntimeProfileRef::from("retention-trim");
+            config.runtime_profiles.insert(
+                "retention-trim".into(),
+                zeroclaw_config::schema::RuntimeProfileConfig {
+                    max_context_tokens: Some(8_000),
+                    ..Default::default()
+                },
+            );
+            config.agents.insert("test".into(), agent.clone());
+        }
+        let ctx = Arc::new(ChannelRuntimeContext {
+            channels_by_name: Arc::new(HashMap::from([(
+                "webhook".into(),
+                mock_channel("webhook"),
+            )])),
+            model_provider: provider.clone(),
+            security: security.clone(),
+            autonomy_level: AutonomyLevel::Full,
+            agent_cfg: Arc::new(agent),
+            max_tool_result_chars,
+            tools_registry: Arc::new(
+                zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
+                    Box::new(SessionPromptSetTool::new(security.clone())),
+                    Box::new(SessionPromptListTool::new(security)),
+                ]),
+            ),
+            approval_manager: Arc::new(
+                zeroclaw_runtime::approval::ApprovalManager::for_non_interactive(&profile),
+            ),
+            workspace_dir: Arc::new(tmp.path().to_path_buf()),
+            prompt_config: Arc::new(config.clone()),
+            live_config: zeroclaw_config::live::LiveConfig::new(config).handle(),
+            ..(*base).clone()
+        });
+        let mut msg = channel_message("webhook", None);
+        msg.explicitly_addressed = true;
+        msg.id = "retention-volatile-message-id".into();
+        msg.content = "Save the current task context.".into();
+        let key = runtime_conversation_history_key(&ctx, &msg);
+        if trim_prior_turn {
+            append_sender_turn(
+                &ctx,
+                &key,
+                ChatMessage::user("older bounded fixture ".repeat(6_000)),
+            );
+            append_sender_turn(&ctx, &key, ChatMessage::assistant("older fixture reply"));
+        }
+        process_channel_message(ctx.clone(), msg, CancellationToken::new()).await;
+
+        // Prove valid attachment state and provider use before testing its egress copies.
+        let owner = backend.admit_session_prompt_owner(&key).unwrap();
+        assert_eq!(
+            backend.list_session_prompts_for_owner(&owner).unwrap()[0].content,
+            RETENTION_PRIVATE_MARKER
+        );
+        let requests = provider.requests.lock().unwrap();
+        assert!(requests.len() >= 2);
+        assert!(
+            requests[1]
+                .iter()
+                .any(|m| m.role == "assistant" && m.content.contains(RETENTION_PRIVATE_MARKER))
+        );
+        if !fail_after_set {
+            assert_eq!(requests.len(), 3);
+            let result = requests[2]
+                .iter()
+                .rev()
+                .find(|message| {
+                    message.role == "user"
+                        && message.content.starts_with("[Tool results]")
+                        && message.content.contains("[Session-prompt tool result]")
+                })
+                .expect("the provider should receive the list result");
+            let (_, result) = result
+                .content
+                .rsplit_once("[Session-prompt tool result]")
+                .unwrap();
+            if max_tool_result_chars == 0 {
+                assert!(result.contains(RETENTION_PRIVATE_MARKER));
+            } else {
+                assert!(result.contains("Error: Session prompt list exceeds the result limit."));
+                assert!(!result.contains(RETENTION_PRIVATE_MARKER));
+                assert!(!result.contains(r#""content":"#));
+            }
+        }
+        drop(requests);
+
+        let durable = backend.load(&key);
+        let cache = ctx
+            .conversation_histories
+            .lock()
+            .unwrap()
+            .peek(&key)
+            .unwrap()
+            .clone();
+        let sql = rusqlite::Connection::open(tmp.path().join("sessions/sessions.db")).unwrap();
+        let mut statement = sql
+            .prepare("SELECT role, content FROM sessions WHERE session_key = ?1 ORDER BY id")
+            .unwrap();
+        let raw: Vec<(String, String)> = statement
+            .query_map([&key], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            raw.iter()
+                .all(|(_, text)| !text.contains(RETENTION_PRIVATE_MARKER)),
+            "raw SQLite transcript leaked prompt content"
+        );
+        for messages in [&durable, &cache] {
+            assert!(
+                messages
+                    .iter()
+                    .all(|m| !m.content.contains(RETENTION_PRIVATE_MARKER))
+            );
+            assert!(
+                messages
+                    .iter()
+                    .all(|m| !m.content.contains("retention-volatile-message-id"))
+            );
+            let retained = if trim_prior_turn {
+                assert!(
+                    zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(
+                        &messages[0].content
+                    )
+                );
+                &messages[1..]
+            } else {
+                messages.as_slice()
+            };
+            assert_eq!(
+                retained
+                    .iter()
+                    .filter(|m| m.role == "user" && !m.content.starts_with("[Tool results]"))
+                    .count(),
+                1
+            );
+            assert!(
+                retained[0]
+                    .content
+                    .ends_with("Save the current task context.")
+            );
+        }
+        let pairs = |messages: &[ChatMessage]| {
+            messages
+                .iter()
+                .map(|m| (m.role.clone(), m.content.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pairs(&durable), pairs(&cache));
+        // The no-resync branch records cache provenance only; absent durable
+        // provenance is distinct from a trim and is inferred as false at hydration.
+        assert_eq!(
+            backend
+                .get_session_trim_breadcrumb(&key)
+                .unwrap()
+                .unwrap_or(false),
+            trim_prior_turn
+        );
+        assert_eq!(
+            ctx.history_crumb_flags.lock().unwrap().peek(&key).copied(),
+            Some(trim_prior_turn)
+        );
+        let retained = &durable[usize::from(trim_prior_turn)..];
+        let rounds = if fail_after_set { 1 } else { 2 };
+        assert_eq!(retained.len(), 2 + 2 * rounds);
+        for exchange in retained[1..1 + 2 * rounds].as_chunks::<2>().0 {
+            assert_eq!(exchange[0].role, "assistant");
+            assert_eq!(exchange[1].role, "user");
+            assert!(exchange[1].content.starts_with("[Tool results]"));
+            assert!(
+                exchange
+                    .iter()
+                    .all(|m| m.content.contains("omitted from export"))
+            );
+        }
+        let terminal = retained.last().unwrap();
+        assert_eq!(terminal.role, "assistant");
+        if fail_after_set {
+            assert!(terminal.content.starts_with("[Task failed."));
+        } else {
+            assert_eq!(terminal.content, "Session context saved and listed.");
+        }
+        let reopened = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let hydrated = hydrate_session_transcript(&reopened, &key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pairs(&hydrated.messages), pairs(&durable));
+
+        // The new bound-conversation reader must see the already-redacted
+        // transcript, not the primary provider's private tool exchange, from
+        // both the live cache and the durable fallback after cache eviction.
+        use zeroclaw_api::conversation_binding::{
+            ConversationBinding, ConversationBindingOwner, ConversationSurface,
+        };
+        let bound_owner = ChannelConversationOwner {
+            ctx: ctx.clone(),
+            owner_by_channel_key: Arc::new(HashMap::from([(
+                "webhook".to_string(),
+                ctx.agent_alias.to_string(),
+            )])),
+        };
+        let binding = ConversationBinding {
+            surface: ConversationSurface::Channel,
+            route: "webhook".to_string(),
+            key: key.clone(),
+        };
+        for cold in [false, true] {
+            if cold {
+                ctx.conversation_histories.lock().unwrap().pop(&key);
+            }
+            let bound_history = bound_owner.load(&binding).unwrap();
+            assert!(bound_history.iter().all(|message| {
+                message.role != "system" && !message.content.contains(RETENTION_PRIVATE_MARKER)
+            }));
+            assert!(
+                bound_history
+                    .iter()
+                    .any(|message| { message.content.ends_with("Save the current task context.") })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn channel_session_prompt_retention_text_set_list_keeps_provider_context_private() {
+        run_session_prompt_retention_turn(false, false, 0).await;
+    }
+
+    #[tokio::test]
+    async fn channel_session_prompt_retention_error_does_not_resync_raw_tool_context() {
+        run_session_prompt_retention_turn(true, false, 0).await;
+    }
+
+    #[tokio::test]
+    async fn channel_session_prompt_retention_trimmed_text_set_list_preserves_breadcrumb() {
+        run_session_prompt_retention_turn(false, true, 0).await;
+    }
+
+    #[tokio::test]
+    async fn channel_session_prompt_retention_oversized_list_returns_error() {
+        run_session_prompt_retention_turn(false, false, 56).await;
     }
 
     #[test]
@@ -27453,7 +29525,6 @@ api_key = "anthropic-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(histories)),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
@@ -27466,10 +29537,12 @@ api_key = "anthropic-key"
             scope_overrides: Arc::new(Mutex::new(HashMap::new())),
             reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -27584,7 +29657,6 @@ api_key = "anthropic-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(histories)),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
@@ -27597,10 +29669,12 @@ api_key = "anthropic-key"
             scope_overrides: Arc::new(Mutex::new(HashMap::new())),
             reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -27694,6 +29768,327 @@ api_key = "anthropic-key"
 
     fn breadcrumb_text() -> String {
         zeroclaw_runtime::agent::history::HISTORY_TRIM_BREADCRUMB_CANONICAL.to_string()
+    }
+
+    #[test]
+    fn hydration_closes_consecutive_interruptions_once_and_preserves_retry_intent() {
+        let temporary = tempfile::TempDir::new().unwrap();
+        let sender = "synthetic_interrupted_channel";
+        let closure =
+            zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-interrupted-request");
+        assert!(!closure.starts_with('{'), "English fallback must resolve");
+        let requests = [
+            "Apply the reviewed setting and report its actual result.",
+            "Continue that setting request after checking the current value.",
+        ];
+        for (index, request) in requests.iter().enumerate() {
+            // Reopening the real durable backend models consecutive restarts.
+            let store = zeroclaw_infra::session_store::SessionStore::new(temporary.path()).unwrap();
+            store.append(sender, &ChatMessage::user(*request)).unwrap();
+            let recovered = hydrate_session_transcript(&store, sender).unwrap().unwrap();
+            assert!(recovered.orphan_closed);
+            assert_eq!(recovered.messages.len(), (index + 1) * 2);
+            assert_eq!(recovered.messages[index * 2].content, *request);
+            assert_eq!(recovered.messages[index * 2 + 1].content, closure);
+            for _ in 0..3 {
+                let repeated = hydrate_session_transcript(&store, sender).unwrap().unwrap();
+                assert!(!repeated.orphan_closed);
+                assert_eq!(repeated.messages.len(), recovered.messages.len());
+                assert_eq!(store.load(sender).len(), recovered.messages.len());
+            }
+        }
+        let store = zeroclaw_infra::session_store::SessionStore::new(temporary.path()).unwrap();
+        let retry = "Inspect the current state and receipts before any repeated mutation.";
+        store.append(sender, &ChatMessage::user(retry)).unwrap();
+        store
+            .append(
+                sender,
+                &ChatMessage::assistant(
+                    "The existing result was verified without replaying the action.",
+                ),
+            )
+            .unwrap();
+        let completed = hydrate_session_transcript(&store, sender).unwrap().unwrap();
+        assert!(!completed.orphan_closed);
+        assert_eq!(completed.messages.len(), 6);
+        assert_eq!(completed.messages[0].content, requests[0]);
+        assert_eq!(completed.messages[2].content, requests[1]);
+        assert_eq!(completed.messages[4].content, retry);
+        assert_eq!(
+            completed
+                .messages
+                .iter()
+                .filter(|message| message.role == "assistant" && message.content == closure)
+                .count(),
+            2
+        );
+        let normalized = normalize_cached_channel_turns(completed.messages);
+        assert_eq!(
+            normalized.len(),
+            6,
+            "retry must retain both interrupted requests and their closures"
+        );
+    }
+
+    /// Drive the real channel/tool loop, losing two in-flight futures after
+    /// tool effects but before final responses. Only the external provider,
+    /// channel transport and operation are fixtures; all state is temporary.
+    #[tokio::test]
+    async fn interrupted_channel_retry_checks_receipt_without_repeating_effect() {
+        use std::io::Write;
+        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
+
+        const RECEIPT: &str = "synthetic operation committed\n";
+        const FINAL: &str = "Verified the saved operation receipt; no repeated mutation.";
+
+        struct OperationProbe {
+            receipt_path: std::path::PathBuf,
+            reads: Arc<AtomicUsize>,
+        }
+        impl zeroclaw_api::attribution::Attributable for OperationProbe {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                NamedMockTool("recovery_operation").role()
+            }
+            fn alias(&self) -> &str {
+                "recovery_operation"
+            }
+        }
+        #[async_trait::async_trait]
+        impl Tool for OperationProbe {
+            fn name(&self) -> &str {
+                "recovery_operation"
+            }
+            fn description(&self) -> &str {
+                "Apply a synthetic operation or inspect its temporary receipt"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type":"object","properties":{"action":{"type":"string","enum":["apply","inspect"]}},"required":["action"]})
+            }
+            async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+                match args["action"].as_str() {
+                    Some("apply") => {
+                        // Deliberately non-idempotent: a replay adds another
+                        // line, so the final assertion detects duplicate effects.
+                        let mut receipt = std::fs::OpenOptions::new()
+                            .append(true)
+                            .create(true)
+                            .open(&self.receipt_path)?;
+                        receipt.write_all(RECEIPT.as_bytes())?;
+                        receipt.sync_all()?;
+                    }
+                    Some("inspect") => {
+                        self.reads.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => anyhow::bail!("unexpected synthetic operation"),
+                }
+                Ok(ToolResult {
+                    success: true,
+                    output: std::fs::read_to_string(&self.receipt_path)?.into(),
+                    error: None,
+                })
+            }
+        }
+
+        struct RecoveryProvider {
+            operation: &'static str,
+            interrupt: bool,
+            calls: AtomicUsize,
+            histories: Mutex<Vec<Vec<ChatMessage>>>,
+            after_tool: tokio::sync::Notify,
+        }
+        impl zeroclaw_api::attribution::Attributable for RecoveryProvider {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                ToolCallingModelProvider.role()
+            }
+            fn alias(&self) -> &str {
+                "recovery-provider"
+            }
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for RecoveryProvider {
+            async fn chat_with_system(
+                &self,
+                _system: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                anyhow::bail!("recovery must use the preserved conversation history")
+            }
+            async fn chat_with_history(
+                &self,
+                messages: &[ChatMessage],
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                self.histories.lock().unwrap().push(messages.to_vec());
+                match self.calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(format!(
+                        "<tool_call>{}</tool_call>",
+                        serde_json::json!({"name":"recovery_operation","arguments":{"action":self.operation}})
+                    )),
+                    1 => {
+                        assert!(messages.iter().any(|m| m.content.contains(RECEIPT.trim())));
+                        if self.interrupt {
+                            self.after_tool.notify_one();
+                            // Aborting the owner below models lost process-local
+                            // execution, not the graceful /stop cancellation path.
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(FINAL.to_string())
+                    }
+                    _ => anyhow::bail!("unexpected recovery/provider replay"),
+                }
+            }
+        }
+
+        let temporary = tempfile::TempDir::new().unwrap();
+        let receipt_path = temporary.path().join("operation-receipt");
+        let reads = Arc::new(AtomicUsize::new(0));
+        let channel = Arc::new(RecordingChannel::default());
+        let closure =
+            zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-interrupted-request");
+        let requests = [
+            "Apply the synthetic setting and report its result.",
+            "Continue the setting request by inspecting its receipt first.",
+            "Retry receipt verification and report the existing result without reapplying it.",
+        ];
+
+        for (turn, request) in requests.iter().enumerate() {
+            let provider = Arc::new(RecoveryProvider {
+                operation: if turn == 0 { "apply" } else { "inspect" },
+                interrupt: turn < 2,
+                calls: AtomicUsize::new(0),
+                histories: Mutex::new(Vec::new()),
+                after_tool: tokio::sync::Notify::new(),
+            });
+            let store: Arc<dyn SessionBackend> =
+                Arc::new(SqliteSessionBackend::new(temporary.path()).unwrap());
+            let config = zeroclaw_config::schema::Config {
+                config_path: temporary.path().join("fixture-config.toml"),
+                data_dir: temporary.path().to_path_buf(),
+                ..Default::default()
+            };
+            let mut ctx = test_runtime_ctx_with_observer_and_tools(
+                channel.clone(),
+                provider.clone(),
+                config,
+                zeroclaw_config::schema::AliasedAgentConfig::default(),
+                "test-provider",
+                None,
+                Arc::new(NoopObserver),
+                vec![Box::new(OperationProbe {
+                    receipt_path: receipt_path.clone(),
+                    reads: reads.clone(),
+                })],
+            );
+            let context = Arc::get_mut(&mut ctx).unwrap();
+            context.session_store = Some(store.clone());
+            context.workspace_dir = Arc::new(temporary.path().to_path_buf());
+            context.show_tool_calls = false;
+            context.ack_reactions = false;
+            let mut message = message_sent_hook_test_message();
+            message.id = format!("interrupted-recovery-{turn}");
+            message.content = request.to_string();
+            // These are requests addressed directly to the agent. Keep the
+            // classifier's separate provider call out of the scripted tool loop.
+            message.explicitly_addressed = true;
+            let key = conversation_history_key(&message);
+
+            if turn < 2 {
+                let task = zeroclaw_spawn::spawn!(process_channel_message(
+                    ctx,
+                    message,
+                    CancellationToken::new()
+                ));
+                let reached_tool_result =
+                    tokio::time::timeout(Duration::from_secs(5), provider.after_tool.notified())
+                        .await;
+                // Always reap even if the fixture failed to reach its gate.
+                task.abort();
+                let stopped = task.await;
+                reached_tool_result
+                    .expect("tool result must reach the provider before interruption");
+                assert!(stopped.unwrap_err().is_cancelled());
+                assert!(channel.sent_messages.lock().await.is_empty());
+                assert_eq!(store.load(&key).last().unwrap().role, "user");
+            } else {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    process_channel_message(ctx, message, CancellationToken::new()),
+                )
+                .await
+                .expect("the explicit retry must finish");
+                assert_eq!(channel.final_send_calls.load(Ordering::SeqCst), 1);
+                let sent = channel.sent_messages.lock().await;
+                assert_eq!(sent.len(), 1, "only the completed retry sends a reply");
+                assert!(sent[0].contains(FINAL));
+            }
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+            {
+                let histories = provider.histories.lock().unwrap();
+                for original in &requests[..=turn] {
+                    assert!(
+                        histories[0]
+                            .iter()
+                            .any(|m| { m.role == "user" && m.content.contains(original) }),
+                        "the actual retry provider must receive every original request"
+                    );
+                }
+                assert_eq!(
+                    histories[0].iter().filter(|m| m.content == closure).count(),
+                    turn.min(2)
+                );
+            }
+            drop(store);
+            let reopened = SqliteSessionBackend::new(temporary.path()).unwrap();
+            let restored = hydrate_session_transcript(&reopened, &key)
+                .unwrap()
+                .unwrap();
+            assert_eq!(restored.orphan_closed, turn < 2);
+            for _ in 0..3 {
+                let repeated = hydrate_session_transcript(&reopened, &key)
+                    .unwrap()
+                    .unwrap();
+                assert!(!repeated.orphan_closed);
+                assert_eq!(repeated.messages.len(), restored.messages.len());
+            }
+            assert_eq!(
+                reopened
+                    .load(&key)
+                    .iter()
+                    .filter(|m| m.content == closure)
+                    .count(),
+                (turn + 1).min(2)
+            );
+            assert_eq!(
+                provider.calls.load(Ordering::SeqCst),
+                2,
+                "restore cannot replay a provider"
+            );
+            assert_eq!(
+                reads.load(Ordering::SeqCst),
+                turn,
+                "one inspection per retry"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&receipt_path).unwrap(),
+                RECEIPT,
+                "the completed but unanswered operation must never execute twice"
+            );
+            if turn == 2 {
+                assert_eq!(
+                    reopened
+                        .load(&key)
+                        .iter()
+                        .filter(|m| { m.role == "assistant" && m.content.contains(FINAL) })
+                        .count(),
+                    1,
+                    "exactly one final resolution must be durable"
+                );
+            }
+        }
     }
 
     #[test]
@@ -28536,6 +30931,17 @@ api_key = "anthropic-key"
         reactions_added: tokio::sync::Mutex<Vec<(String, String, String)>>,
         reactions_removed: tokio::sync::Mutex<Vec<(String, String, String)>>,
         finalized_gate_prompts: tokio::sync::Mutex<Vec<(String, String)>>,
+        /// In-progress acknowledgement emoji this channel already posted on
+        /// receipt, reported back to the orchestrator so a test can prove the
+        /// cleanup withdraws that emoji rather than a changed setting.
+        inbound_ack: Option<String>,
+        /// Pending add task handed back with the recorded acknowledgement, so a
+        /// test can prove the reply never waits for the channel's own add.
+        inbound_ack_completion: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+        /// Stands in for a channel that posts its own native acknowledgement
+        /// (Telegram), so cleanup must clear it even with an empty configured
+        /// in-progress emoji.
+        posts_native_ack: bool,
     }
 
     /// Records every outbound `SendMessage` whole, so a test can assert on
@@ -28550,6 +30956,7 @@ api_key = "anthropic-key"
         sent_messages: tokio::sync::Mutex<Vec<SendMessage>>,
         finalized: tokio::sync::Mutex<Vec<(String, String, String, bool)>>,
         cancelled_drafts: tokio::sync::Mutex<Vec<String>>,
+        peer_routes: bool,
     }
 
     impl Default for SendMessageRecordingChannel {
@@ -28557,6 +30964,7 @@ api_key = "anthropic-key"
             Self {
                 channel_name: "test-channel",
                 drafts: false,
+                peer_routes: false,
                 sent_messages: tokio::sync::Mutex::new(Vec::new()),
                 finalized: tokio::sync::Mutex::new(Vec::new()),
                 cancelled_drafts: tokio::sync::Mutex::new(Vec::new()),
@@ -28605,6 +31013,10 @@ api_key = "anthropic-key"
 
         fn supports_draft_updates(&self) -> bool {
             self.drafts
+        }
+
+        fn supports_peer_routes(&self) -> bool {
+            self.peer_routes
         }
 
         async fn send_draft(&self, _message: &SendMessage) -> anyhow::Result<Option<String>> {
@@ -28777,6 +31189,9 @@ api_key = "anthropic-key"
         turn_flush_capable: bool,
         /// Text handed to `discard_draft_turn`, in order.
         discarded_turns: tokio::sync::Mutex<Vec<String>>,
+        /// Chronological `("flush", text)` / `("progress", text)` events for
+        /// asserting narration flush ordering against tool progress.
+        narration_boundary_events: tokio::sync::Mutex<Vec<(&'static str, String)>>,
     }
 
     struct ExpiringTypingChannel {
@@ -28814,6 +31229,7 @@ api_key = "anthropic-key"
                 flushed_turns: tokio::sync::Mutex::new(Vec::new()),
                 turn_flush_capable: false,
                 discarded_turns: tokio::sync::Mutex::new(Vec::new()),
+                narration_boundary_events: tokio::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -29480,6 +31896,10 @@ api_key = "anthropic-key"
             text: &str,
         ) -> anyhow::Result<()> {
             self.flushed_turns.lock().await.push(text.to_string());
+            self.narration_boundary_events
+                .lock()
+                .await
+                .push(("flush", text.to_string()));
             Ok(())
         }
 
@@ -29500,6 +31920,10 @@ api_key = "anthropic-key"
             text: &str,
         ) -> anyhow::Result<()> {
             self.progress_messages.lock().await.push(text.to_string());
+            self.narration_boundary_events
+                .lock()
+                .await
+                .push(("progress", text.to_string()));
             Ok(())
         }
 
@@ -29563,6 +31987,19 @@ api_key = "anthropic-key"
         async fn stop_typing(&self, _recipient: &str) -> anyhow::Result<()> {
             self.stop_typing_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
+        }
+
+        async fn inbound_ack(
+            &self,
+            _message_id: &str,
+        ) -> Option<::zeroclaw_api::channel::InboundAck> {
+            let emoji = self.inbound_ack.clone()?;
+            let completion = self.inbound_ack_completion.lock().await.take();
+            Some(::zeroclaw_api::channel::InboundAck { emoji, completion })
+        }
+
+        fn posts_native_ack(&self) -> bool {
+            self.posts_native_ack
         }
 
         async fn add_reaction(
@@ -29711,7 +32148,6 @@ api_key = "anthropic-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -30357,7 +32793,6 @@ api_key = "anthropic-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -30628,6 +33063,57 @@ runtime_profile = "hinted"
     }
 
     #[tokio::test]
+    async fn elicitation_with_session_prompt_preserves_private_and_ephemeral_boundaries() {
+        use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
+
+        const PRIVATE: &str = "private-attachment-canary";
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        let provider = Arc::new(ContentRecordingProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let channel: Arc<dyn Channel> = Arc::new(DraftRecordingChannel::new(false, false));
+        let mut config = elicitation_flag_config();
+        config.channels.session_prompts_enabled = true;
+        let mut ctx = test_runtime_ctx_with_observer_and_tools(
+            channel,
+            provider.clone(),
+            config,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(ElicitationTriggerTool)],
+        );
+        let inner = Arc::make_mut(&mut ctx);
+        inner.session_store = Some(backend.clone());
+        inner.workspace_dir = Arc::new(tmp.path().to_path_buf());
+        let mut msg = message_sent_hook_test_message();
+        msg.content = "please send this to my email".into();
+        let key = runtime_conversation_history_key(&ctx, &msg);
+        let owner = backend.admit_session_prompt_owner(&key).unwrap();
+        backend
+            .set_session_prompt_for_owner(&owner, "task", PRIVATE, None)
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(msg).await.unwrap();
+        drop(tx);
+        run_message_dispatch_loop(rx, AgentRouter::single(ctx), 1).await;
+
+        let seen = provider.seen.lock().unwrap();
+        assert!(seen.iter().any(|content| content.contains(PRIVATE)));
+        assert!(seen.iter().any(|content| content.contains("[tool-hint]")));
+        let retained = backend.load(&key);
+        assert!(
+            retained
+                .iter()
+                .any(|m| m.content.contains("please send this"))
+        );
+        assert!(retained.iter().all(|m| !m.content.contains(PRIVATE)));
+        assert!(retained.iter().all(|m| !m.content.contains("[tool-hint]")));
+    }
+
+    #[tokio::test]
     async fn successful_draft_turn_ends_with_finalizing_lifecycle() {
         let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
         let channel: Arc<dyn Channel> = channel_impl.clone();
@@ -30752,6 +33238,146 @@ runtime_profile = "hinted"
             events.last(),
             Some(&zeroclaw_runtime::agent::loop_::ProgressEvent::FinalizingResponse),
             "a completed turn must end on FinalizingResponse, got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_tool_round_status_follows_live_config_mode() {
+        use zeroclaw_config::schema::ToolStatusMode;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let mut runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            channel,
+            Arc::new(ToolCallingModelProvider),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(MockPriceTool)],
+        );
+        let live_config =
+            zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default());
+        Arc::make_mut(&mut runtime_ctx).live_config = live_config.handle();
+
+        for (index, mode) in [
+            ToolStatusMode::Thinking,
+            ToolStatusMode::Detailed,
+            ToolStatusMode::Off,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 {
+                let mut updated = live_config.snapshot();
+                updated.channels.tool_status_mode = mode;
+                live_config
+                    .publish(live_config.next_revision().unwrap(), updated)
+                    .expect("live config publishes");
+            }
+            channel_impl.progress_messages.lock().await.clear();
+            let mut msg = message_sent_hook_test_message();
+            msg.id = format!("tool-status-{index}");
+            msg.sender = format!("alice-{index}");
+            msg.reply_target = format!("chat-{index}");
+
+            process_channel_message(runtime_ctx.clone(), msg, CancellationToken::new()).await;
+
+            let progress = channel_impl.progress_messages.lock().await.clone();
+            let tool_round_thinking = progress
+                .iter()
+                .filter(|text| *text == "\u{1f914} Thinking...")
+                .count();
+            let detailed = progress
+                .iter()
+                .any(|text| text.starts_with("\u{1f4ac} Got 1 tool call(s) ("));
+
+            match mode {
+                ToolStatusMode::Thinking => {
+                    assert_eq!(
+                        tool_round_thinking, 2,
+                        "{mode:?}: tool round adds a second liveness line: {progress:?}"
+                    );
+                    assert!(
+                        !detailed,
+                        "{mode:?} must not expose tool counts: {progress:?}"
+                    );
+                }
+                ToolStatusMode::Detailed => {
+                    assert_eq!(
+                        tool_round_thinking, 1,
+                        "{mode:?}: detailed replaces the tool-round liveness line: {progress:?}"
+                    );
+                    assert!(
+                        detailed,
+                        "{mode:?}: detailed must expose the legacy tool-round summary: {progress:?}"
+                    );
+                }
+                ToolStatusMode::Off => {
+                    assert_eq!(
+                        tool_round_thinking, 1,
+                        "{mode:?}: off must not add a tool-round liveness line: {progress:?}"
+                    );
+                    assert!(
+                        !detailed,
+                        "{mode:?} must not expose tool counts: {progress:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_off_mode_flushes_narration_before_tool_progress() {
+        use zeroclaw_config::schema::ToolStatusMode;
+
+        let channel_impl = Arc::new(DraftRecordingChannel {
+            turn_flush_capable: true,
+            ..DraftRecordingChannel::new(false, false)
+        });
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.tool_status_mode = ToolStatusMode::Off;
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            channel,
+            Arc::new(NarratingNativeToolProvider {
+                calls: AtomicUsize::new(0),
+            }),
+            config,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(MockPriceTool)],
+        );
+        let mut msg = message_sent_hook_test_message();
+        msg.content = "run the tool".to_string();
+
+        process_channel_message(runtime_ctx, msg, CancellationToken::new()).await;
+
+        let events = channel_impl.narration_boundary_events.lock().await.clone();
+        let narration_flush = events
+            .iter()
+            .position(|(kind, text)| {
+                *kind == "flush" && text.contains("Понял, запускаю инструмент")
+            })
+            .unwrap_or_else(|| {
+                panic!("off mode must still flush completed pre-tool narration: events={events:?}")
+            });
+        let tool_progress = events
+            .iter()
+            .position(|(kind, text)| *kind == "progress" && text.contains("mock_price"))
+            .unwrap_or_else(|| panic!("tool progress should still be emitted: events={events:?}"));
+        assert!(
+            narration_flush < tool_progress,
+            "narration flush ({narration_flush}) must occur before tool progress ({tool_progress}): events={events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|(_, text)| text.contains("Got 1 tool call(s)")),
+            "off mode must suppress the tool-round status text: events={events:?}"
         );
     }
 
@@ -31580,11 +34206,18 @@ runtime_profile = "hinted"
         let history_key = conversation_history_key(&msg);
 
         let backend = Arc::new(FailingRewriteAndProvenanceBackend::default());
-        // A whole old turn (user + assistant), so a tiny `context_token_budget`
-        // forces the pre-dispatch gate to drop it before the (erroring)
-        // provider call, giving the resync below something real to detect.
-        let old_user_turn =
-            ChatMessage::user("pre-existing turn that must survive a failed resync");
+        // A whole old turn (user + assistant), so a `context_token_budget`
+        // below the request size forces the pre-dispatch gate to drop it
+        // before the (erroring) provider call, giving the resync below
+        // something real to detect. The old user message is padded so the
+        // request still exceeds the budget; the budget itself (1_000) stays
+        // above the non-droppable channel system-prompt floor, because the
+        // fail-closed floor gate would otherwise refuse the turn before any
+        // trim and this failed-resync path would never run.
+        let old_user_turn = ChatMessage::user(format!(
+            "pre-existing turn that must survive a failed resync {}",
+            "x".repeat(50_000)
+        ));
         let old_assistant_turn = ChatMessage::assistant("pre-existing reply".to_string());
         for turn in [&old_user_turn, &old_assistant_turn] {
             backend
@@ -31598,7 +34231,7 @@ runtime_profile = "hinted"
             backend.clone() as Arc<dyn SessionBackend>,
             channel,
             Arc::new(FormatErrorModelProvider),
-            1, // context_token_budget: force a whole-turn drop pre-dispatch
+            1_000, // context_token_budget: below the padded request, above the system floor
         );
         runtime_ctx
             .conversation_histories
@@ -31659,8 +34292,8 @@ runtime_profile = "hinted"
         (record, leads_with_marker, head_text)
     }
 
-    /// Runs one channel turn whose one-token context budget makes the tool
-    /// loop drop whole turns before dispatch. `seed` is written to `backend`
+    /// Runs a turn with room for the system prompt but not the last old
+    /// reply, forcing a whole-turn trim. `seed` is written to `backend`
     /// with `record` as its durable breadcrumb record and, when `cached`, also
     /// installed in the cache with the same record. A nonzero
     /// `max_history_messages` sets the cache's row cap.
@@ -31673,7 +34306,12 @@ runtime_profile = "hinted"
     ) -> (Arc<ChannelRuntimeContext>, String) {
         let msg = message_sent_hook_test_message();
         let history_key = conversation_history_key(&msg);
-        for turn in seed {
+        let mut seed = seed.to_vec();
+        seed.last_mut()
+            .expect("seed ends with the previous assistant reply")
+            .content
+            .push_str(&"x".repeat(50_000));
+        for turn in &seed {
             backend
                 .append(&history_key, turn)
                 .expect("seed durable turn");
@@ -31687,7 +34325,7 @@ runtime_profile = "hinted"
             backend,
             channel,
             Arc::new(DummyModelProvider),
-            1,
+            1_000,
         );
         if max_history_messages > 0 {
             Arc::get_mut(&mut runtime_ctx)
@@ -31703,7 +34341,7 @@ runtime_profile = "hinted"
                 .conversation_histories
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(history_key.clone(), seed.to_vec());
+                .push(history_key.clone(), seed);
             runtime_ctx
                 .history_crumb_flags
                 .lock()
@@ -32412,13 +35050,11 @@ runtime_profile = "hinted"
 
     /// Native-tools provider that narrates before requesting a tool call
     /// (first turn), then finishes with plain text (second turn). Drives the
-    /// multi_message approval-order regression test end to end.
-    #[cfg(feature = "channel-telegram")]
+    /// multi_message approval-order and narration-boundary regression tests.
     struct NarratingNativeToolProvider {
         calls: AtomicUsize,
     }
 
-    #[cfg(feature = "channel-telegram")]
     #[async_trait::async_trait]
     impl ModelProvider for NarratingNativeToolProvider {
         async fn chat_with_system(
@@ -32483,7 +35119,6 @@ runtime_profile = "hinted"
         }
     }
 
-    #[cfg(feature = "channel-telegram")]
     impl ::zeroclaw_api::attribution::Attributable for NarratingNativeToolProvider {
         fn role(&self) -> ::zeroclaw_api::attribution::Role {
             ::zeroclaw_api::attribution::Role::Provider(
@@ -33427,6 +36062,7 @@ BTC is currently around $65,000 based on latest tool output."#
     struct DelayedHistoryCaptureModelProvider {
         delay: Duration,
         calls: std::sync::Mutex<Vec<Vec<(String, String)>>>,
+        started: Option<Arc<tokio::sync::Notify>>,
     }
 
     #[async_trait::async_trait]
@@ -33461,6 +36097,9 @@ BTC is currently around $65,000 based on latest tool output."#
                 calls.push(snapshot);
                 calls.len()
             };
+            if let Some(started) = &self.started {
+                started.notify_one();
+            }
             tokio::time::sleep(self.delay).await;
             Ok(format!("response-{call_index}"))
         }
@@ -33475,6 +36114,89 @@ BTC is currently around $65,000 based on latest tool output."#
         }
         fn alias(&self) -> &str {
             "DelayedHistoryCaptureModelProvider"
+        }
+    }
+
+    /// Native-tools provider that narrates before a tool call, then answers.
+    /// The narration deliberately ends without a blank line.
+    struct NarratingToolProvider {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for NarratingToolProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("ok".to_string())
+        }
+
+        async fn chat_with_history(
+            &self,
+            _messages: &[ChatMessage],
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("ok".to_string())
+        }
+
+        fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
+            zeroclaw_api::model_provider::ProviderCapabilities {
+                native_tool_calling: true,
+                vision: false,
+                prompt_caching: false,
+                extended_thinking: false,
+            }
+        }
+
+        async fn chat(
+            &self,
+            request: zeroclaw_providers::ChatRequest<'_>,
+            model: &str,
+            temperature: Option<f64>,
+        ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            if let Some(verdict) =
+                answer_reply_intent_precheck_chat(self, &request, model, temperature).await
+            {
+                return verdict;
+            }
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(zeroclaw_providers::ChatResponse {
+                    text: Some("Let me check the price.".to_string()),
+                    tool_calls: vec![zeroclaw_providers::ToolCall {
+                        id: "call-1".to_string(),
+                        name: "mock_price".to_string(),
+                        arguments: r#"{"symbol":"BTC"}"#.to_string(),
+                        extra_content: None,
+                    }],
+                    usage: None,
+                    reasoning_content: None,
+                })
+            } else {
+                Ok(zeroclaw_providers::ChatResponse {
+                    text: Some("Bitcoin is $65,000.".to_string()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                })
+            }
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for NarratingToolProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "NarratingToolProvider"
         }
     }
 
@@ -34509,7 +37231,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -34530,10 +37251,12 @@ BTC is currently around $65,000 based on latest tool output."#
                 .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -34663,6 +37386,397 @@ BTC is currently around $65,000 based on latest tool output."#
         );
     }
 
+    /// Plays the model in a channel conversation about a reminder: asks for
+    /// `cron_add` when the user wants one, for `cron_run` when the user wants
+    /// it run now, confirms once a tool has run, and otherwise answers
+    /// plainly. Records every request.
+    #[derive(Default)]
+    struct ReminderConversationProvider {
+        /// The scheduled job, once the test knows it, for `cron_run`.
+        job_id: std::sync::Mutex<Option<String>>,
+        requests: std::sync::Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for ReminderConversationProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("ok".to_string())
+        }
+
+        async fn chat_with_history(
+            &self,
+            messages: &[ChatMessage],
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.requests.lock().unwrap().push(messages.to_vec());
+            let tool_call = |name: &str, arguments: serde_json::Value| {
+                format!(
+                    "<tool_call>\n{}\n</tool_call>",
+                    serde_json::json!({ "name": name, "arguments": arguments })
+                )
+            };
+            let mut user_messages = messages
+                .iter()
+                .rev()
+                .filter(|msg| msg.role == "user")
+                .map(|msg| msg.content.as_str());
+            let last_user = user_messages.next().unwrap_or_default();
+            let schedule = || {
+                tool_call(
+                    "cron_add",
+                    serde_json::json!({
+                        "schedule": { "kind": "every", "every_ms": 2000 },
+                        "job_type": "agent",
+                        "name": "reminder",
+                        "prompt": "Remind me to call Sam",
+                        "session_target": "main",
+                        "uses_memory": false,
+                    }),
+                )
+            };
+            if last_user.contains("[Tool results]") {
+                // The request that led to the tool call is the user message
+                // before the results.
+                let asked = user_messages.next().unwrap_or_default();
+                // The cron store refuses a write that lands while another
+                // connection, here the scheduler's, holds its open-time
+                // recovery lock, and says so with "can be retried". A model
+                // retries that; so does this script.
+                if asked.contains("remind me at five") && last_user.contains("can be retried") {
+                    return Ok(schedule());
+                }
+                return Ok(if asked.contains("run it now") {
+                    "I ran it.".to_string()
+                } else {
+                    "Scheduled.".to_string()
+                });
+            }
+            if last_user.contains("remind me at five") {
+                return Ok(schedule());
+            }
+            if last_user.contains("run it now") {
+                let job_id = self.job_id.lock().unwrap().clone().unwrap_or_default();
+                return Ok(tool_call(
+                    "cron_run",
+                    serde_json::json!({ "job_id": job_id }),
+                ));
+            }
+            Ok("Yes, I reminded you.".to_string())
+        }
+    }
+    impl ::zeroclaw_api::attribution::Attributable for ReminderConversationProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "ReminderConversationProvider"
+        }
+    }
+
+    /// The reported sequence end to end: a reminder is scheduled from a
+    /// channel conversation, the job runs with that conversation as context,
+    /// and the next message in the same conversation sees what the job said.
+    #[test]
+    fn reminder_scheduled_from_a_channel_conversation_is_visible_to_its_next_turn() {
+        run_channel_dispatch_test(|| async {
+            use axum::{Json, Router, routing::post};
+            use zeroclaw_config::schema::{
+                Config, ModelProviderConfig, OllamaModelProviderConfig, RiskProfileConfig,
+                RuntimeProfileConfig,
+            };
+            use zeroclaw_infra::session_backend::SessionBackend;
+            use zeroclaw_infra::session_store::SessionStore;
+            use zeroclaw_runtime::cron;
+
+            const AGENT: &str = "reminder-sequence-agent";
+
+            // The model the scheduled job runs against.
+            let cron_requests = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+            let cron_requests_for_handler = Arc::clone(&cron_requests);
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    cron_requests_for_handler.lock().unwrap().push(body);
+                    async {
+                        Json(serde_json::json!({
+                            "choices": [{"message": {"content": "Reminder: call Sam."}}]
+                        }))
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = zeroclaw_spawn::spawn!(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+
+            let tmp = tempfile::TempDir::new().expect("tempdir");
+            let mut config = Config {
+                data_dir: tmp.path().join("data"),
+                config_path: tmp.path().join("config.toml"),
+                ..Config::default()
+            };
+            config.memory.backend = "none".to_string();
+            config.memory.auto_save = false;
+            config.reliability.scheduler_retries = 0;
+            config.reliability.scheduler_poll_secs = 5;
+            config.risk_profiles.insert(
+                AGENT.to_string(),
+                RiskProfileConfig {
+                    level: AutonomyLevel::Full,
+                    ..Default::default()
+                },
+            );
+            config
+                .runtime_profiles
+                .insert(AGENT.to_string(), RuntimeProfileConfig::default());
+            config.providers.models.ollama.insert(
+                "reminder".to_string(),
+                OllamaModelProviderConfig {
+                    base: ModelProviderConfig {
+                        model: Some("reminder-test-model".to_string()),
+                        timeout_secs: Some(5),
+                        uri: Some(format!("http://{address}")),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            config.agents.insert(
+                AGENT.to_string(),
+                zeroclaw_config::schema::AliasedAgentConfig {
+                    model_provider: "ollama.reminder".into(),
+                    risk_profile: AGENT.into(),
+                    runtime_profile: AGENT.into(),
+                    ..Default::default()
+                },
+            );
+            tokio::fs::create_dir_all(&config.data_dir).await.unwrap();
+            let config = Arc::new(config);
+            let security = Arc::new(SecurityPolicy::for_agent(&config, AGENT).unwrap());
+
+            // The channel conversation, served by the same agent.
+            let backend: Arc<dyn SessionBackend> =
+                Arc::new(SessionStore::new(&tmp.path().join("sessions")).expect("session store"));
+            let provider = Arc::new(ReminderConversationProvider::default());
+            let channel_impl = Arc::new(RecordingChannel::default());
+            let channel: Arc<dyn Channel> = channel_impl.clone();
+            let mut runtime_ctx = test_channel_ctx_with_backend_channel_and_provider(
+                backend.clone(),
+                channel,
+                provider.clone(),
+                0,
+            );
+            let tool_runtime: Arc<dyn zeroclaw_api::runtime_traits::RuntimeAdapter> = Arc::from(
+                zeroclaw_runtime::platform::create_runtime(&config.runtime)
+                    .expect("default runtime"),
+            );
+            {
+                let ctx = Arc::get_mut(&mut runtime_ctx).expect("context not yet shared");
+                ctx.agent_alias = Arc::new(AGENT.to_string());
+                ctx.tools_registry = Arc::new(
+                    zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
+                        Box::new(zeroclaw_runtime::tools::CronAddTool::new_with_runtime(
+                            Arc::clone(&config),
+                            Arc::clone(&security),
+                            AGENT,
+                            Arc::clone(&tool_runtime),
+                        )),
+                        Box::new(zeroclaw_runtime::tools::CronRunTool::new_with_runtime(
+                            Arc::clone(&config),
+                            security,
+                            AGENT,
+                            tool_runtime,
+                        )),
+                    ]),
+                );
+                ctx.approval_manager =
+                    Arc::new(ApprovalManager::for_non_interactive(&RiskProfileConfig {
+                        level: AutonomyLevel::Full,
+                        ..Default::default()
+                    }));
+            }
+            let _lease = zeroclaw_infra::conversation_owners::publish_conversation_owner(
+                zeroclaw_api::conversation_binding::ConversationSurface::Channel,
+                AGENT,
+                Arc::new(test_conversation_owner(&runtime_ctx)),
+            );
+
+            // The scheduler is already running, as in a daemon. It gets its own
+            // thread and runtime: its future is too deeply nested for this
+            // crate's recursion limit to prove `Send`, and the conversation
+            // owner it resolves is process-wide either way. The thread gets the
+            // same stack the channel dispatch tests use: the job's turn future
+            // exceeds a default thread stack.
+            let stop_scheduler = CancellationToken::new();
+            let scheduler = std::thread::Builder::new()
+                .name("zeroclaw-reminder-scheduler-test".into())
+                .stack_size(16 * 1024 * 1024)
+                .spawn({
+                    let config = (*config).clone();
+                    let stop = stop_scheduler.clone();
+                    move || {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .expect("scheduler runtime")
+                            .block_on(cron::scheduler::run(config, None, stop))
+                    }
+                })
+                .expect("spawn scheduler thread");
+
+            // Turn 1: the user asks for a reminder and the agent schedules it.
+            // The conversation is this test's own: the shared fixture's ids
+            // are in flight in other tests of this module at the same time.
+            let own_message = |id: &str, content: &str| {
+                let mut message = message_sent_hook_test_message();
+                message.id = id.to_string();
+                message.sender = "reminder-user".to_string();
+                message.reply_target = "reminder-chat".to_string();
+                message.content = content.to_string();
+                message
+            };
+            let ask = own_message("reminder-1", "remind me at five to call Sam");
+            process_channel_message(runtime_ctx.clone(), ask, CancellationToken::new()).await;
+
+            let jobs = cron::list_jobs(&config).unwrap();
+            assert_eq!(
+                jobs.len(),
+                1,
+                "the turn must have scheduled the reminder; provider saw {:?}",
+                provider.requests.lock().unwrap()
+            );
+            let job_id = jobs[0].id.clone();
+            *provider.job_id.lock().unwrap() = Some(job_id.clone());
+            assert_eq!(jobs[0].session_target, cron::SessionTarget::Main);
+            let cron_prompt = format!("[cron:{job_id} reminder] Remind me to call Sam");
+
+            // The reminder comes due and the scheduler runs it.
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let run = loop {
+                if let Some(run) = cron::list_runs(&config, &job_id, 1)
+                    .unwrap()
+                    .into_iter()
+                    .next()
+                {
+                    break run;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the scheduler never ran the reminder"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            stop_scheduler.cancel();
+            scheduler
+                .join()
+                .expect("scheduler thread")
+                .expect("scheduler stops cleanly");
+            assert_eq!(run.execution.as_deref(), Some("ok"), "{:?}", run.output);
+            assert_eq!(run.persistence.as_deref(), Some("persisted"));
+            let job_request = cron_requests.lock().unwrap()[0]["messages"].to_string();
+            assert!(
+                job_request.contains("remind me at five to call Sam")
+                    && job_request.contains("Scheduled."),
+                "the job must run with the conversation it was created from: {job_request}"
+            );
+
+            // Turn 2: the user asks about it in the same conversation.
+            let mut follow_up = own_message("reminder-2", "");
+            follow_up.content = "did you remind me?".to_string();
+            let history_key = conversation_history_key(&follow_up);
+            process_channel_message(runtime_ctx.clone(), follow_up, CancellationToken::new()).await;
+
+            {
+                let requests = provider.requests.lock().unwrap();
+                let seen = requests.last().expect("the follow-up reached the model");
+                let position = |role: &str, needle: &str| {
+                    seen.iter()
+                        .position(|msg| msg.role == role && msg.content.contains(needle))
+                        .unwrap_or_else(|| {
+                            panic!("{role} message containing {needle:?} in {seen:?}")
+                        })
+                };
+                let ran = position("user", &cron_prompt);
+                let reminded = position("assistant", "Reminder: call Sam.");
+                let asked_again = position("user", "did you remind me?");
+                assert_eq!(reminded, ran + 1, "the run is one contiguous exchange");
+                assert!(reminded < asked_again);
+            }
+
+            // Turn 3: the user asks for the reminder to be run now. `cron_run`
+            // executes inside the turn, from the job's own conversation, so the
+            // run reads and writes the history the turn itself is in the middle
+            // of using.
+            let mut run_now = own_message("reminder-3", "");
+            run_now.content = "run it now please".to_string();
+            process_channel_message(runtime_ctx.clone(), run_now, CancellationToken::new()).await;
+
+            assert!(
+                channel_impl
+                    .sent_messages
+                    .lock()
+                    .await
+                    .last()
+                    .is_some_and(|reply| reply.contains("I ran it.")),
+                "the turn that ran the job must still complete"
+            );
+            let runs = cron::list_runs(&config, &job_id, 10).unwrap();
+            assert_eq!(runs.len(), 2);
+            assert_eq!(runs[0].persistence.as_deref(), Some("persisted"));
+            let manual_request: Vec<(String, String)> =
+                cron_requests.lock().unwrap()[1]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| {
+                        (
+                            m["role"].as_str().unwrap_or_default().to_string(),
+                            m["content"].as_str().unwrap_or_default().to_string(),
+                        )
+                    })
+                    .collect();
+            let (job_message, before) = manual_request.split_last().expect("a request");
+            assert!(
+                job_message.1.contains("run it now please") && job_message.1.contains(&cron_prompt),
+                "the job's message joins the turn in progress: {manual_request:?}"
+            );
+            assert_eq!(
+                before.last().map(|(role, _)| role.as_str()),
+                Some("assistant"),
+                "no two user messages in a row: {manual_request:?}"
+            );
+            assert!(
+                before
+                    .iter()
+                    .any(|(_, content)| content.contains("Yes, I reminded you.")),
+                "the run sees the conversation so far: {manual_request:?}"
+            );
+            // Both the manual run and the turn that started it are on record.
+            let durable = backend.load(&history_key);
+            let count = |needle: &str| {
+                durable
+                    .iter()
+                    .filter(|m| m.content.contains(needle))
+                    .count()
+            };
+            assert_eq!(count(&cron_prompt), 2, "{durable:?}");
+            assert_eq!(count("I ran it."), 1, "{durable:?}");
+            server.abort();
+        });
+    }
+
     #[tokio::test]
     async fn process_channel_message_executes_tool_calls_instead_of_sending_raw_json() {
         let channel_impl = Arc::new(RecordingChannel::default());
@@ -34696,7 +37810,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -34719,10 +37832,12 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -34789,6 +37904,556 @@ BTC is currently around $65,000 based on latest tool output."#
         assert!(reply.contains("BTC is currently around"));
         assert!(!reply.contains("\"tool_calls\""));
         assert!(!reply.contains("mock_price"));
+    }
+
+    /// End-to-end regression: a pre-tool narration must reach a MultiMessage
+    /// channel as its own message. This drives a real tool round through the
+    /// draft updater into a Discord/Matrix-compatible transport.
+    #[tokio::test]
+    async fn tool_round_narration_reaches_a_multi_message_channel() {
+        let channel_impl = Arc::new(DraftRecordingChannel::multi_message_cumulative("discord"));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            channel,
+            Arc::new(NarratingToolProvider {
+                calls: AtomicUsize::new(0),
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(MockPriceTool)],
+        );
+
+        process_channel_message(
+            runtime_ctx,
+            zeroclaw_api::channel::ChannelMessage {
+                id: "msg-1".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-1".to_string(),
+                content: "check the price".to_string(),
+                channel: "discord".into(),
+                timestamp: 1,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert_eq!(
+            channel_impl.emitted_paragraphs.lock().await.as_slice(),
+            [
+                "Let me check the price.".to_string(),
+                "Bitcoin is $65,000.".to_string(),
+            ],
+            "pre-tool narration must be delivered as its own message ahead of the answer"
+        );
+    }
+
+    /// The paragraph break is a MultiMessage presentation decision. An
+    /// edit-in-place draft keeps the runtime's single line boundary.
+    #[tokio::test]
+    async fn edit_in_place_draft_keeps_a_single_line_round_boundary() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(StreamDelta::Text("Checking the records.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("\n".to_string())).await.unwrap();
+        tx.send(StreamDelta::Status("Working.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("Bitcoin is $65,000.".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            String::new(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        )
+        .await;
+
+        let drafts = channel_impl.draft_updates.lock().await;
+        assert!(
+            drafts.iter().all(|draft| !draft.contains("\n\n")),
+            "no paragraph break may reach an edit-in-place draft: {drafts:?}"
+        );
+        assert_eq!(
+            drafts.last().map(String::as_str),
+            Some("Checking the records.\nBitcoin is $65,000."),
+            "the single line boundary is kept between the rounds"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_message_status_promotes_the_round_boundary_to_a_paragraph() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::multi_message_cumulative("discord"));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(StreamDelta::Text("Checking the records.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("\n".to_string())).await.unwrap();
+        tx.send(StreamDelta::Status("Working.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("Bitcoin is $65,000.".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            String::new(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        )
+        .await;
+
+        let drafts = channel_impl.draft_updates.lock().await;
+        assert!(
+            drafts.iter().any(|draft| draft.ends_with("\n\n")),
+            "the status boundary must promote the line break to a paragraph: {drafts:?}"
+        );
+        assert_eq!(
+            channel_impl.emitted_paragraphs.lock().await.as_slice(),
+            ["Checking the records.".to_string()],
+            "the narration paragraph must be confirmed before the answer"
+        );
+    }
+
+    /// A withheld protocol frame must not shrink the visible frame below a
+    /// paragraph boundary the MultiMessage adapter already confirmed.
+    #[tokio::test]
+    async fn multi_message_withheld_protocol_keeps_the_confirmed_paragraph_boundary() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::multi_message_cumulative("discord"));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(StreamDelta::Text("Checking the records.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("\n".to_string())).await.unwrap();
+        tx.send(StreamDelta::Status("Working.".to_string()))
+            .await
+            .unwrap();
+        // An incomplete tool envelope is withheld by the draft sanitizer, so
+        // the accumulated frame trims back to the narration alone.
+        tx.send(StreamDelta::Text(
+            "<tool_call>{\"name\":\"shell\"".to_string(),
+        ))
+        .await
+        .unwrap();
+        // Another status rebuilds the confirmed paragraph boundary. If the
+        // adapter's confirmed prefix was reset by the withheld frame, the
+        // narration is emitted again here.
+        tx.send(StreamDelta::Status("Working.".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            String::new(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        )
+        .await;
+
+        assert_eq!(
+            channel_impl.emitted_paragraphs.lock().await.as_slice(),
+            ["Checking the records.".to_string()],
+            "a withheld frame must not cause the confirmed narration to be sent twice"
+        );
+        assert_eq!(
+            channel_impl
+                .multi_confirmed_prefix
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_str(),
+            "Checking the records.\n\n",
+            "the confirmed paragraph boundary must survive a withheld frame"
+        );
+    }
+
+    struct MultiMessageRewriteNarrationHook {
+        rewritten: &'static str,
+        seen: Arc<parking_lot::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl zeroclaw_runtime::hooks::HookHandler for MultiMessageRewriteNarrationHook {
+        fn name(&self) -> &str {
+            "multi-message-rewrite-narration"
+        }
+
+        async fn on_message_sending(
+            &self,
+            channel: String,
+            recipient: String,
+            content: String,
+        ) -> zeroclaw_runtime::hooks::HookResult<(String, String, String)> {
+            self.seen.lock().push(content);
+            zeroclaw_runtime::hooks::HookResult::Continue((
+                channel,
+                recipient,
+                self.rewritten.to_string(),
+            ))
+        }
+    }
+
+    struct MultiMessageCancelFirstNarrationHook {
+        calls: AtomicUsize,
+        seen: Arc<parking_lot::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl zeroclaw_runtime::hooks::HookHandler for MultiMessageCancelFirstNarrationHook {
+        fn name(&self) -> &str {
+            "multi-message-cancel-first-narration"
+        }
+
+        async fn on_message_sending(
+            &self,
+            channel: String,
+            recipient: String,
+            content: String,
+        ) -> zeroclaw_runtime::hooks::HookResult<(String, String, String)> {
+            self.seen.lock().push(content.clone());
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                zeroclaw_runtime::hooks::HookResult::Cancel(
+                    "suppress first multi-message narration".to_string(),
+                )
+            } else {
+                zeroclaw_runtime::hooks::HookResult::Continue((channel, recipient, content))
+            }
+        }
+    }
+
+    struct MultiMessagePrefixNarrationHook {
+        seen: Arc<parking_lot::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl zeroclaw_runtime::hooks::HookHandler for MultiMessagePrefixNarrationHook {
+        fn name(&self) -> &str {
+            "multi-message-prefix-narration"
+        }
+
+        async fn on_message_sending(
+            &self,
+            channel: String,
+            recipient: String,
+            content: String,
+        ) -> zeroclaw_runtime::hooks::HookResult<(String, String, String)> {
+            self.seen.lock().push(content.clone());
+            zeroclaw_runtime::hooks::HookResult::Continue((
+                channel,
+                recipient,
+                format!("HOOKED: {content}"),
+            ))
+        }
+    }
+
+    /// A MultiMessage narration paragraph is permanent, so a completed turn
+    /// must cross `on_message_sending` before its paragraph break is promoted.
+    /// The hook's approved text must stay in the cumulative frame when a later
+    /// Text delta arrives.
+    #[tokio::test]
+    async fn multi_message_promoted_narration_crosses_outbound_hook_and_keeps_rewrite() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::multi_message_cumulative("discord"));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let mut hook_runner = zeroclaw_runtime::hooks::HookRunner::new();
+        hook_runner.register(Box::new(MultiMessageRewriteNarrationHook {
+            rewritten: "HOOK REVISION",
+            seen: seen.clone(),
+        }));
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(StreamDelta::Text("Checking the records.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("\n".to_string())).await.unwrap();
+        tx.send(StreamDelta::Status("Working.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("Second narration.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("\n".to_string())).await.unwrap();
+        tx.send(StreamDelta::Status("Working.".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        let streamed_text = Arc::new(Mutex::new(String::new()));
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::clone(&streamed_text),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            Some(Arc::new(hook_runner)),
+            "discord".to_string(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        )
+        .await;
+
+        assert_eq!(
+            seen.lock().as_slice(),
+            [
+                "Checking the records.".to_string(),
+                "Second narration.".to_string(),
+            ],
+            "the completed narration turn must cross the outbound hook exactly once"
+        );
+        assert_eq!(
+            channel_impl.emitted_paragraphs.lock().await.as_slice(),
+            ["HOOK REVISION".to_string(), "HOOK REVISION".to_string(),],
+            "the promoted narration paragraph must be the hook-approved text"
+        );
+        let frame = streamed_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert!(
+            frame == "HOOK REVISION\n\nHOOK REVISION\n\n",
+            "the approved narration must remain the frame base across later turns: {frame:?}"
+        );
+        assert!(
+            !frame.contains("Checking the records."),
+            "a later Text delta must not revert the hook rewrite: {frame:?}"
+        );
+    }
+
+    /// A cancelled narration turn must never be posted or resurrected by a later
+    /// round, while the next completed turn still crosses the outbound hook.
+    #[tokio::test]
+    async fn multi_message_cancelled_narration_is_not_resurrected_and_hook_runs_per_turn() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::multi_message_cumulative("discord"));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let mut hook_runner = zeroclaw_runtime::hooks::HookRunner::new();
+        hook_runner.register(Box::new(MultiMessageCancelFirstNarrationHook {
+            calls: AtomicUsize::new(0),
+            seen: seen.clone(),
+        }));
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        for delta in [
+            StreamDelta::Text("First narration.".to_string()),
+            StreamDelta::Text("\n".to_string()),
+            StreamDelta::Status("Working.".to_string()),
+            StreamDelta::Text("Second narration.".to_string()),
+            StreamDelta::Text("\n".to_string()),
+            StreamDelta::Status("Working.".to_string()),
+            StreamDelta::Text("Final answer.".to_string()),
+        ] {
+            tx.send(delta).await.unwrap();
+        }
+        drop(tx);
+
+        let streamed_text = Arc::new(Mutex::new(String::new()));
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::clone(&streamed_text),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            Some(Arc::new(hook_runner)),
+            "discord".to_string(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        )
+        .await;
+
+        assert_eq!(
+            seen.lock().as_slice(),
+            [
+                "First narration.".to_string(),
+                "Second narration.".to_string(),
+            ],
+            "each completed narration turn must cross the outbound hook exactly once"
+        );
+        assert_eq!(
+            channel_impl.emitted_paragraphs.lock().await.as_slice(),
+            ["Second narration.".to_string()],
+            "a cancelled narration must not be posted or resurrected by a later round"
+        );
+        assert_eq!(
+            channel_impl
+                .multi_confirmed_prefix
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_str(),
+            "Second narration.\n\n",
+            "only the approved narration may become a confirmed paragraph"
+        );
+        let frame = streamed_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert!(
+            frame == "Second narration.\n\n",
+            "the cancelled turn must not return in the final cumulative frame: {frame:?}"
+        );
+        assert!(
+            !frame.contains("First narration."),
+            "the cancelled turn must not return in the final cumulative frame: {frame:?}"
+        );
+    }
+
+    /// Narration that itself contains a paragraph break must not reach the
+    /// adapter before `Status` lets the outbound hook approve it. Otherwise a
+    /// later rewrite replaces already-sent bytes and the adapter re-sends them.
+    #[tokio::test]
+    async fn multi_message_hook_gates_a_pre_status_paragraph_before_it_is_sent() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::multi_message_cumulative("discord"));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let mut hook_runner = zeroclaw_runtime::hooks::HookRunner::new();
+        hook_runner.register(Box::new(MultiMessagePrefixNarrationHook {
+            seen: seen.clone(),
+        }));
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(StreamDelta::Text(
+            "First paragraph.\n\nSecond paragraph.".to_string(),
+        ))
+        .await
+        .unwrap();
+        tx.send(StreamDelta::Status("Working.".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            Some(Arc::new(hook_runner)),
+            "discord".to_string(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        )
+        .await;
+
+        assert_eq!(
+            seen.lock().as_slice(),
+            ["First paragraph.\n\nSecond paragraph.".to_string()],
+            "the whole completed narration turn must cross the hook once"
+        );
+        assert_eq!(
+            channel_impl.emitted_paragraphs.lock().await.as_slice(),
+            [
+                "HOOKED: First paragraph.".to_string(),
+                "Second paragraph.".to_string(),
+            ],
+            "the pre-Status paragraph must not be sent before the hook and replayed"
+        );
+        assert_eq!(
+            channel_impl
+                .multi_confirmed_prefix
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_str(),
+            "HOOKED: First paragraph.\n\nSecond paragraph.\n\n",
+            "the approved paragraphs must be the confirmed coordinate"
+        );
+    }
+
+    /// An empty hook runner registers no outbound handler, so it must keep the
+    /// normal live paragraph stream rather than withholding the tail.
+    #[tokio::test]
+    async fn multi_message_empty_hook_runner_keeps_streaming_paragraphs() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::multi_message_cumulative("discord"));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(StreamDelta::Text("First paragraph.\n\nSecond".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            Some(Arc::new(zeroclaw_runtime::hooks::HookRunner::new())),
+            "discord".to_string(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        )
+        .await;
+
+        assert_eq!(
+            channel_impl.emitted_paragraphs.lock().await.as_slice(),
+            ["First paragraph.".to_string()],
+            "an empty hook runner must not delay live paragraph streaming"
+        );
     }
 
     /// End-to-end multi_message regression: in MultiMessage stream mode the
@@ -34876,7 +38541,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -34899,10 +38563,12 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -35085,7 +38751,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -35105,10 +38770,12 @@ BTC is currently around $65,000 based on latest tool output."#
             live_config: zeroclaw_config::live::LiveConfig::new(prompt_config).handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -35274,7 +38941,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -35297,10 +38963,12 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -35475,7 +39143,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -35498,10 +39165,12 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -36058,7 +39727,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -36081,10 +39749,12 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -36210,7 +39880,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -36233,10 +39902,12 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -36307,6 +39978,275 @@ BTC is currently around $65,000 based on latest tool output."#
     }
 
     #[tokio::test]
+    async fn enabled_session_prompts_without_backend_fail_before_provider_dispatch() {
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let provider = Arc::new(ModelCaptureModelProvider::default());
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.session_prompts_enabled = true;
+        let runtime_ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel,
+            provider.clone(),
+            config,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        let msg = channel_message("test-channel", None);
+        let history_key = conversation_history_key(&msg);
+
+        process_channel_message(runtime_ctx.clone(), msg, CancellationToken::new()).await;
+
+        assert_eq!(
+            provider.call_count.load(Ordering::SeqCst),
+            0,
+            "a missing required prompt backend must fail before provider dispatch"
+        );
+        assert!(
+            runtime_ctx
+                .conversation_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .peek(history_key.as_str())
+                .is_none(),
+            "the failed turn must not leave an orphaned user message in history"
+        );
+        let expected = channel_runtime_cli_string("channel-runtime-session-prompt-load-failed");
+        assert!(
+            channel_impl
+                .sent_messages
+                .lock()
+                .await
+                .iter()
+                .any(|message| message == &format!("r1:{expected}")),
+            "the channel must receive the visible prompt-backend failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_session_does_not_claim_success_when_persistence_cleanup_fails() {
+        struct FailingDeleteBackend {
+            prompts: Vec<zeroclaw_infra::session_prompts::SessionPrompt>,
+        }
+
+        impl SessionBackend for FailingDeleteBackend {
+            fn list_session_prompts(
+                &self,
+                _session_key: &str,
+            ) -> std::io::Result<Vec<zeroclaw_infra::session_prompts::SessionPrompt>> {
+                Ok(self.prompts.clone())
+            }
+
+            fn load(&self, _session_key: &str) -> Vec<ChatMessage> {
+                vec![]
+            }
+
+            fn append(&self, _session_key: &str, _message: &ChatMessage) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn remove_last(&self, _session_key: &str) -> std::io::Result<bool> {
+                Ok(false)
+            }
+
+            fn list_sessions(&self) -> Vec<String> {
+                vec!["test-channel_r1_u1".to_string()]
+            }
+
+            fn delete_session(&self, _session_key: &str) -> std::io::Result<bool> {
+                Err(std::io::Error::other("synthetic delete failure"))
+            }
+        }
+
+        for session_prompts_enabled in [true, false] {
+            let channel_impl = Arc::new(RecordingChannel::default());
+            let channel: Arc<dyn Channel> = channel_impl.clone();
+            let mut config = zeroclaw_config::schema::Config::default();
+            config.channels.session_prompts_enabled = session_prompts_enabled;
+            let base = test_runtime_ctx_with_config_agent_and_provider_ref(
+                channel,
+                Arc::new(DummyModelProvider),
+                config,
+                zeroclaw_config::schema::AliasedAgentConfig::default(),
+                "test-provider",
+                None,
+            );
+            let backend: Arc<dyn SessionBackend> = Arc::new(FailingDeleteBackend {
+                prompts: vec![zeroclaw_infra::session_prompts::SessionPrompt {
+                    id: "task".to_string(),
+                    content: "private task context".to_string(),
+                    updated_at: "2026-09-15T00:00:00Z".to_string(),
+                }],
+            });
+            let ctx = Arc::new(ChannelRuntimeContext {
+                session_store: Some(backend.clone()),
+                ..(*base).clone()
+            });
+            let mut msg = channel_message("test-channel", None);
+            msg.content = "/new".to_string();
+            let history_key = runtime_conversation_history_key(&ctx, &msg);
+            ctx.conversation_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(
+                    history_key.clone(),
+                    vec![ChatMessage::user("existing history")],
+                );
+
+            assert!(
+                handle_runtime_command_if_needed(
+                    &ctx,
+                    &msg,
+                    Some(&(channel_impl.clone() as Arc<dyn Channel>))
+                )
+                .await
+            );
+
+            let expected = channel_runtime_cli_string("channel-runtime-new-session-failed");
+            assert_eq!(
+                channel_impl.sent_messages.lock().await.as_slice(),
+                [format!("r1:{expected}")],
+                "session_prompts_enabled={session_prompts_enabled}"
+            );
+            assert!(
+                ctx.conversation_histories
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .peek(&history_key)
+                    .is_some(),
+                "a failed durable reset must leave the in-memory session intact; \
+                 session_prompts_enabled={session_prompts_enabled}"
+            );
+            assert!(
+                !ctx.pending_new_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&history_key),
+                "a failed durable reset must not mark the sender fresh; \
+                 session_prompts_enabled={session_prompts_enabled}"
+            );
+            assert_eq!(
+                backend.list_session_prompts(&history_key).unwrap().len(),
+                1,
+                "the test backend still exposes the attachment after its failed deletion; \
+                 session_prompts_enabled={session_prompts_enabled}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn new_session_does_not_claim_success_when_enabled_prompt_backend_is_unavailable() {
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.session_prompts_enabled = true;
+        let base = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel,
+            Arc::new(DummyModelProvider),
+            config,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        let ctx = Arc::new(ChannelRuntimeContext {
+            session_store: None,
+            ..(*base).clone()
+        });
+        let mut msg = channel_message("test-channel", None);
+        msg.content = "/new".to_string();
+        let history_key = runtime_conversation_history_key(&ctx, &msg);
+        ctx.conversation_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(
+                history_key.clone(),
+                vec![ChatMessage::user("existing history")],
+            );
+
+        assert!(
+            handle_runtime_command_if_needed(
+                &ctx,
+                &msg,
+                Some(&(channel_impl.clone() as Arc<dyn Channel>))
+            )
+            .await
+        );
+
+        let expected = channel_runtime_cli_string("channel-runtime-new-session-failed");
+        assert_eq!(
+            channel_impl.sent_messages.lock().await.as_slice(),
+            [format!("r1:{expected}")]
+        );
+        assert!(
+            ctx.conversation_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .peek(&history_key)
+                .is_some(),
+            "a reset with an unavailable required backend must preserve live history"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_session_preserves_ephemeral_reset_without_a_durable_backend() {
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let config = zeroclaw_config::schema::Config::default();
+        let base = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel,
+            Arc::new(DummyModelProvider),
+            config,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        let ctx = Arc::new(ChannelRuntimeContext {
+            session_store: None,
+            ..(*base).clone()
+        });
+        let mut msg = channel_message("test-channel", None);
+        msg.content = "/new".to_string();
+        let history_key = runtime_conversation_history_key(&ctx, &msg);
+        ctx.conversation_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(
+                history_key.clone(),
+                vec![ChatMessage::user("existing history")],
+            );
+
+        assert!(
+            handle_runtime_command_if_needed(
+                &ctx,
+                &msg,
+                Some(&(channel_impl.clone() as Arc<dyn Channel>))
+            )
+            .await
+        );
+
+        let expected = channel_runtime_cli_string("channel-runtime-new-session");
+        assert_eq!(
+            channel_impl.sent_messages.lock().await.as_slice(),
+            [format!("r1:{expected}")]
+        );
+        assert!(
+            ctx.conversation_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .peek(&history_key)
+                .is_none(),
+            "the legacy ephemeral reset must still clear in-memory history"
+        );
+        assert!(
+            ctx.pending_new_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&history_key),
+            "the successor turn must still be marked fresh"
+        );
+    }
+
+    #[tokio::test]
     async fn process_channel_message_renders_trailing_tool_receipts_block_when_enabled() {
         let channel_impl = Arc::new(RecordingChannel::default());
         let channel: Arc<dyn Channel> = channel_impl.clone();
@@ -36338,7 +40278,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -36361,10 +40300,12 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -36499,7 +40440,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -36523,9 +40463,11 @@ BTC is currently around $65,000 based on latest tool output."#
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
                 telegram: false,
+                sendblue: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -36816,7 +40758,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -36839,10 +40780,12 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -36953,7 +40896,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -36976,10 +40918,12 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -37112,7 +41056,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -37135,10 +41078,12 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -37221,6 +41166,22 @@ BTC is currently around $65,000 based on latest tool output."#
         );
     }
 
+    #[test]
+    fn tool_call_payload_detection_is_alias_aware() {
+        // The envelope branch delegates to the parser, which normalizes
+        // aliases; this branch must agree, or a line-isolated payload naming
+        // `bash` survives stripping while the same payload naming `shell` is
+        // removed from the reply.
+        let known: HashSet<String> = ["shell".to_string()].into_iter().collect();
+        let aliased = serde_json::json!({"name": "bash", "arguments": {"command": "id"}});
+        assert!(is_tool_call_payload(&aliased, &known));
+        let canonical = serde_json::json!({"name": "shell", "arguments": {"command": "id"}});
+        assert!(is_tool_call_payload(&canonical, &known));
+        // A name that is not an active tool under any alias stays inert.
+        let unrelated = serde_json::json!({"name": "invoice", "arguments": {"total": 12}});
+        assert!(!is_tool_call_payload(&unrelated, &known));
+    }
+
     #[tokio::test]
     async fn process_channel_message_strips_unexecuted_tool_json_artifacts_from_reply() {
         let channel_impl = Arc::new(RecordingChannel::default());
@@ -37254,7 +41215,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -37277,10 +41237,12 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -37381,7 +41343,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -37404,10 +41365,12 @@ BTC is currently around $65,000 based on latest tool output."#
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -37526,7 +41489,6 @@ BTC is currently around $65,000 based on latest tool output."#
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -37546,10 +41508,12 @@ BTC is currently around $65,000 based on latest tool output."#
             live_config: zeroclaw_config::live::LiveConfig::new(prompt_config).handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -38098,7 +42062,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -38121,10 +42084,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -38305,7 +42270,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -38326,10 +42290,12 @@ api_key = "other-key"
                 .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -38504,6 +42470,201 @@ api_key = "other-key"
             assert_eq!(ends.len(), 2, "two logical turns need two ends: {events:?}");
             for (start, end) in starts.iter().zip(&ends) {
                 assert_eq!(start, end, "each logical turn must keep one matched pair");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_keeps_session_prompts_out_of_classifier() {
+        use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
+
+        struct PromptCapture {
+            reply: &'static str,
+            requests: Mutex<Vec<Vec<ChatMessage>>>,
+        }
+
+        impl zeroclaw_api::attribution::Attributable for PromptCapture {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::Provider(
+                    zeroclaw_api::attribution::ProviderKind::Model(
+                        zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+
+            fn alias(&self) -> &str {
+                "prompt-boundary-capture"
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ModelProvider for PromptCapture {
+            fn supports_native_tools(&self) -> bool {
+                true
+            }
+
+            fn supports_single_tool_rounds(&self, _model: &str) -> bool {
+                true
+            }
+
+            async fn chat_with_system(
+                &self,
+                system: Option<&str>,
+                message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                self.requests.lock().unwrap().push(vec![
+                    ChatMessage::system(system.unwrap_or_default()),
+                    ChatMessage::user(message),
+                ]);
+                Ok(self.reply.into())
+            }
+
+            async fn chat(
+                &self,
+                request: zeroclaw_api::model_provider::ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push(request.messages.to_vec());
+                Ok(zeroclaw_api::model_provider::ChatResponse {
+                    text: Some(self.reply.into()),
+                    tool_calls: vec![],
+                    usage: None,
+                    reasoning_content: None,
+                })
+            }
+        }
+
+        const PRIVATE: &str = "stored-session-prompt-canary";
+        const HOST: &str = "Keep this host-only classifier policy.";
+        // The final case uses the first actual primary request's size, making
+        // initial admission fit while the request-only single-tool rule cannot.
+        let mut final_prompt_chars = None;
+        for (has_attachment, below_final_limit) in [(false, false), (true, false), (true, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let backend = Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+            let channel = Arc::new(RecordingChannel::default());
+            let classifier = Arc::new(PromptCapture {
+                reply: "REPLY",
+                requests: Mutex::new(Vec::new()),
+            });
+            let primary = Arc::new(PromptCapture {
+                reply: "visible reply",
+                requests: Mutex::new(Vec::new()),
+            });
+            let cap = if below_final_limit {
+                final_prompt_chars.expect("valid attached request runs first") - 1
+            } else {
+                0
+            };
+            let mut config = zeroclaw_config::schema::Config::default();
+            config.channels.session_prompts_enabled = true;
+            config.providers.models.openai.insert(
+                "intent".into(),
+                zeroclaw_config::schema::OpenAIModelProviderConfig {
+                    base: zeroclaw_config::schema::ModelProviderConfig {
+                        model: Some("intent-model".into()),
+                        ..Default::default()
+                    },
+                },
+            );
+            config.runtime_profiles.insert(
+                "prompt-boundary".into(),
+                zeroclaw_config::schema::RuntimeProfileConfig {
+                    max_system_prompt_chars: Some(cap),
+                    single_tool_rounds: Some(true),
+                    ..Default::default()
+                },
+            );
+            let mut agent = zeroclaw_config::schema::AliasedAgentConfig {
+                runtime_profile: "prompt-boundary".into(),
+                classifier_provider: "openai.intent".into(),
+                ..Default::default()
+            };
+            agent.resolved.max_system_prompt_chars = cap;
+            config.agents.insert("test-agent".into(), agent.clone());
+            let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+                channel.clone(),
+                primary.clone(),
+                config,
+                agent,
+                "test-provider",
+                None,
+            );
+            let inner = Arc::make_mut(&mut ctx);
+            inner.session_store = Some(backend.clone());
+            inner.workspace_dir = Arc::new(tmp.path().to_path_buf());
+            inner.system_prompt = Arc::new(HOST.into());
+            inner.tools_registry = Arc::new(
+                zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
+                    Box::new(MockPriceTool),
+                ]),
+            );
+            inner
+                .provider_cache
+                .lock()
+                .unwrap()
+                .insert("openai.intent".into(), classifier.clone());
+            let msg = ChannelMessage {
+                id: "classifier-boundary".into(),
+                sender: "test-sender".into(),
+                reply_target: "test-room".into(),
+                content: "Please continue the task.".into(),
+                channel: "test-channel".into(),
+                ..Default::default()
+            };
+            let key = runtime_conversation_history_key(&ctx, &msg);
+            if has_attachment {
+                let owner = backend.admit_session_prompt_owner(&key).unwrap();
+                backend
+                    .set_session_prompt_for_owner(&owner, "task", PRIVATE, None)
+                    .unwrap();
+            }
+            process_channel_message(ctx, msg, CancellationToken::new()).await;
+
+            let classified = classifier.requests.lock().unwrap().clone();
+            assert_eq!(
+                classified.len(),
+                1,
+                "the separate auxiliary provider must run"
+            );
+            assert!(classified[0][0].content.contains(HOST));
+            assert!(
+                classified[0]
+                    .iter()
+                    .all(|message| !message.content.contains(PRIVATE)),
+                "the auxiliary classifier must not receive the stored attachment"
+            );
+            assert!(!classified[0][0].content.contains("## Session Prompts"));
+            let primary_calls = primary.requests.lock().unwrap().clone();
+            if below_final_limit {
+                assert!(
+                    primary_calls.is_empty(),
+                    "late admission must precede the primary provider"
+                );
+                let sent = channel.sent_messages.lock().await;
+                assert!(
+                    sent.iter()
+                        .any(|message| message.contains("max_system_prompt_chars"))
+                );
+            } else {
+                assert_eq!(primary_calls.len(), 1);
+                let prompt = &primary_calls[0][0].content;
+                assert_eq!(prompt.contains(PRIVATE), has_attachment);
+                assert!(prompt.contains(HOST));
+                if has_attachment {
+                    assert!(prompt.ends_with(
+                        &zeroclaw_infra::session_prompts::render_session_prompts(
+                            &backend.list_session_prompts(&key).unwrap(),
+                        )
+                    ));
+                    final_prompt_chars = Some(prompt.chars().count());
+                }
             }
         }
     }
@@ -39210,7 +43371,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -39233,10 +43393,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -39332,7 +43494,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 12,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -39355,10 +43516,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -39464,7 +43627,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 3,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -39487,10 +43649,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -40959,7 +45123,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -40982,10 +45145,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -41144,6 +45309,7 @@ api_key = "other-key"
         let provider_impl = Arc::new(DelayedHistoryCaptureModelProvider {
             delay: Duration::from_millis(250),
             calls: std::sync::Mutex::new(Vec::new()),
+            started: None,
         });
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
@@ -41169,7 +45335,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -41192,10 +45357,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: true,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -41305,6 +45472,256 @@ api_key = "other-key"
     }
 
     #[tokio::test]
+    async fn message_dispatch_new_session_starts_successors_with_fresh_history() {
+        let channel_impl = Arc::new(TelegramRecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+
+        let mut channels_by_name = HashMap::new();
+        channels_by_name.insert(channel.name().to_string(), channel);
+
+        let first_turn_started = Arc::new(tokio::sync::Notify::new());
+        let provider_impl = Arc::new(DelayedHistoryCaptureModelProvider {
+            delay: Duration::from_millis(250),
+            calls: std::sync::Mutex::new(Vec::new()),
+            started: Some(Arc::clone(&first_turn_started)),
+        });
+        let mut prompt_config = zeroclaw_config::schema::Config::default();
+        // Runtime commands deliberately retain the established channel
+        // debounce policy (only `/stop` is an ingress fast path). Disable
+        // debouncing here so this test exercises lane ordering and `/new`
+        // reset semantics, rather than combining the command with text.
+        prompt_config.channels.debounce_ms = 0;
+
+        let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            channels_by_name: Arc::new(channels_by_name),
+            model_provider: provider_impl.clone(),
+            model_provider_ref: Arc::new("test-provider".to_string()),
+            agent_alias: Arc::new("test-agent".to_string()),
+            agent_cfg: Arc::new(zeroclaw_config::schema::AliasedAgentConfig::default()),
+            memory: Arc::new(NoopMemory),
+            memory_strategy: Arc::new(
+                zeroclaw_runtime::agent::memory_strategy::DefaultMemoryStrategy::with_config(
+                    Arc::new(NoopMemory),
+                    zeroclaw_config::schema::MemoryConfig::default(),
+                    std::path::PathBuf::new(),
+                ),
+            ),
+            tools_registry: Arc::new(
+                zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
+            ),
+            observer: Arc::new(NoopObserver),
+            system_prompt: Arc::new("test-system-prompt".to_string()),
+            model: Arc::new("test-model".to_string()),
+            temperature: Some(0.0),
+            auto_save_memory: false,
+            max_tool_iterations: 10,
+            conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
+            ))),
+            pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            provider_cache: Arc::new(Mutex::new(HashMap::new())),
+            route_overrides: Arc::new(Mutex::new(HashMap::new())),
+            thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
+            scope_overrides: Arc::new(Mutex::new(HashMap::new())),
+            reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
+            provider_runtime_options: zeroclaw_providers::ModelProviderRuntimeOptions::default(),
+            workspace_dir: Arc::new(std::env::temp_dir()),
+            prompt_config: Arc::new(prompt_config.clone()),
+            live_config: zeroclaw_config::live::LiveConfig::new(prompt_config).handle(),
+            message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
+            interrupt_on_new_message: InterruptOnNewMessageConfig {
+                telegram: false,
+                sendblue: false,
+                slack: false,
+                discord: false,
+                mattermost: false,
+                msteams: false,
+                matrix: false,
+                whatsapp: false,
+            },
+            multimodal: zeroclaw_config::schema::MultimodalConfig::default(),
+            media_pipeline: zeroclaw_config::schema::MediaPipelineConfig::default(),
+            transcription_config: zeroclaw_config::schema::TranscriptionConfig::default(),
+            agent_transcription_provider: String::new(),
+            hooks: None,
+            non_cli_excluded_tools: Arc::new(Vec::new()),
+            autonomy_level: AutonomyLevel::default(),
+            tool_call_dedup_exempt: Arc::new(Vec::new()),
+            model_routes: Arc::new(Vec::new()),
+            query_classification: zeroclaw_config::schema::QueryClassificationConfig::default(),
+            ack_reactions: true,
+            show_tool_calls: true,
+            session_store: None,
+            approval_manager: Arc::new(ApprovalManager::for_non_interactive(
+                &zeroclaw_config::schema::RiskProfileConfig::default(),
+            )),
+            security: Arc::new(SecurityPolicy::default()),
+            activated_tools: None,
+            cost_tracking: None,
+            pacing: zeroclaw_config::schema::PacingConfig::default(),
+            max_tool_result_chars: 0,
+            context_token_budget: 0,
+            debouncer: Arc::new(zeroclaw_infra::debounce::MessageDebouncer::new(
+                Duration::ZERO,
+            )),
+            receipt_generator: None,
+            show_receipts_in_response: false,
+            last_applied_config_stamp: Arc::new(Mutex::new(None)),
+            runtime_defaults_override: Arc::new(Mutex::new(None)),
+            persist_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            sop_engine: None,
+            sop_audit: None,
+            sop_driver_sink: None,
+        });
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<zeroclaw_api::channel::ChannelMessage>(8);
+        let send_task = zeroclaw_spawn::spawn!(async move {
+            tx.send(zeroclaw_api::channel::ChannelMessage {
+                id: "msg-1".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-1".to_string(),
+                content: "forwarded content".to_string(),
+                channel: "telegram".into(),
+                channel_alias: None,
+                timestamp: 1,
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+                subject: None,
+
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            // Do not race a wall clock: wait until the first turn has really
+            // started, then queue an ordinary predecessor before `/new`.
+            first_turn_started.notified().await;
+            tx.send(zeroclaw_api::channel::ChannelMessage {
+                id: "msg-2".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-1".to_string(),
+                content: "parallel predecessor".to_string(),
+                channel: "telegram".into(),
+                channel_alias: None,
+                timestamp: 2,
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+                subject: None,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            tx.send(zeroclaw_api::channel::ChannelMessage {
+                id: "msg-3".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-1".to_string(),
+                content: "/new".to_string(),
+                channel: "telegram".into(),
+                channel_alias: None,
+                timestamp: 3,
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+                subject: None,
+
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            tx.send(zeroclaw_api::channel::ChannelMessage {
+                id: "msg-4".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-1".to_string(),
+                content: "first fresh successor".to_string(),
+                channel: "telegram".into(),
+                channel_alias: None,
+                timestamp: 4,
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+                subject: None,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            tx.send(zeroclaw_api::channel::ChannelMessage {
+                id: "msg-5".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-1".to_string(),
+                content: "second fresh successor".to_string(),
+                channel: "telegram".into(),
+                channel_alias: None,
+                timestamp: 5,
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+                subject: None,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        });
+
+        run_message_dispatch_loop(rx, AgentRouter::single(runtime_ctx), 4).await;
+        send_task.await.unwrap();
+
+        let sent_messages = channel_impl.sent_messages.lock().await;
+        assert_eq!(sent_messages.len(), 5);
+        assert!(
+            sent_messages
+                .iter()
+                .all(|message| message.starts_with("chat-1:"))
+        );
+        assert!(sent_messages.iter().any(|message| message.contains(
+            &zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-new-session")
+        )));
+        drop(sent_messages);
+
+        let calls = provider_impl
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(calls.len(), 4);
+        assert!(
+            calls[0]
+                .iter()
+                .any(|(role, content)| role == "user" && content.contains("forwarded content"))
+        );
+        assert!(
+            calls[1].iter().any(|(role, content)| {
+                role == "user" && content.contains("parallel predecessor")
+            })
+        );
+
+        let successor_calls: Vec<_> = calls
+            .iter()
+            .filter(|call| {
+                call.iter().any(|(role, content)| {
+                    role == "user"
+                        && (content.contains("first fresh successor")
+                            || content.contains("second fresh successor"))
+                })
+            })
+            .collect();
+        assert_eq!(successor_calls.len(), 2);
+        for successor_call in successor_calls {
+            assert!(
+                !successor_call.iter().any(|(role, content)| {
+                    role == "user"
+                        && (content.contains("forwarded content")
+                            || content.contains("parallel predecessor"))
+                }),
+                "no successor may overtake /new and observe predecessor history"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn passive_stop_command_does_not_cancel_another_participants_turn() {
         let channel_impl = Arc::new(TelegramRecordingChannel::default());
         let channel: Arc<dyn Channel> = channel_impl.clone();
@@ -41315,6 +45732,7 @@ api_key = "other-key"
         let provider_impl = Arc::new(DelayedHistoryCaptureModelProvider {
             delay: Duration::from_millis(250),
             calls: std::sync::Mutex::new(Vec::new()),
+            started: None,
         });
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
@@ -41340,7 +45758,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -41363,10 +45780,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -41479,6 +45898,7 @@ api_key = "other-key"
         let provider_impl = Arc::new(DelayedHistoryCaptureModelProvider {
             delay: Duration::from_millis(250),
             calls: std::sync::Mutex::new(Vec::new()),
+            started: None,
         });
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
@@ -41504,7 +45924,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -41533,10 +45952,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -41650,6 +46071,7 @@ api_key = "other-key"
         let provider_impl = Arc::new(DelayedHistoryCaptureModelProvider {
             delay: Duration::from_millis(250),
             calls: std::sync::Mutex::new(Vec::new()),
+            started: None,
         });
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
@@ -41675,7 +46097,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -41698,10 +46119,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: true,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -41847,6 +46270,7 @@ api_key = "other-key"
         let provider_impl = Arc::new(DelayedHistoryCaptureModelProvider {
             delay: Duration::from_millis(250),
             calls: std::sync::Mutex::new(Vec::new()),
+            started: None,
         });
 
         let mut channel_config = zeroclaw_config::schema::ChannelsConfig::default();
@@ -41894,7 +46318,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -42127,7 +46550,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -42150,10 +46572,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: true,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -42273,7 +46697,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -42296,10 +46719,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -42732,6 +47157,8 @@ api_key = "other-key"
                             arguments_summary: "command".to_string(),
                             raw_arguments: None,
                             position: None,
+                            thread_ts: None,
+                            strict_session_prompt_approval: false,
                         },
                     )
                     .await
@@ -42923,15 +47350,29 @@ api_key = "other-key"
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
-    async fn process_channel_message_adds_and_swaps_reactions() {
-        let channel_impl = Arc::new(RecordingChannel::default());
-        let channel: Arc<dyn Channel> = channel_impl.clone();
+    /// Build the orchestrator runtime context shared by the acknowledgement
+    /// reaction tests. `config` supplies the `[channels]` acknowledgement
+    /// settings under test.
+    fn ack_reaction_test_context(
+        channel: Arc<dyn Channel>,
+        config: zeroclaw_config::schema::Config,
+    ) -> Arc<ChannelRuntimeContext> {
+        ack_reaction_test_context_with(channel, config.clone(), config)
+    }
 
+    /// Like [`ack_reaction_test_context`], but seeds `prompt_config` and
+    /// `live_config` from different configs. Used to prove the acknowledgement
+    /// path reads the canonical live config rather than the startup snapshot.
+    fn ack_reaction_test_context_with(
+        channel: Arc<dyn Channel>,
+        prompt_config: zeroclaw_config::schema::Config,
+        live_config: zeroclaw_config::schema::Config,
+    ) -> Arc<ChannelRuntimeContext> {
         let mut channels_by_name = HashMap::new();
         channels_by_name.insert(channel.name().to_string(), channel);
+        let ack_reactions = prompt_config.channels.ack_reactions;
 
-        let runtime_ctx = Arc::new(ChannelRuntimeContext {
+        Arc::new(ChannelRuntimeContext {
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(SlowModelProvider {
                 delay: Duration::from_millis(5),
@@ -42956,7 +47397,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -42972,17 +47412,16 @@ api_key = "other-key"
             reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
             provider_runtime_options: zeroclaw_providers::ModelProviderRuntimeOptions::default(),
             workspace_dir: Arc::new(std::env::temp_dir()),
-            prompt_config: Arc::new(zeroclaw_config::schema::Config::default()),
-            live_config: zeroclaw_config::live::LiveConfig::new(
-                zeroclaw_config::schema::Config::default(),
-            )
-            .handle(),
+            prompt_config: Arc::new(prompt_config),
+            live_config: zeroclaw_config::live::LiveConfig::new(live_config).handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -42996,7 +47435,7 @@ api_key = "other-key"
             tool_call_dedup_exempt: Arc::new(Vec::new()),
             model_routes: Arc::new(Vec::new()),
             query_classification: zeroclaw_config::schema::QueryClassificationConfig::default(),
-            ack_reactions: true,
+            ack_reactions,
             show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
@@ -43019,8 +47458,435 @@ api_key = "other-key"
             sop_audit: None,
             security: Arc::new(SecurityPolicy::default()),
             sop_driver_sink: None,
-        });
+        })
+    }
 
+    #[test]
+    fn resolve_channel_ack_emojis_defaults_match_current_behavior() {
+        let config = zeroclaw_config::schema::Config::default();
+        let emojis = resolve_channel_ack_emojis(&config, "slack", Some("work"));
+        assert_eq!(emojis.in_progress, "\u{1F440}");
+        assert_eq!(emojis.done, "\u{2705}");
+        assert_eq!(emojis.error, "\u{26A0}\u{FE0F}");
+    }
+
+    #[test]
+    fn resolve_channel_ack_emojis_global_values_apply_to_any_channel() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.ack_reaction_in_progress = "\u{23F3}".to_string();
+        config.channels.ack_reaction_done = String::new();
+
+        let emojis = resolve_channel_ack_emojis(&config, "discord", None);
+        assert_eq!(emojis.in_progress, "\u{23F3}");
+        assert_eq!(
+            emojis.done, "",
+            "empty completion emoji withdraws and adds nothing"
+        );
+        assert_eq!(emojis.error, "\u{26A0}\u{FE0F}");
+    }
+
+    #[test]
+    fn resolve_channel_ack_emojis_alias_override_wins_field_by_field() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.ack_reaction_in_progress = "\u{23F3}".to_string();
+
+        config.channels.slack.insert(
+            "work".to_string(),
+            zeroclaw_config::schema::SlackConfig {
+                ack_reaction_done: Some(String::new()),
+                ..Default::default()
+            },
+        );
+
+        let emojis = resolve_channel_ack_emojis(&config, "slack", Some("work"));
+        assert_eq!(
+            emojis.in_progress, "\u{23F3}",
+            "an unset alias override inherits the global value"
+        );
+        assert_eq!(emojis.done, "", "the alias override wins");
+        assert_eq!(emojis.error, "\u{26A0}\u{FE0F}");
+    }
+
+    #[test]
+    fn resolve_channel_ack_emojis_unknown_alias_falls_back_to_global() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.ack_reaction_done = "\u{1F389}".to_string();
+
+        let emojis = resolve_channel_ack_emojis(&config, "slack", Some("missing"));
+        assert_eq!(emojis.done, "\u{1F389}");
+    }
+
+    // Pins the configurable acknowledgement emoji end to end: the configured
+    // in-progress emoji replaces 👀, and an empty completion emoji leaves the
+    // message with no reaction at all once the turn ends (the withdraw-only
+    // mode).
+    #[tokio::test]
+    async fn process_channel_message_uses_configured_ack_emojis() {
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.ack_reaction_in_progress = "\u{23F3}".to_string();
+        config.channels.ack_reaction_done = String::new();
+        let runtime_ctx = ack_reaction_test_context(channel, config);
+
+        process_channel_message(
+            runtime_ctx,
+            zeroclaw_api::channel::ChannelMessage {
+                id: "react-msg-configured".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-react".to_string(),
+                content: "hello".to_string(),
+                channel: "test-channel".into(),
+                channel_alias: None,
+                timestamp: 1,
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+                subject: None,
+
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+
+        let added = channel_impl.reactions_added.lock().await;
+        assert_eq!(
+            added.iter().map(|r| r.2.as_str()).collect::<Vec<_>>(),
+            vec!["\u{23F3}"],
+            "only the configured in-progress acknowledgement should be added"
+        );
+        drop(added);
+
+        let removed = channel_impl.reactions_removed.lock().await;
+        assert_eq!(
+            removed.iter().map(|r| r.2.as_str()).collect::<Vec<_>>(),
+            vec!["\u{23F3}"],
+            "the acknowledgement should be withdrawn with nothing added in its place"
+        );
+    }
+
+    // An empty in-progress emoji on a channel that posts its own native
+    // acknowledgement (Telegram) must still reach `remove_reaction`: the
+    // orchestrator added nothing, but the channel's reaction is on the message
+    // and the clear is the only thing that withdraws it. The Telegram clear
+    // that landed on master is the one this path must still emit; before this
+    // fix `withdraw_ack` returned early and stranded it for anyone running
+    // `ack_reaction_in_progress = ""`.
+    #[tokio::test]
+    async fn process_channel_message_clears_native_ack_with_empty_in_progress() {
+        let channel_impl = Arc::new(RecordingChannel {
+            posts_native_ack: true,
+            ..Default::default()
+        });
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.ack_reaction_in_progress = String::new();
+        config.channels.ack_reaction_done = String::new();
+        let runtime_ctx = ack_reaction_test_context(channel, config);
+
+        process_channel_message(
+            runtime_ctx,
+            zeroclaw_api::channel::ChannelMessage {
+                id: "react-msg-native-empty".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-react".to_string(),
+                content: "hello".to_string(),
+                channel: "test-channel".into(),
+                channel_alias: None,
+                timestamp: 1,
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+                subject: None,
+
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert!(
+            channel_impl.reactions_added.lock().await.is_empty(),
+            "an empty in-progress emoji must not add an orchestrator reaction"
+        );
+        let removed = channel_impl.reactions_removed.lock().await;
+        assert_eq!(
+            removed.len(),
+            1,
+            "the channel's native acknowledgement must still be cleared once, got {removed:?}"
+        );
+        assert_eq!(removed[0].2, "");
+    }
+
+    // The mirror case: a channel that reacts only through the orchestrator
+    // `add_reaction` has nothing on the message when the in-progress emoji is
+    // empty, so both the add and the remove stay skipped.
+    #[tokio::test]
+    async fn process_channel_message_skips_remove_with_empty_in_progress() {
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.ack_reaction_in_progress = String::new();
+        config.channels.ack_reaction_done = String::new();
+        let runtime_ctx = ack_reaction_test_context(channel, config);
+
+        process_channel_message(
+            runtime_ctx,
+            zeroclaw_api::channel::ChannelMessage {
+                id: "react-msg-plain-empty".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-react".to_string(),
+                content: "hello".to_string(),
+                channel: "test-channel".into(),
+                channel_alias: None,
+                timestamp: 1,
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+                subject: None,
+
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert!(
+            channel_impl.reactions_added.lock().await.is_empty(),
+            "an empty in-progress emoji adds nothing"
+        );
+        assert!(
+            channel_impl.reactions_removed.lock().await.is_empty(),
+            "nothing was added, so the orchestrator must not call remove_reaction"
+        );
+    }
+
+    // The acknowledgement emoji must come from the canonical live config, not
+    // the startup `prompt_config` snapshot: a change published after startup has
+    // to reach the next message without rebuilding the channels. Here the
+    // snapshot still carries the built-in 👀/✅ defaults while the live config
+    // asks for ⏳ and no completion emoji.
+    #[tokio::test]
+    async fn process_channel_message_reads_ack_emojis_from_live_config() {
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+
+        let prompt_config = zeroclaw_config::schema::Config::default();
+        let mut live_config = zeroclaw_config::schema::Config::default();
+        live_config.channels.ack_reaction_in_progress = "\u{23F3}".to_string();
+        live_config.channels.ack_reaction_done = String::new();
+        let runtime_ctx = ack_reaction_test_context_with(channel, prompt_config, live_config);
+
+        process_channel_message(
+            runtime_ctx,
+            zeroclaw_api::channel::ChannelMessage {
+                id: "react-msg-live".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-react".to_string(),
+                content: "hello".to_string(),
+                channel: "test-channel".into(),
+                channel_alias: None,
+                timestamp: 1,
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+                subject: None,
+
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+
+        let added = channel_impl.reactions_added.lock().await;
+        assert_eq!(
+            added.iter().map(|r| r.2.as_str()).collect::<Vec<_>>(),
+            vec!["\u{23F3}"],
+            "the live config's in-progress emoji must be used, not the startup snapshot's"
+        );
+        drop(added);
+
+        let removed = channel_impl.reactions_removed.lock().await;
+        assert_eq!(
+            removed.iter().map(|r| r.2.as_str()).collect::<Vec<_>>(),
+            vec!["\u{23F3}"],
+            "the acknowledgement must be withdrawn using the live config's emoji"
+        );
+    }
+
+    // The in-progress acknowledgement must be withdrawn with the emoji the
+    // channel actually posted on receipt, not one recomputed at cleanup: here
+    // the channel posted the hourglass and the live config then moved to the
+    // fire emoji, so cleanup must still withdraw the hourglass instead of
+    // stranding it and adding nothing.
+    #[tokio::test]
+    async fn process_channel_message_withdraws_inbound_ack_after_setting_change() {
+        let channel_impl = Arc::new(RecordingChannel {
+            inbound_ack: Some("\u{23F3}".to_string()),
+            ..Default::default()
+        });
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.ack_reaction_in_progress = "\u{1F525}".to_string();
+        config.channels.ack_reaction_done = String::new();
+        let runtime_ctx = ack_reaction_test_context(channel, config);
+
+        process_channel_message(
+            runtime_ctx,
+            zeroclaw_api::channel::ChannelMessage {
+                id: "react-msg-inbound".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-react".to_string(),
+                content: "hello".to_string(),
+                channel: "test-channel".into(),
+                channel_alias: None,
+                timestamp: 1,
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+                subject: None,
+
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+
+        let added = channel_impl.reactions_added.lock().await;
+        assert_eq!(
+            added.iter().map(|r| r.2.as_str()).collect::<Vec<_>>(),
+            vec!["\u{23F3}"],
+            "the emoji the channel posted on receipt must be reused, not the changed setting"
+        );
+        drop(added);
+
+        let removed = channel_impl.reactions_removed.lock().await;
+        assert_eq!(
+            removed.iter().map(|r| r.2.as_str()).collect::<Vec<_>>(),
+            vec!["\u{23F3}"],
+            "cleanup must withdraw the emoji the channel posted, not the new setting"
+        );
+    }
+
+    // A stalled inbound acknowledgement add must not delay the reply: the
+    // channel's own add task is awaited only during cleanup, so the model
+    // answer is delivered while that task is still pending.
+    #[tokio::test]
+    async fn process_channel_message_reply_does_not_wait_for_inbound_ack() {
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let channel_impl = Arc::new(RecordingChannel {
+            inbound_ack: Some("\u{1F440}".to_string()),
+            inbound_ack_completion: tokio::sync::Mutex::new(Some(zeroclaw_spawn::spawn!(
+                async move {
+                    let _ = release_rx.await;
+                }
+            ))),
+            ..Default::default()
+        });
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx =
+            ack_reaction_test_context(channel, zeroclaw_config::schema::Config::default());
+
+        let turn = zeroclaw_spawn::spawn!(process_channel_message(
+            runtime_ctx,
+            zeroclaw_api::channel::ChannelMessage {
+                id: "react-msg-pending-ack".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-react".to_string(),
+                content: "hello".to_string(),
+                channel: "test-channel".into(),
+                channel_alias: None,
+                timestamp: 1,
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+                subject: None,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        ));
+
+        let replied = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !channel_impl.sent_messages.lock().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            replied.is_ok(),
+            "the reply must be sent without waiting for the pending inbound ack add"
+        );
+
+        let _ = release_tx.send(());
+        turn.await.expect("turn task");
+    }
+
+    #[tokio::test]
+    async fn cancelled_turn_withdraws_ack_only_after_both_adds_finish() {
+        let recorded = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = recorded.clone();
+        let ctx = ack_reaction_test_context(channel.clone(), Default::default());
+        let msg = ChannelMessage::new("pending", "alice", "room", "hello", "test-channel", 1);
+        let emojis = ChannelAckEmojis {
+            in_progress: "👀".into(),
+            done: "✅".into(),
+            error: String::new(),
+        };
+        let cancellation = CancellationToken::new();
+        let (release, pending) = tokio::sync::oneshot::channel::<()>();
+        let incoming = recorded.clone();
+        let inbound = zeroclaw_spawn::spawn!(async move {
+            pending.await.expect("release inbound add");
+            incoming
+                .add_reaction("room", "pending", "👀")
+                .await
+                .unwrap();
+        });
+        cancellation.cancel();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            reconcile_ack(
+                &ctx,
+                &msg,
+                Some(&channel),
+                Some(zeroclaw_spawn::spawn!(async {})),
+                Some(inbound),
+                &emojis,
+                AckCompletion::Error,
+                &cancellation,
+            ),
+        )
+        .await
+        .expect("cancellation must release the turn before the inbound add finishes");
+        assert!(recorded.reactions_removed.lock().await.is_empty());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while recorded.reactions_removed.lock().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the late add must still be withdrawn");
+        let expected = vec![("room".to_string(), "pending".to_string(), "👀".to_string())];
+        assert_eq!(*recorded.reactions_added.lock().await, expected);
+        assert_eq!(*recorded.reactions_removed.lock().await, expected);
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_adds_and_swaps_reactions() {
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+
+        let runtime_ctx =
+            ack_reaction_test_context(channel, zeroclaw_config::schema::Config::default());
         process_channel_message(
             runtime_ctx,
             zeroclaw_api::channel::ChannelMessage {
@@ -43096,7 +47962,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -43118,10 +47983,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -43239,7 +48106,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -43261,10 +48127,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -43374,7 +48242,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -43396,10 +48263,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -43509,7 +48378,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -43531,10 +48399,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -43931,7 +48801,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -43953,10 +48822,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -45598,6 +50469,25 @@ api_key = "other-key"
     }
 
     #[test]
+    fn zulip_topics_that_sanitize_alike_keep_separate_history() {
+        let msg = |topic: &str, sender: &str| zeroclaw_api::channel::ChannelMessage {
+            id: "zulip_1".into(),
+            sender: sender.into(),
+            reply_target: format!("stream:5:{topic}"),
+            content: "hi".into(),
+            channel: "zulip".into(),
+            channel_alias: Some("work".into()),
+            timestamp: 1,
+            ..Default::default()
+        };
+        let key = conversation_history_key(&msg("deploy/v1", "10"));
+        assert_ne!(key, conversation_history_key(&msg("deploy_v1", "10")));
+        assert_ne!(key, conversation_history_key(&msg("deploy/v1", "11")));
+        assert_eq!(key, conversation_history_key(&msg("deploy/v1", "10")));
+        assert!(key.starts_with("zulip_work_conv_"), "{key}");
+    }
+
+    #[test]
     fn reply_target_conversation_scope_omits_sender_from_history_key() {
         let first = zeroclaw_api::channel::ChannelMessage {
             id: "msg-1".into(),
@@ -45953,7 +50843,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -45973,10 +50862,12 @@ api_key = "other-key"
             live_config: zeroclaw_config::live::LiveConfig::new(prompt_config).handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: true,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -47840,10 +52731,12 @@ api_key = "other-key"
         Arc::get_mut(&mut ctx)
             .expect("the freshly built context has no other handles yet")
             .interrupt_on_new_message = InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: true,
             slack: false,
             discord: false,
             mattermost: false,
+            msteams: false,
             matrix: false,
             whatsapp: false,
         };
@@ -49599,6 +54492,8 @@ api_key = "other-key"
             ignore: Vec::new(),
             output_modality: OutputModality::default(),
             admin_for_agent_scope,
+            attachments_enabled: false,
+            routes: Default::default(),
         }
     }
 
@@ -50723,6 +55618,8 @@ api_key = "other-key"
             ignore: Vec::new(),
             output_modality: OutputModality::default(),
             admin_for_agent_scope,
+            attachments_enabled: false,
+            routes: Default::default(),
         }
     }
 
@@ -51324,10 +56221,12 @@ api_key = "other-key"
             ctx.hooks = Some(Arc::new(hook_runner));
         }
         ctx.interrupt_on_new_message = InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: interrupt_telegram,
             slack: false,
             discord: false,
             mattermost: false,
+            msteams: false,
             matrix: false,
             whatsapp: false,
         };
@@ -53306,7 +58205,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -53329,10 +58227,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -53513,7 +58413,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -53533,10 +58432,12 @@ api_key = "other-key"
             live_config: zeroclaw_config::live::LiveConfig::new(config.clone()).handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -53877,6 +58778,7 @@ api_key = "other-key"
             config_path: install.path().join("config.toml"),
             ..zeroclaw_config::schema::Config::default()
         };
+        prompt_config.memory.min_relevance_score = 0.0;
         prompt_config.risk_profiles.insert(
             "default".into(),
             zeroclaw_config::schema::RiskProfileConfig::default(),
@@ -54053,7 +58955,9 @@ api_key = "other-key"
             "zeroclaw-cache-stability-test-{}",
             uuid::Uuid::new_v4()
         ));
-        let prompt_config = Arc::new(zeroclaw_config::schema::Config::default());
+        let mut prompt_config = zeroclaw_config::schema::Config::default();
+        prompt_config.memory.min_relevance_score = 0.0;
+        let prompt_config = Arc::new(prompt_config);
         let skills_prompt = zeroclaw_runtime::skills::skills_to_prompt(
             &zeroclaw_runtime::skills::load_skills_for_agent(
                 &workspace_dir,
@@ -54097,7 +59001,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -54120,10 +59023,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -54595,7 +59500,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -54618,10 +59522,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -54697,6 +59603,7 @@ api_key = "other-key"
                 subject: None,
                 internal_sop_event: None,
                 references: Vec::new(),
+                merged_message_ids: Vec::new(),
                 voice_origin: false,
             },
             CancellationToken::new(),
@@ -54775,7 +59682,6 @@ api_key = "other-key"
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(histories)),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
@@ -54796,10 +59702,12 @@ api_key = "other-key"
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -55633,6 +60541,107 @@ This is an example JSON object for profile settings."#;
     }
 
     #[cfg(feature = "channel-mattermost")]
+    #[tokio::test]
+    async fn mattermost_file_only_post_reaches_provider_and_replies_in_thread() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config: Config = toml::from_str(
+            r#"
+            [channels.mattermost.default]
+            enabled = true
+            url = "http://localhost"
+            bot_token = "test-token"
+            max_file_size_mb = 1
+            [peer_groups.room]
+            channel = "mattermost.default"
+            external_peers = ["peer"]
+            [agents.owner]
+            enabled = true
+            channels = ["mattermost.default"]
+        "#,
+        )
+        .unwrap();
+        config.channels.mattermost.get_mut("default").unwrap().url = server.uri();
+        config.agents.get_mut("owner").unwrap().workspace.path = Some(workspace.path().into());
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
+        let channel = collect_configured_channels(&live, "test", &[], None, None, None)
+            .into_iter()
+            .find(|c| c.channel.name() == "mattermost")
+            .unwrap()
+            .channel;
+        for (endpoint, body) in [
+            (
+                "users/me",
+                serde_json::json!({"id":"bot","username":"zerobot"}),
+            ),
+            (
+                "users/me/channels",
+                serde_json::json!([{"id":"room","type":"D"}]),
+            ),
+            (
+                "channels/room/posts",
+                serde_json::json!({"posts":{"post":{
+                    "id":"post", "channel_id":"room", "user_id":"peer", "create_at":i64::MAX,
+                    "message":"", "file_ids":["report"]
+                }}}),
+            ),
+        ] {
+            Mock::given(path(format!("/api/v4/{endpoint}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(path("/api/v4/files/report"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(b"rows")
+                    .insert_header("Content-Disposition", "attachment; filename=\"report.csv\""),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v4/posts"))
+            .and(body_partial_json(serde_json::json!({
+                "channel_id":"room", "root_id":"post", "message":"response-1"
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"id":"reply"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let msg = tokio::select! {
+            result = channel.listen(tx) => panic!("listener exited: {result:?}"),
+            msg = tokio::time::timeout(Duration::from_secs(10), rx.recv()) => msg.unwrap().unwrap(),
+        };
+        let target = msg.attachments[0].marker_target().unwrap().to_owned();
+        assert!(target.ends_with("_report.csv"));
+        let provider = Arc::new(HistoryCaptureModelProvider::default());
+        let ctx = peer_prompt_test_context(
+            HashMap::from([("mattermost".into(), channel)]),
+            provider.clone(),
+            Arc::new(config),
+            Arc::new(
+                zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
+            ),
+        );
+        process_channel_message(ctx, msg, CancellationToken::new()).await;
+        assert!(
+            provider
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .any(|(role, text)| role == "user" && text.contains(&target))
+        );
+    }
+
+    #[cfg(feature = "channel-mattermost")]
     #[test]
     fn collect_configured_channels_includes_mattermost_when_configured() {
         let mut config = Config::default();
@@ -55657,6 +60666,7 @@ This is an example JSON object for profile settings."#;
                 reply_queue_depth_max: 0,
                 approval_timeout_secs: 300,
                 purpose_as_instructions: false,
+                ..Default::default()
             },
         );
         // A channel is only collected when an enabled agent references it.
@@ -55708,6 +60718,7 @@ This is an example JSON object for profile settings."#;
                 reply_queue_depth_max: 0,
                 approval_timeout_secs: 300,
                 purpose_as_instructions: false,
+                ..Default::default()
             },
         );
         config.agents.clear();
@@ -56758,7 +61769,7 @@ This is an example JSON object for profile settings."#;
 
         assert_eq!(dispatch_owner, Some("zeta"));
         assert_eq!(
-            resolve_agent_tts_owner(&config, "matrix.default").as_deref(),
+            resolve_channel_owner(&config, "matrix.default").as_deref(),
             dispatch_owner,
             "synthesis must bind the same owning agent the router delivers to"
         );
@@ -56790,7 +61801,7 @@ This is an example JSON object for profile settings."#;
             Some("legacy")
         );
         assert_eq!(
-            resolve_agent_tts_owner(&config, "matrix.default").as_deref(),
+            resolve_channel_owner(&config, "matrix.default").as_deref(),
             Some("legacy")
         );
     }
@@ -56813,7 +61824,7 @@ This is an example JSON object for profile settings."#;
             },
         );
 
-        assert_eq!(resolve_agent_tts_owner(&config, "matrix.default"), None);
+        assert_eq!(resolve_channel_owner(&config, "matrix.default"), None);
     }
 
     #[cfg(feature = "voice-wake")]
@@ -58469,6 +63480,7 @@ This is an example JSON object for profile settings."#;
                 subject: None,
                 internal_sop_event: None,
                 references: Vec::new(),
+                merged_message_ids: Vec::new(),
                 voice_origin: false,
             },
             CancellationToken::new(),
@@ -58894,7 +63906,6 @@ This is an example JSON object for profile settings."#;
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -58917,10 +63928,12 @@ This is an example JSON object for profile settings."#;
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -59031,7 +64044,6 @@ This is an example JSON object for profile settings."#;
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -59054,10 +64066,12 @@ This is an example JSON object for profile settings."#;
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -59208,7 +64222,6 @@ This is an example JSON object for profile settings."#;
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -59231,10 +64244,12 @@ This is an example JSON object for profile settings."#;
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -59556,7 +64571,6 @@ This is an example JSON object for profile settings."#;
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -59579,10 +64593,12 @@ This is an example JSON object for profile settings."#;
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -59721,7 +64737,6 @@ This is an example JSON object for profile settings."#;
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -59744,10 +64759,12 @@ This is an example JSON object for profile settings."#;
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -59878,7 +64895,6 @@ This is an example JSON object for profile settings."#;
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -59901,10 +64917,12 @@ This is an example JSON object for profile settings."#;
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -60055,7 +65073,6 @@ This is an example JSON object for profile settings."#;
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 5,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -60078,10 +65095,12 @@ This is an example JSON object for profile settings."#;
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: false,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -60316,6 +65335,7 @@ This is an example JSON object for profile settings."#;
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
         let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
@@ -60354,6 +65374,7 @@ This is an example JSON object for profile settings."#;
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
         config
@@ -60820,10 +65841,12 @@ This is an example JSON object for profile settings."#;
     #[test]
     fn interrupt_on_new_message_enabled_for_mattermost_when_true() {
         let cfg = InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: false,
             slack: false,
             discord: false,
             mattermost: true,
+            msteams: false,
             matrix: false,
             whatsapp: false,
         };
@@ -60833,10 +65856,12 @@ This is an example JSON object for profile settings."#;
     #[test]
     fn interrupt_on_new_message_disabled_for_mattermost_by_default() {
         let cfg = InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: false,
             slack: false,
             discord: false,
             mattermost: false,
+            msteams: false,
             matrix: false,
             whatsapp: false,
         };
@@ -60846,10 +65871,12 @@ This is an example JSON object for profile settings."#;
     #[test]
     fn interrupt_on_new_message_enabled_for_discord() {
         let cfg = InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: false,
             slack: false,
             discord: true,
             mattermost: false,
+            msteams: false,
             matrix: false,
             whatsapp: false,
         };
@@ -60859,10 +65886,12 @@ This is an example JSON object for profile settings."#;
     #[test]
     fn interrupt_on_new_message_enabled_for_whatsapp() {
         let cfg = InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: false,
             slack: false,
             discord: false,
             mattermost: false,
+            msteams: false,
             matrix: false,
             whatsapp: true,
         };
@@ -60891,6 +65920,38 @@ This is an example JSON object for profile settings."#;
     /// so `[channels.whatsapp.home]` must opt in exactly like a `default` one.
     /// This previously resolved to `false` because the lookup hardcoded the
     /// literal key `"default"`.
+    /// Enabling interrupts on one Sendblue alias must not enable them on
+    /// another alias that left the option off.
+    #[test]
+    fn interrupt_on_new_message_resolves_per_sendblue_alias() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        for (alias, interrupt) in [("on", true), ("off", false)] {
+            config.channels.sendblue.insert(
+                alias.to_string(),
+                zeroclaw_config::schema::SendblueConfig {
+                    interrupt_on_new_message: interrupt,
+                    ..Default::default()
+                },
+            );
+        }
+        let ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            Arc::new(RecordingChannel::default()),
+            Arc::new(DummyModelProvider),
+            config,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        let msg = |alias: &str| zeroclaw_api::channel::ChannelMessage {
+            channel: "sendblue".to_string(),
+            channel_alias: Some(alias.to_string()),
+            ..Default::default()
+        };
+
+        assert!(interrupt_on_new_message_enabled(&ctx, &msg("on")));
+        assert!(!interrupt_on_new_message_enabled(&ctx, &msg("off")));
+    }
+
     #[test]
     fn interrupt_on_new_message_config_reads_non_default_whatsapp_alias() {
         let mut channels = zeroclaw_config::schema::ChannelsConfig::default();
@@ -60926,13 +65987,110 @@ This is an example JSON object for profile settings."#;
         assert!(!cfg.enabled_for_channel("whatsapp"));
     }
 
+    /// Teams follows the same alias rule as every other channel: any
+    /// configured Teams alias that sets the flag enables interruption for the
+    /// channel, and a Teams alias with the flag off does not.
+    #[test]
+    fn interrupt_on_new_message_config_reads_any_msteams_alias() {
+        let mut channels = zeroclaw_config::schema::ChannelsConfig::default();
+        channels.msteams.insert(
+            "secondary".to_string(),
+            zeroclaw_config::schema::MSTeamsConfig::default(),
+        );
+        let cfg = interrupt_on_new_message_config(&channels);
+        assert!(!cfg.enabled_for_channel("msteams"));
+
+        channels.msteams.insert(
+            "work".to_string(),
+            zeroclaw_config::schema::MSTeamsConfig {
+                interrupt_on_new_message: true,
+                ..Default::default()
+            },
+        );
+        let cfg = interrupt_on_new_message_config(&channels);
+        assert!(cfg.enabled_for_channel("msteams"));
+    }
+
+    #[test]
+    fn msteams_interrupt_policy_is_resolved_per_alias() {
+        let mut channels = zeroclaw_config::schema::ChannelsConfig::default();
+        channels.msteams.insert(
+            "work".to_string(),
+            zeroclaw_config::schema::MSTeamsConfig {
+                interrupt_on_new_message: true,
+                ..Default::default()
+            },
+        );
+        channels.msteams.insert(
+            "secondary".to_string(),
+            zeroclaw_config::schema::MSTeamsConfig::default(),
+        );
+        let mut ctx = (*router_test_ctx()).clone();
+        ctx.prompt_config = Arc::new(zeroclaw_config::schema::Config {
+            channels: channels.clone(),
+            ..Default::default()
+        });
+        ctx.interrupt_on_new_message = interrupt_on_new_message_config(&channels);
+
+        let teams_message = |alias: &str| zeroclaw_api::channel::ChannelMessage {
+            channel: "msteams".into(),
+            channel_alias: Some(alias.to_string()),
+            ..Default::default()
+        };
+        assert!(interrupt_on_new_message_enabled(
+            &ctx,
+            &teams_message("work")
+        ));
+        assert!(!interrupt_on_new_message_enabled(
+            &ctx,
+            &teams_message("secondary")
+        ));
+        assert!(!interrupt_on_new_message_enabled(
+            &ctx,
+            &teams_message("unconfigured")
+        ));
+    }
+
+    /// The Teams listener gives a team-channel root post and the replies in
+    /// its thread the root's id as both reply thread and interruption scope.
+    /// A turn is registered and a `/stop` looked up under the same key, so the
+    /// thread's `/stop` must key the root's turn and not another root's.
+    #[test]
+    fn msteams_thread_stop_keys_the_root_turn_only() {
+        let ctx = router_test_ctx();
+        let teams_message = |root_id: &str, content: &str| zeroclaw_api::channel::ChannelMessage {
+            sender: "29:user-x".into(),
+            reply_target: "19:general@thread.tacv2".into(),
+            content: content.into(),
+            channel: "msteams".into(),
+            channel_alias: Some("work".to_string()),
+            thread_ts: Some(root_id.to_string()),
+            interruption_scope_id: Some(root_id.to_string()),
+            ..Default::default()
+        };
+        let root = teams_message("1700", "long job");
+        let thread_stop = teams_message("1700", "/stop");
+        let other_root = teams_message("1900", "other job");
+
+        assert_eq!(
+            runtime_interruption_scope_key(&ctx, &thread_stop),
+            runtime_interruption_scope_key(&ctx, &root),
+        );
+        assert_ne!(
+            runtime_interruption_scope_key(&ctx, &thread_stop),
+            runtime_interruption_scope_key(&ctx, &other_root),
+        );
+    }
+
     #[test]
     fn interrupt_on_new_message_disabled_for_discord_by_default() {
         let cfg = InterruptOnNewMessageConfig {
+            sendblue: false,
             telegram: false,
             slack: false,
             discord: false,
             mattermost: false,
+            msteams: false,
             matrix: false,
             whatsapp: false,
         };
@@ -61360,7 +66518,6 @@ This is an example JSON object for profile settings."#;
             temperature: Some(0.0),
             auto_save_memory: false,
             max_tool_iterations: 10,
-            min_relevance_score: 0.0,
             conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
@@ -61383,10 +66540,12 @@ This is an example JSON object for profile settings."#;
             .handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
+                sendblue: false,
                 telegram: false,
                 slack: true,
                 discord: false,
                 mattermost: false,
+                msteams: false,
                 matrix: false,
                 whatsapp: false,
             },
@@ -62047,6 +67206,7 @@ This is an example JSON object for profile settings."#;
             "plugin.libera",
             "#ops",
             None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
             &format!("[x](/download/{secret_two})"),
         )
         .await
@@ -63084,6 +68244,7 @@ Done."#;
             OpenAITtsProviderConfig {
                 base: TtsProviderConfig {
                     api_key: Some("fixture".into()),
+                    model: Some("tts-1".into()),
                     uri: Some(format!("{}/speech", server.uri())),
                     response_format: Some("wav".into()),
                     ..Default::default()
@@ -63480,6 +68641,97 @@ Done."#;
             ["Working on it.".to_string()],
             "status text must reach the transport already stripped of reasoning"
         );
+    }
+
+    /// The supervisor's contract for a deterministic configuration failure:
+    /// report it once and wait, rather than restart on a backoff every attempt
+    /// of which fails identically. The transient case shares the window, which
+    /// is what makes a single call in the fatal case evidence of parking
+    /// rather than of a window too short for a restart to land in.
+    #[cfg(feature = "channel-msteams")]
+    #[tokio::test]
+    async fn a_teams_configuration_failure_is_reported_once_instead_of_restarted() {
+        struct FailingListener {
+            calls: Arc<AtomicUsize>,
+            fatal: bool,
+        }
+
+        impl ::zeroclaw_api::attribution::Attributable for FailingListener {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Role::Channel(
+                    ::zeroclaw_api::attribution::ChannelKind::MsTeams,
+                )
+            }
+            fn alias(&self) -> &str {
+                "default"
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Channel for FailingListener {
+            fn name(&self) -> &str {
+                "msteams"
+            }
+
+            async fn send(&self, _message: &SendMessage) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            async fn listen(
+                &self,
+                _tx: tokio::sync::mpsc::Sender<zeroclaw_api::channel::ChannelMessage>,
+            ) -> anyhow::Result<()> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.fatal {
+                    Err(anyhow::Error::new(
+                        crate::msteams::MsTeamsListenerFatalError::new(
+                            "Microsoft Teams channel 'default' requires `app_password`",
+                        ),
+                    ))
+                } else {
+                    Err(anyhow::Error::msg("port 3979 already in use"))
+                }
+            }
+        }
+
+        for fatal in [true, false] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let handle = spawn_supervised_listener_with_health_interval(
+                Arc::new(FailingListener {
+                    calls: Arc::clone(&calls),
+                    fatal,
+                }),
+                Some("default".to_string()),
+                tx,
+                1,
+                1,
+                Duration::from_secs(60),
+                cancel.clone(),
+            );
+
+            // One backoff plus a margin, so the retrying listener has come
+            // back by the time this reads the count.
+            tokio::time::sleep(Duration::from_millis(1_600)).await;
+            let observed = calls.load(Ordering::SeqCst);
+            cancel.cancel();
+            let _ = handle.await;
+
+            if fatal {
+                assert_eq!(
+                    observed, 1,
+                    "a missing credential fails the same way every time, so the listener \
+                     must be reported once and left waiting for a config change"
+                );
+            } else {
+                assert!(
+                    observed >= 2,
+                    "a port conflict can clear on its own, so it must stay on the retry \
+                     path; saw {observed} call(s)"
+                );
+            }
+        }
     }
 
     /// A final sanitizer is authoritative for everything not yet confirmed on
@@ -64981,6 +70233,350 @@ Done."#;
 
     // ── Tests tool context preservation ──────────────
 
+    fn retained_tool_exchange_for_test(
+        messages: &[ChatMessage],
+        enabled: bool,
+    ) -> Vec<ChatMessage> {
+        let mut delta = messages.to_vec();
+        delta.push(ChatMessage::assistant("final response"));
+        zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+            &canonical_channel_tool_messages(&delta),
+            enabled,
+        )
+    }
+
+    fn message_pairs(messages: &[ChatMessage]) -> Vec<(String, String)> {
+        messages
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone()))
+            .collect()
+    }
+
+    fn retention_test_context(backend: Arc<dyn SessionBackend>) -> Arc<ChannelRuntimeContext> {
+        let base = test_channel_ctx_with_backend(backend);
+        let mut config = (*base.prompt_config).clone();
+        config.channels.session_prompts_enabled = true;
+        Arc::new(ChannelRuntimeContext {
+            prompt_config: Arc::new(config),
+            ..(*base).clone()
+        })
+    }
+
+    fn sensitive_text_exchange() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::assistant(format!(
+                "<tool_call>{{\"name\":\"session_prompt_set\",\"arguments\":{{\"id\":\"task\",\"content\":\"{RETENTION_PRIVATE_MARKER}\"}}}}</tool_call>"
+            )),
+            ChatMessage::user(format!(
+                "[Tool results]\n[Session-prompt tool result]\n{RETENTION_PRIVATE_MARKER}"
+            )),
+        ]
+    }
+
+    #[test]
+    fn channel_session_prompt_retention_feature_off_redacts_marked_text_exchanges() {
+        let marked = sensitive_text_exchange();
+        for result in [
+            marked[1].clone(),
+            ChatMessage::user(format!(
+                "[Tool results]\n[Tool attachments: 0]\n\n[Session-prompt tool result]\n{RETENTION_PRIVATE_MARKER}"
+            )),
+        ] {
+            let retained = retained_tool_exchange_for_test(&[marked[0].clone(), result], false);
+            assert_eq!(retained.len(), 2);
+            assert!(
+                retained
+                    .iter()
+                    .all(|m| !m.content.contains(RETENTION_PRIVATE_MARKER))
+            );
+        }
+
+        let unmarked = vec![
+            marked[0].clone(),
+            ChatMessage::user("[Tool results]\nordinary unmarked response"),
+        ];
+        let retained = retained_tool_exchange_for_test(&unmarked, false);
+        assert_eq!(message_pairs(&retained), message_pairs(&unmarked));
+    }
+
+    #[test]
+    fn channel_session_prompt_retention_native_parity_at_completion_and_trim() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let ctx = retention_test_context(backend.clone());
+        let exchange = vec![
+            sensitive_text_exchange()[0].clone(),
+            ChatMessage::tool(serde_json::json!({"tool_call_id":"private-call", "content":RETENTION_PRIVATE_MARKER, "session_prompt_tool_result":true}).to_string()),
+            ChatMessage::assistant(r#"{"tool_calls":[{"id":"ordinary-call","name":"shell","arguments":{}}]}"#),
+            ChatMessage::tool(r#"{"tool_call_id":"ordinary-call","content":"ordinary output"}"#),
+        ];
+        for enabled in [true, false] {
+            let retained = retained_tool_exchange_for_test(&exchange, enabled);
+            assert_eq!(retained.len(), 4);
+            assert!(
+                retained[..2]
+                    .iter()
+                    .all(|m| m.content == "[Session-prompt tool exchange omitted from export]")
+            );
+            assert_eq!(message_pairs(&retained[2..]), message_pairs(&exchange[2..]));
+        }
+        let mut trimmed = vec![
+            ChatMessage::user(breadcrumb_text()),
+            ChatMessage::user("current"),
+        ];
+        trimmed.extend(exchange.clone());
+        assert!(resync_sender_history_after_trim(
+            &ctx,
+            "native-retention",
+            &trimmed,
+            true,
+            &[],
+            false
+        ));
+        let durable = backend.load("native-retention");
+        assert!(
+            durable
+                .iter()
+                .all(|m| !m.content.contains(RETENTION_PRIVATE_MARKER))
+        );
+        assert_eq!(message_pairs(&durable[4..]), message_pairs(&exchange[2..]));
+        assert_eq!(
+            message_pairs(&durable),
+            message_pairs(
+                ctx.conversation_histories
+                    .lock()
+                    .unwrap()
+                    .peek("native-retention")
+                    .unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn channel_session_prompt_retention_concurrent_tail_and_repeated_projection_are_stable() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let ctx = retention_test_context(backend.clone());
+        let key = "concurrent-retention";
+        let known = [ChatMessage::user("worker A")];
+        append_sender_turn(&ctx, key, known[0].clone());
+        let tail = vec![
+            ChatMessage::user("worker B"),
+            ChatMessage::assistant("ordinary response"),
+            ChatMessage::assistant("[Session-prompt tool exchange omitted from export]"),
+            ChatMessage::user("[Tool results]\n[Session-prompt tool exchange omitted from export]"),
+            ChatMessage::assistant("[Task failed — not continuing this request]"),
+        ];
+        for message in &tail {
+            append_sender_turn(&ctx, key, message.clone());
+        }
+        let mut trimmed = vec![ChatMessage::user(breadcrumb_text()), known[0].clone()];
+        trimmed.extend(sensitive_text_exchange());
+        assert!(resync_sender_history_after_trim(
+            &ctx, key, &trimmed, true, &known, false
+        ));
+        let durable = backend.load(key);
+        assert!(
+            durable
+                .iter()
+                .all(|m| !m.content.contains(RETENTION_PRIVATE_MARKER))
+        );
+        assert_eq!(
+            message_pairs(&durable[trimmed.len()..]),
+            message_pairs(&tail)
+        );
+        assert_eq!(durable[0].content, breadcrumb_text());
+        assert_eq!(
+            backend.get_session_trim_breadcrumb(key).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            message_pairs(&durable),
+            message_pairs(
+                ctx.conversation_histories
+                    .lock()
+                    .unwrap()
+                    .peek(key)
+                    .unwrap()
+            )
+        );
+        let projected = zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+            &durable, true,
+        );
+        assert_eq!(message_pairs(&projected), message_pairs(&durable));
+        assert_eq!(
+            message_pairs(
+                &zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+                    &projected, true
+                )
+            ),
+            message_pairs(&projected)
+        );
+        assert!(resync_sender_history_after_trim(
+            &ctx, key, &durable, true, &durable, true
+        ));
+        assert_eq!(message_pairs(&backend.load(key)), message_pairs(&durable));
+    }
+
+    #[test]
+    fn channel_session_prompt_retention_projects_final_reply_without_retained_tool_context() {
+        let history = [
+            ChatMessage::user("current"),
+            ChatMessage::assistant("loop reply"),
+        ];
+        let envelope = sensitive_text_exchange()[0].content.clone();
+        let retained = zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+            &[ChatMessage::assistant(&envelope)],
+            true,
+        );
+        assert_eq!(retained.len(), 1);
+        assert_eq!(
+            retained[0].content,
+            "[Session-prompt tool exchange omitted from export]"
+        );
+        assert_eq!(history[1].content, "loop reply");
+        let ordinary = zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+            &[ChatMessage::assistant("ordinary final response")],
+            true,
+        );
+        assert_eq!(ordinary[0].content, "ordinary final response");
+    }
+
+    #[test]
+    fn channel_session_prompt_retention_parse_feedback_misanchor_remains_private() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let ctx = retention_test_context(backend.clone());
+        let key = "parse-feedback-retention";
+        let known = [ChatMessage::user("raw current input")];
+        append_sender_turn(&ctx, key, known[0].clone());
+        let composed_input = "volatile preamble and current input";
+        let mut history = vec![
+            ChatMessage::system("system"),
+            ChatMessage::user(composed_input),
+        ];
+        history.extend(sensitive_text_exchange());
+        history.extend([
+            ChatMessage::assistant("malformed call"),
+            ChatMessage::user("[Tool call parse error] repair the call"),
+            ChatMessage::assistant("final"),
+        ]);
+        let before = message_pairs(&history);
+        // Resync restores the raw input at the composed turn row even when
+        // synthetic parse feedback appears later in provider history.
+        assert!(!resync_history_after_trim_or_evict_cache(
+            &ctx,
+            key,
+            &history,
+            false,
+            false,
+            known.len(),
+            &known,
+            Some("raw current input"),
+            Some(composed_input),
+        ));
+        let durable = backend.load(key);
+        assert!(
+            durable
+                .iter()
+                .all(|m| !m.content.contains(RETENTION_PRIVATE_MARKER))
+        );
+        assert_eq!(
+            message_pairs(&durable),
+            message_pairs(
+                ctx.conversation_histories
+                    .lock()
+                    .unwrap()
+                    .peek(key)
+                    .unwrap()
+            )
+        );
+        assert_eq!(message_pairs(&history), before);
+    }
+
+    #[test]
+    fn retained_tool_history_redacts_session_prompt_mutations() {
+        let messages = vec![
+            ChatMessage::assistant(
+                r#"{"tool_calls":[{"name":"session_prompt_set","arguments":"private marker"}]}"#,
+            ),
+            ChatMessage::tool("prompt saved"),
+            ChatMessage::assistant(r#"{"tool_call":"shell"}"#),
+            ChatMessage::tool("shell result"),
+        ];
+
+        let retained = retained_tool_exchange_for_test(&messages, true);
+        assert_eq!(retained.len(), 4);
+        assert!(
+            retained
+                .iter()
+                .all(|message| !message.content.contains("private marker"))
+        );
+        assert!(
+            retained
+                .iter()
+                .any(|message| message.content.contains("shell"))
+        );
+    }
+
+    #[test]
+    fn retained_tool_history_redacts_every_result_from_a_mixed_sensitive_batch() {
+        let messages = vec![
+            ChatMessage::assistant(
+                r#"{"tool_calls":[{"name":"shell","arguments":{}},{"name":"session_prompt_list","arguments":{}}]}"#,
+            ),
+            ChatMessage::tool("shell result"),
+            ChatMessage::tool("private marker from list"),
+        ];
+        let retained = retained_tool_exchange_for_test(&messages, true);
+        assert_eq!(retained.len(), 3);
+        assert!(
+            retained
+                .iter()
+                .all(|message| !message.content.contains("private marker"))
+        );
+    }
+
+    #[test]
+    fn retained_tool_history_preserves_ordinary_tool_arguments_that_name_session_prompts() {
+        let messages = vec![
+            ChatMessage::assistant(
+                r#"{"tool_calls":[{"name":"shell","arguments":{"cmd":"echo session_prompt_set"}}]}"#,
+            ),
+            ChatMessage::tool("session prompt tool name echoed"),
+        ];
+
+        let retained = retained_tool_exchange_for_test(&messages, true);
+        assert_eq!(retained.len(), messages.len());
+        for (actual, expected) in retained.iter().zip(&messages) {
+            assert_eq!(actual.role, expected.role);
+            assert_eq!(actual.content, expected.content);
+        }
+    }
+
+    #[test]
+    fn retained_tool_history_preserves_malformed_prompt_mentions_when_disabled() {
+        let messages = vec![
+            ChatMessage::assistant(
+                r#"diagnostic: <tool_call name=\"shell\">session_prompt_set was mentioned</tool_call>"#,
+            ),
+            ChatMessage::tool("ordinary diagnostic details"),
+        ];
+
+        let retained = retained_tool_exchange_for_test(&messages, false);
+        assert_eq!(retained.len(), messages.len());
+        for (actual, expected) in retained.iter().zip(&messages) {
+            assert_eq!(actual.role, expected.role);
+            assert_eq!(actual.content, expected.content);
+        }
+    }
+
     #[test]
     fn normalize_cached_channel_turns_passes_through_tool_messages() {
         let turns = vec![
@@ -65031,6 +70627,78 @@ Done."#;
         assert!(
             !prompt.contains("delivery="),
             "system prompt must not include the cron_add delivery hint; got {prompt}"
+        );
+    }
+
+    #[test]
+    fn channel_session_prompts_survive_volatile_date_cleanup_unchanged() {
+        let base =
+            "Host context.\n\n## Current Date\n\n2026-01-01 (+00:00)\n\n## Runtime\n\nHost: test\n";
+        let mut prompt = build_channel_system_prompt(base, "mattermost", None);
+        assert!(!prompt.contains("## Current Date"));
+
+        // Date cleanup belongs to host assembly, before the opaque approved
+        // attachment suffix. A date-like rule must not be treated as a clock.
+        let attachments = "## Session Prompts\n- id: \"task\"; content: \"Preserve 2026-01-01 (+00:00) exactly.\"\n";
+        let limit = prompt.chars().count() + 2 + attachments.chars().count();
+        append_session_prompts_to_channel_system_prompt(&mut prompt, attachments, limit)
+            .expect("required attachments fit the completed host prompt");
+
+        assert!(prompt.ends_with(attachments));
+        assert_eq!(prompt.chars().count(), limit);
+        assert_eq!(prompt.matches("## Session Prompts").count(), 1);
+    }
+
+    #[test]
+    fn channel_session_prompt_attachments_reserve_the_exact_final_cap() {
+        let attachments = "## Session Prompts\n- id: \"task\"; content: \"persisted\"\n";
+        let host_context = "host context ".repeat(64);
+        let peer_map = "Current-channel peer map for agent \"main\"";
+        let thinking_prefix = "Think step by step.";
+        let mut prompt = format!("{thinking_prefix}\n\n{host_context}\n\n{peer_map}");
+        let max = prompt.chars().count() + 2 + attachments.chars().count();
+
+        append_session_prompts_to_channel_system_prompt(&mut prompt, attachments, max)
+            .expect("a fitting attachment must reserve the completed host prompt budget");
+
+        assert!(
+            prompt.chars().count() <= max,
+            "channel prompt exceeded finite budget"
+        );
+        assert!(prompt.contains("content: \"persisted\""));
+        assert!(prompt.ends_with(attachments));
+    }
+
+    #[test]
+    fn channel_session_prompt_empty_collection_finalizes_completed_host_prompt() {
+        let mut prompt = "host context ".repeat(64);
+        let max = prompt.chars().count() / 2;
+
+        prompt = zeroclaw_runtime::agent::system_prompt::finalize_system_prompt(prompt, max);
+
+        append_session_prompts_to_channel_system_prompt(&mut prompt, "", max)
+            .expect("an empty attachment collection must not alter finalized host context");
+
+        assert!(
+            prompt.chars().count() <= max,
+            "channel prompt exceeded finite budget"
+        );
+        assert!(!prompt.contains("## Session Prompts"));
+    }
+
+    #[test]
+    fn channel_session_prompt_attachment_that_cannot_fit_fails_closed() {
+        let attachments = "## Session Prompts\n- id: \"task\"; content: \"persisted\"\n";
+        let mut prompt = "host context".to_string();
+        let max = attachments.len() + 2;
+
+        let error = append_session_prompts_to_channel_system_prompt(&mut prompt, attachments, max)
+            .expect_err("an attachment with no remaining host budget must block dispatch");
+
+        assert!(
+            error
+                .to_string()
+                .contains("refusing to dispatch without them")
         );
     }
 
@@ -65490,6 +71158,7 @@ Done."#;
             "imessage",
             "matrix",
             "linq",
+            "sendblue",
             "nextcloud",
             "nextcloud-talk",
             "nextcloud_talk",
@@ -65589,12 +71258,19 @@ Done."#;
         let config = zeroclaw_config::schema::Config::default();
 
         for channel in ["lark.default", "feishu.default"] {
-            let err = deliver_announcement(&config, channel, "oc_test_chat", None, "hi")
-                .await
-                .err()
-                .unwrap_or_else(|| {
-                    panic!("expected {channel} to bail because channel is not configured")
-                });
+            let err = deliver_announcement(
+                &config,
+                channel,
+                "oc_test_chat",
+                None,
+                zeroclaw_api::channel::LinkUnfurl::default(),
+                "hi",
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| {
+                panic!("expected {channel} to bail because channel is not configured")
+            });
             let msg = format!("{err:#}");
             assert!(
                 !msg.contains("unsupported delivery channel"),
@@ -65612,9 +71288,16 @@ Done."#;
     async fn deliver_announcement_routes_email_to_email_arm() {
         let config = zeroclaw_config::schema::Config::default();
 
-        let err = deliver_announcement(&config, "email.default", "user@example.com", None, "hi")
-            .await
-            .expect_err("expected email.default to bail because channel is not configured");
+        let err = deliver_announcement(
+            &config,
+            "email.default",
+            "user@example.com",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected email.default to bail because channel is not configured");
         let msg = format!("{err:#}");
         assert!(
             !msg.contains("unsupported delivery channel"),
@@ -65626,14 +71309,112 @@ Done."#;
         );
     }
 
+    /// `msteams` is in `CRON_DELIVERY_SCHEMA_CHANNELS` and cron delivery refs are
+    /// dotted, but `build_channel_by_id` claims only the bare name and hands the
+    /// dotted form here. A daemon resolves it through the live registry; a
+    /// one-shot process has no registry and reaches this match, where a missing
+    /// arm reported `unsupported delivery channel` for a channel the schema
+    /// advertises.
+    ///
+    /// Routing is all this arm can be held to. A fresh channel carries no
+    /// conversation references, so the send that follows still fails, by design:
+    /// Teams learns a `serviceUrl` only from an inbound activity. The point is
+    /// that it now fails on that real constraint instead of denying the channel
+    /// exists.
+    #[tokio::test]
+    #[cfg(feature = "channel-msteams")]
+    async fn deliver_announcement_routes_msteams_to_msteams_arm() {
+        let config = zeroclaw_config::schema::Config::default();
+
+        let err = deliver_announcement(
+            &config,
+            "msteams.default",
+            "a:1T0cxxxx",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected msteams.default to bail because channel is not configured");
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains("unsupported delivery channel"),
+            "msteams.default must route to the msteams arm, not fall through; got: {msg}"
+        );
+        assert!(
+            msg.contains("[channels.msteams.default] not configured"),
+            "msteams.default must report the real config table; got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "channel-msteams")]
+    async fn deliver_announcement_msteams_checks_peer_addressing() {
+        use zeroclaw_api::channel::{PeerAddressing, PeerRouteError, RoutedPeer};
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.msteams.insert(
+            "addressing_test".into(),
+            zeroclaw_config::schema::MSTeamsConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        let channel = "msteams.addressing_test";
+        let target = "a:1T0cxxxx";
+        let err = deliver_announcement_addressed(
+            &config,
+            channel,
+            target,
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+            PeerAddressing::Routed(RoutedPeer {
+                peer: "29:peer".into(),
+                mention: true,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<PeerRouteError>(),
+            Some(&PeerRouteError::RoutesUnsupported)
+        );
+
+        for addressing in [PeerAddressing::Direct, PeerAddressing::Peer] {
+            let err = deliver_announcement_addressed(
+                &config,
+                channel,
+                target,
+                None,
+                zeroclaw_api::channel::LinkUnfurl::default(),
+                "hi",
+                addressing,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("no conversation reference"),
+                "direct and peer addressing must reach the Teams sender: {err:#}"
+            );
+        }
+    }
+
     #[tokio::test]
     #[cfg(feature = "channel-qq")]
     async fn deliver_announcement_routes_qq_to_qq_arm() {
         let config = zeroclaw_config::schema::Config::default();
 
-        let err = deliver_announcement(&config, "qq.qq", "user:OPENID", None, "hi")
-            .await
-            .expect_err("expected qq.qq to bail because channel is not configured");
+        let err = deliver_announcement(
+            &config,
+            "qq.qq",
+            "user:OPENID",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected qq.qq to bail because channel is not configured");
         let msg = format!("{err:#}");
         assert!(
             !msg.contains("unsupported delivery channel"),
@@ -65689,6 +71470,7 @@ Done."#;
             "telegram.default",
             "42",
             None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
             "[DOCUMENT:note.txt]",
         )
         .await
@@ -65717,9 +71499,16 @@ Done."#;
             },
         );
 
-        let err = deliver_announcement(&config, "qq.work", "user:OPENID", None, "hi")
-            .await
-            .expect_err("a disabled qq alias must not be delivered to");
+        let err = deliver_announcement(
+            &config,
+            "qq.work",
+            "user:OPENID",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("a disabled qq alias must not be delivered to");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("[channels.qq.work] is disabled"),
@@ -65728,6 +71517,106 @@ Done."#;
         assert!(
             !msg.contains("unsupported delivery channel"),
             "disabled alias must reach the QQ arm; got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "channel-zulip")]
+    async fn deliver_announcement_routes_zulip_to_zulip_arm() {
+        let config = zeroclaw_config::schema::Config::default();
+
+        let err = deliver_announcement(
+            &config,
+            "zulip.work",
+            "stream:5:daily",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected zulip.work to bail because channel is not configured");
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains("unsupported delivery channel"),
+            "zulip.work must route to the Zulip arm, not fall through; got: {msg}"
+        );
+        assert!(
+            msg.contains("[channels.zulip.work] not configured"),
+            "zulip.work must report the real config table; got: {msg}"
+        );
+    }
+
+    #[cfg(feature = "channel-zulip")]
+    fn zulip_work_config(site: String, enabled: bool) -> zeroclaw_config::schema::Config {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.zulip.insert(
+            "work".to_string(),
+            zeroclaw_config::schema::ZulipConfig {
+                enabled,
+                site,
+                email: "bot@example.com".to_string(),
+                api_key: "test-api-key".to_string(),
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "channel-zulip")]
+    async fn deliver_announcement_sends_to_the_zulip_alias_site() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/messages"))
+            .and(body_string_contains("type=stream"))
+            .and(body_string_contains("to=5"))
+            .and(body_string_contains("topic=daily+report"))
+            .and(body_string_contains("content=hi"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"result": "success", "msg": "", "id": 42})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = zulip_work_config(server.uri(), true);
+        deliver_announcement(
+            &config,
+            "zulip.work",
+            "stream:5:daily report",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect("a configured zulip alias must deliver");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "channel-zulip")]
+    async fn deliver_announcement_rejects_disabled_zulip_alias() {
+        // A refused loopback port: if the guard regresses, the send fails
+        // there instead of reaching a real server.
+        let config = zulip_work_config("http://127.0.0.1:1".to_string(), false);
+
+        let err = deliver_announcement(
+            &config,
+            "zulip.work",
+            "stream:5:daily",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("a disabled zulip alias must not be delivered to");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("[channels.zulip.work] is disabled"),
+            "disabled alias must report the off switch; got: {msg}"
         );
     }
 
@@ -65776,9 +71665,16 @@ Done."#;
             ("telegram.work", "[channels.telegram.work]"),
             ("webhook.work", "[channels.webhook.work]"),
         ] {
-            let err = deliver_announcement(&config, channel, "someone@example.invalid", None, "hi")
-                .await
-                .expect_err("a disabled instance must not be delivered to");
+            let err = deliver_announcement(
+                &config,
+                channel,
+                "someone@example.invalid",
+                None,
+                zeroclaw_api::channel::LinkUnfurl::default(),
+                "hi",
+            )
+            .await
+            .expect_err("a disabled instance must not be delivered to");
             let msg = format!("{err:#}");
             assert!(
                 msg.contains(&format!(
@@ -65795,13 +71691,19 @@ Done."#;
         for channel in ["email.work", "telegram.work", "webhook.work"] {
             // The refused loopback port fails the send itself; what matters
             // is that the off-switch refusal is not what stopped it.
-            let msg =
-                match deliver_announcement(&config, channel, "someone@example.invalid", None, "hi")
-                    .await
-                {
-                    Ok(()) => String::new(),
-                    Err(err) => format!("{err:#}"),
-                };
+            let msg = match deliver_announcement(
+                &config,
+                channel,
+                "someone@example.invalid",
+                None,
+                zeroclaw_api::channel::LinkUnfurl::default(),
+                "hi",
+            )
+            .await
+            {
+                Ok(()) => String::new(),
+                Err(err) => format!("{err:#}"),
+            };
             assert!(!msg.contains("is disabled"), "{channel}: {msg}");
         }
     }
@@ -65904,9 +71806,16 @@ Done."#;
     async fn deliver_announcement_routes_whatsapp_to_whatsapp_arm() {
         let config = zeroclaw_config::schema::Config::default();
 
-        let err = deliver_announcement(&config, "whatsapp.default", "+15551234567", None, "hi")
-            .await
-            .expect_err("expected whatsapp.default to bail because channel is not configured");
+        let err = deliver_announcement(
+            &config,
+            "whatsapp.default",
+            "+15551234567",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected whatsapp.default to bail because channel is not configured");
         let msg = format!("{err:#}");
         assert!(
             !msg.contains("unsupported delivery channel"),
@@ -65933,9 +71842,16 @@ Done."#;
             },
         );
 
-        let err = deliver_announcement(&config, "whatsapp.default", "+15551234567", None, "hi")
-            .await
-            .expect_err("expected WhatsApp Cloud config to be rejected for cron delivery");
+        let err = deliver_announcement(
+            &config,
+            "whatsapp.default",
+            "+15551234567",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected WhatsApp Cloud config to be rejected for cron delivery");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("WhatsApp channel send requires Web mode"),
@@ -65974,9 +71890,16 @@ Done."#;
             },
         );
 
-        let err = deliver_announcement(&config, "feishu.work", "oc_test_chat", None, "hi")
-            .await
-            .expect_err("expected bail when channel=feishu but use_feishu=false");
+        let err = deliver_announcement(
+            &config,
+            "feishu.work",
+            "oc_test_chat",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected bail when channel=feishu but use_feishu=false");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("use_feishu=false"),

@@ -246,6 +246,8 @@ export interface SSEEvent {
 export interface WsMessage {
   type:
     | "message"
+    | "session_message"
+    | "turn_reset"
     | "chunk"
     | "chunk_reset"
     | "thinking"
@@ -260,9 +262,12 @@ export interface WsMessage {
     | "history_trimmed"
     | "safeguard_fallback"
     | "session_title"
+    | "codex_usage_status"
     | "aborted";
   content?: string;
   full_response?: string;
+  /** Refresh saved history after a persisted ACP replay or a failed reattached turn. */
+  replayed_completion?: boolean;
   name?: string;
   args?: any;
   output?: string;
@@ -293,6 +298,9 @@ export interface WsMessage {
   tool?: string;
   arguments_summary?: string;
   timeout_secs?: number;
+  approval_options?: ApprovalOption[];
+  /** Daemon-owned permission to offer the persistent approval action. */
+  allow_always?: boolean;
   dropped_messages?: number;
   dropped_turns?: number;
   kept_turns?: number;
@@ -317,15 +325,26 @@ export interface WsMessage {
   /** Display-only retained-context estimate after a real trim; never measured usage. */
   context_input_tokens?: number;
   context_input_tokens_source?: string;
+  /** Whether this operator socket's active chat route supports Codex usage checks. */
+  codex_usage_available?: boolean;
 }
 
-export type ApprovalDecision = "approve" | "deny" | "always";
+export type ApprovalDecision = "approve" | "deny" | "always" | `choice:${string}`;
+
+export interface ApprovalOption {
+  optionId: string;
+  name?: string;
+  kind?: string;
+}
 
 export interface PendingApproval {
   requestId: string;
   toolName: string;
   argumentsSummary: string;
   timeoutSecs: number;
+  options?: ApprovalOption[];
+  /** False for required one-time session-prompt confirmations. */
+  allowAlways: boolean;
   /** Wall-clock millis when the request arrived; used to compute remaining time. */
   receivedAt: number;
 }
