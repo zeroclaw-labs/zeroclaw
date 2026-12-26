@@ -208,6 +208,20 @@ impl SessionActorQueue {
     /// Acquire exclusive access to a session. Blocks until the session is free
     /// or the timeout expires. Returns a guard that releases on drop.
     pub async fn acquire(&self, session_id: &str) -> Result<SessionGuard, SessionQueueError> {
+        self.acquire_with_wait(session_id, true).await
+    }
+
+    /// Acquire exclusive access without waiting for another operation to finish.
+    /// A busy session returns a queue error immediately.
+    pub async fn try_acquire(&self, session_id: &str) -> Result<SessionGuard, SessionQueueError> {
+        self.acquire_with_wait(session_id, false).await
+    }
+
+    async fn acquire_with_wait(
+        &self,
+        session_id: &str,
+        wait: bool,
+    ) -> Result<SessionGuard, SessionQueueError> {
         let registration = {
             let mut slots = self.slots.lock().await;
             let slot = slots
@@ -246,28 +260,31 @@ impl SessionActorQueue {
             registration
         };
 
-        // Acquire owned permit with timeout
-        let sem = registration.slot.semaphore.clone();
-        match tokio::time::timeout(self.lock_timeout, sem.acquire_owned()).await {
-            Ok(Ok(permit)) => {
-                *registration.slot.last_active.lock().await = Instant::now();
-                Ok(SessionGuard {
-                    _permit: permit,
-                    _registration: registration,
-                    session_id: session_id.to_string(),
-                })
-            }
-            Ok(Err(_)) | Err(_) => Err(SessionQueueError::Timeout {
-                session_id: session_id.to_string(),
-            }),
+        let semaphore = Arc::clone(&registration.slot.semaphore);
+        let permit = if wait {
+            tokio::time::timeout(self.lock_timeout, semaphore.acquire_owned())
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            semaphore.try_acquire_owned().ok()
         }
+        .ok_or_else(|| SessionQueueError::Timeout {
+            session_id: session_id.to_string(),
+        })?;
+        *registration.slot.last_active.lock().await = Instant::now();
+        Ok(SessionGuard {
+            _permit: permit,
+            _registration: registration,
+            session_id: session_id.to_string(),
+        })
     }
 
     /// Acquire exclusive access to a session only when it is free now: no
     /// holder and nothing queued. Returns `Ok(None)` instead of waiting when
     /// the session is busy. The check and the claim happen under the slot map
     /// lock, so two callers cannot both see the session idle.
-    pub async fn try_acquire(
+    pub async fn try_acquire_idle(
         &self,
         session_id: &str,
     ) -> Result<Option<SessionGuard>, SessionQueueError> {
@@ -405,7 +422,10 @@ mod tests {
     async fn try_acquire_claims_only_an_idle_session() {
         let queue = Arc::new(SessionActorQueue::new(4, 5, 600));
         let held = queue.acquire("s1").await.unwrap();
-        assert!(queue.try_acquire("s1").await.unwrap().is_none(), "held");
+        assert!(
+            queue.try_acquire_idle("s1").await.unwrap().is_none(),
+            "held"
+        );
 
         let waiter = queue.clone();
         let queued = zeroclaw_spawn::spawn!(async move { waiter.acquire("s1").await });
@@ -415,12 +435,12 @@ mod tests {
         drop(held);
         let next = queued.await.unwrap().unwrap();
         assert!(
-            queue.try_acquire("s1").await.unwrap().is_none(),
+            queue.try_acquire_idle("s1").await.unwrap().is_none(),
             "the queued waiter owns it now"
         );
         drop(next);
         assert!(
-            queue.try_acquire("s1").await.unwrap().is_some(),
+            queue.try_acquire_idle("s1").await.unwrap().is_some(),
             "idle again"
         );
     }
@@ -428,7 +448,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_try_acquire_admits_exactly_one() {
         let queue = Arc::new(SessionActorQueue::new(4, 5, 600));
-        let (a, b) = tokio::join!(queue.try_acquire("s1"), queue.try_acquire("s1"));
+        let (a, b) = tokio::join!(queue.try_acquire_idle("s1"), queue.try_acquire_idle("s1"));
         let claims = [a.unwrap(), b.unwrap()];
         assert_eq!(claims.iter().filter(|c| c.is_some()).count(), 1);
     }

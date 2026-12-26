@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::sync::Arc;
 
+mod attempt_budget;
+pub use attempt_budget::{
+    BoundedChatUnsupported, GenerationAttemptBudget, GenerationAttemptBudgetExhausted,
+};
+
 /// How deeply the model should reason for a given message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -56,24 +61,24 @@ pub const MIN_BUDGET_TOKENS: u32 = 1_024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeThinkingParams {
     pub budget_tokens: u32,
-    /// Requests Anthropic's `thinking.display` beta
-    /// (`thinking-display-updates-2026-08-18`), which controls whether
-    /// thinking blocks come back omitted, as progress updates, or
-    /// summarized. `None` leaves the field out of the request entirely,
+    /// Requests Anthropic's `thinking.display` field, which controls whether
+    /// thinking blocks come back omitted, as progress updates, summarized, or
+    /// as short titles. `None` leaves the field out of the request entirely,
     /// matching pre-beta behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<ThinkingDisplay>,
 }
 
-/// Anthropic's `thinking.display` request field (beta
-/// `thinking-display-updates-2026-08-18`), controlling whether thinking
-/// blocks come back omitted, as progress updates, or summarized.
+/// Anthropic's `thinking.display` request field, controlling whether thinking
+/// blocks come back omitted, as progress updates, summarized, or as short
+/// titles. The provider picks the beta header each value needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThinkingDisplay {
     Omitted,
     Updates,
     Summarized,
+    Titles,
 }
 
 impl ThinkingDisplay {
@@ -82,6 +87,7 @@ impl ThinkingDisplay {
             Self::Omitted => "omitted",
             Self::Updates => "updates",
             Self::Summarized => "summarized",
+            Self::Titles => "titles",
         }
     }
 }
@@ -214,6 +220,19 @@ pub struct TokenUsage {
     /// `prompt_tokens_details.cache_creation_input_tokens`). Providers
     /// bill these at a premium over the plain input rate.
     pub cache_creation_input_tokens: Option<u64>,
+    /// Provider-reported reasoning / thinking tokens when the wire exposes
+    /// them separately (for example OpenAI-compatible
+    /// `completion_tokens_details.reasoning_tokens`). Not folded into
+    /// `output_tokens` and not priced by the ledger's rate sheet.
+    pub reasoning_tokens: Option<u64>,
+    /// Provider-reported `total_tokens` when present. May exceed
+    /// `input_tokens + output_tokens` when the provider hides reasoning
+    /// tokens outside the prompt/completion fields. Distinct from the
+    /// ledger's recomputed `total_tokens`.
+    pub provider_total_tokens: Option<u64>,
+    /// Provider-reported spend in USD when the wire exposes it (for example
+    /// OpenRouter `usage.cost`). Distinct from rate-sheet `cost_usd`.
+    pub provider_cost_usd: Option<f64>,
 }
 
 /// An LLM response that may contain text, tool calls, or both.
@@ -1029,6 +1048,13 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
         false
     }
 
+    /// Whether this model's reachable routes honor `TOOL_CHOICE_OVERRIDE = "any"`
+    /// with one native tool and no native thinking. Schema compatibility still
+    /// needs to be established by the caller for its tool contract.
+    fn supports_forced_tool_choice(&self, _model: &str) -> bool {
+        false
+    }
+
     /// Explicit per-request policy. Unsupported adapters retain their batch path.
     async fn chat_with_tool_round_policy(
         &self,
@@ -1038,6 +1064,23 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
         _policy: ToolRoundPolicy,
     ) -> anyhow::Result<ChatResponse> {
         self.chat(request, model, temperature).await
+    }
+
+    /// Non-streaming chat sharing one cumulative generation allowance.
+    ///
+    /// Implementations must forward the same budget through recovery and spend
+    /// before every generation submission, including internal transport retries.
+    /// Adapter recovery preserves the request's native or prompt tool protocol.
+    /// Unsupported providers decline before I/O rather than calling unbounded chat.
+    async fn chat_with_attempt_budget(
+        &self,
+        _request: ChatRequest<'_>,
+        _model: &str,
+        _temperature: Option<f64>,
+        _policy: ToolRoundPolicy,
+        _budget: &GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        Err(BoundedChatUnsupported.into())
     }
 
     fn stream_chat_with_tool_round_policy(
@@ -1332,6 +1375,19 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
 /// boilerplate in test and production code.
 #[async_trait]
 impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
+    async fn chat_with_attempt_budget(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: ToolRoundPolicy,
+        budget: &GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        self.as_ref()
+            .chat_with_attempt_budget(request, model, temperature, policy, budget)
+            .await
+    }
+
     async fn chat_with_sampling_and_tool_round_policy(
         &self,
         request: ChatRequest<'_>,
@@ -1526,6 +1582,10 @@ impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
 
     fn supports_native_tools(&self) -> bool {
         self.as_ref().supports_native_tools()
+    }
+
+    fn supports_forced_tool_choice(&self, model: &str) -> bool {
+        self.as_ref().supports_forced_tool_choice(model)
     }
 
     fn supports_vision(&self) -> bool {
@@ -2010,6 +2070,15 @@ mod thinking_display_tests {
     #[test]
     fn as_str_maps_updates_variant() {
         assert_eq!(ThinkingDisplay::Updates.as_str(), "updates");
+    }
+
+    #[test]
+    fn titles_variant_matches_its_serialized_form() {
+        assert_eq!(ThinkingDisplay::Titles.as_str(), "titles");
+        assert_eq!(
+            serde_json::to_value(ThinkingDisplay::Titles).expect("serialize"),
+            serde_json::json!("titles")
+        );
     }
 
     #[test]

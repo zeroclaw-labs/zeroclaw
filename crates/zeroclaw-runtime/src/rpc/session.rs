@@ -2,6 +2,8 @@
 
 use crate::agent::agent::{Agent, TurnEvent};
 use crate::agent::dispatcher::ToolDispatcher;
+use crate::config_application::ConfigApplicationTarget;
+use crate::live_config_authority::LiveConfigAuthority;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -31,6 +33,18 @@ pub(crate) struct ModelProviderUpdate {
     pub config_generation: Arc<zeroclaw_config::schema::Config>,
     pub temperature: Option<Option<f64>>,
     pub multimodal_config: zeroclaw_config::schema::MultimodalConfig,
+}
+
+/// A committed direct agent edit waiting for one specific session. The
+/// existing authority still owns its receipt, including retention and epoch.
+struct PendingProvider {
+    update: ModelProviderUpdate,
+    authority: LiveConfigAuthority,
+    revision: zeroclaw_config::live::ConfigRevision,
+    paths: Vec<Vec<String>>,
+    /// Only a write racing a turn can lose to its explicit model switch.
+    /// An idle Agent reader can delay installation without changing priority.
+    during_turn: bool,
 }
 
 impl ModelProviderUpdate {
@@ -140,6 +154,14 @@ pub struct RpcSession {
     reaction_channels: crate::tools::PerToolChannelHandle,
     /// Orders provider refreshes and configuration within this session.
     model_provider_update: Arc<Mutex<()>>,
+    /// Serializes direct edits with admission only. A turn releases this
+    /// after pinning its provider generation, before the stream can block.
+    provider_admission: Arc<Mutex<()>>,
+    /// Only a prompt past provider admission owns the strong handle. An
+    /// aborted handler releases it even when it cannot run turn cleanup.
+    admitted_provider_turn: std::sync::Weak<()>,
+    /// Owned by this incarnation. Newer direct edits replace this one slot.
+    next_provider: Option<Box<PendingProvider>>,
     pub created_at: Instant,
     pub last_active: Instant,
     pub agent_alias: String,
@@ -147,6 +169,10 @@ pub struct RpcSession {
     pub overrides: SessionOverrides,
     pub uploads: HashMap<String, UploadEntry>,
     pub plan: Vec<PlanEntry>,
+    /// Active best-effort ACP plan-persistence failure for this live session.
+    /// Cleared on durable recovery and dropped automatically when the session
+    /// retires.
+    pub plan_persistence_failure: Option<zeroclaw_rpc_proto::types::PlanPersistenceOperation>,
     pub chat_mode: crate::rpc::types::ChatMode,
     pub interaction_surface: Option<crate::agent::prompt::InteractionSurface>,
     owner_binding: SessionOwnerBinding,
@@ -258,6 +284,9 @@ impl RpcSession {
             agent: Arc::new(Mutex::new(agent)),
             lifecycle_lease: None,
             model_provider_update: Arc::new(Mutex::new(())),
+            provider_admission: Arc::new(Mutex::new(())),
+            admitted_provider_turn: std::sync::Weak::new(),
+            next_provider: None,
             created_at: Instant::now(),
             last_active: Instant::now(),
             agent_alias: alias.to_string(),
@@ -265,12 +294,53 @@ impl RpcSession {
             overrides: SessionOverrides::default(),
             uploads: HashMap::new(),
             plan: Vec::new(),
+            plan_persistence_failure: None,
             chat_mode,
             interaction_surface: None,
             owner_binding: SessionOwnerBinding::default(),
             generation: 0,
             pending_generation: None,
             owner_principal_id: None,
+        }
+    }
+
+    pub(super) fn admit_provider_turn(&mut self, id: &str, agent: &mut Agent) -> Arc<()> {
+        self.install_next_provider(id, agent, false);
+        let lifetime = Arc::new(());
+        self.admitted_provider_turn = Arc::downgrade(&lifetime);
+        lifetime
+    }
+
+    /// Called with both the canonical session and its Agent held. A choice
+    /// made inside the old turn can first become visible at this boundary.
+    fn install_next_provider(&mut self, id: &str, agent: &mut Agent, explicit: bool) {
+        let switched = agent.take_turn_model_switch();
+        let Some(next) = self.next_provider.take() else {
+            return;
+        };
+        let target = ConfigApplicationTarget::Session {
+            id: id.to_owned(),
+            generation: self.generation,
+        };
+        if explicit || self.overrides.model_provider.is_some() || (next.during_turn && switched) {
+            next.authority
+                .withdraw_pending_application(next.revision, &target, &next.paths);
+            return;
+        }
+        next.update.apply_to(agent);
+        next.authority
+            .complete_application(next.revision, &target, &next.paths, true);
+        if let Some(notify) = self.pending_generation.take() {
+            notify.notify_waiters();
+        }
+    }
+
+    /// Try only. Neither the retained config commit nor the session map
+    /// may wait for a streaming Agent. Prompt admission is the fallback
+    /// when the previous turn was aborted or a different reader is active.
+    fn try_install_next_provider(&mut self, id: &str) {
+        if let Ok(mut agent) = Arc::clone(&self.agent).try_lock_owned() {
+            self.install_next_provider(id, &mut agent, false);
         }
     }
 
@@ -1140,14 +1210,106 @@ impl SessionStore {
         }
     }
 
-    /// Lock the provider generation for a prompt, waiting at most `timeout`.
-    ///
-    /// The caller must hold the returned guard through the turn boundary (and,
-    /// today, through the whole turn). That closes both sides of the ordering
-    /// race: a config transaction that already owns the lock finishes publishing
-    /// its provider/resolver/generation first, while a transaction that starts
-    /// after this call cannot publish a new live config between the prompt's
-    /// generation check and `sync_config_generation()`.
+    /// Serialize prompt admission with a direct agent edit through publication.
+    pub(super) async fn lock_provider_admission(
+        &self,
+        id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, WaitForProviderUpdateError> {
+        let gate = self
+            .sessions
+            .lock()
+            .await
+            .get(id)
+            .map(|session| Arc::clone(&session.provider_admission))
+            .ok_or(WaitForProviderUpdateError::SessionNotFound)?;
+        tokio::time::timeout(timeout, gate.lock_owned())
+            .await
+            .map_err(|_| WaitForProviderUpdateError::Timeout)
+    }
+
+    /// The direct writer holds this session's admission gate and the config
+    /// writer lock. The turn-long guard can also belong to a prompt still
+    /// waiting for admission, which cannot have chosen a model yet.
+    pub(super) async fn publish_agent_provider(
+        &self,
+        id: &str,
+        generation: u64,
+        update: ModelProviderUpdate,
+        authority: &LiveConfigAuthority,
+        revision: zeroclaw_config::live::ConfigRevision,
+        paths: Vec<Vec<String>>,
+    ) {
+        self.with_session_effect(id, |session| {
+            let Some(session) = session.filter(|s| s.generation == generation) else {
+                authority.complete_application(
+                    revision,
+                    &ConfigApplicationTarget::Session {
+                        id: id.to_owned(),
+                        generation,
+                    },
+                    &paths,
+                    false,
+                );
+                return;
+            };
+            let idle = Arc::clone(&session.model_provider_update).try_lock_owned();
+            // Publishing an identical value has no new application attempt.
+            // Keep the original revision even when its binding is still queued.
+            if let Some(previous) = session.next_provider.as_mut()
+                && paths.is_empty()
+                && previous.update.model_provider_name == update.model_provider_name
+            {
+                previous.update = update;
+            } else {
+                session.next_provider = Some(Box::new(PendingProvider {
+                    update,
+                    authority: authority.clone(),
+                    revision,
+                    paths,
+                    during_turn: session.admitted_provider_turn.upgrade().is_some(),
+                }));
+            }
+            if idle.is_ok() {
+                session.try_install_next_provider(id);
+            }
+        })
+        .await;
+    }
+
+    /// Retire the turn guard and consume any waiting binding under the same
+    /// map lock so a concurrent publication cannot miss this idle boundary.
+    pub(super) async fn finish_provider_turn(
+        &self,
+        id: &str,
+        turn: tokio::sync::OwnedMutexGuard<()>,
+    ) {
+        // Join a direct writer that is publishing the next binding. Trying
+        // once can miss a writer that already observed our turn guard but
+        // has not yet dropped its admission gate. On timeout the next
+        // admission still owns delivery, just as after a cancelled handler.
+        let Ok(_admission) = self
+            .lock_provider_admission(id, std::time::Duration::from_secs(3))
+            .await
+        else {
+            return;
+        };
+        self.with_session_effect(id, |session| {
+            if let Some(session) = session
+                && Arc::ptr_eq(
+                    tokio::sync::OwnedMutexGuard::mutex(&turn),
+                    &session.model_provider_update,
+                )
+            {
+                session.try_install_next_provider(id);
+            }
+            drop(turn);
+        })
+        .await;
+    }
+
+    /// Hold this guard for the turn to exclude profile, batch, route and
+    /// explicit session changes. Direct edits use the shorter admission gate.
     ///
     /// Returns `Err` if the session no longer exists, or if the lock is not
     /// released within `timeout`.  The caller should surface the timeout as a
@@ -1517,6 +1679,7 @@ impl SessionStore {
                     return Ok(None);
                 }
                 let _authority = authorize(session)?;
+                session.install_next_provider(id, &mut guard, explicit_model_selection);
                 session.overrides = merged.clone();
                 if let Some(model) = &merged.model {
                     guard.set_model_name(model.clone());
@@ -1622,9 +1785,18 @@ impl SessionStore {
             }
         };
         let mut guard = agent.lock().await;
-        update.apply_to(&mut guard);
+        let applied = self
+            .with_session_effect(id, |session| {
+                let Some(session) = session.filter(|s| s.generation == generation) else {
+                    return false;
+                };
+                session.install_next_provider(id, &mut guard, false);
+                update.apply_to(&mut guard);
+                true
+            })
+            .await;
         self.signal_test_gate_done(done);
-        true
+        applied
     }
 
     /// Rewrite a session's in-memory `model_provider` override to a new
@@ -1801,6 +1973,56 @@ impl SessionStore {
     /// unknown; `Some(empty)` if the session exists with no/cleared plan.
     pub async fn get_plan(&self, id: &str) -> Option<Vec<PlanEntry>> {
         self.sessions.lock().await.get(id).map(|s| s.plan.clone())
+    }
+
+    /// Current active ACP plan-persistence failure for the matching live
+    /// session generation, or `None` if healthy, absent, or superseded.
+    pub async fn get_plan_persistence_failure(
+        &self,
+        id: &str,
+        expected_generation: u64,
+    ) -> Option<zeroclaw_rpc_proto::types::PlanPersistenceOperation> {
+        self.sessions
+            .lock()
+            .await
+            .get(id)
+            .filter(|s| s.generation == expected_generation)
+            .and_then(|s| s.plan_persistence_failure)
+    }
+
+    /// Record an active ACP plan-persistence failure on the matching live
+    /// session generation. Returns `true` when the recorded operation changed
+    /// (allowing consecutive write-failure notices to deduplicate), or `false`
+    /// when the same failure was already active or the session is absent or
+    /// superseded.
+    pub async fn set_plan_persistence_failure(
+        &self,
+        id: &str,
+        expected_generation: u64,
+        operation: zeroclaw_rpc_proto::types::PlanPersistenceOperation,
+    ) -> bool {
+        let mut sessions = self.sessions.lock().await;
+        let Some(session) = sessions
+            .get_mut(id)
+            .filter(|s| s.generation == expected_generation)
+        else {
+            return false;
+        };
+        let previous = session.plan_persistence_failure.replace(operation);
+        previous != Some(operation)
+    }
+
+    /// Clear any active ACP plan-persistence failure on the matching live
+    /// session generation. No-op if the session is absent or superseded.
+    pub async fn clear_plan_persistence_failure(&self, id: &str, expected_generation: u64) -> bool {
+        let mut sessions = self.sessions.lock().await;
+        let Some(session) = sessions
+            .get_mut(id)
+            .filter(|s| s.generation == expected_generation)
+        else {
+            return false;
+        };
+        session.plan_persistence_failure.take().is_some()
     }
 
     pub async fn seed_conversation_history(
@@ -2233,7 +2455,7 @@ impl SessionStore {
         let mut admission = std::pin::pin!(async move {
             match admission_mode {
                 PromptAdmission::Wait => queue.acquire(id).await.map(Some),
-                PromptAdmission::IfIdle => queue.try_acquire(id).await,
+                PromptAdmission::IfIdle => queue.try_acquire_idle(id).await,
             }
         });
         poll_fn(|cx| {
@@ -3779,6 +4001,89 @@ mod tests {
     async fn get_plan_none_for_unknown_session() {
         let store = make_store(4);
         assert!(store.get_plan("does-not-exist").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_failure_is_generation_fenced_and_dropped_on_retire() {
+        use zeroclaw_rpc_proto::types::PlanPersistenceOperation;
+
+        let store = make_store(4);
+        let gen1 = store
+            .insert(
+                "s1".into(),
+                RpcSession::new(make_agent(), "a", ".", crate::rpc::types::ChatMode::Acp),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(store.get_plan_persistence_failure("s1", gen1).await, None);
+        assert!(
+            store
+                .set_plan_persistence_failure("s1", gen1, PlanPersistenceOperation::Load)
+                .await
+        );
+        assert_eq!(
+            store.get_plan_persistence_failure("s1", gen1).await,
+            Some(PlanPersistenceOperation::Load)
+        );
+
+        // Transitioning Load -> Write notifies; repeated Write deduplicates.
+        assert!(
+            store
+                .set_plan_persistence_failure("s1", gen1, PlanPersistenceOperation::Write)
+                .await
+        );
+        assert!(
+            !store
+                .set_plan_persistence_failure("s1", gen1, PlanPersistenceOperation::Write)
+                .await
+        );
+
+        // Mismatched generations cannot read, overwrite, or clear the live entry.
+        assert_eq!(
+            store.get_plan_persistence_failure("s1", gen1 + 1).await,
+            None
+        );
+        assert!(
+            !store
+                .set_plan_persistence_failure("s1", gen1 + 1, PlanPersistenceOperation::Load)
+                .await
+        );
+        assert!(!store.clear_plan_persistence_failure("s1", gen1 + 1).await);
+        assert_eq!(
+            store.get_plan_persistence_failure("s1", gen1).await,
+            Some(PlanPersistenceOperation::Write)
+        );
+
+        // Matching clear resets the status and re-arms future notices.
+        assert!(store.clear_plan_persistence_failure("s1", gen1).await);
+        assert!(!store.clear_plan_persistence_failure("s1", gen1).await);
+        assert_eq!(store.get_plan_persistence_failure("s1", gen1).await, None);
+
+        // Removing the session retires its failure state with the live entry.
+        assert!(
+            store
+                .set_plan_persistence_failure("s1", gen1, PlanPersistenceOperation::Write)
+                .await
+        );
+        assert!(store.remove("s1").await);
+        assert_eq!(store.get_plan_persistence_failure("s1", gen1).await, None);
+
+        let gen2 = store
+            .insert(
+                "s1".into(),
+                RpcSession::new(make_agent(), "a", ".", crate::rpc::types::ChatMode::Acp),
+            )
+            .await
+            .unwrap();
+        assert!(gen2 > gen1);
+        assert_eq!(store.get_plan_persistence_failure("s1", gen2).await, None);
+        assert!(
+            !store
+                .set_plan_persistence_failure("s1", gen1, PlanPersistenceOperation::Write)
+                .await
+        );
+        assert_eq!(store.get_plan_persistence_failure("s1", gen2).await, None);
     }
 
     #[tokio::test]

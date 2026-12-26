@@ -48,13 +48,36 @@ For a production alias, the factory flattens the configured graph depth-first. T
 2. That profile's `fallback_models`, in order, only when an effective primary model exists.
 3. Each `fallback` profile, in order, including that profile's own primary or unpinned entry, eligible fallback models, and nested fallback profiles.
 
-For each materialized entry, `ReliableModelProvider` attempts the request up to `provider_retries + 1` times. A retryable error normally stays on the entry and applies bounded backoff. A retryable rate limit places that provider profile on an in-memory cooldown and advances when another entry exists. Most non-retryable errors advance immediately; context-window errors have method-specific handling and can return early for runtime recovery. A successful response ends the walk; if every entry fails, the wrapper returns an aggregated error with the attempt failures.
+For each materialized entry, `ReliableModelProvider` attempts the request up to `provider_retries + 1` times. A retryable error normally stays on the entry and applies bounded backoff. A retryable rate limit places that provider profile on an in-memory cooldown and advances only when a distinct candidate (a different provider profile, allowed for the turn, not ruled out by a terminal failure, and not cooling down) is still reachable, or when the error states when the quota resets; otherwise it retries in place without a cooldown. A cooldown does not skip the provider when it is the only one allowed for the turn. Most non-retryable errors advance immediately; context-window errors have method-specific handling and can return early for runtime recovery. A successful response ends the walk; if every entry fails, the wrapper returns an aggregated error with the attempt failures.
 
 Materialization order and effective execution order can differ after a rate limit. A profile's primary and `fallback_models` entries share one cooldown key, so a `429` on the primary can cause the remaining same-profile models to be skipped while the cooldown is active.
 
 The global `reliability.api_keys` pool is not a working failover mechanism today. The wrapper selects and logs an alternate key after a retryable rate limit, but the `ModelProvider` trait cannot apply that key to the constructed provider, so the retry still uses the original credential. [Issue #9190](https://github.com/zeroclaw-labs/zeroclaw/issues/9190) tracks the repair. Use distinct fallback profiles or an external routing service when credential-level failover is required.
 
 Empty completions receive the same bounded retry treatment instead of immediately becoming a blank assistant turn.
+
+Callers that need a cumulative generation limit can pass one
+`GenerationAttemptBudget` through `ProviderDispatch::chat_with_attempt_budget`.
+The caller owns the allowance. Adapters spend it immediately before generation
+I/O, and repairs, internal retries and configured failover share the same
+handle. A budget of two can therefore be consumed by an initial request and its
+transport retry, leaving no slot for a repair or another provider. Request
+construction and authentication do not spend slots. Failed or cancelled sends
+retain their debit because the server may have received the request.
+
+This bounded non-streaming entry point disables hidden HTTP retries and
+automatic redirects and preserves the selected native or prompt tool protocol.
+Unsupported adapters decline before generation, allowing
+Reliable to try another eligible configured candidate. Exhaustion is terminal
+for the operation. The CLI adapters and the directly constructed native Ollama
+adapter currently decline this entry point. Configured Ollama and GLM use the
+supported Compatible adapter. Ordinary chat and streaming keep their existing
+recovery policies. No runtime consumer is switched to bounded execution by the
+provider API addition itself.
+
+The allowance counts client submissions. Anthropic server-side fallback and
+gateway-internal routing can perform additional remote work behind one
+submission, so this API does not promise an inference-execution or billing cap.
 
 Invalid fallback declarations have two different boundaries. Dangling references, cycles, over-depth edges, blank model IDs, and duplicate primary models are reported and pruned as described in [Provider configuration](../providers/configuration.md#misconfiguration). A fallback profile that resolves but cannot supply its required credential or cannot be constructed fails provider initialization rather than silently changing the route.
 

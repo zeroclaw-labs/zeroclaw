@@ -447,6 +447,19 @@ impl Chat {
             }
         };
         match parsed["type"].as_str().unwrap_or("") {
+            crate::api_codex_usage::REQUEST => {
+                // A scoped chat grant never grants access to the shared subscription.
+                match crate::api_codex_usage::request_id(&parsed) {
+                    Some(id) => {
+                        refusal(
+                            sender,
+                            &crate::api_codex_usage::unavailable(id, "not_permitted"),
+                        )
+                        .await
+                    }
+                    None => None,
+                }
+            }
             "approval_response" => {
                 if is_sop_approval(&parsed) {
                     return refusal(sender, &sop_approval_refusal()).await;
@@ -782,6 +795,13 @@ impl Chat {
                         continue;
                     };
                     match parsed["type"].as_str() {
+                        Some(crate::api_codex_usage::REQUEST) => {
+                            if let Some(id) = crate::api_codex_usage::request_id(&parsed)
+                                && send(sender, &crate::api_codex_usage::unavailable(id, "not_permitted")).await.is_err()
+                            {
+                                turn.disconnect().await;
+                            }
+                        }
                         Some("approval_response") => {
                             if is_sop_approval(&parsed) {
                                 if send(sender, &sop_approval_refusal()).await.is_err() {
@@ -1026,6 +1046,7 @@ impl TurnRelay {
             // Delegate child activity is a live TUI affordance; the dashboard
             // chat frame protocol has no slot for it yet.
             SessionUpdateEvent::DelegateActivity { .. } => return Relayed::Continue,
+            SessionUpdateEvent::PlanPersistence { .. } => return Relayed::Continue,
             SessionUpdateEvent::AgentMessageChunk { text, .. } => {
                 json!({ "type": "chunk", "content": text })
             }
@@ -1107,6 +1128,7 @@ fn event_session(event: &SessionUpdateEvent) -> &str {
         | SessionUpdateEvent::ContextUsage { session_id, .. }
         | SessionUpdateEvent::Plan { session_id, .. }
         | SessionUpdateEvent::DelegateActivity { session_id, .. }
+        | SessionUpdateEvent::PlanPersistence { session_id, .. }
         | SessionUpdateEvent::TurnComplete { session_id, .. }
         | SessionUpdateEvent::BudgetWarning { session_id, .. }
         | SessionUpdateEvent::HistoryTrimmed { session_id, .. } => session_id,

@@ -6,6 +6,8 @@ import type {
   Integration,
   DiagResult,
   MemoryEntry,
+  ConversationCostStats,
+  PeriodModelCosts,
   CostBudget,
   CostSummary,
   OpenRouterCredits,
@@ -37,6 +39,7 @@ import {
   type AuthFailureReason,
 } from "./authSession";
 import { apiOrigin, basePath } from "./basePath";
+import { parsePeriodModelCosts } from "./routeUsage.logic";
 
 // ---------------------------------------------------------------------------
 // Base fetch wrapper
@@ -118,7 +121,7 @@ export class HttpError extends Error {
  * the behaviour that depends on the code.
  */
 export type ConfigApiCode = components["schemas"]["ConfigApiCode"];
-export type PluginCatalogEntry = components["schemas"]["PluginCatalogEntry"];
+export type PluginCatalogEntry = components["schemas"]["OriginPluginCatalogEntry"];
 export type PluginCatalogIssue = components["schemas"]["PluginCatalogIssue"];
 export type PluginsResponse = components["schemas"]["PluginsResponse"];
 export const ConfigApiCodes = {
@@ -1351,6 +1354,35 @@ export interface MapKeyResponse {
   created: boolean;
 }
 
+export type HttpCredentialKind = "user_password" | "api_key";
+export type HttpCredentialRow = {
+  name: string;
+  origin: string;
+  kind: HttpCredentialKind;
+  header?: "bearer" | "x_api_key" | "token" | null;
+  http_use_allowed: boolean;
+  revision: string;
+};
+type HttpCredentialAuth =
+  | { kind: "user_password"; username: string; password: string }
+  | { kind: "api_key"; value: string; header: "bearer" | "x_api_key" | "token" };
+
+const httpCredentialsPath = "/api/config/http-credentials";
+
+export function listHttpCredentials() {
+  return apiFetch<{ encryption_enabled: boolean; credentials: HttpCredentialRow[]; unavailable_credentials?: string[] }>(
+    httpCredentialsPath,
+  );
+}
+
+export function changeHttpCredential(mutation:
+  | { name: string; operation: "create" | "replace"; credential: { origin: string; auth: HttpCredentialAuth } }
+  | { name: string; operation: "replace"; permissions: { expected_revision: string; http_use_allowed: boolean } }
+  | { name: string; operation: "delete" }
+) {
+  return apiFetch<void>(httpCredentialsPath, { method: "POST", body: JSON.stringify(mutation) });
+}
+
 export interface PluginTlsCredential {
   instance: string;
   property: string;
@@ -2243,6 +2275,29 @@ export function getCostOverview(
   return apiFetch<{ cost: CostSummary; budget?: CostBudget }>(costUrl(from, to)).then(
     (data) => ({ cost: data.cost, budget: data.budget ?? null }),
   );
+}
+
+/** {@link getCostOverview} plus one chat's ledger totals. */
+export function getCostForConversation(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<{
+  cost: CostSummary;
+  budget: CostBudget | null;
+  conversation: ConversationCostStats | null;
+  periodModels: PeriodModelCosts | null;
+}> {
+  return apiFetch<{
+    cost: CostSummary;
+    budget?: CostBudget;
+    conversation?: ConversationCostStats;
+    period_models?: unknown;
+  }>(`/api/cost?conversation=${encodeURIComponent(sessionId)}`, { signal }).then((data) => ({
+    cost: data.cost,
+    budget: data.budget ?? null,
+    conversation: data.conversation ?? null,
+    periodModels: parsePeriodModelCosts(data.period_models),
+  }));
 }
 
 /** Cost summary filtered to a single agent alias. Backed by the same

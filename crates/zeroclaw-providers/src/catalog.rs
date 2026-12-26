@@ -81,9 +81,16 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         // Obscurify.ai also serves a no-auth OpenAI-compatible `/models`
         // endpoint, handled in `list_models_for_family` like Atlas Cloud.
         "obscurify" => (None, None),
+        // TrustedRouter exposes a no-auth OpenAI-compatible `/v1/models` endpoint
+        // (`PUBLIC_MODEL_LISTING`); live listing and pricing come directly from it,
+        // never from models.dev or OpenRouter.
+        "trustedrouter" => (None, None),
         // Inference.net serves a no-auth OpenAI-compatible `/models`
         // endpoint, handled in `list_models_for_family`.
         "inference_net" => (None, None),
+        // Sidehop serves a no-auth OpenAI-compatible `/models`
+        // endpoint, handled in `list_models_for_family`.
+        "sidehop" => (None, None),
         // LLMTR's public `/v1/models` is read by the constructed provider
         // (`PUBLIC_MODEL_LISTING`). No models.dev or OpenRouter fallback, and
         // no second live fetch in this table.
@@ -91,6 +98,15 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         // MartLLM serves a no-auth OpenAI-compatible `/models` endpoint,
         // handled in `list_models_for_family`.
         "martllm" => (None, None),
+        // AtmoRouter serves a no-auth OpenAI-compatible `/models` endpoint,
+        // handled in `list_models_for_family`.
+        "atmorouter" => (None, None),
+        // AIGROW serves a no-auth OpenAI-compatible `/models` endpoint,
+        // handled in `list_models_for_family`.
+        "aigrow" => (None, None),
+        // Synap serves a no-auth OpenAI-compatible `/models` endpoint,
+        // handled in `list_models_for_family`.
+        "synap402" => (None, None),
         "synthetic" => (Some("synthetic"), None),
         "opencode" => (Some("opencode"), None),
         "atomic_chat" => (Some("atomic-chat"), None),
@@ -104,7 +120,7 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         | "avian" | "deepmyst" | "astrai" | "sglang" | "vllm" | "osaurus" | "litellm"
         | "llamacpp" | "ollama" | "hailo_ollama" | "manifest" | "morph" | "github_models"
         | "upstage" | "featherless" | "arcee" | "lambda_ai" | "inception" | "cheaperinference"
-        | "bf16" | "hopscotch" | "custom" => (None, None),
+        | "bf16" | "hopscotch" | "gmicloud" | "custom" => (None, None),
         _ => return None,
     };
     Some(pair)
@@ -234,10 +250,38 @@ pub async fn list_models_for_family(family: &str) -> Result<Vec<String>> {
     if family == "inference_net" {
         return list_public_openai_models(INFERENCE_NET_CATALOG_URL).await;
     }
+    if family == "sidehop" {
+        let url = format!(
+            "{}/models",
+            zeroclaw_config::schema::SidehopEndpoint::DEFAULT_URI
+        );
+        return list_public_openai_models(&url).await;
+    }
     if family == "martllm" {
         let url = format!(
             "{}/models",
             zeroclaw_config::schema::MartllmEndpoint::DEFAULT_URI
+        );
+        return list_public_openai_models(&url).await;
+    }
+    if family == "atmorouter" {
+        let url = format!(
+            "{}/models",
+            zeroclaw_config::schema::AtmorouterEndpoint::DEFAULT_URI
+        );
+        return list_public_openai_models(&url).await;
+    }
+    if family == "aigrow" {
+        let url = format!(
+            "{}/models",
+            zeroclaw_config::schema::AigrowEndpoint::DEFAULT_URI
+        );
+        return list_public_openai_models(&url).await;
+    }
+    if family == "synap402" {
+        let url = format!(
+            "{}/models",
+            zeroclaw_config::schema::Synap402Endpoint::DEFAULT_URI
         );
         return list_public_openai_models(&url).await;
     }
@@ -611,6 +655,27 @@ mod tests {
     }
 
     #[test]
+    fn synap402_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("synap402").expect("synap402 is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn atmorouter_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("atmorouter").expect("atmorouter is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn aigrow_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("aigrow").expect("aigrow is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
     fn inference_net_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("inference_net").expect("inference_net is canonical");
         assert_eq!(md, None);
@@ -618,8 +683,22 @@ mod tests {
     }
 
     #[test]
+    fn sidehop_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("sidehop").expect("sidehop is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
     fn atlascloud_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("atlascloud").expect("atlascloud is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn trustedrouter_family_uses_public_provider_listing() {
+        let (md, or) = catalog_source_for("trustedrouter").expect("trustedrouter is canonical");
         assert_eq!(md, None);
         assert_eq!(or, None);
     }
@@ -642,6 +721,13 @@ mod tests {
             md,
             <OpperModelProviderConfig as CompatFamilySpec>::MODELS_DEV_KEY
         );
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn gmicloud_family_has_no_keyless_catalog_source() {
+        let (md, or) = catalog_source_for("gmicloud").expect("gmicloud is canonical");
+        assert_eq!(md, None);
         assert_eq!(or, None);
     }
 

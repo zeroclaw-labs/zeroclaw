@@ -211,15 +211,152 @@ fn step_timeout_stop(step_secs: u64) -> TurnStop {
     )
 }
 
-/// Budget enforcement — block if limit exceeded (no-op when not scoped).
+/// `[cost.enforcement] mode`, as the budget gate reads it when a limit is
+/// exceeded. Only `warn` relaxes anything; every other value stops the
+/// turn, so a cost control never loosens on a value it cannot honor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExceededBudgetMode {
+    /// Record a warn-level event and let the call through.
+    Warn,
+    /// Stop the turn.
+    Block,
+    /// Documented as substituting `route_down_model`, which the turn loop
+    /// cannot do yet: stops the turn as `Block` does and records that.
+    RouteDown,
+    /// Any other value: stops the turn as `Block` does and records that.
+    Unrecognised,
+}
+
+impl ExceededBudgetMode {
+    fn from_config(mode: &str) -> Self {
+        match mode {
+            "warn" => Self::Warn,
+            "block" => Self::Block,
+            "route_down" => Self::RouteDown,
+            _ => Self::Unrecognised,
+        }
+    }
+}
+
+/// One exceeded limit, as a [`BudgetCheck::Exceeded`] names it.
+#[derive(Clone)]
+struct ExceededLimit {
+    current_usd: f64,
+    limit_usd: f64,
+    period: UsagePeriod,
+    agent_alias: Option<String>,
+}
+
+impl ExceededLimit {
+    fn from_check(check: BudgetCheck) -> Option<Self> {
+        match check {
+            BudgetCheck::Exceeded {
+                current_usd,
+                limit_usd,
+                period,
+                agent_alias,
+            } => Some(Self {
+                current_usd,
+                limit_usd,
+                period,
+                agent_alias,
+            }),
+            BudgetCheck::Allowed | BudgetCheck::Warning { .. } => None,
+        }
+    }
+}
+
+/// The per-agent or per-hop ceiling that still binds behind an exceeded
+/// shared limit, which `warn` lets through; `None` when no ceiling binds.
+/// The shared check returns before it reads a delegation's own ceiling, so
+/// the ceilings are asked on their own. When that check fails, no ceiling
+/// is proven clear and the shared limit itself binds.
+fn ceiling_behind_shared_limit(shared: &ExceededLimit) -> Option<ExceededLimit> {
+    match crate::agent::cost::check_tool_loop_ceilings() {
+        Some(Ok(check)) => ExceededLimit::from_check(check),
+        Some(Err(error)) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_category(::zeroclaw_log::EventCategory::Provider)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "current_usd": shared.current_usd,
+                        "limit_usd": shared.limit_usd,
+                        "error": format!("{error:#}"),
+                    })),
+                "cost ceiling check failed; the exceeded shared limit is enforced \
+                 despite cost.enforcement.mode warn"
+            );
+            Some(shared.clone())
+        }
+        None => Some(shared.clone()),
+    }
+}
+
+/// Budget enforcement (no-op when not scoped). An exceeded shared daily or
+/// monthly limit follows `[cost.enforcement] mode`, read live from the
+/// scoped tracker: `warn` records a warn-level event and lets the call
+/// through, `block` stops the turn. A per-agent or per-hop ceiling stops
+/// the turn in every mode. `route_down` and unrecognised values stop the
+/// turn as `block` does, with a record saying why.
 pub(crate) fn enforce_tool_loop_budget() -> Result<()> {
-    if let Some(BudgetCheck::Exceeded {
-        current_usd,
-        limit_usd,
-        period,
-        agent_alias,
-    }) = check_tool_loop_budget()
-    {
+    if let Some(exceeded) = check_tool_loop_budget().and_then(ExceededLimit::from_check) {
+        let configured_mode = crate::agent::cost::tool_loop_enforcement_mode().unwrap_or_default();
+        let mode = ExceededBudgetMode::from_config(&configured_mode);
+        let stop = match mode {
+            ExceededBudgetMode::Warn if exceeded.agent_alias.is_none() => {
+                let Some(ceiling) = ceiling_behind_shared_limit(&exceeded) else {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_category(::zeroclaw_log::EventCategory::Provider)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Success)
+                            .with_attrs(::serde_json::json!({
+                                "current_usd": exceeded.current_usd,
+                                "limit_usd": exceeded.limit_usd,
+                                "period": format!("{:?}", exceeded.period),
+                                "enforcement_mode": configured_mode,
+                            })),
+                        "cost limit exceeded; the call proceeds because \
+                         cost.enforcement.mode is warn"
+                    );
+                    return Ok(());
+                };
+                ceiling
+            }
+            ExceededBudgetMode::Warn
+            | ExceededBudgetMode::Block
+            | ExceededBudgetMode::RouteDown
+            | ExceededBudgetMode::Unrecognised => exceeded,
+        };
+        let ExceededLimit {
+            current_usd,
+            limit_usd,
+            period,
+            agent_alias,
+        } = stop;
+        if matches!(
+            mode,
+            ExceededBudgetMode::RouteDown | ExceededBudgetMode::Unrecognised
+        ) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_category(::zeroclaw_log::EventCategory::Provider)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "current_usd": current_usd,
+                        "limit_usd": limit_usd,
+                        "period": format!("{period:?}"),
+                        "enforcement_mode": configured_mode,
+                        "enforced_as": "block",
+                    })),
+                "cost.enforcement.mode is not one the budget gate can apply \
+                 (route_down has no model substitution yet; the only other values \
+                 are warn and block), so the exceeded limit is enforced as block"
+            );
+        }
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
@@ -230,6 +367,7 @@ pub(crate) fn enforce_tool_loop_budget() -> Result<()> {
                     "limit_usd": limit_usd,
                     "period": format!("{period:?}"),
                     "agent_alias": agent_alias,
+                    "enforcement_mode": configured_mode,
                 })),
             "tool-call loop budget exceeded"
         );
@@ -251,9 +389,11 @@ pub(crate) fn enforce_tool_loop_budget() -> Result<()> {
 
 /// Surface a `cost.warn_at_percent` crossing to the turn's event stream.
 /// Sends at most one [`TurnEvent::BudgetWarning`] per turn (`*sent` latches)
-/// and never blocks the turn: an exceeded limit is left to
-/// [`enforce_tool_loop_budget`], and a full or closed channel drops the
-/// notice. No-op when unscoped or when the turn has no event stream.
+/// and never blocks the turn; a full or closed channel drops the notice.
+/// Only a limit that is near but not yet exceeded sends one. Past the limit
+/// [`enforce_tool_loop_budget`] decides: it stops the turn, or under
+/// `[cost.enforcement] mode = "warn"` lets it through with a log record and
+/// no event. No-op when unscoped or when the turn has no event stream.
 pub(crate) fn announce_budget_warning(
     event_tx: Option<&tokio::sync::mpsc::Sender<zeroclaw_api::agent::TurnEvent>>,
     sent: &mut bool,
@@ -313,6 +453,7 @@ pub(crate) async fn call_provider(
     policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     iteration: usize,
     guard_tools: Option<&[ToolSpec]>,
+    known_tool_names: &std::collections::HashSet<String>,
 ) -> Result<ProviderCallOutcome> {
     let mut streamed_live_deltas = false;
     let mut streamed_protocol_suppressed = false;
@@ -341,6 +482,7 @@ pub(crate) async fn call_provider(
                         ctx.draft_reasoning,
                         policy,
                         guard_tools,
+                        known_tool_names,
                     )
                     .await
                     {
@@ -707,7 +849,9 @@ pub(crate) async fn call_provider(
         }
         let preview = zeroclaw_providers::anthropic_incomplete_from_error(&error)
             .and_then(|failure| failure.buffered_text())
-            .and_then(|text| super::stream_consume::safe_incomplete_text(text, guard_tools));
+            .and_then(|text| {
+                super::stream_consume::safe_incomplete_text(text, guard_tools, known_tool_names)
+            });
         match preview {
             Some(text) => error.context(super::outcome::NativeIncompletePreview(text)),
             None => error,
@@ -805,6 +949,7 @@ mod payload_capture_tests {
             turn_id: "trace-req-test",
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         }
     }
 
@@ -1361,6 +1506,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         }
     }
     struct NativeLevelRecoveryProvider {
@@ -1487,6 +1633,7 @@ mod streaming_fallback_tests {
                         ToolRoundPolicy::Batch,
                         0,
                         None,
+                        &std::collections::HashSet::new(),
                     ),
                 )
                 .await
@@ -1572,6 +1719,7 @@ mod streaming_fallback_tests {
             ctx.cancellation_token = Some(&token);
             let original = [ChatMessage::user("[IMAGE:data:image/png;base64,aGVsbG8=]")];
             let recovery = [ChatMessage::user("image omitted")];
+            let known_tool_names = std::collections::HashSet::new();
             let call = call_provider(
                 &ctx,
                 &provider,
@@ -1592,6 +1740,7 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                &known_tool_names,
             );
             let cancel = async {
                 provider.recovery_started.notified().await;
@@ -1646,6 +1795,7 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                &std::collections::HashSet::new(),
             ),
         )
         .await
@@ -1816,6 +1966,7 @@ mod streaming_fallback_tests {
                     output_tokens: Some(7),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -1841,6 +1992,7 @@ mod streaming_fallback_tests {
                         output_tokens: Some(5),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     })),
                     Ok(StreamEvent::TextDelta(
                         zeroclaw_api::model_provider::StreamChunk::reasoning("private reasoning"),
@@ -1937,6 +2089,7 @@ mod streaming_fallback_tests {
                         output_tokens: Some(5),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 });
@@ -1995,6 +2148,7 @@ mod streaming_fallback_tests {
                         output_tokens: Some(3),
                         cached_input_tokens: Some(1),
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     })),
                     attempted_candidate: None,
                     attempted_candidate_index: None,
@@ -2030,6 +2184,7 @@ mod streaming_fallback_tests {
                     output_tokens: Some(4),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -2194,6 +2349,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let outcome = TOOL_LOOP_TURN_USAGE
@@ -2221,6 +2377,7 @@ mod streaming_fallback_tests {
                         policy,
                         0,
                         None,
+                        &std::collections::HashSet::new(),
                     ),
                 ),
             )
@@ -2312,6 +2469,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let outcome = call_provider(
@@ -2334,6 +2492,7 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
         )
         .await
         .expect("stream fallback remains a provider-call outcome");
@@ -2342,6 +2501,48 @@ mod streaming_fallback_tests {
         assert_eq!(response.text.as_deref(), Some("must not replay"));
         assert_eq!(non_stream_calls.load(Ordering::Relaxed), 1);
         assert_eq!(outcome.attempts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn visible_stream_failure_after_tool_work_asks_for_verification() {
+        let non_stream_calls = Arc::new(AtomicUsize::new(0));
+        let provider = VisibleThenServerStreamFailureProvider {
+            non_stream_calls: Arc::clone(&non_stream_calls),
+        };
+        for history in [
+            ChatMessage::tool("done"),
+            ChatMessage::user("  [Tool results]\nwrite: done"),
+            ChatMessage::assistant(ChatMessage::pruned_tool_exchange_summary(1)),
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let error = crate::agent::turn::stream_consume::consume_provider_streaming_response(
+                &provider,
+                &[ChatMessage::user("go"), history],
+                None,
+                &std::collections::HashSet::new(),
+                "test-model",
+                None,
+                None,
+                None,
+                Some(&tx),
+                false,
+                StreamReasoningMode::Status,
+                None,
+            )
+            .await
+            .expect_err("interruption after visible output");
+            assert!(
+                matches!(rx.recv().await, Some(zeroclaw_api::agent::TurnEvent::Chunk { delta }) if delta == "visible")
+            );
+            let guidance = crate::agent::terminal_completion_error_message(&error, None);
+            assert_eq!(
+                guidance,
+                Some(crate::i18n::get_required_cli_string(
+                    "turn-interrupted-verify-work"
+                ))
+            );
+        }
+        assert_eq!(non_stream_calls.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -2377,6 +2578,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let error = call_provider(
@@ -2399,6 +2601,7 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
         )
         .await
         .expect("stream interruption remains a provider-call outcome")
@@ -2433,7 +2636,7 @@ mod streaming_fallback_tests {
         assert_eq!(
             crate::agent::terminal_completion_error_message(&error, None),
             Some(crate::i18n::get_required_cli_string(
-                "cli-agent-error-provider-server"
+                "turn-interrupted-continue-text"
             ))
         );
         assert_eq!(non_stream_calls.load(Ordering::Relaxed), 0);
@@ -2523,6 +2726,7 @@ mod streaming_fallback_tests {
                 parent_agent_alias: None,
                 serving_provider_name: None,
                 serving_model: None,
+                channel_thread_ts: None,
             };
 
             let outcome = call_provider(
@@ -2545,6 +2749,7 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                &std::collections::HashSet::new(),
             )
             .await
             .expect("stream failure is returned as a provider-call outcome");
@@ -2677,6 +2882,7 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
         )
         .await
         .expect("provider call returns its outcome");
@@ -2817,6 +3023,7 @@ mod streaming_fallback_tests {
             ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
         )
         .await
         .unwrap()
@@ -3793,6 +4000,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let (outcome, notice) = zeroclaw_providers::scope_safeguard_fallback(async {
@@ -3816,6 +4024,7 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                &std::collections::HashSet::new(),
             )
             .await
             .expect("pre-output refusal is recovered by the next candidate");
@@ -3908,6 +4117,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let error = call_provider(
@@ -3930,6 +4140,7 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
         )
         .await
         .expect("dispatch returns the provider outcome")
@@ -3990,6 +4201,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let outcome = call_provider(
@@ -4012,6 +4224,7 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
         )
         .await
         .expect("cancellation remains a provider-call outcome");
@@ -4073,6 +4286,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let outcome = call_provider(
@@ -4095,6 +4309,7 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
         )
         .await
         .expect("timeout remains a provider-call outcome");
@@ -4172,6 +4387,7 @@ mod streaming_fallback_tests {
                     output_tokens: Some(5),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 })),
                 Ok(StreamEvent::Final),
             ]))
@@ -4244,6 +4460,7 @@ mod streaming_fallback_tests {
                         ToolRoundPolicy::Batch,
                         0,
                         None,
+                        &std::collections::HashSet::new(),
                     ),
                 )
                 .await
@@ -4438,6 +4655,7 @@ mod streaming_fallback_tests {
                     policy,
                     0,
                     None,
+                    &std::collections::HashSet::new(),
                 )
                 .await
                 .unwrap();
@@ -4624,6 +4842,7 @@ mod streaming_fallback_tests {
         let original = [ChatMessage::user("[IMAGE:data:image/png;base64,AAAA]")];
         let recovery = [ChatMessage::user("[image removed]")];
 
+        let known_tool_names = std::collections::HashSet::new();
         let call = call_provider(
             &ctx,
             &provider,
@@ -4644,6 +4863,7 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &known_tool_names,
         );
         let cancel = async {
             provider.recovery_started.notified().await;
@@ -4704,6 +4924,7 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
         )
         .await
         .expect("provider call completes");
@@ -4759,6 +4980,7 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                &std::collections::HashSet::new(),
             )
             .await
             .expect("provider call completes");
@@ -4881,6 +5103,7 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                &std::collections::HashSet::new(),
             )
             .await
             .expect("provider call completes");
@@ -4940,6 +5163,7 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                &std::collections::HashSet::new(),
             )
             .await
             .expect("provider call completes");
@@ -5080,6 +5304,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let outcome = TOOL_LOOP_TURN_USAGE
@@ -5107,6 +5332,7 @@ mod streaming_fallback_tests {
                         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                         0,
                         None,
+                        &std::collections::HashSet::new(),
                     ),
                 ),
             )
@@ -5196,6 +5422,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let outcome = TOOL_LOOP_TURN_USAGE
@@ -5223,6 +5450,7 @@ mod streaming_fallback_tests {
                         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                         0,
                         None,
+                        &std::collections::HashSet::new(),
                     ),
                 ),
             )
@@ -5312,6 +5540,7 @@ mod streaming_fallback_tests {
                     output_tokens: Some(2),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -5402,6 +5631,7 @@ mod streaming_fallback_tests {
                     output_tokens: Some(1),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 })),
                 Err(zeroclaw_providers::traits::StreamError::ModelProvider(
                     "503 Service Unavailable".to_string(),
@@ -5465,6 +5695,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let outcome = TOOL_LOOP_TURN_USAGE
@@ -5492,6 +5723,7 @@ mod streaming_fallback_tests {
                         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                         0,
                         None,
+                        &std::collections::HashSet::new(),
                     ),
                 ),
             )
@@ -5552,6 +5784,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let outcome = TOOL_LOOP_TURN_USAGE
@@ -5579,6 +5812,7 @@ mod streaming_fallback_tests {
                         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                         0,
                         None,
+                        &std::collections::HashSet::new(),
                     ),
                 ),
             )
@@ -5621,6 +5855,221 @@ mod tests {
                 .expect("stop must survive the anyhow hop")
                 .code,
             TurnStopCode::StepTimeout
+        );
+    }
+
+    /// [`tracker_with_spend`] with `[cost.enforcement] mode` set to `mode`
+    /// through the live config handle a reload writes.
+    fn tracker_with_mode(
+        tmp: &tempfile::TempDir,
+        spent_usd: f64,
+        mode: &str,
+    ) -> std::sync::Arc<crate::cost::CostTracker> {
+        let tracker = tracker_with_spend(tmp, spent_usd);
+        set_mode(&tracker, mode);
+        tracker
+    }
+
+    fn set_mode(tracker: &crate::cost::CostTracker, mode: &str) {
+        let mut config = tracker.config();
+        config.enforcement.mode = mode.to_string();
+        tracker.update_config(config);
+    }
+
+    /// Run the budget gate once in a cost scope for `tracker`.
+    fn gate(tracker: std::sync::Arc<crate::cost::CostTracker>) -> Result<()> {
+        use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
+        let ctx = ToolLoopCostTrackingContext::new(
+            tracker,
+            std::sync::Arc::new(crate::agent::cost::ModelProviderPricing::new()),
+        );
+        TOOL_LOOP_COST_TRACKING_CONTEXT.sync_scope(Some(ctx), enforce_tool_loop_budget)
+    }
+
+    /// [`gate`], also returning every log frame emitted meanwhile whose
+    /// `current_usd` is `spent_usd`. Each test uses its own spend, so frames
+    /// from tests running concurrently are left out.
+    fn gate_with_records(
+        tracker: std::sync::Arc<crate::cost::CostTracker>,
+        spent_usd: f64,
+    ) -> (Result<()>, Vec<serde_json::Value>) {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(256);
+        zeroclaw_log::set_broadcast_hook(tx);
+        let result = gate(tracker);
+        zeroclaw_log::clear_broadcast_hook();
+        let mut frames = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(frame) => {
+                    if frame["attributes"]["current_usd"]
+                        .as_f64()
+                        .is_some_and(|usd| (usd - spent_usd).abs() < 1e-9)
+                    {
+                        frames.push(frame);
+                    }
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        (result, frames)
+    }
+
+    fn frame_with_message<'a>(
+        frames: &'a [serde_json::Value],
+        needle: &str,
+    ) -> Option<&'a serde_json::Value> {
+        frames.iter().find(|frame| {
+            frame["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(needle))
+        })
+    }
+
+    fn assert_budget_stop(result: Result<()>, expected: &str) {
+        let err = result.expect_err("the exceeded limit must stop the turn");
+        assert_eq!(
+            turn_stop(&err).expect("a typed stop").code,
+            TurnStopCode::BudgetExhausted
+        );
+        assert!(err.to_string().contains(expected), "unexpected stop: {err}");
+    }
+
+    const WARN_NOTE: &str = "the call proceeds because cost.enforcement.mode is warn";
+    const FALLBACK_NOTE: &str = "so the exceeded limit is enforced as block";
+    const REJECT: &str = "tool-call loop budget exceeded";
+
+    #[test]
+    fn the_default_mode_is_block_and_stops_an_exceeded_shared_limit() {
+        // No mode set: the default is `block`, so an exceeded limit stops
+        // the turn as it did before the mode was read at all.
+        let tmp = tempfile::tempdir().unwrap();
+        let (result, frames) = gate_with_records(tracker_with_spend(&tmp, 12.75), 12.75);
+        assert_budget_stop(result, "Budget exceeded: $12.7500 of $10.00 Day limit");
+        let reject = frame_with_message(&frames, REJECT).unwrap_or_else(|| {
+            panic!(
+                "no refusal record (capture layer active: {}): {frames:?}",
+                zeroclaw_log::__private_test_capture_layer_active()
+            )
+        });
+        assert_eq!(reject["attributes"]["enforcement_mode"], "block");
+        assert!(frame_with_message(&frames, WARN_NOTE).is_none());
+        assert!(frame_with_message(&frames, FALLBACK_NOTE).is_none());
+    }
+
+    #[test]
+    fn warn_mode_lets_an_exceeded_shared_limit_through_and_records_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (result, frames) = gate_with_records(tracker_with_mode(&tmp, 10.25, "warn"), 10.25);
+        assert!(result.is_ok(), "warn must not stop the turn: {result:?}");
+        let note = frame_with_message(&frames, WARN_NOTE).unwrap_or_else(|| {
+            panic!(
+                "no warn record (capture layer active: {}): {frames:?}",
+                zeroclaw_log::__private_test_capture_layer_active()
+            )
+        });
+        assert_eq!(note["severity_text"], "WARN");
+        assert_eq!(note["attributes"]["enforcement_mode"], "warn");
+        assert!((note["attributes"]["limit_usd"].as_f64().unwrap() - 10.0).abs() < 1e-9);
+        assert!(
+            frame_with_message(&frames, REJECT).is_none(),
+            "a call let through is not a refusal: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn block_mode_stops_an_exceeded_shared_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (result, frames) = gate_with_records(tracker_with_mode(&tmp, 12.5, "block"), 12.5);
+        assert_budget_stop(result, "Budget exceeded: $12.5000 of $10.00 Day limit");
+        let reject = frame_with_message(&frames, REJECT).unwrap_or_else(|| {
+            panic!(
+                "no refusal record (capture layer active: {}): {frames:?}",
+                zeroclaw_log::__private_test_capture_layer_active()
+            )
+        });
+        assert_eq!(reject["attributes"]["enforcement_mode"], "block");
+        assert!(frame_with_message(&frames, WARN_NOTE).is_none());
+        assert!(frame_with_message(&frames, FALLBACK_NOTE).is_none());
+    }
+
+    #[test]
+    fn route_down_mode_stops_like_block_and_records_that_it_did() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (result, frames) =
+            gate_with_records(tracker_with_mode(&tmp, 10.75, "route_down"), 10.75);
+        assert_budget_stop(result, "Budget exceeded: $10.7500 of $10.00 Day limit");
+        let note = frame_with_message(&frames, FALLBACK_NOTE).unwrap_or_else(|| {
+            panic!(
+                "route_down must say it was enforced as block (capture layer active: {}): \
+                 {frames:?}",
+                zeroclaw_log::__private_test_capture_layer_active()
+            )
+        });
+        assert_eq!(note["severity_text"], "WARN");
+        assert_eq!(note["attributes"]["enforcement_mode"], "route_down");
+        assert_eq!(note["attributes"]["enforced_as"], "block");
+        assert!(frame_with_message(&frames, REJECT).is_some());
+        assert!(frame_with_message(&frames, WARN_NOTE).is_none());
+    }
+
+    #[test]
+    fn an_unrecognised_mode_stops_like_block_and_records_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (result, frames) = gate_with_records(tracker_with_mode(&tmp, 11.25, "Warn"), 11.25);
+        assert_budget_stop(result, "Budget exceeded: $11.2500 of $10.00 Day limit");
+        let note = frame_with_message(&frames, FALLBACK_NOTE).unwrap_or_else(|| {
+            panic!(
+                "an unrecognised mode must say it was enforced as block (capture layer \
+                 active: {}): {frames:?}",
+                zeroclaw_log::__private_test_capture_layer_active()
+            )
+        });
+        assert_eq!(note["attributes"]["enforcement_mode"], "Warn");
+        assert!(frame_with_message(&frames, WARN_NOTE).is_none());
+    }
+
+    #[test]
+    fn the_mode_is_read_from_the_live_config_at_each_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tracker = tracker_with_mode(&tmp, 11.5, "warn");
+        assert!(gate(std::sync::Arc::clone(&tracker)).is_ok());
+        set_mode(&tracker, "block");
+        assert_budget_stop(gate(std::sync::Arc::clone(&tracker)), "Budget exceeded");
+        set_mode(&tracker, "warn");
+        assert!(gate(tracker).is_ok());
+    }
+
+    #[test]
+    fn warn_mode_still_stops_a_delegated_agent_at_its_own_ceiling() {
+        // $10.5 shared plus $6 of the child's own: the $10 shared limit is
+        // exceeded, which `warn` lets through, so only the ceiling decides.
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tracker_with_mode(&tmp, 10.5, "warn");
+        base.record_usage_with_agent(
+            crate::cost::types::TokenUsage::new("test/model", 1_000_000, 0, 0, 6.0, 0.0, 0.0),
+            Some("child"),
+        )
+        .unwrap();
+        assert_budget_stop(
+            gate(std::sync::Arc::new(base.derived_for_agent("child", 5.0))),
+            "Budget exceeded for agent `child`: $6.0000 of $5.00 Day daily ceiling",
+        );
+        assert!(gate(std::sync::Arc::new(base.derived_for_agent("child", 50.0))).is_ok());
+        // Without per-agent totals the per-hop ceiling caps the shared total.
+        assert_budget_stop(
+            gate(std::sync::Arc::new(base.derived_shared_capped(5.0))),
+            "Budget exceeded: $16.5000 of $5.00 Day limit",
+        );
+        assert!(gate(std::sync::Arc::new(base.derived_shared_capped(50.0))).is_ok());
+        // `block` stops at the shared limit whatever the ceiling.
+        set_mode(&base, "block");
+        assert_budget_stop(
+            gate(std::sync::Arc::new(base.derived_for_agent("child", 50.0))),
+            "Budget exceeded: $16.5000 of $10.00 Day limit",
         );
     }
 

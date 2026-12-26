@@ -44,6 +44,11 @@ const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
         compiled: cfg!(feature = "channel-mattermost"),
     },
     ChannelCompileSpec {
+        schema_name: Some("Microsoft Teams"),
+        type_keys: &["msteams"],
+        compiled: cfg!(feature = "channel-msteams"),
+    },
+    ChannelCompileSpec {
         schema_name: Some("Zulip"),
         type_keys: &["zulip"],
         compiled: cfg!(feature = "channel-zulip"),
@@ -77,6 +82,11 @@ const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
         schema_name: Some("Linq"),
         type_keys: &["linq"],
         compiled: cfg!(feature = "channel-linq"),
+    },
+    ChannelCompileSpec {
+        schema_name: Some("Sendblue"),
+        type_keys: &["sendblue"],
+        compiled: cfg!(feature = "channel-sendblue"),
     },
     ChannelCompileSpec {
         schema_name: Some("NextCloud Talk"),

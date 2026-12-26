@@ -23,6 +23,20 @@ pub struct TokenUsage {
     pub cache_creation_input_tokens: u64,
     /// Total tokens (input + output, ignoring the cached subset).
     pub total_tokens: u64,
+    /// Provider-reported reasoning / thinking tokens when captured from the
+    /// wire. Optional so older ledger rows remain readable; never folded into
+    /// `output_tokens` or re-priced here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    /// Provider-reported `total_tokens` when captured from the wire. May
+    /// exceed `input_tokens + output_tokens` for hidden reasoning. Distinct
+    /// from recomputed `total_tokens` above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_total_tokens: Option<u64>,
+    /// Provider-reported spend in USD when captured from the wire. Distinct
+    /// from rate-sheet `cost_usd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_cost_usd: Option<f64>,
     /// Calculated cost in USD
     pub cost_usd: f64,
     /// Token-bearing dimensions that had no valid resolved price when this
@@ -165,6 +179,9 @@ impl TokenUsage {
             cached_input_tokens,
             cache_creation_input_tokens,
             total_tokens,
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             cost_usd,
             unpriced_tokens: 0,
             pricing_available: true,
@@ -354,6 +371,39 @@ pub struct AgentCostStats {
     pub cached_input_tokens: u64,
     /// Number of LLM responses attributed to this agent for the period.
     pub request_count: usize,
+}
+
+/// Ledger totals for one chat conversation, over the ledger's whole history
+/// (no day or month window).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConversationCostStats {
+    pub cost_usd: f64,
+    /// Input tokens (uncached + cached).
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// Subset of `input_tokens` served from the provider's prompt cache.
+    pub cached_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+    pub total_tokens: u64,
+    /// Tokens without a price; `cost_usd` excludes them.
+    pub unpriced_tokens: u64,
+    /// Number of LLM responses.
+    pub request_count: usize,
+    pub by_model: std::collections::HashMap<String, ModelStats>,
+}
+
+/// Paid spend attributed to one model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelSpend {
+    pub model: String,
+    pub cost_usd: f64,
+}
+
+/// Paid spend per model for the current UTC day and month, costliest first.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PeriodModelCosts {
+    pub daily: Vec<ModelSpend>,
+    pub monthly: Vec<ModelSpend>,
 }
 
 /// Statistics for a specific model.

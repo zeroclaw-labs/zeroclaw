@@ -42,7 +42,19 @@ remain unsupported.
 
 ### Gemini: slot `gemini`
 
-Google's Gemini API. Supports vision and pre-executed grounded search (see [Streaming](./streaming.md) for `PreExecutedToolCall` events).
+Google's Gemini API (`generateContent` and the modern **Interactions API**). Supports native function calling (with Gemini 3/4 `thoughtSignature` round-tripping), native SSE streaming (`:streamGenerateContent?alt=sse` and Interactions `stream: true`), extended thinking (`thinkingConfig` / `thinking_level` and `thinking_summaries`), vision, implicit prompt caching (`cachedContentTokenCount` / `total_cached_tokens`), and OAuth:
+
+- **API key** (`auth_mode = "api_key"`, default): sends `x-goog-api-key` against `https://generativelanguage.googleapis.com/v1beta` (or custom `uri`). Set `api_mode = "interactions"` to target `/v1beta/interactions` instead of `:generateContent`.
+- **Personal OAuth (Google AI Ultra 30-day pilot)** (`auth_mode = "o_auth"`, `oauth_mode = "per_user_quota"`): requests the `https://www.googleapis.com/auth/generative-language.peruserquota` scope using PKCE and RFC 9449 DPoP (ES256 device-bound tokens, private key stored encrypted in `auth-profiles.json`), and routes inference through `POST /v1beta/interactions:createPerUserQuota`. Google restricts the [Google AI plan in other apps](https://aistudio.google.com/docs/google-ai-plan-in-other-apps) pilot to listed eligible apps as well as eligible accounts and Google-allowlisted Desktop OAuth clients (`oauth_client_id`; `oauth_client_secret` is optional), and ZeroClaw is not currently on Google's listed eligible-apps roster. Importing an existing personal or pilot token via `zeroclaw auth login --model-provider gemini --import <path>` displays a warning covering app and account eligibility and prompts for local confirmation (or accepts `--yes` / `-y` for non-interactive scripts); acknowledging the warning does not confer Google approval or make an unlisted app eligible.
+- **Enterprise Code Assist OAuth** (`auth_mode = "o_auth"`, `oauth_mode = "code_assist"`): uses `cloud-platform` scope against `cloudcode-pa.googleapis.com/v1internal` for accounts licensed for Gemini Code Assist Standard or Enterprise.
+
+```toml
+[providers.models.gemini.ultra]
+auth_mode = "o_auth"
+oauth_mode = "per_user_quota"
+oauth_client_id = "your-allowlisted-desktop-client.apps.googleusercontent.com"
+model = "gemini-4-neon"
+```
 
 ### Gemini CLI: slot `gemini_cli` (retired)
 
@@ -734,8 +746,7 @@ OpenAI-compatible LLM router; model ids are pinned as `provider/model` (for
 example `z-ai/glm-5.3` or `google-aistudio/gemini-4-neon`), and the keyed
 `GET /v1/models` endpoint lists them. Create an
 [API key](https://platform.hopscotchlabs.ai/keys) first. The default API base is
-`https://api.hopscotchlabs.ai/v1`. Hopscotch has no embeddings endpoint, so use
-another provider for embeddings.
+`https://api.hopscotchlabs.ai/v1`. The `hopscotch` slot covers chat.
 
 ```toml
 schema_version = 4
@@ -751,6 +762,21 @@ Set the key through the typed profile's environment override:
 
 ```sh
 export ZEROCLAW_providers__models__hopscotch__default__api_key="$HOPSCOTCH_API_KEY"
+```
+
+Hopscotch also serves embeddings at `/v1/embeddings`. Memory can use them
+through the generic `custom:` embedding provider, with an embedding model id
+such as `cohere/embed-english-v3.0` (1024 dimensions):
+
+```toml
+[memory]
+embedding_provider = "custom:https://api.hopscotchlabs.ai/v1"
+embedding_model = "cohere/embed-english-v3.0"
+embedding_dimensions = 1024
+```
+
+```sh
+export ZEROCLAW_memory__embedding_api_key="$HOPSCOTCH_API_KEY"
 ```
 
 **Cheaper Inference**: slot `cheaperinference`. An OpenAI-compatible LLM
@@ -786,6 +812,30 @@ model = "z-ai/glm-5.3"
 api_key = "..."
 ```
 
+**TrustedRouter**: slot `trustedrouter`. An OpenAI-compatible LLM gateway
+exposing multi-vendor models and routing pools through one endpoint,
+`https://api.trustedrouter.com/v1`, with bearer-token auth. Model IDs include
+vendor-prefixed IDs (for example `anthropic/claude-sonnet-4.6` or
+`openai/gpt-5.4-mini`) and TrustedRouter routing pools (`trustedrouter/auto`,
+`trustedrouter/zdr`, `trustedrouter/e2e`, `trustedrouter/fast`,
+`trustedrouter/cheap`, `trustedrouter/free`). The `/v1/models` endpoint is
+public (`PUBLIC_MODEL_LISTING`), so model discovery and per-token pricing load
+live without a credential. Inference requires an API key from
+[trustedrouter.com](https://trustedrouter.com); current models and pricing are
+listed at [trustedrouter.com/models](https://trustedrouter.com/models). Use the
+canonical `trustedrouter` slot only; `trusted-router` and `trusted_router` are
+not runtime aliases.
+
+```toml
+[providers.models.trustedrouter.default]
+model = "trustedrouter/auto"
+api_key = "..."
+```
+
+To bridge an existing `TRUSTEDROUTER_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__trustedrouter__default__api_key="$TRUSTEDROUTER_API_KEY"`.
+
 **Inference.net**: slot `inference_net`. OpenAI-compatible endpoint
 `https://api.inference.net/v1` with bearer-token auth.
 `GET https://api.inference.net/v1/models` lists available model IDs without a
@@ -794,6 +844,18 @@ key. Create a key at [inference.net/dashboard](https://inference.net/dashboard).
 ```toml
 [providers.models.inference_net.default]
 model = "deepseek-v4.1-flash-1017"
+api_key = "..."
+```
+
+**Sidehop**: slot `sidehop`. OpenAI-compatible endpoint
+`https://api.sidehop.com/v1` with bearer-token auth.
+`GET https://api.sidehop.com/v1/models` lists available model IDs, prices and
+capabilities without a key. Create a key at
+[sidehop.com/dashboard/keys](https://sidehop.com/dashboard/keys/).
+
+```toml
+[providers.models.sidehop.default]
+model = "glm-5.3"
 api_key = "..."
 ```
 
@@ -808,6 +870,59 @@ key. Create a key at
 model = "deepseek/deepseek-v4.1-flash"
 api_key = "..."
 ```
+
+**AtmoRouter**: slot `atmorouter`. OpenAI-compatible endpoint
+`https://atmorouter.dev/v1` with bearer-token auth.
+`GET https://atmorouter.dev/v1/models` lists available model IDs without a
+key. Model IDs carry a route prefix, for example `zai/glm-5.4`.
+
+```toml
+[providers.models.atmorouter.default]
+model = "zai/glm-5.4"
+api_key = "..."
+```
+
+**AIGROW**: slot `aigrow`. Independent reseller of prepaid API access to
+Claude, GPT, Gemini, Grok, Qwen and Kimi models, with no free tier.
+OpenAI-compatible endpoint `https://aigrow.gg/v1` with bearer-token auth.
+`GET https://aigrow.gg/v1/models` lists available model IDs without a key.
+Model IDs have no vendor prefix, for example `claude-sonnet-5.5`.
+
+```toml
+[providers.models.aigrow.default]
+model = "claude-sonnet-5.5"
+api_key = "..."
+```
+
+**Synap**: slot `synap402`. OpenAI-compatible endpoint
+`https://synap402.com/v1` with bearer-token auth.
+`GET https://synap402.com/v1/models` lists available model IDs without a
+key. Model IDs carry a vendor prefix, for example `deepseek/deepseek-v4-flash`.
+
+```toml
+[providers.models.synap402.default]
+model = "deepseek/deepseek-v4-flash"
+api_key = "..."
+```
+
+**GMI Cloud**: slot `gmicloud`. GMI Cloud's serverless inference API, with
+open-weight and proprietary models behind one OpenAI-compatible endpoint. The
+endpoint is `https://api.gmi-serving.com/v1` with bearer-token auth. Model IDs
+carry the publisher prefix, for example `deepseek-ai/DeepSeek-V4-Flash`,
+`zai-org/GLM-5.2-FP8` or `MiniMaxAI/MiniMax-M3`. `GET /v1/models` requires a
+key, so the model picker stays empty until you paste a credential. Once a key
+is set, ZeroClaw lists models from GMI Cloud's live `/models` endpoint. Key
+from [console.gmicloud.ai](https://console.gmicloud.ai).
+
+```toml
+[providers.models.gmicloud.default]
+model = "deepseek-ai/DeepSeek-V4-Flash"
+api_key = "..."
+```
+
+To bridge an existing `GMI_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__gmicloud__default__api_key="$GMI_API_KEY"`.
 
 > Credentials come only from config (`api_key`) or the `--credential` override at run
 > time, these slots do **not** read a per-provider `*_API_KEY` environment variable.

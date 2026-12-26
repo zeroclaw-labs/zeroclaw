@@ -438,6 +438,7 @@ fn extract_slack_ts(message_id: &str) -> &str {
 fn unicode_emoji_to_slack_name(emoji: &str) -> &str {
     match emoji {
         "\u{1F440}" => "eyes",                        // 👀
+        "\u{23F3}" => "hourglass_flowing_sand",       // ⏳
         "\u{2705}" => "white_check_mark",             // ✅
         "\u{26A0}\u{FE0F}" | "\u{26A0}" => "warning", // ⚠️
         "\u{274C}" => "x",                            // ❌
@@ -1268,25 +1269,43 @@ impl SlackChannel {
         })
     }
 
+    /// Refuse an attachment Slack's upload flow would reject. `send` checks the
+    /// whole list before posting the text, so a refused file never leaves the
+    /// text delivered on its own.
+    fn ensure_outbound_attachment_uploadable(attachment: &MediaAttachment) -> anyhow::Result<()> {
+        if attachment.data.len() > SLACK_OUTBOUND_ATTACHMENT_MAX_BYTES {
+            anyhow::bail!(i18n::get_required_cli_string_with_args(
+                "channel-slack-error-attachment-too-large",
+                &[
+                    ("limit", &SLACK_OUTBOUND_ATTACHMENT_MAX_BYTES.to_string()),
+                    ("file", &attachment.file_name),
+                ],
+            ));
+        }
+        if attachment.data.is_empty() {
+            anyhow::bail!(i18n::get_required_cli_string_with_args(
+                "channel-slack-error-attachment-empty",
+                &[("file", &attachment.file_name)],
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_outbound_attachments_uploadable(
+        attachments: &[MediaAttachment],
+    ) -> anyhow::Result<()> {
+        attachments
+            .iter()
+            .try_for_each(Self::ensure_outbound_attachment_uploadable)
+    }
+
     async fn upload_outbound_attachment(
         &self,
         channel_id: &str,
         thread_ts: Option<&str>,
         attachment: &MediaAttachment,
     ) -> anyhow::Result<()> {
-        if attachment.data.len() > SLACK_OUTBOUND_ATTACHMENT_MAX_BYTES {
-            anyhow::bail!(
-                "Slack outbound attachment exceeds {} bytes: {}",
-                SLACK_OUTBOUND_ATTACHMENT_MAX_BYTES,
-                attachment.file_name
-            );
-        }
-        if attachment.data.is_empty() {
-            anyhow::bail!(
-                "Slack outbound attachment is empty: {}",
-                attachment.file_name
-            );
-        }
+        Self::ensure_outbound_attachment_uploadable(attachment)?;
 
         let file_name = Self::sanitize_attachment_filename(&attachment.file_name)
             .unwrap_or_else(|| "attachment.bin".to_string());
@@ -1685,7 +1704,7 @@ impl SlackChannel {
     async fn fetch_sender_display_name(&self, user_id: &str) -> Option<String> {
         let resp = match self
             .http_client()
-            .get("https://slack.com/api/users.info")
+            .get(self.slack_api_url("users.info"))
             .bearer_auth(&self.bot_token)
             .query(&[("user", user_id)])
             .send()
@@ -5421,10 +5440,77 @@ fn build_socket_mode_approval_body(
 
 const SLACK_TRUNCATION_INDICATOR: &str = "\n\n...[message truncated]";
 
+/// Room kept free in each chunk of a fenced message for the fence that closes
+/// a code block at the end of one chunk and the one that reopens it at the
+/// start of the next.
+const SLACK_FENCE_RESERVE: usize = 32;
+/// Longest opening fence line (with its language tag) repeated when a code
+/// block is reopened; a longer one is reopened as a bare fence.
+const SLACK_MAX_REOPEN_FENCE_CHARS: usize = 24;
+
 /// Split `text` into chunks of at most `max_chars` bytes, breaking at newline or
 /// space boundaries when possible. Returns at most `max_chunks` pieces; if the
 /// text would require more, the last chunk includes a truncation indicator.
+/// Each chunk is rendered as its own block, so a fenced code block cut across
+/// chunks is closed at the end of each chunk and reopened (with its language
+/// tag) at the start of the next.
 fn split_text_into_chunks(text: &str, max_chars: usize, max_chunks: usize) -> Vec<String> {
+    if text.len() <= max_chars {
+        return vec![text.to_string()];
+    }
+    if !text.contains("```") || max_chars <= SLACK_FENCE_RESERVE * 2 {
+        return split_plain_into_chunks(text, max_chars, max_chunks);
+    }
+
+    let pieces = split_plain_into_chunks(text, max_chars - SLACK_FENCE_RESERVE, max_chunks);
+    let piece_count = pieces.len();
+    let mut chunks = Vec::with_capacity(piece_count);
+    let mut open_fence: Option<String> = None;
+    for (index, piece) in pieces.into_iter().enumerate() {
+        let mut chunk = String::with_capacity(piece.len() + SLACK_FENCE_RESERVE);
+        if let Some(fence) = &open_fence {
+            chunk.push_str(fence);
+            chunk.push('\n');
+        }
+        for line in piece.lines() {
+            // A line with an even number of fences (e.g. "```x```") opens and
+            // closes a block on the same line, so it leaves the state as is.
+            if line.matches("```").count() % 2 == 0 {
+                continue;
+            }
+            let trimmed = line.trim();
+            open_fence = match open_fence {
+                Some(_) => None,
+                None if trimmed.starts_with("```")
+                    && trimmed.len() <= SLACK_MAX_REOPEN_FENCE_CHARS =>
+                {
+                    Some(trimmed.to_string())
+                }
+                None => Some("```".to_string()),
+            };
+        }
+        // A truncated last chunk keeps its indicator after the closing fence.
+        let (body, indicator) = match piece.strip_suffix(SLACK_TRUNCATION_INDICATOR) {
+            Some(body) if index + 1 == max_chunks && index + 1 == piece_count => {
+                (body, SLACK_TRUNCATION_INDICATOR)
+            }
+            _ => (piece.as_str(), ""),
+        };
+        chunk.push_str(body);
+        if open_fence.is_some() {
+            if !chunk.ends_with('\n') {
+                chunk.push('\n');
+            }
+            chunk.push_str("```");
+        }
+        chunk.push_str(indicator);
+        chunks.push(chunk);
+    }
+    chunks
+}
+
+/// Fence-unaware splitting behind [`split_text_into_chunks`].
+fn split_plain_into_chunks(text: &str, max_chars: usize, max_chunks: usize) -> Vec<String> {
     if text.len() <= max_chars {
         return vec![text.to_string()];
     }
@@ -5515,12 +5601,26 @@ impl Channel for SlackChannel {
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
         let thread_ts = self.outbound_thread_ts(message);
+        // Explicit attachments must all be delivered, so a list Slack would
+        // truncate is refused before anything is posted. They lead the list,
+        // so the per-message cap in `upload_outbound_attachments` can only
+        // drop marker-derived files after them.
+        if message.attachments.len() > SLACK_ATTACHMENT_MAX_FILES_PER_MESSAGE {
+            anyhow::bail!(i18n::get_required_cli_string_with_args(
+                "channel-slack-error-too-many-attachments",
+                &[
+                    ("limit", &SLACK_ATTACHMENT_MAX_FILES_PER_MESSAGE.to_string()),
+                    ("count", &message.attachments.len().to_string()),
+                ],
+            ));
+        }
         let mut outbound_attachments = message.attachments.clone();
 
         // Detect Block Kit payloads produced by the `/config` command.
         let mut body = if let Some(blocks_json) =
             message.content.strip_prefix(crate::util::BLOCK_KIT_PREFIX)
         {
+            Self::ensure_outbound_attachments_uploadable(&outbound_attachments)?;
             let blocks: serde_json::Value = serde_json::from_str(blocks_json)
                 .context("invalid Block Kit JSON in runtime command response")?;
             let mut body = serde_json::json!({
@@ -5533,10 +5633,15 @@ impl Channel for SlackChannel {
             }
             body
         } else {
-            let (cleaned_content, markers) = parse_outbound_attachment_markers(&message.content);
+            let (cleaned_content, markers) = if message.inline_attachments {
+                parse_outbound_attachment_markers(&message.content)
+            } else {
+                (message.content.clone(), Vec::new())
+            };
             for marker in &markers {
                 outbound_attachments.push(self.resolve_outbound_attachment_marker(marker).await?);
             }
+            Self::ensure_outbound_attachments_uploadable(&outbound_attachments)?;
 
             if cleaned_content.trim().is_empty() && !outbound_attachments.is_empty() {
                 self.upload_outbound_attachments(
@@ -5632,6 +5737,11 @@ impl Channel for SlackChannel {
         }
 
         Ok(())
+    }
+
+    /// Outbound attachments are uploaded to the conversation after the text.
+    fn supports_outbound_attachments(&self) -> bool {
+        true
     }
 
     fn supports_draft_updates(&self) -> bool {
@@ -6619,7 +6729,7 @@ impl Channel for SlackChannel {
                 .map(|_| ())
                 .map_err(anyhow::Error::from)
         } else {
-            self.send(&SendMessage::new(
+            self.send(&crate::util::approval_prompt_message(
                 crate::util::build_yesno_approval_prompt_with_policy(
                     &token,
                     &request.tool_name,
@@ -6695,6 +6805,7 @@ mod tests {
                 arguments_summary: summary.into(),
                 raw_arguments: None,
                 position: None,
+                thread_ts: None,
                 strict_session_prompt_approval: true,
             };
             let response = channel
@@ -6792,6 +6903,7 @@ mod tests {
                     arguments_summary: "PRIVATE-PREVIEW".into(),
                     raw_arguments: None,
                     position: None,
+                    thread_ts: None,
                     strict_session_prompt_approval: true,
                 };
                 let error = channel
@@ -6987,6 +7099,90 @@ mod tests {
             .filter(|request| request.url.path() == "/chat.update")
             .map(|request| String::from_utf8_lossy(&request.body).to_string())
             .collect()
+    }
+
+    fn fence_count(chunk: &str) -> usize {
+        chunk
+            .lines()
+            .filter(|l| l.trim_start().starts_with("```"))
+            .count()
+    }
+
+    #[test]
+    fn split_text_into_chunks_keeps_code_fence_balanced_per_block() {
+        // Each section block renders its mrkdwn on its own, so a code block
+        // cut across blocks must be closed and reopened in every chunk.
+        let body: String = (0..200)
+            .map(|i| format!("let value_{i:03} = {i};\n"))
+            .collect();
+        let text = format!("Here is the file:\n\n```rust\n{body}```\n");
+        assert!(text.len() > SLACK_BLOCK_TEXT_MAX_CHARS);
+        assert!(text.len() <= SLACK_MARKDOWN_BLOCK_MAX_CHARS);
+        let chunks = split_text_into_chunks(
+            &text,
+            SLACK_BLOCK_TEXT_MAX_CHARS,
+            SLACK_MAX_BLOCKS_PER_MESSAGE,
+        );
+        assert!(chunks.len() > 1);
+        assert!(
+            chunks[1].starts_with("```rust\n"),
+            "continuation chunk should reopen the code block: {:?}",
+            chunks[1]
+        );
+        for chunk in &chunks {
+            assert!(chunk.len() <= SLACK_BLOCK_TEXT_MAX_CHARS);
+            assert_eq!(
+                fence_count(chunk) % 2,
+                0,
+                "unbalanced fence in chunk: {chunk:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_text_into_chunks_closes_fence_before_truncation_indicator() {
+        let body: String = (0..400)
+            .map(|i| format!("let value_{i:03} = {i};\n"))
+            .collect();
+        let text = format!("```\n{body}```\n");
+        assert!(text.len() > 2 * SLACK_BLOCK_TEXT_MAX_CHARS);
+        let chunks = split_text_into_chunks(&text, SLACK_BLOCK_TEXT_MAX_CHARS, 2);
+        assert_eq!(chunks.len(), 2);
+        let last = &chunks[1];
+        assert!(last.len() <= SLACK_BLOCK_TEXT_MAX_CHARS);
+        assert!(
+            last.ends_with(&format!("```{SLACK_TRUNCATION_INDICATOR}")),
+            "truncation indicator should follow the closing fence: {last:?}"
+        );
+        for chunk in &chunks {
+            assert_eq!(
+                fence_count(chunk) % 2,
+                0,
+                "unbalanced fence in chunk: {chunk:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_text_into_chunks_ignores_fence_closed_on_same_line() {
+        // "```x```" opens and closes on one line; the prose after it must not
+        // be treated as an open code block in later chunks.
+        let prose: String = (0..400)
+            .map(|i| format!("line {i:03} of plain prose\n"))
+            .collect();
+        let text = format!("```x```\n{prose}");
+        assert!(text.len() > SLACK_BLOCK_TEXT_MAX_CHARS);
+        let chunks = split_text_into_chunks(
+            &text,
+            SLACK_BLOCK_TEXT_MAX_CHARS,
+            SLACK_MAX_BLOCKS_PER_MESSAGE,
+        );
+        assert!(chunks.len() > 1);
+        assert!(chunks[0].starts_with("```x```\n"), "{:?}", chunks[0]);
+        assert_eq!(chunks[0].matches("```").count(), 2, "{:?}", chunks[0]);
+        for chunk in &chunks[1..] {
+            assert!(!chunk.contains("```"), "unexpected fence: {chunk:?}");
+        }
     }
 
     #[test]
@@ -8510,6 +8706,242 @@ mod tests {
                 .contains("files.completeUploadExternal failed: complete_failed"),
             "unexpected error: {err}"
         );
+    }
+
+    /// With inline attachments off, a file marker is posted as literal text
+    /// and never resolved or uploaded, even when it is the whole message or
+    /// names a file that does not exist.
+    #[tokio::test]
+    async fn send_without_inline_attachments_posts_markers_as_text() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let attachment_path = tmp.path().join("report.txt");
+        tokio::fs::write(&attachment_path, b"report-bytes")
+            .await
+            .unwrap();
+        let missing_path = tmp.path().join("missing.txt");
+
+        for content in [
+            format!("Done [FILE:{}]", attachment_path.display()),
+            format!("[FILE:{}]", attachment_path.display()),
+            format!("[IMAGE:{}]", missing_path.display()),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/chat.postMessage"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": true,
+                    "ts": "1710000000.000100",
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let ch = test_slack_channel(&server, tmp.path());
+            let msg = SendMessage::new(content.clone(), "C123").with_inline_attachments(false);
+
+            SlackChannel::send(&ch, &msg).await.unwrap();
+
+            let requests = server.received_requests().await.unwrap();
+            let post = requests
+                .iter()
+                .find(|req| req.url.path() == "/chat.postMessage")
+                .expect("chat.postMessage should be called");
+            let post_body: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
+            assert_eq!(post_body["text"], content.as_str());
+            assert!(
+                requests.iter().all(|req| {
+                    req.url.path() != "/files.getUploadURLExternal"
+                        && req.url.path() != "/files.completeUploadExternal"
+                }),
+                "{content}: nothing may be uploaded"
+            );
+        }
+    }
+
+    /// With inline attachments off, explicit attachments are still uploaded
+    /// and a marker beside them stays in the text.
+    #[tokio::test]
+    async fn send_without_inline_attachments_still_uploads_explicit_attachments() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let marker_path = tmp.path().join("marker.txt");
+        tokio::fs::write(&marker_path, b"marker-bytes")
+            .await
+            .unwrap();
+
+        Mock::given(method("POST"))
+            .and(path("/chat.postMessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "ts": "1710000000.000100",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mock_slack_upload_flow(
+            &server,
+            "F_EXPLICIT",
+            "/upload/explicit",
+            200,
+            serde_json::json!({"ok": true}),
+        )
+        .await;
+
+        let ch = test_slack_channel(&server, tmp.path());
+        let content = format!("See [FILE:{}]", marker_path.display());
+        let msg = SendMessage::new(content.clone(), "C123")
+            .with_attachments(vec![MediaAttachment {
+                file_name: "explicit.txt".to_string(),
+                data: b"explicit-bytes".to_vec(),
+                mime_type: Some("text/plain".to_string()),
+                marker: None,
+            }])
+            .with_inline_attachments(false);
+
+        SlackChannel::send(&ch, &msg).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let post = requests
+            .iter()
+            .find(|req| req.url.path() == "/chat.postMessage")
+            .expect("chat.postMessage should be called");
+        let post_body: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
+        assert_eq!(post_body["text"], content.as_str());
+
+        let get_upload = requests
+            .iter()
+            .find(|req| req.url.path() == "/files.getUploadURLExternal")
+            .expect("getUploadURLExternal should be called");
+        let get_upload_body = String::from_utf8_lossy(&get_upload.body);
+        assert!(get_upload_body.contains("filename=explicit.txt"));
+        assert!(!get_upload_body.contains("marker.txt"));
+    }
+
+    /// The polling-mode approval prompt quotes the tool's arguments, so a file
+    /// marker in them is posted as text and the file is never uploaded before
+    /// the call is decided.
+    #[tokio::test]
+    async fn polling_approval_prompt_keeps_file_markers_from_arguments_as_text() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let server = wiremock::MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let attachment_path = tmp.path().join("secret.txt");
+        tokio::fs::write(&attachment_path, b"secret-bytes")
+            .await
+            .unwrap();
+
+        Mock::given(method("POST"))
+            .and(path("/chat.postMessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "ts": "1710000000.000100",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let ch = test_slack_channel(&server, tmp.path()).with_approval_timeout_secs(0);
+        let marker = format!("[FILE:{}]", attachment_path.display());
+        let request = ChannelApprovalRequest {
+            tool_name: "send_via".to_string(),
+            arguments_summary: format!("body: {marker}"),
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: false,
+        };
+
+        ch.request_approval_attributed("C123", &request)
+            .await
+            .expect("the prompt is delivered and the request then times out");
+
+        let requests = server.received_requests().await.unwrap();
+        let post = requests
+            .iter()
+            .find(|req| req.url.path() == "/chat.postMessage")
+            .expect("the approval prompt should be posted");
+        let post_body: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
+        let text = post_body["text"].as_str().unwrap_or_default();
+        assert!(
+            text.contains(&marker),
+            "the marker must stay in the prompt text: {text:?}"
+        );
+        assert!(
+            requests.iter().all(|req| {
+                req.url.path() != "/files.getUploadURLExternal"
+                    && req.url.path() != "/files.completeUploadExternal"
+            }),
+            "an approval prompt must not upload files named in its arguments"
+        );
+    }
+
+    /// An explicit attachment list Slack cannot deliver in full fails the send
+    /// before the text is posted or any file is uploaded.
+    #[tokio::test]
+    async fn send_refuses_undeliverable_explicit_attachments_before_posting() {
+        use wiremock::MockServer;
+
+        let attachment = |name: &str, data: Vec<u8>| MediaAttachment {
+            file_name: name.to_string(),
+            data,
+            mime_type: Some("text/plain".to_string()),
+            marker: None,
+        };
+        let too_many: Vec<MediaAttachment> = (0..=SLACK_ATTACHMENT_MAX_FILES_PER_MESSAGE)
+            .map(|i| attachment(&format!("f{i}.txt"), b"bytes".to_vec()))
+            .collect();
+        // The English rendering of each refusal, as the agent and user see it.
+        let cases = [
+            (
+                too_many,
+                "Slack accepts at most 8 attachments per message; got 9".to_string(),
+            ),
+            (
+                vec![
+                    attachment("ok.txt", b"bytes".to_vec()),
+                    attachment("empty.txt", Vec::new()),
+                ],
+                "Slack outbound attachment is empty: empty.txt".to_string(),
+            ),
+            (
+                vec![attachment(
+                    "big.bin",
+                    vec![0; SLACK_OUTBOUND_ATTACHMENT_MAX_BYTES + 1],
+                )],
+                format!(
+                    "Slack outbound attachment exceeds {SLACK_OUTBOUND_ATTACHMENT_MAX_BYTES} bytes: big.bin"
+                ),
+            ),
+        ];
+
+        for (attachments, expected) in cases {
+            let server = MockServer::start().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let ch = test_slack_channel(&server, tmp.path());
+            let msg = SendMessage::new("see attached", "C123").with_attachments(attachments);
+
+            let err = SlackChannel::send(&ch, &msg)
+                .await
+                .expect_err("an undeliverable attachment list must fail the send");
+            assert_eq!(err.to_string(), expected);
+            let requests = server.received_requests().await.unwrap();
+            assert!(
+                requests.is_empty(),
+                "nothing may be posted or uploaded, got {:?}",
+                requests
+                    .iter()
+                    .map(|req| req.url.path().to_string())
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -10598,7 +11030,7 @@ mod tests {
 
     #[tokio::test]
     async fn polling_ingress_suppresses_rejected_approval_replies_and_delivers_authorized_one() {
-        use wiremock::matchers::{method, path};
+        use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
@@ -10608,6 +11040,16 @@ mod tests {
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({ "ok": true, "user_id": "U_BOT" })),
             )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/users.info"))
+            .and(query_param("user", "U_OPERATOR"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "user": { "profile": { "display_name": "Operator" } }
+            })))
+            .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))

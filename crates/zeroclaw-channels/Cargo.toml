@@ -27,6 +27,7 @@ zeroclaw-runtime.workspace = true
 zeroclaw-tool-call-parser.workspace = true
 zeroclaw-tools = { workspace = true, optional = true }
 anyhow = "1.0"
+cap-fs-ext = { version = "4", optional = true }
 cap-std = "4"
 lru = "0.18.2"
 rumqttc = { package = "rumqttc-v4-next", version = "0.34", optional = true }
@@ -206,9 +207,11 @@ channels-full = [
   "channel-lark",
   "channel-line",
   "channel-linq",
+  "channel-sendblue",
   "channel-mattermost",
   "channel-zulip",
   "channel-mochat",
+  "channel-msteams",
   "channel-mqtt",
   "channel-amqp",
   "channel-nextcloud",
@@ -263,7 +266,11 @@ whatsapp-web = [
 channel-discord = ["ws-transport"]
 channel-slack = ["ws-transport"]
 channel-signal = ["dep:mime_guess"]
-channel-mattermost = ["ws-transport"]
+channel-mattermost = ["ws-transport", "dep:cap-fs-ext"]
+# Microsoft Teams (Azure Bot Service). jsonwebtoken validates the Bot
+# Framework JWT on inbound activities (same aws-lc-rs backend note as the
+# GitHub App channel above).
+channel-msteams = ["dep:axum", "dep:jsonwebtoken", "dep:thiserror"]
 channel-xmpp = [
   "tokio-util/codec",
   "dep:jid",
@@ -296,6 +303,7 @@ channel-mqtt = ["dep:rumqttc"]
 channel-filesystem = ["dep:notify", "dep:glob"]
 channel-amqp = ["dep:lapin", "dep:tokio-executor-trait", "dep:tokio-reactor-trait", "dep:async-reactor-trait", "dep:p12-keystore", "dep:rustls-pemfile"]
 channel-linq = []
+channel-sendblue = []
 channel-nextcloud = []
 channel-mochat = []
 channel-wechat = [
@@ -343,7 +351,7 @@ matrix-sdk = { version = "0.20", default-features = false, features = [
 ] }
 matrix-sdk-base = { version = "0.20", default-features = false, features = ["e2e-encryption"] }
 matrix-sdk-test = "0.20"
-rcgen = "0.13"
+rcgen = "0.14"
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 toml = "1.0"
 wiremock = "0.6"
@@ -352,6 +360,8 @@ wiremock = "0.6"
 # waits without the suite sleeping for it. Dev-only, and the same feature
 # zeroclaw-providers already carries for the same reason.
 tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "test-util"] }
+# Server side of the in-process NIP-42 relay in the Nostr channel tests.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 sha2_11 = { package = "sha2", version = "0.11", optional = true }

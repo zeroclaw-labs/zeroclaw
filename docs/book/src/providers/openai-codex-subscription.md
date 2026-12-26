@@ -96,6 +96,71 @@ missing window or field is `null`, not zero. The lookup sends one read-only
 request to an undocumented ChatGPT usage endpoint. It does not start inference,
 refresh credentials, or accept a custom endpoint. If the access token has
 expired, run `zeroclaw auth refresh --model-provider openai-codex` separately.
+If the selected profile stores its access token as an `op://` reference, the
+local CLI resolves it with 1Password’s `op read`.
+
+### In the web dashboard
+
+Operators see **Usage** beside the chat model picker, whatever the chat route
+is. It is not shown to non-operators or on dashboards that open one conversation
+per socket. Opening it shows the **Primary route**, the route that turns start
+on, with a **Prompt-routed** mark when that depends on the prompt. After a turn
+served by a fallback or prompt-routed selection, it also names what served the
+last reply.
+
+The **Codex subscription usage** section appears only when the chat route is a
+fixed, native Codex OAuth route. It is hidden on non-Codex routes, custom
+endpoints, agents whose route depends on the prompt, and open gateways.
+
+**This conversation · all routes** shows input, output and cached input tokens,
+the share of input served from cache, and estimated spend for the whole chat.
+It works during a reply, including on Codex. **Refresh** in this section reads
+only the gateway's local cost ledger. Without recorded requests, the dashboard
+can show usage observed on this page instead. It warns about unpriced tokens
+and skipped ledger entries when reported.
+
+On metered routes and after a fallback, **Estimated spend** also shows today's
+and this month's totals across all activity, with a breakdown by model (UTC).
+These are local estimates, not a provider balance. A separate fallback estimate
+covers only the serving provider and model on the last completed turn, including
+any billed retries on that pair. It appears only if a positive cost is reported
+for that exact pair. It is not the entire conversation or all fallback usage.
+
+The route and the Codex section update when the chat connects and when a turn
+finishes, fails, or is stopped. Before the first message, the gateway also picks
+up configuration changes to the agent's route within a few seconds. After that,
+it follows the route installed for the chat. A change of primary route clears
+any Codex result on screen.
+
+Opening **Usage** on a confirmed, idle Codex route requests one read-only
+subscription check via the current chat socket. **Refresh Codex usage** repeats
+that check. Opening during a turn, reconnection or model switch does not queue a
+later check. There is no polling or persistent storage. The panel shows the
+chat route, percentage used and local reset time for each window, and when the
+check ran. Missing windows and failed checks are not shown as 0%.
+Starting another check clears the previous result, even if
+an account has been relinked under the same alias. An out-of-band relink does
+not notify the dashboard; check again for the newly linked account.
+
+Before the first message on a new or reconnected chat socket, the gateway can
+check the agent’s configured primary route without starting a turn or
+initializing the agent. Once the socket has an agent, it checks the installed
+primary route, including a successful model switch, not the model picker’s
+saved selection. The browser cannot supply a route, profile, account, or
+endpoint to the check. A fresh quota check is unavailable during a turn, when
+the route depends on the next prompt, or when a configuration change makes the
+socket’s installed route stale. Reconnect if the configuration changed. The
+check does not predict which provider might serve a turn after fallback.
+
+Results go only to the initiating chat socket, not into chat history or an HTTP
+cache. The gateway requires a still-paired operator bearer or a currently
+admitted administrator dashboard session before any usage lookup. Scoped
+accounts and open (pairing-disabled) gateways cannot read the shared account.
+The dashboard uses the same usage endpoint as the CLI, but accepts only a
+plaintext or locally encrypted access token. If the selected token is a
+1Password reference, the check reports usage unavailable without invoking
+`op read`; use the local CLI instead. Account IDs, credentials, and raw
+upstream errors are never returned.
 
 ## Models
 

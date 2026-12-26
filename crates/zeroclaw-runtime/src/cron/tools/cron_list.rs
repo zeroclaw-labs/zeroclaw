@@ -33,7 +33,7 @@ impl Tool for CronListTool {
     }
 
     fn description(&self) -> &str {
-        "List the scheduled cron jobs owned by this agent"
+        crate::i18n::get_tool_description("cron_list").unwrap_or_default()
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -126,6 +126,10 @@ mod tests {
         let result = tool.execute(json!({})).await.unwrap();
         assert!(result.success);
         assert_eq!(result.output.trim(), "[]");
+        assert!(
+            tool.description().contains("delivery_configured=false"),
+            "cron_list must explain the no-delivery marker"
+        );
     }
 
     #[tokio::test]
@@ -159,6 +163,37 @@ mod tests {
                 .is_some_and(|value| value.contains("T09:00:00")),
             "next_run_local should display the next run in the explicit schedule timezone: {job}"
         );
+    }
+
+    #[tokio::test]
+    async fn output_marks_missing_delivery_as_not_configured() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        cron::add_agent_job(
+            &cfg,
+            TEST_AGENT,
+            Some("vitamin_d".into()),
+            crate::cron::Schedule::Cron {
+                expr: "0 20 * * *".into(),
+                tz: None,
+            },
+            "remind me to take vitamin D",
+            crate::cron::SessionTarget::Isolated,
+            None,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        let tool = CronListTool::new(cfg, TEST_AGENT);
+
+        let result = tool.execute(json!({})).await.unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(output[0]["delivery"]["mode"], "none");
+        assert_eq!(output[0]["delivery_configured"], false);
     }
 
     #[tokio::test]

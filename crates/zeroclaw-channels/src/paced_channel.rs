@@ -499,8 +499,19 @@ impl Channel for PacedChannel {
         self.inner.stop_typing(recipient).await
     }
 
+    fn supports_peer_routes(&self) -> bool {
+        self.inner.supports_peer_routes()
+    }
+
     fn supports_draft_updates(&self) -> bool {
         self.inner.supports_draft_updates()
+    }
+
+    /// Must be forwarded explicitly: the trait default is `false`, so without
+    /// this a paced channel would be refused attachments its inner channel can
+    /// deliver. Paced sends carry the whole message, attachments included.
+    fn supports_outbound_attachments(&self) -> bool {
+        self.inner.supports_outbound_attachments()
     }
 
     fn supports_multi_message_streaming(&self) -> bool {
@@ -675,6 +686,14 @@ impl Channel for PacedChannel {
         self.inner
             .remove_reaction(channel_id, message_id, emoji)
             .await
+    }
+
+    /// Forwarded: pacing wraps delivery, and a channel that posts its own
+    /// native acknowledgement must still report that through the wrapper or
+    /// cleanup would skip the clear for every paced instance (Telegram is
+    /// always wrapped).
+    fn posts_native_ack(&self) -> bool {
+        self.inner.posts_native_ack()
     }
 
     async fn pin_message(&self, channel_id: &str, message_id: &str) -> Result<()> {
@@ -1855,6 +1874,52 @@ mod tests {
                 .await,
             42,
             "paced wrapper must report the inner channel's confirmed offset, not the trait default of 0",
+        );
+    }
+
+    /// Without the forwarding override the wrapper would report that no
+    /// channel posts its own acknowledgement, so cleanup would skip the clear
+    /// for every paced instance - and Telegram is always paced.
+    #[tokio::test]
+    async fn posts_native_ack_forwards_to_inner_channel() {
+        struct NativeAckChannel;
+        impl Attributable for NativeAckChannel {
+            fn role(&self) -> Role {
+                Role::Channel(zeroclaw_api::attribution::ChannelKind::Telegram)
+            }
+            fn alias(&self) -> &str {
+                "native-ack"
+            }
+        }
+        #[async_trait]
+        impl Channel for NativeAckChannel {
+            fn name(&self) -> &str {
+                "native-ack"
+            }
+            async fn send(&self, _message: &SendMessage) -> Result<()> {
+                Ok(())
+            }
+            async fn listen(&self, _tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
+                Ok(())
+            }
+            fn posts_native_ack(&self) -> bool {
+                true
+            }
+        }
+
+        let bare: Arc<dyn Channel> = Arc::new(NativeAckChannel);
+        let cfg = PacingFixture {
+            interval_secs: 3600,
+            depth: 4,
+        };
+        let paced = PacedChannel::wrap(Arc::clone(&bare), &cfg);
+        assert!(
+            !Arc::ptr_eq(&paced, &bare),
+            "non-zero pacing must actually produce the wrapper"
+        );
+        assert!(
+            paced.posts_native_ack(),
+            "the wrapper must report the inner channel's native acknowledgement"
         );
     }
 
