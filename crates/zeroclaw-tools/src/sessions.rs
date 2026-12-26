@@ -705,22 +705,13 @@ impl Tool for SessionsHistoryTool {
             }
         }
 
-        let messages = match &self.ownership_scope {
-            Some(scope) => {
-                let Some(target_session_key) =
-                    resolve_existing_session_key(self.backend.as_ref(), session_id)
-                else {
-                    // A chat session that does not resolve is reported as not
-                    // found rather than falling open to an unscoped load.
-                    if require_existing_chat_session {
-                        return Ok(session_not_found(session_id));
-                    }
-                    return Ok(ToolResult {
-                        success: true,
-                        output: format!("No messages found for session '{session_id}'.").into(),
-                        error: None,
-                    });
-                };
+        // Resolve exact keys before dashboard aliases, as sessions_send does.
+        // Finding a key does not authorize a scoped caller to read it.
+        let resolved = resolve_existing_session_key(self.backend.as_ref(), session_id);
+        let messages = match (&self.ownership_scope, resolved) {
+            (_, None) if require_existing_chat_session => return Ok(session_not_found(session_id)),
+            (Some(_), None) => Vec::new(),
+            (Some(scope), Some(target_session_key)) => {
                 match self.backend.load_with_authority(
                     &target_session_key,
                     &scope.agent_alias,
@@ -747,19 +738,7 @@ impl Tool for SessionsHistoryTool {
                     }
                 }
             }
-            None => {
-                let resolved_session_id = if require_existing_chat_session {
-                    let Some(session_key) =
-                        resolve_existing_session_key(self.backend.as_ref(), session_id)
-                    else {
-                        return Ok(session_not_found(session_id));
-                    };
-                    session_key
-                } else {
-                    session_id.to_string()
-                };
-                self.backend.load(&resolved_session_id)
-            }
+            (None, key) => self.backend.load(key.as_deref().unwrap_or(session_id)),
         };
 
         if messages.is_empty() {
@@ -2386,6 +2365,27 @@ mod tests {
         let result = tool.execute(json!({"session_id": "   "})).await.unwrap();
         assert!(!result.success);
         assert!(result.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn history_accepts_dashboard_session_id() {
+        let (_tmp, backend) = test_backend();
+        backend
+            .append("gw_operator-1", &ChatMessage::user("dashboard hello"))
+            .unwrap();
+        let tool = SessionsHistoryTool::new(backend, test_security());
+
+        let result = tool
+            .execute(json!({"session_id": "operator-1"}))
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        assert!(
+            result.output.contains("dashboard hello"),
+            "{}",
+            result.output.as_str()
+        );
     }
 
     #[test]

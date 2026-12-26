@@ -11,7 +11,7 @@ use zeroclaw_tools::file_edit::FileEditTool;
 use zeroclaw_tools::file_upload::FileUploadTool;
 use zeroclaw_tools::file_upload_bundle::FileUploadBundleTool;
 use zeroclaw_tools::file_write::FileWriteTool;
-use zeroclaw_tools::wrappers::{PathGuardedTool, RateLimitedTool};
+use zeroclaw_tools::wrappers::{PathAccessMode, PathGuardedTool, RateLimitedTool};
 
 fn policy(workspace: &TempDir) -> SecurityPolicy {
     SecurityPolicy {
@@ -119,7 +119,11 @@ async fn edit_write_only_refuses_before_content_diagnostics_but_write_still_work
             .push(sibling.path().into());
         let security = Arc::new(security);
         let edit = RateLimitedTool::new(
-            PathGuardedTool::new(FileEditTool::new(security.clone()), security.clone()),
+            PathGuardedTool::new(
+                FileEditTool::new(security.clone()),
+                security.clone(),
+                PathAccessMode::Write,
+            ),
             security.clone(),
         );
         let expected = security.resolved_path_violation_message(&target.canonicalize().unwrap());
@@ -133,7 +137,11 @@ async fn edit_write_only_refuses_before_content_diagnostics_but_write_still_work
             assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
         }
         let write = RateLimitedTool::new(
-            PathGuardedTool::new(FileWriteTool::new(security.clone()), security.clone()),
+            PathGuardedTool::new(
+                FileWriteTool::new(security.clone()),
+                security.clone(),
+                PathAccessMode::Write,
+            ),
             security,
         );
         let result = write
@@ -166,7 +174,11 @@ async fn edit_requires_both_tiers_and_checks_the_target_read_grant() {
         }
         let security = Arc::new(security);
         let edit = RateLimitedTool::new(
-            PathGuardedTool::new(FileEditTool::new(security.clone()), security.clone()),
+            PathGuardedTool::new(
+                FileEditTool::new(security.clone()),
+                security.clone(),
+                PathAccessMode::Write,
+            ),
             security,
         );
         let result = edit

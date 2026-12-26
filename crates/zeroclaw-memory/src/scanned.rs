@@ -29,7 +29,7 @@ use crate::redact::{self, RedactCategory};
 use crate::threat::{self, Scope};
 use crate::traits::{
     ExportFilter, Memory, MemoryCategory, MemoryEntry, MemoryStats, PrincipalScope,
-    ProceduralMessage, StoreOptions,
+    ProceduralMessage, RecallOptions, StoreOptions,
 };
 use async_trait::async_trait;
 use zeroclaw_config::schema::MemoryPolicyConfig;
@@ -356,15 +356,19 @@ impl<M: Memory> Memory for ScannedMemory<M> {
         since: Option<&str>,
         until: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.recall_with_options(query, limit, RecallOptions::new(session_id, since, until))
+            .await
+    }
+
+    async fn recall_with_options(
+        &self,
+        query: &str,
+        limit: usize,
+        options: RecallOptions<'_>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
         let entries = self
             .inner
-            .recall(
-                query,
-                Self::read_fetch_limit(limit),
-                session_id,
-                since,
-                until,
-            )
+            .recall_with_options(query, Self::read_fetch_limit(limit), options)
             .await?;
         self.filter_recalled_limited(entries, limit)
     }
@@ -724,18 +728,8 @@ impl<M: Memory> Memory for ScannedMemory<M> {
         since: Option<&str>,
         until: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        let entries = self
-            .inner
-            .recall_for_agents(
-                allowed_agent_ids,
-                query,
-                Self::read_fetch_limit(limit),
-                session_id,
-                since,
-                until,
-            )
-            .await?;
-        self.filter_recalled_limited(entries, limit)
+        let options = RecallOptions::new(session_id, since, until).for_agents(allowed_agent_ids);
+        self.recall_with_options(query, limit, options).await
     }
 
     async fn ensure_agent_uuid(&self, agent_alias: &str) -> anyhow::Result<String> {

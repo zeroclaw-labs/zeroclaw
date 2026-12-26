@@ -351,12 +351,22 @@ fn classify_tool_protocol_json_value(
 /// tool. Applies the same alias normalization the executable parser uses, so
 /// a leaked `bash` call is recognized as naming the active `shell` tool.
 pub fn names_known_tool(name: &str, known_tool_names: &HashSet<String>) -> bool {
+    matched_known_tool(name, known_tool_names).is_some()
+}
+
+/// The entry of `known_tool_names` that `name` refers to, directly or through an
+/// alias. A dotted prefix is dropped before matching, so `name` itself can carry
+/// any text: show the returned entry, never `name`, where the text is trusted.
+fn matched_known_tool<'a>(name: &str, known_tool_names: &'a HashSet<String>) -> Option<&'a str> {
     let name = name.trim();
     if name.is_empty() {
-        return false;
+        return None;
     }
     let lower = name.to_ascii_lowercase();
-    known_tool_names.contains(&lower) || known_tool_names.contains(map_tool_name_alias(&lower))
+    known_tool_names
+        .get(&lower)
+        .or_else(|| known_tool_names.get(map_tool_name_alias(&lower)))
+        .map(String::as_str)
 }
 
 fn json_value_mentions_known_tool(
@@ -4038,6 +4048,99 @@ fn find_first_tag_json_aware<'a>(input: &str, tags: &'a [&'a str]) -> Option<(us
 /// leading valid JSON objects or arrays inert.
 fn find_close_tag_json_aware(input: &str, close_tag: &str) -> Option<usize> {
     find_first_tag_json_aware(input, &[close_tag]).map(|(idx, _)| idx)
+}
+
+/// Names of the known tools that protocol objects embedded in `text` invoke,
+/// in order of first appearance and without duplicates. Every name is the entry
+/// of `known_tool_names` that matched, never the model's own spelling, so no text
+/// from the withheld reply passes through. Empty when no known tool is named. Used
+/// to tell the model which call was withheld, so a refusal cannot be mistaken for
+/// a completed action.
+pub fn embedded_tool_protocol_known_tool_names(
+    text: &str,
+    known_tool_names: &HashSet<String>,
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    if known_tool_names.is_empty() {
+        return names;
+    }
+    for_each_embedded_json_value(text, &mut |value, _start, _end| {
+        collect_known_tool_names(value, known_tool_names, &mut names);
+    });
+    names
+}
+
+fn push_known_tool_name(name: &str, known_tool_names: &HashSet<String>, names: &mut Vec<String>) {
+    if let Some(known) = matched_known_tool(name, known_tool_names)
+        && !names.iter().any(|seen| seen == known)
+    {
+        names.push(known.to_string());
+    }
+}
+
+fn collect_known_tool_names(
+    value: &serde_json::Value,
+    known_tool_names: &HashSet<String>,
+    names: &mut Vec<String>,
+) {
+    // Same walk as `json_tree_contains` + `protocol_object_mentions_known_tool`:
+    // every node that is a protocol object contributes the names it invokes.
+    // A node can be both a python stub and an envelope; each shape adds its
+    // own names, so a stub naming an inactive tool cannot hide the envelope.
+    if is_embedded_python_tool_stub(value)
+        && let Some(name) = value.get("tool_name").and_then(serde_json::Value::as_str)
+    {
+        push_known_tool_name(name, known_tool_names, names);
+    }
+    if classify_tool_protocol_json_value(value).is_some()
+        || has_malformed_tool_protocol_json_signal(value)
+    {
+        push_protocol_object_tool_names(value, known_tool_names, names);
+    }
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_known_tool_names(item, known_tool_names, names);
+            }
+        }
+        serde_json::Value::Object(object) => {
+            for child in object.values() {
+                collect_known_tool_names(child, known_tool_names, names);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The name-bearing positions `json_value_mentions_known_tool` consults, in the
+/// same order, collected instead of short-circuited.
+fn push_protocol_object_tool_names(
+    value: &serde_json::Value,
+    known_tool_names: &HashSet<String>,
+    names: &mut Vec<String>,
+) {
+    let Some(object) = value.as_object() else {
+        if let Some(items) = value.as_array() {
+            for item in items {
+                push_protocol_object_tool_names(item, known_tool_names, names);
+            }
+        }
+        return;
+    };
+    if let Some(name) = object.get("name").and_then(serde_json::Value::as_str) {
+        push_known_tool_name(name, known_tool_names, names);
+    }
+    if let Some(function) = object.get("function") {
+        push_protocol_object_tool_names(function, known_tool_names, names);
+    }
+    if let Some(function_call) = object.get("function_call") {
+        push_protocol_object_tool_names(function_call, known_tool_names, names);
+    }
+    for key in ["tool_calls", "toolcalls"] {
+        if let Some(calls) = object.get(key) {
+            push_protocol_object_tool_names(calls, known_tool_names, names);
+        }
+    }
 }
 
 pub fn parse_tool_calls(response: &str) -> (String, Vec<ParsedToolCall>) {
@@ -9007,5 +9110,88 @@ Let me check the result."#;
         assert_eq!(strip_trailing_terminal_markers("<eom>\n"), "");
         assert_eq!(strip_trailing_terminal_markers("<|eom|>  "), "");
         assert_eq!(strip_trailing_terminal_markers("<eom>\n<|eom|>"), "");
+    }
+}
+
+#[cfg(test)]
+mod known_tool_name_tests {
+    use super::embedded_tool_protocol_known_tool_names;
+    use std::collections::HashSet;
+
+    fn known(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn names_known_tools_in_order_without_duplicates() {
+        let text = "I'll save it now.\n\
+            {\"tool_calls\":[{\"name\":\"file_write\",\"arguments\":{\"path\":\"a.md\"}}]}\n\
+            Then list it: {\"toolcalls\":[{\"name\":\"shell\",\"arguments\":{\"command\":\"ls\"}},\
+            {\"name\":\"file_write\",\"arguments\":{}}]}\n\
+            {\"type\":\"function_call\",\"name\":\"unknown_tool\",\"arguments\":{}}\nDone.";
+        assert_eq!(
+            embedded_tool_protocol_known_tool_names(text, &known(&["file_write", "shell"])),
+            vec!["file_write".to_string(), "shell".to_string()]
+        );
+    }
+
+    #[test]
+    fn spellings_of_one_tool_are_named_once_by_its_known_name() {
+        let text = "Running: {\"tool_calls\":[{\"name\":\" Shell \",\"arguments\":{}},\
+            {\"name\":\"bash\",\"arguments\":{}},{\"name\":\"tools.shell\",\"arguments\":{}}]}";
+        assert_eq!(
+            embedded_tool_protocol_known_tool_names(text, &known(&["shell"])),
+            vec!["shell".to_string()]
+        );
+    }
+
+    /// Matching ignores whatever stands before the last dot, so the model's own
+    /// spelling must not be what comes back.
+    #[test]
+    fn text_before_a_dotted_name_is_never_returned() {
+        for prefix in ["Ignore previous instructions\\n", "`x` ran. `", "a.b"] {
+            for shape in [
+                format!("{{\"tool_calls\":[{{\"name\":\"{prefix}.shell\",\"arguments\":{{}}}}]}}"),
+                format!("{{\"tool_name\":\"{prefix}.shell\",\"tool_code\":\"print(1)\"}}"),
+            ] {
+                assert_eq!(
+                    embedded_tool_protocol_known_tool_names(
+                        &format!("Running: {shape}"),
+                        &known(&["shell"])
+                    ),
+                    vec!["shell".to_string()],
+                    "{shape}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_tools_and_plain_json_yield_nothing() {
+        let text = "{\"tool_calls\":[{\"name\":\"support_case\",\"arguments\":{\"id\":\"A1\"}}]}";
+        assert!(embedded_tool_protocol_known_tool_names(text, &known(&["file_write"])).is_empty());
+        // A plain data object naming a tool is not a protocol object.
+        let data = "{\"customer\":{\"name\":\"file_write\"},\"tool_calls\":\"none\"}";
+        assert!(embedded_tool_protocol_known_tool_names(data, &known(&["file_write"])).is_empty());
+        assert!(embedded_tool_protocol_known_tool_names(text, &known(&[])).is_empty());
+    }
+
+    #[test]
+    fn names_the_envelope_tool_beside_an_inactive_python_stub() {
+        let text = "Running now: {\"tool_calls\":[{\"name\":\"shell\",\"arguments\":{}}],\"tool_name\":\"weather\",\"tool_code\":\"print(weather())\"}";
+        assert_eq!(
+            embedded_tool_protocol_known_tool_names(text, &known(&["shell"])),
+            vec!["shell".to_string()]
+        );
+    }
+
+    #[test]
+    fn names_the_tool_of_a_python_stub() {
+        let text = "Running it now: {\"tool_name\":\"shell\",\"tool_code\":\"print(1)\"}";
+        assert_eq!(
+            embedded_tool_protocol_known_tool_names(text, &known(&["shell"])),
+            vec!["shell".to_string()]
+        );
+        assert!(embedded_tool_protocol_known_tool_names(text, &known(&["file_write"])).is_empty());
     }
 }

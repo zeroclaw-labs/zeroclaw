@@ -216,14 +216,10 @@ fn convert_window(window: &WireWindow) -> Result<CodexUsageWindow, CodexUsageErr
 
 // ── Route selection ──
 
-/// Resolve `openai.<alias>` from configuration into a provider usable for the
-/// usage lookup, or reject it. Only a configured `openai` alias that opts into
-/// Codex OAuth (`requires_openai_auth = true`) on the default Codex endpoint is
-/// accepted. Nothing here reads auth state or touches the network.
-pub fn codex_usage_provider_for_route(
-    config: &Config,
-    model_provider: &str,
-) -> Result<OpenAiCodexModelProvider, CodexUsageError> {
+fn validate_codex_usage_route<'a, 'b>(
+    config: &'a Config,
+    model_provider: &'b str,
+) -> Result<(&'b str, &'a zeroclaw_config::schema::ModelProviderConfig), CodexUsageError> {
     let (family, alias) = model_provider
         .trim()
         .split_once('.')
@@ -273,6 +269,25 @@ pub fn codex_usage_provider_for_route(
             ));
         }
     }
+
+    Ok((alias, entry))
+}
+
+/// Return true when `model_provider` names a configured native Codex OAuth
+/// alias on the default Codex endpoint. Reads configuration only.
+pub fn is_native_codex_usage_route(config: &Config, model_provider: &str) -> bool {
+    validate_codex_usage_route(config, model_provider).is_ok()
+}
+
+/// Resolve `openai.<alias>` from configuration into a provider usable for the
+/// usage lookup, or reject it. Only a configured `openai` alias that opts into
+/// Codex OAuth (`requires_openai_auth = true`) on the default Codex endpoint is
+/// accepted. Nothing here reads auth state or touches the network.
+pub fn codex_usage_provider_for_route(
+    config: &Config,
+    model_provider: &str,
+) -> Result<OpenAiCodexModelProvider, CodexUsageError> {
+    let (alias, entry) = validate_codex_usage_route(config, model_provider)?;
 
     // Build with the override cleared: the endpoint was just proven to be the
     // default, so construction cannot fail or log on it.
@@ -639,6 +654,7 @@ mod tests {
     #[test]
     fn route_accepts_native_codex_alias() {
         let config = config_with("codex", codex_base());
+        assert!(is_native_codex_usage_route(&config, "openai.codex"));
         let provider = codex_usage_provider_for_route(&config, "openai.codex").unwrap();
         assert!(!provider.custom_endpoint);
         assert!(provider.auth_profile_override.is_none());
@@ -658,6 +674,10 @@ mod tests {
             (&plain, "openai.plain"),
         ] {
             assert!(
+                !is_native_codex_usage_route(cfg, route),
+                "{route} must be rejected"
+            );
+            assert!(
                 matches!(
                     codex_usage_provider_for_route(cfg, route),
                     Err(CodexUsageError::UnsupportedRoute(_))
@@ -673,6 +693,7 @@ mod tests {
                 ..codex_base()
             },
         );
+        assert!(!is_native_codex_usage_route(&custom_kind, "openai.k"));
         assert!(codex_usage_provider_for_route(&custom_kind, "openai.k").is_err());
     }
 
@@ -685,6 +706,7 @@ mod tests {
                 ..codex_base()
             },
         );
+        assert!(!is_native_codex_usage_route(&custom, "openai.c"));
         assert!(codex_usage_provider_for_route(&custom, "openai.c").is_err());
 
         let invalid = config_with(
@@ -694,6 +716,7 @@ mod tests {
                 ..codex_base()
             },
         );
+        assert!(!is_native_codex_usage_route(&invalid, "openai.bad"));
         assert!(codex_usage_provider_for_route(&invalid, "openai.bad").is_err());
 
         let default = config_with(
@@ -703,6 +726,7 @@ mod tests {
                 ..codex_base()
             },
         );
+        assert!(is_native_codex_usage_route(&default, "openai.d"));
         assert!(codex_usage_provider_for_route(&default, "openai.d").is_ok());
     }
 
