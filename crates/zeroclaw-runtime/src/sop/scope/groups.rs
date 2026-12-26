@@ -49,6 +49,7 @@ mod tests {
     /// Both config arguments point at the temp dir, so the stores the registry
     /// opens (session backend, plugin state) stay out of the real home directory.
     fn registered_tool_names() -> Vec<String> {
+        crate::install_default_ports();
         let tmp = TempDir::new().expect("temp dir is created");
         let security = Arc::new(SecurityPolicy::default());
         let memory_config = MemoryConfig {
@@ -97,7 +98,7 @@ mod tests {
             };
             let mut registry_inputs =
                 crate::composition::NativeRecipeInputs::new(&registry_request, tmp.path());
-            registry_inputs.sop_engine = Some(engine);
+            registry_inputs.sop_engine = Some(engine.into());
             crate::tools::build_native_registry(registry_inputs, &RiskProfileConfig::default())
         }
         .expect("tool registry builds")

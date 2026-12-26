@@ -24,45 +24,6 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use zeroclaw_runtime::rpc::wss::WssLimits;
 
-/// Server-cert verifier that accepts anything: these tests exercise the
-/// listener's CLIENT-side bounds, not server hostname verification.
-#[derive(Debug)]
-struct NoServerVerify;
-
-impl rustls::client::danger::ServerCertVerifier for NoServerVerify {
-    fn verify_server_cert(
-        &self,
-        _e: &rustls::pki_types::CertificateDer<'_>,
-        _i: &[rustls::pki_types::CertificateDer<'_>],
-        _n: &rustls::pki_types::ServerName<'_>,
-        _o: &[u8],
-        _t: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        _m: &[u8],
-        _c: &rustls::pki_types::CertificateDer<'_>,
-        _d: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-    fn verify_tls13_signature(
-        &self,
-        _m: &[u8],
-        _c: &rustls::pki_types::CertificateDer<'_>,
-        _d: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 fn install_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
@@ -101,7 +62,7 @@ fn client_config(client: Option<(&Path, &Path)>) -> rustls::ClientConfig {
     .with_safe_default_protocol_versions()
     .unwrap()
     .dangerous()
-    .with_custom_certificate_verifier(Arc::new(NoServerVerify));
+    .with_custom_certificate_verifier(Arc::new(zeroclaw_tls::testing::AcceptAnyServerCert));
     match client {
         Some((cert, key)) => {
             let chain = zeroclaw_tls::load_certs(cert.to_str().unwrap()).unwrap();

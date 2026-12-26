@@ -116,7 +116,7 @@ impl Tool for KnowledgeTool {
                         "tags": { "type": "array", "items": { "type": "string" } },
                         "project": { "type": "string" }
                     },
-                    "description": "Optional search filters"
+                    "description": crate::i18n::get_required_tool_string("tool-knowledge-desc-filters")
                 }
             },
             "required": ["action"]
@@ -217,15 +217,23 @@ impl KnowledgeTool {
             anyhow::Error::msg(format!("{e}"))
         })?;
 
-        let tags: Vec<String> = args
-            .get("tags")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // A bare string ("tags": "rust") or a non-string item used to be
+        // dropped silently, storing the node without the requested tags.
+        let tags: Vec<String> = match args.get("tags") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(v) => v
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .map(|t| t.as_str().map(String::from))
+                        .collect::<Option<Vec<String>>>()
+                })
+                .ok_or_else(|| {
+                    anyhow::Error::msg(crate::i18n::get_required_tool_string(
+                        "tool-knowledge-capture-tags-argument",
+                    ))
+                })?,
+        };
 
         let source_project = args.get("source_project").and_then(|v| v.as_str());
 
@@ -288,22 +296,14 @@ impl KnowledgeTool {
                 .map(|node| json!({ "id": node.id, "type": node.node_type, "title": node.title, "score": 1.0 }))
                 .collect::<Vec<_>>()
         } else if !query.is_empty() {
-            let mut search_results = self.graph.query_by_similarity(query, 20)?;
-
-            // Post-filter by type if specified.
-            if let Some(ref nt) = parsed_filter_type {
-                search_results.retain(|r| &r.node.node_type == nt);
-            }
-            // Post-filter by project if specified.
-            if let Some(proj) = filter_project {
-                search_results.retain(|r| r.node.source_project.as_deref() == Some(proj));
-            }
-            // Post-filter by tags if specified.
-            if !filter_tags.is_empty() {
-                search_results.retain(|r| filter_tags.iter().all(|t| r.node.tags.contains(t)));
-            }
-
-            search_results
+            self.graph
+                .query_by_similarity_filtered(
+                    query,
+                    20,
+                    parsed_filter_type.as_ref(),
+                    filter_project,
+                    &filter_tags,
+                )?
                 .into_iter()
                 .map(|r| {
                     json!({
@@ -856,6 +856,101 @@ mod tests {
         assert!(result.success);
         let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
         assert!(output["node_id"].is_string());
+    }
+
+    #[tokio::test]
+    async fn capture_rejects_malformed_tags_without_storing() {
+        let (_tmp, tool) = test_tool();
+        let expected =
+            crate::i18n::get_required_tool_string("tool-knowledge-capture-tags-argument");
+        for tags in [
+            json!("resilience"),
+            json!(["resilience", 7]),
+            json!({"a": "b"}),
+        ] {
+            let result = tool
+                .execute(json!({
+                    "action": "capture",
+                    "node_type": "pattern",
+                    "title": "Circuit Breaker",
+                    "content": "Use circuit breaker for external calls",
+                    "tags": tags
+                }))
+                .await;
+            let err = match result {
+                Ok(r) => panic!("tags {tags} should be rejected, got success={}", r.success),
+                Err(e) => e.to_string(),
+            };
+            assert_eq!(err, expected, "unexpected error for {tags}");
+        }
+        assert_eq!(tool.graph.stats().unwrap().total_nodes, 0);
+
+        let result = tool
+            .execute(json!({
+                "action": "capture",
+                "node_type": "pattern",
+                "title": "Circuit Breaker",
+                "content": "Use circuit breaker for external calls",
+                "tags": null
+            }))
+            .await
+            .unwrap();
+        assert!(result.success);
+    }
+
+    #[tokio::test]
+    async fn knowledge_search_limit_counts_only_matching_nodes() -> anyhow::Result<()> {
+        let (_tmp, tool) = test_tool();
+        for i in 0..20 {
+            tool.graph.add_node(
+                NodeType::Lesson,
+                &format!("calibration {i}"),
+                "calibration calibration calibration",
+                &["shared".into()],
+                Some("alpha"),
+            )?;
+        }
+        let target = tool.graph.add_node(
+            NodeType::Decision,
+            "Report",
+            "Review the calibration results from the cold start experiment",
+            &["shared".into(), "target".into()],
+            Some("beta"),
+        )?;
+        let ranked = tool.graph.query_by_similarity("calibration", 21)?;
+        assert_eq!(ranked[20].node.id, target);
+
+        for filters in [
+            json!({"project": "beta"}),
+            json!({"node_type": "decision"}),
+            json!({"tags": ["shared", "target"]}),
+            json!({"node_type": "decision", "project": "beta", "tags": ["target"]}),
+        ] {
+            let result = tool
+                .execute(json!({
+                    "action": "search", "query": "calibration", "filters": filters
+                }))
+                .await?;
+            let output: serde_json::Value = serde_json::from_str(&result.output)?;
+            assert_eq!(output["count"], 1, "filters: {filters}");
+            assert_eq!(output["results"][0]["id"], target);
+        }
+
+        let result = tool
+            .execute(json!({
+                "action": "search", "query": "calibration", "filters": {"tags": ["shared"]}
+            }))
+            .await?;
+        let output: serde_json::Value = serde_json::from_str(&result.output)?;
+        assert_eq!(output["count"], 20);
+        assert!(
+            output["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|n| n["id"] != target)
+        );
+        Ok(())
     }
 
     #[tokio::test]

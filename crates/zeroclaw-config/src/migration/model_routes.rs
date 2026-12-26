@@ -243,6 +243,8 @@ pub(super) const LEGACY_CONNECTION_EXTRA_FIELDS: &[(&str, &str)] = &[
     ("api_version", "api_version"),
     ("region", "region"),
     ("oauth_project", "project"),
+    ("oauth_mode", "oauth_mode"),
+    ("api_mode", "api_mode"),
     ("management_api_key", "management_api_key"),
     ("credit_balance_enabled", "credit_balance_enabled"),
 ];
@@ -303,6 +305,13 @@ pub(super) fn legacy_model(
         connection["uri"] = resource.clone();
     }
     let mut extra = Map::new();
+    if kind == "azure" {
+        for field in ["auth_method", "managed_identity_client_id"] {
+            if let Some(value) = raw.get(field).filter(|value| !value.is_null()) {
+                extra.insert(field.into(), value.clone());
+            }
+        }
+    }
     for &(old, new) in LEGACY_CONNECTION_EXTRA_FIELDS {
         if let Some(value) = raw.get(old).filter(|value| !value.is_null()) {
             extra.insert(new.into(), value.clone());
@@ -368,7 +377,17 @@ pub(super) fn legacy_model(
             }
         }
         connection["auth"] = auth;
-    } else if template.accepts_connection_field("auth") {
+    } else if template.accepts_connection_field("auth")
+        && !(kind == "azure"
+            && matches!(
+                raw.get("auth_method").and_then(Value::as_str),
+                Some("managed_identity" | "workload_identity" | "azure_cli")
+            )
+            && raw
+                .get("api_key")
+                .and_then(Value::as_str)
+                .is_none_or(|key| key.trim().is_empty()))
+    {
         connection["auth"] = json!({"mode":"api_key"});
         if let Some(key) = raw.get("api_key").filter(|value| !value.is_null()) {
             connection["auth"]["api_key"] = key.clone();

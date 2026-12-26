@@ -440,20 +440,20 @@ fn interpolate_string(s: &str, prior_results: &[StepResult]) -> String {
         if c == '{'
             && let Some(&(_, '{')) = chars.peek()
         {
-            // Found `{{` — try to match `{{step[N].result}}`
-            let rest = &s[i..];
-            if let Some(end) = find_template_end(rest) {
-                let template = &rest[2..end]; // strip {{ and }}
-                if let Some(value) = resolve_template(template, prior_results) {
-                    // Strip any `{{` in the resolved value to prevent injection.
-                    result.push_str(&value.replace("{{", ""));
-                    // Skip past the closing `}}`
-                    let skip_to = i + end + 2;
-                    while chars.peek().is_some_and(|&(idx, _)| idx < skip_to) {
-                        chars.next();
-                    }
-                    continue;
+            // Found `{{` — try to match `{{step[N].result}}`. `i` comes from
+            // `char_indices`, so the split always succeeds.
+            if let Some((_, rest)) = s.split_at_checked(i)
+                && let Some(template) = template_body(rest)
+                && let Some(value) = resolve_template(template, prior_results)
+            {
+                // Strip any `{{` in the resolved value to prevent injection.
+                result.push_str(&value.replace("{{", ""));
+                // Skip past the closing `}}`
+                let skip_to = i + 2 + template.len() + 2;
+                while chars.peek().is_some_and(|&(idx, _)| idx < skip_to) {
+                    chars.next();
                 }
+                continue;
             }
         }
         result.push(c);
@@ -462,9 +462,10 @@ fn interpolate_string(s: &str, prior_results: &[StepResult]) -> String {
     result
 }
 
-/// Find the position of `}}` in a string starting with `{{`.
-fn find_template_end(s: &str) -> Option<usize> {
-    s[2..].find("}}").map(|pos| pos + 2)
+/// The text between a leading `{{` and the first `}}` after it.
+fn template_body(s: &str) -> Option<&str> {
+    let (body, _) = s.strip_prefix("{{")?.split_once("}}")?;
+    Some(body)
 }
 
 /// Resolve a template reference like `step[0].result`.
@@ -474,8 +475,7 @@ fn resolve_template(template: &str, prior_results: &[StepResult]) -> Option<Stri
         return None;
     }
 
-    let bracket_end = template.find(']')?;
-    let index_str = &template[5..bracket_end];
+    let (index_str, _) = template.strip_prefix("step[")?.split_once(']')?;
     let index: usize = index_str.parse().ok()?;
 
     prior_results

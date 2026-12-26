@@ -1434,6 +1434,12 @@ fn localized_validation_warning_message(
                 &[("path", warning.path.as_str())],
             )
         }
+        zeroclaw_config::validation_warnings::OPENAI_TTS_MODEL_MISSING => {
+            crate::i18n::get_required_cli_string_with_args(
+                "cli-doctor-openai-tts-model-missing",
+                &[("path", warning.path.as_str())],
+            )
+        }
         _ => warning.message.clone(),
     }
 }
@@ -2198,6 +2204,7 @@ mod tests {
             zeroclaw_config::schema::OpenAITtsProviderConfig {
                 base: zeroclaw_config::schema::TtsProviderConfig {
                     api_key: Some("sk-test".to_string()),
+                    model: Some("tts-1".to_string()),
                     ..Default::default()
                 },
             },
@@ -2293,6 +2300,7 @@ mod tests {
             zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig {
                 model: None,
                 uri: "http://localhost:8001/inference".to_string(),
+                stream_uri: None,
                 bearer_token: None,
                 language: None,
                 max_audio_bytes: 25 * 1024 * 1024,
@@ -2418,7 +2426,8 @@ mod tests {
     #[test]
     fn diagnose_surfaces_codex_cli_warnings_for_the_build() {
         use zeroclaw_config::opt_in_tools::OptInTool;
-        let mut config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         config.codex_cli.enabled = true;
         config.codex_cli.extra_args =
             vec!["--sandbox".to_string(), "danger-full-access".to_string()];
@@ -2670,9 +2679,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn doctor_model_provider_treats_alias_uri_as_custom_endpoint() {
+        // An Anthropic-compatible endpoint whose key does not look like an
+        // Anthropic key (e.g. MiniMax) must not trip the key-prefix guard.
+        let mut config = Config::default();
+        let profile = config
+            .providers
+            .models
+            .ensure("anthropic", "minimax")
+            .expect("known model_provider type");
+        profile.api_key = Some("sk-cp-redacted-test-key".to_string());
+        profile.uri = Some("https://anthropic-compatible.example.test/anthropic".to_string());
+
+        if let Err(error) = create_doctor_model_provider(&config, "anthropic.minimax") {
+            panic!("doctor model probe should honor the alias uri: {error}");
+        }
+    }
+
     #[tokio::test]
     async fn structured_run_includes_model_probe_results() {
-        let mut config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         let profile = config
             .providers
             .models
@@ -2952,7 +2980,8 @@ mod tests {
     async fn run_structured_with_timeout_preserves_prior_diagnostics() {
         use std::time::Duration;
 
-        let config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let config = config_with_install_root(&tmp);
 
         // A never-completing probe forces the timeout branch on every run.
         let (results, timed_out_phase) = run_structured_with_probe(
@@ -3021,7 +3050,8 @@ mod tests {
     async fn run_structured_with_timeout_under_deadline() {
         use std::time::Duration;
 
-        let config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let config = config_with_install_root(&tmp);
 
         // A probe that completes immediately with a real result — this proves
         // completed probe rows survive to the output, which the old
@@ -3828,6 +3858,27 @@ mod tests {
     }
 
     #[test]
+    fn openai_tts_model_missing_warning_uses_fluent() {
+        let structured_message = "structured API fallback";
+        let warning = zeroclaw_config::validation_warnings::ValidationWarning::new(
+            zeroclaw_config::validation_warnings::OPENAI_TTS_MODEL_MISSING,
+            structured_message,
+            "providers.tts.openai.work.model",
+        );
+
+        let localized = localized_validation_warning_message(&warning);
+        assert_ne!(localized, structured_message);
+        assert!(
+            !localized.starts_with("{cli-doctor-openai-tts-model-missing"),
+            "the Fluent key must resolve: {localized}"
+        );
+        assert!(
+            localized.contains("providers.tts.openai.work.model"),
+            "the localized line must name the config path: {localized}"
+        );
+    }
+
+    #[test]
     fn disabled_security_audit_warning_uses_fluent() {
         let structured_message = "structured API fallback";
         let warning = zeroclaw_config::validation_warnings::ValidationWarning::new(
@@ -3880,8 +3931,9 @@ mod tests {
     fn diagnose_flags_web_dist_dir_with_tilde() {
         // Asserts the localized Fluent message resolves and inlines the path +
         // the tilde reason — the diagnostic now goes through Fluent per
-        // AGENTS.mdRound 3).
-        let mut config = Config::default();
+        // AGENTS.md "User-Facing Text".
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         config.gateway.web_dist_dir = Some("~/web-dist".to_string());
 
         let expected_reason = crate::i18n::get_required_cli_string("cli-web-dist-dir-reason-tilde");
@@ -3904,7 +3956,8 @@ mod tests {
 
     #[test]
     fn diagnose_flags_web_dist_dir_with_env_var() {
-        let mut config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         config.gateway.web_dist_dir = Some("$HOME/web-dist".to_string());
 
         let expected_reason =
@@ -3927,7 +3980,8 @@ mod tests {
 
     #[test]
     fn diagnose_accepts_literal_web_dist_dir() {
-        let mut config = Config::default();
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_with_install_root(&tmp);
         config.gateway.web_dist_dir = Some("/srv/zeroclaw/web-dist".to_string());
 
         let results = diagnose(&config);

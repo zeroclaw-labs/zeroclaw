@@ -81,6 +81,12 @@ OpenAI-compatible streams finish on `[DONE]`, OpenAI Responses streams finish
 on their terminal response event, and Anthropic streams finish on
 `message_stop`. Servers may keep the HTTP connection open after those events.
 
+An Anthropic `max_tokens` stop is incomplete even when the stream reaches
+`message_stop`. The turn reports the output limit instead of completing the
+answer or running an unfinished tool call. Already-streamed text is not
+printed again. A buffered CLI response can include a labelled partial; it
+does not become a completed assistant message.
+
 Canonical chat models configure two independent deadlines in `api.chat` or
 their model's `api` override. A finite `request_timeout_secs` covers the whole
 HTTP request, including an active stream; `"null"` removes that total deadline.

@@ -1,4 +1,4 @@
-//! The single gate-clearing chokepoint (EPIC C, C3).
+//! The single gate-clearing chokepoint.
 
 use anyhow::Result;
 

@@ -13,12 +13,20 @@ fn gemini_model_provider() -> Box<dyn ModelProvider> {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
-fn gemini_reports_no_native_tool_calling() {
+fn gemini_reports_modern_capabilities() {
     let model_provider = gemini_model_provider();
     let caps = model_provider.capabilities();
     assert!(
-        !caps.native_tool_calling,
-        "Gemini should use prompt-guided tool calling, not native"
+        caps.native_tool_calling,
+        "Gemini should advertise native tool calling by default"
+    );
+    assert!(
+        caps.prompt_caching,
+        "Gemini should advertise prompt caching support"
+    );
+    assert!(
+        caps.extended_thinking,
+        "Gemini should advertise extended thinking support"
     );
 }
 
@@ -30,11 +38,11 @@ fn gemini_reports_vision_support() {
 }
 
 #[test]
-fn gemini_supports_native_tools_returns_false() {
+fn gemini_supports_native_tools_returns_true() {
     let model_provider = gemini_model_provider();
     assert!(
-        !model_provider.supports_native_tools(),
-        "supports_native_tools() must be false to trigger prompt-guided fallback in chat()"
+        model_provider.supports_native_tools(),
+        "supports_native_tools() must be true by default for native Gemini function calling"
     );
 }
 
@@ -49,7 +57,7 @@ fn gemini_supports_vision_returns_true() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
-fn gemini_convert_tools_returns_prompt_guided() {
+fn gemini_convert_tools_returns_native_declarations() {
     use zeroclaw::providers::traits::ToolsPayload;
     use zeroclaw::tools::ToolSpec;
 
@@ -68,8 +76,42 @@ fn gemini_convert_tools_returns_prompt_guided() {
     )];
 
     let payload = model_provider.convert_tools(&tools);
+    match payload {
+        ToolsPayload::Gemini {
+            function_declarations,
+        } => {
+            assert_eq!(function_declarations.len(), 1);
+            assert_eq!(function_declarations[0]["name"], "memory_store");
+        }
+        other => panic!("Gemini should return ToolsPayload::Gemini by default, got {other:?}"),
+    }
+}
+
+#[test]
+fn gemini_convert_tools_falls_back_to_prompt_guided_when_native_tools_disabled() {
+    use zeroclaw::providers::traits::ToolsPayload;
+    use zeroclaw::tools::ToolSpec;
+
+    let model_provider = zeroclaw_providers::gemini::GeminiModelProvider::builder("default")
+        .api_key(Some("test-key"))
+        .native_tools_enabled(Some(false))
+        .build();
+    assert!(!model_provider.supports_native_tools());
+
+    let tools = vec![ToolSpec::new(
+        "memory_store".to_string(),
+        "Store a value in memory".to_string(),
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "key": {"type": "string"}
+            }
+        }),
+    )];
+
+    let payload = model_provider.convert_tools(&tools);
     assert!(
         matches!(payload, ToolsPayload::PromptGuided { .. }),
-        "Gemini should return PromptGuided payload since native_tool_calling is false"
+        "Gemini must fall back to PromptGuided when native_tools is disabled"
     );
 }

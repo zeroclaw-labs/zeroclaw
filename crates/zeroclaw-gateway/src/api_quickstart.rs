@@ -44,14 +44,20 @@ pub struct FieldsRequest {
 #[derive(Debug, Serialize)]
 pub struct FieldsResult {
     pub fields: Vec<zeroclaw_runtime::quickstart::FieldDescriptor>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub supports_catalog_uri: bool,
 }
 
 pub async fn handle_fields(
     State(_state): State<AppState>,
     Json(req): Json<FieldsRequest>,
 ) -> impl IntoResponse {
+    let fields = zeroclaw_runtime::quickstart::field_shape(req.section, &req.type_key);
     let body = FieldsResult {
-        fields: zeroclaw_runtime::quickstart::field_shape(req.section, &req.type_key),
+        supports_catalog_uri: req.section
+            == zeroclaw_runtime::quickstart::FieldSection::ModelProvider
+            && super::api_sections::supports_draft_catalog_uri(&req.type_key, &fields),
+        fields,
     };
     (StatusCode::OK, Json(body)).into_response()
 }
@@ -201,6 +207,17 @@ async fn apply_reserved(
     // truthful errors reach the caller below.
     let task = zeroclaw_runtime::live_config_authority::spawn_agent_lifecycle_job(Box::pin(
         async move {
+            let refresh_fence = authorization
+                .prepare_device_refresh_fence(&working)
+                .map_err(|error| {
+                    vec![QuickstartError {
+                        step: QuickstartStep::Agent,
+                        field: String::new(),
+                        message: format!(
+                            "provider binding change refused; device refresh grants could not be fenced: {error:#}"
+                        ),
+                    }]
+                })?;
             let result = zeroclaw_runtime::quickstart::complete_staged_apply_as_commit(
                 staged, &commit, revision,
             )
@@ -214,7 +231,21 @@ async fn apply_reserved(
                         }
                     )
             ) {
-                authorization.publish_persisted(&commit.current_config());
+                let accepted = commit.current_config();
+                let published = authorization.publish_persisted_result(&accepted);
+                if published.is_ok()
+                    && let Some(fence) = refresh_fence
+                    && let Err(error) =
+                        authorization.finalize_device_refresh_fence(fence, &accepted)
+                {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({ "error": format!("{error:#}") })),
+                        "device refresh fence could not be finalized; affected refresh stays unavailable"
+                    );
+                }
             }
             result
         },

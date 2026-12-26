@@ -2,6 +2,8 @@
 //! This module keeps speech-to-text and text-to-speech wiring behind one
 //! small API without changing the existing managers or channel call sites.
 
+pub mod live;
+
 use anyhow::{Context as _, Result};
 
 use zeroclaw_config::schema::Config;

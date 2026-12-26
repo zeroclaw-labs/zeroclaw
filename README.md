@@ -32,6 +32,8 @@ ZeroClaw is an agent runtime — a single Rust binary you configure and run. It 
 
 Read the [Philosophy](docs/book/src/philosophy/index.md) for the four opinions that shape it.
 
+Coming from Hermes Agent or OpenClaw? See how ZeroClaw compares: [vs Hermes Agent](https://www.zeroclaw.com/compare/hermes-agent) · [vs OpenClaw](https://www.zeroclaw.com/compare/openclaw).
+
 ## Install
 
 ### Unix (recommended)

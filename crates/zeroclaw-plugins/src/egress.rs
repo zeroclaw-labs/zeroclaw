@@ -1726,11 +1726,11 @@ mod tests {
         let mut ca_params =
             rcgen::CertificateParams::new(vec!["Plugin Test CA".to_string()]).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca_certificate = ca_params.self_signed(&ca_key).unwrap();
+        let ca_certificate = rcgen::CertifiedIssuer::self_signed(ca_params, &ca_key).unwrap();
         let client_key = rcgen::KeyPair::generate().unwrap();
         let client_certificate = rcgen::CertificateParams::new(vec!["client.example".to_string()])
             .unwrap()
-            .signed_by(&client_key, &ca_certificate, &ca_key)
+            .signed_by(&client_key, &ca_certificate)
             .unwrap();
 
         let mtls = TlsProfile::new(

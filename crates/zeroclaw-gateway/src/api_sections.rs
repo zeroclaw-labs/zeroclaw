@@ -3,18 +3,23 @@
 //! raw prop paths. OpenAPI is authoritative for the exact route set.
 
 use axum::{
+    Json,
     extract::{Query, State},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
+use zeroclaw_api::grants::Verb;
 use zeroclaw_config::api_error::{ConfigApiCode, ConfigApiError};
+use zeroclaw_config::schema::Config;
+use zeroclaw_runtime::quickstart::{self, FieldDescriptor, FieldSection};
 use zeroclaw_runtime::rpc::types::{
     CatalogModelProvider, CatalogModelsResult, CatalogResponse, ConfigSectionEntry,
     ConfigSectionsResult, ConfigStatusResult, PickerItem, PickerResponse, SelectItemResponse,
 };
 
 use super::AppState;
-use super::api_config::{persist_and_swap, try_compute_drift};
+use super::api_config::{config_commit_admission_error, persist_and_swap, try_compute_drift};
+use super::principal_gate::{RequestPrincipal, authorize_whole_config_write};
 
 /// `GET /api/config/catalog` — list every model provider the CLI wizard knows
 /// about. The dashboard shows these in the "+ Add model provider" picker so
@@ -67,32 +72,83 @@ pub async fn handle_catalog_models(
     State(state): State<AppState>,
     Query(q): Query<ModelsQuery>,
 ) -> Response {
-    let catalog_provider_ref = q.catalog_provider_ref();
-    // Snapshot config so the catalog resolves the alias credential and can reach
-    // the native /models endpoint (surfacing new native-only models that the
-    // models.dev snapshot may not carry yet) instead of silently falling back.
-    let cfg = state.config.read().clone();
-    let local = zeroclaw_runtime::quickstart::model_reference_is_local(&cfg, &catalog_provider_ref);
-    let (models, pricing, live) =
-        match zeroclaw_runtime::quickstart::model_catalog_with_config_result(
-            Some(&cfg),
-            &catalog_provider_ref,
-        )
-        .await
-        {
-            Ok(catalog) => catalog,
-            Err(error) => {
-                return error_response(ConfigApiError::new(
-                    ConfigApiCode::ValidationFailed,
-                    error.to_string(),
-                ));
-            }
+    let config = state.config.read().clone();
+    catalog_models(&config, q, None).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DraftModelsRequest {
+    model_provider: String,
+    alias: Option<String>,
+    uri: String,
+}
+
+pub(crate) fn supports_draft_catalog_uri(provider: &str, fields: &[FieldDescriptor]) -> bool {
+    // Draft discovery is an outbound operation. Limit it to the documented
+    // custom and OpenAI-compatible local-server slots with a URI field.
+    matches!(
+        provider,
+        "custom" | "lmstudio" | "llamacpp" | "sglang" | "vllm" | "osaurus" | "litellm"
+    ) && fields.iter().any(|field| field.key == "uri")
+}
+
+/// Preview the operator's unsaved URI under the same authority as Quickstart
+/// apply. The existing read endpoint only takes a provider reference.
+pub(crate) async fn handle_draft_catalog_models(
+    State(state): State<AppState>,
+    principal: RequestPrincipal,
+    Json(request): Json<DraftModelsRequest>,
+) -> Response {
+    let config = {
+        let commit = match state.begin_config_commit().await {
+            Ok(commit) => commit,
+            Err(error) => return error_response(config_commit_admission_error(error)),
         };
+        if let Err(denied) =
+            authorize_whole_config_write(&principal, &[Verb::Create, Verb::Update], &commit)
+        {
+            return denied.into_response();
+        }
+        commit.current_config()
+    };
+    let query = ModelsQuery {
+        model_provider: request.model_provider,
+        alias: request.alias,
+    };
+    catalog_models(&config, query, Some(&request.uri)).await
+}
+
+async fn catalog_models(config: &Config, query: ModelsQuery, draft_uri: Option<&str>) -> Response {
+    let catalog_provider_ref = query.catalog_provider_ref();
+    let result = if let Some(uri) = draft_uri
+        && !config.is_configured_model_ref(&catalog_provider_ref)
+    {
+        let fields = quickstart::field_shape(FieldSection::ModelProvider, &query.model_provider);
+        if !supports_draft_catalog_uri(&query.model_provider, &fields) {
+            return error_response(ConfigApiError::new(
+                ConfigApiCode::ValidationFailed,
+                "This provider does not support model discovery from an unsaved URI",
+            ));
+        }
+        quickstart::model_catalog_for_draft_uri(&query.model_provider, uri).await
+    } else {
+        quickstart::model_catalog_with_config_result(Some(config), &catalog_provider_ref).await
+    };
+    let (models, pricing, live) = match result {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            return error_response(ConfigApiError::new(
+                ConfigApiCode::ValidationFailed,
+                error.to_string(),
+            ));
+        }
+    };
     axum::Json(CatalogModelsResult {
-        model_provider: q.model_provider,
+        local: quickstart::model_reference_is_local(config, &catalog_provider_ref),
+        model_provider: query.model_provider,
         models,
         pricing,
-        local,
         live,
     })
     .into_response()
@@ -302,29 +358,14 @@ pub async fn handle_sections(State(state): State<AppState>) -> Response {
         roots.remove(*hidden);
     }
 
-    let all_map_paths: Vec<String> = zeroclaw_config::schema::Config::map_key_sections()
-        .iter()
-        .map(|s| s.path.clone())
-        .collect();
-    let section_has_picker_for_key = |key: &str| -> bool {
-        let key_dot = format!("{key}.");
-        all_map_paths.iter().any(|p| {
-            *p == key
-                || p.strip_prefix(&key_dot)
-                    .is_some_and(|rest| !rest.contains('.'))
-        })
-    };
-
     // Ensure map-keyed sections surface as sidebar entries even when their
     // HashMap is empty (prop_fields() only yields paths for populated
     // entries). First segments only — the prefix-dedup pass below drops
     // bare parent segments when a multi-segment child is present.
-    let map_keyed_roots: std::collections::HashSet<&str> = all_map_paths
-        .iter()
-        .filter_map(|p| p.split('.').next())
-        .collect();
-    for &prefix in &map_keyed_roots {
-        roots.insert(prefix.to_string());
+    for map in zeroclaw_config::schema::Config::map_key_sections() {
+        if let Some(root) = map.path.split('.').next() {
+            roots.insert(root.to_string());
+        }
     }
 
     // Synthetic curated sections — keys that aren't fields on Config
@@ -371,22 +412,13 @@ pub async fn handle_sections(State(state): State<AppState>) -> Response {
                 return zeroclaw_runtime::rpc::types::provider_cost_section(&key, category);
             }
             let wizard = zeroclaw_config::sections::Section::from_key(&key);
-            let has_picker = match wizard {
-                Some(w) => !matches!(
-                    w,
-                    zeroclaw_config::sections::Section::Hardware
-                        | zeroclaw_config::sections::Section::Mcp
-                        | zeroclaw_config::sections::Section::Skills
-                ),
-                None => section_has_picker_for_key(&key),
-            };
             let group = zeroclaw_config::sections::section_group_for_key(&key);
             ConfigSectionEntry {
                 completed: completed.contains(&key),
                 ready: section_ready(&cfg, &key, completed.contains(&key)),
                 label: zeroclaw_config::sections::humanize_section_key(&key),
                 help: section_help(&key).to_string(),
-                has_picker,
+                has_picker: wizard.is_some_and(zeroclaw_config::sections::Section::has_picker),
                 group: group.label().to_string(),
                 group_key: group.key().to_string(),
                 is_quickstart: wizard.is_some(),
@@ -538,9 +570,11 @@ fn picker_items_for(
         | Section::EmbeddingRoutes => {
             PickerDispatch::Items(one_tier_alias_map_picker(cfg, section.as_str()))
         }
-        Section::Hardware | Section::Mcp | Section::Skills | Section::QuickstartState => {
-            PickerDispatch::DirectForm
-        }
+        Section::Hardware
+        | Section::Mcp
+        | Section::Skills
+        | Section::SessionPromptApproval
+        | Section::QuickstartState => PickerDispatch::DirectForm,
     }
 }
 
@@ -672,9 +706,9 @@ fn storage_rank(key: &str) -> usize {
     match key {
         "sqlite" => 0,
         "postgres" => 1,
-        "qdrant" => 2,
-        "markdown" => 3,
-        "lucid" => 4,
+        "mariadb" => 2,
+        "qdrant" => 3,
+        "markdown" => 4,
         _ => 99,
     }
 }
@@ -687,14 +721,15 @@ fn storage_description(key: &str) -> Option<&'static str> {
         "postgres" => {
             Some("Shared or multi-instance deployments that need durable server-backed storage.")
         }
+        "mariadb" => Some(
+            "MariaDB/MySQL deployments: durable server-backed storage with keyword recall \
+             (no vector search).",
+        ),
         "qdrant" => {
             Some("Vector database backend for semantic search when you already run Qdrant.")
         }
         "markdown" => {
             Some("Human-readable files with simple local storage and no database service.")
-        }
-        "lucid" => {
-            Some("Bridge to local lucid-memory CLI while keeping SQLite-style local operation.")
         }
         _ => None,
     }
@@ -1192,7 +1227,11 @@ async fn select_section(
             };
             (prefix, selection_changed || defaults_changed)
         }
-        Section::Hardware | Section::Mcp | Section::Skills | Section::QuickstartState => {
+        Section::Hardware
+        | Section::Mcp
+        | Section::Skills
+        | Section::SessionPromptApproval
+        | Section::QuickstartState => {
             return error_response(
                 ConfigApiError::new(
                     ConfigApiCode::PathNotFound,
@@ -1418,6 +1457,7 @@ mod tests {
                 "glob_search",
                 "content_search",
                 "image_info",
+                "read_image",
                 "git_operations",
             ]
         );
@@ -1709,6 +1749,10 @@ provider = "gateway"
             linq: std::collections::HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: std::collections::HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: std::collections::HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: std::collections::HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: std::collections::HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -1736,7 +1780,7 @@ provider = "gateway"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             cancel_tokens: std::sync::Arc::new(std::sync::Mutex::new(
-                std::collections::HashMap::new(),
+                crate::GatewayCancellationRegistry::default(),
             )),
             pending_reload: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
@@ -1832,6 +1876,48 @@ model = "upstream-model"
                 "onboarding bookkeeping root `{hidden}` must not appear",
             );
         }
+    }
+
+    #[tokio::test]
+    async fn plugins_section_lists_fields_instead_of_advertising_a_picker() {
+        use crate::principal_gate::{ConfigRouteAuth, GatewayInboundAuth};
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::tests::admin_paircode_state(&tmp, false, false);
+        let auth = Arc::new(
+            GatewayInboundAuth::from_config(&state.config.read(), state.pairing.clone()).unwrap(),
+        );
+        let app = crate::config_admin_router(ConfigRouteAuth::new(&auth, &state.config))
+            .with_state(state);
+        let get = async |path: &str| {
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+
+        let response = get("/api/config/sections").await;
+        let sections: ConfigSectionsResult = serde_json::from_value(response).unwrap();
+        let section = |key: &str| sections.sections.iter().find(|s| s.key == key).unwrap();
+        assert!(!section("plugins").has_picker);
+        assert!(section("channels").has_picker);
+
+        let fields = get("/api/config/list?prefix=plugins").await;
+        assert!(
+            fields["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["path"] == "plugins.enabled")
+        );
     }
 
     #[tokio::test]
@@ -1979,6 +2065,10 @@ model = "upstream-model"
         // Mirrors zeroclaw_memory::selectable_memory_backends() exactly.
         let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
         assert!(keys.contains(&"sqlite"));
+        assert!(
+            !keys.contains(&"mariadb"),
+            "MariaDB is config-driven and must stay out of the fresh memory picker: {keys:?}"
+        );
         assert!(keys.contains(&"none"));
         // Fresh onboarding should not imply the user selected the default.
         let active = items.iter().find(|i| i.badge.as_deref() == Some("active"));
@@ -2643,48 +2733,14 @@ model = "upstream-model"
     }
 
     #[test]
-    fn picker_dispatch_covers_every_section_variant() {
-        use zeroclaw_config::sections::Section;
+    fn picker_dispatch_matches_each_curated_shape() {
         let cfg = empty_cfg();
-        // The full Section surface = wizard steps + explorer-only.
-        // Spelling them out here pins both groups, so adding a row to
-        // the `sections!` macro forces an update here too.
-        let all: &[Section] = &[
-            Section::ModelProviders,
-            Section::TtsProviders,
-            Section::TranscriptionProviders,
-            Section::Channels,
-            Section::Memory,
-            Section::Hardware,
-            Section::Tunnel,
-            Section::Agents,
-            Section::PeerGroups,
-            Section::Storage,
-            Section::Cron,
-            Section::Mcp,
-            Section::McpBundles,
-            Section::KnowledgeBundles,
-            Section::SkillBundles,
-            Section::RiskProfiles,
-            Section::RuntimeProfiles,
-        ];
-        let direct_form = [Section::Hardware, Section::Mcp];
-        for section in all {
-            match picker_items_for(*section, &cfg) {
-                PickerDispatch::Items(_items) => {
-                    assert!(
-                        !direct_form.contains(section),
-                        "{section:?} is marked DirectForm but dispatched to Items",
-                    );
-                }
-                PickerDispatch::DirectForm => {
-                    assert!(
-                        direct_form.contains(section),
-                        "{section:?} returned DirectForm but is not in the DirectForm set; \
-                         either give it a picker arm or add it to the DirectForm list",
-                    );
-                }
-            }
+        for &section in zeroclaw_config::sections::QUICKSTART_SECTIONS {
+            assert_eq!(
+                section.has_picker(),
+                matches!(picker_items_for(section, &cfg), PickerDispatch::Items(_)),
+                "{section}"
+            );
         }
     }
 
@@ -2693,12 +2749,16 @@ model = "upstream-model"
         let cfg = empty_cfg();
         let items = storage_picker(&cfg);
         let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
-        for expected in ["sqlite", "postgres", "qdrant", "markdown", "lucid"] {
+        for expected in ["sqlite", "postgres", "mariadb", "qdrant", "markdown"] {
             assert!(
                 keys.contains(&expected),
                 "storage picker must list `{expected}`, got: {keys:?}",
             );
         }
+        assert!(
+            !keys.contains(&"lucid"),
+            "the removed Lucid backend must not be offered, got: {keys:?}",
+        );
         // Fresh config — no kind should be badged.
         assert!(
             items.iter().all(|i| i.badge.is_none()),

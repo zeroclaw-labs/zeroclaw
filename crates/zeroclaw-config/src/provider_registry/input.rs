@@ -44,10 +44,10 @@ impl Config {
     /// Resolve Gemini OAuth client input at the config boundary. New auth
     /// profiles select an exact connection or model key. Historical input
     /// has already been normalized before configuration admission.
-    pub fn gemini_oauth_client_credentials(
+    pub fn gemini_oauth_connection(
         &self,
         profile: &str,
-    ) -> Result<Option<(String, String)>> {
+    ) -> Result<Option<super::GeminiConnection>> {
         let registry = self.provider_registry()?;
         let connection =
             if let Some(connection) = registry.connections.get(&ProviderId::from(profile)) {
@@ -62,6 +62,16 @@ impl Config {
             };
         let super::ProviderConnection::Gemini(connection) = connection else {
             anyhow::bail!("OAuth profile must select a Gemini connection");
+        };
+        Ok(Some(connection.clone()))
+    }
+
+    pub fn gemini_oauth_client_credentials(
+        &self,
+        profile: &str,
+    ) -> Result<Option<(String, String)>> {
+        let Some(connection) = self.gemini_oauth_connection(profile)? else {
+            return Ok(None);
         };
         Ok(match &connection.auth {
             Some(super::GeminiAuth::OAuth {

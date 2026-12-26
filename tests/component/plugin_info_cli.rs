@@ -245,6 +245,92 @@ fn combined(out: &Output) -> String {
     )
 }
 
+/// A config dir whose plugins dir holds one unsigned package under a strict
+/// signature policy. The package is present on disk even though discovery
+/// refuses it before component admission.
+fn config_dir_with_a_strict_unsigned_plugin() -> tempfile::TempDir {
+    let config_dir = tempfile::tempdir().expect("temp config dir");
+    let plugins_dir = config_dir.path().join("plugins");
+    let plugin_dir = plugins_dir.join("unsigned-fixture");
+    std::fs::create_dir_all(&plugin_dir).expect("create the installed plugin dir");
+    std::fs::write(
+        plugin_dir.join("manifest.toml"),
+        r#"name = "unsigned-fixture"
+version = "0.1.0"
+description = "An unsigned fixture"
+wasm_path = "plugin.wasm"
+capabilities = ["tool"]
+permissions = []
+"#,
+    )
+    .expect("write manifest");
+    std::fs::write(plugin_dir.join("plugin.wasm"), b"\0asm").expect("write component");
+    let plugins_dir = plugins_dir.to_str().expect("utf-8 temp path");
+    assert!(
+        !plugins_dir.contains('\''),
+        "a TOML literal string cannot carry a single quote: {plugins_dir}"
+    );
+    std::fs::write(
+        config_dir.path().join("config.toml"),
+        format!(
+            "schema_version = 4\n\n[plugins]\nplugins_dir = '{plugins_dir}'\n\n\
+             [plugins.security]\nsignature_mode = \"strict\"\n"
+        ),
+    )
+    .expect("write config");
+    config_dir
+}
+
+#[test]
+fn plugin_info_on_a_strict_refused_package_names_the_policy_and_exits_non_zero() {
+    let config_dir = config_dir_with_a_strict_unsigned_plugin();
+    let out = run_zeroclaw(config_dir.path(), &["plugin", "info", "unsigned-fixture"]);
+    let text = combined(&out);
+    assert!(
+        !out.status.success(),
+        "a package present but refused by trust policy must not exit 0: {text}"
+    );
+    for expected in [
+        "unsigned-fixture",
+        "unsigned",
+        "signature_mode = strict",
+        "not loaded",
+    ] {
+        assert!(
+            text.contains(expected),
+            "plugin info must contain {expected:?}: {text}"
+        );
+    }
+    assert!(
+        !text.contains("not found"),
+        "a package present on disk is not missing: {text}"
+    );
+}
+
+#[test]
+fn plugin_list_verify_lists_a_strict_refused_package_with_its_refusal() {
+    let config_dir = config_dir_with_a_strict_unsigned_plugin();
+    let out = run_zeroclaw(config_dir.path(), &["plugin", "list", "--verify"]);
+    let text = combined(&out);
+    assert!(
+        out.status.success(),
+        "plugin list --verify remains a report: {text}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|line| {
+            line.contains("unsigned-fixture")
+                && line.contains("not loaded")
+                && line.contains("unsigned")
+        }),
+        "the verified row must name the package and its trust refusal: {text}"
+    );
+    assert!(
+        !text.contains("No plugins installed."),
+        "a package present on disk is not an empty installation: {text}"
+    );
+}
+
 #[test]
 fn plugin_info_on_an_installed_component_that_does_not_load_exits_non_zero_and_says_why() {
     let config_dir = config_dir_with_a_broken_installed_plugin();

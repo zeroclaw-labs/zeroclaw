@@ -1,5 +1,10 @@
+use crate::helpers::filesystem_boundary::{
+    FilesystemBoundaryError, open_absolute_dir_nofollow, open_file_nofollow, write_file_atomic,
+};
 use async_trait::async_trait;
 use serde_json::json;
+use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, with_ephemeral_workspace_warning};
 use zeroclaw_config::policy::SecurityPolicy;
@@ -135,6 +140,16 @@ impl FileEditTool {
         // RateLimitedTool + PathGuardedTool wrappers at registration time
         // (see zeroclaw-runtime::tools::mod).
 
+        // This tool can also be constructed directly, so reject lexical
+        // traversal before resolving any part of the target path.
+        if !self.security.is_path_allowed(path) {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(format!("Path not allowed by security policy: {path}")),
+            });
+        }
+
         let full_path = self.security.resolve_tool_path(path);
 
         // ── 5. Canonicalise parent ─────────────────────────────────
@@ -158,17 +173,13 @@ impl FileEditTool {
         };
 
         // ── 6. Resolved path post-validation ───────────────────────
-        if !self.security.is_resolved_path_allowed(&resolved_parent) {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(
-                    self.security
-                        .resolved_path_violation_message(&resolved_parent),
-                ),
-            });
-        }
-
+        // The parent directory itself needs no separate write grant: an edit
+        // never mutates the directory entry, and requiring parent write
+        // permission would defeat a file-specific guardrail exception such
+        // as `.vscode/settings.json` — the guardrails keep `.vscode/` denied
+        // while the exception re-permits exactly that file. Admission is
+        // decided on the TARGET below; the parent is canonicalized only to
+        // place the target in resolved namespace.
         let Some(file_name) = full_path.file_name() else {
             return Ok(ToolResult {
                 success: false,
@@ -179,7 +190,9 @@ impl FileEditTool {
 
         let resolved_target = resolved_parent.join(file_name);
 
-        if self.security.is_runtime_config_path(&resolved_target) {
+        if self.security.is_runtime_config_path(&full_path)
+            || self.security.is_runtime_config_path(&resolved_target)
+        {
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
@@ -190,83 +203,169 @@ impl FileEditTool {
             });
         }
 
-        // ── 7. Symlink check ───────────────────────────────────────
-        if let Ok(meta) = tokio::fs::symlink_metadata(&resolved_target).await
-            && meta.file_type().is_symlink()
-        {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(format!(
-                    "Refusing to edit through symlink: {}",
-                    resolved_target.display()
-                )),
-            });
-        }
+        // ── 7. Bind parent handle and perform no-follow read + atomic replace ──
+        let security = Arc::clone(&self.security);
+        let file_name = file_name.to_os_string();
+        let display_path = path.to_owned();
+        let old_string = old_string.to_owned();
+        let new_string = new_string.to_owned();
+        let history_read = self.persistent_writes && crate::identity_history::admitted();
+        tokio::task::spawn_blocking(move || {
+            let parent_dir = match open_absolute_dir_nofollow(&resolved_parent) {
+                Ok(dir) => dir,
+                Err(error) if error.is_denied() => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(localize_filesystem_boundary(&error)),
+                    });
+                }
+                Err(error) => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(format!("Failed to resolve file path: {error}")),
+                    });
+                }
+            };
 
-        // Editing reads existing content, including when only a match diagnostic
-        // is returned. A write-only grant must not expose that content.
-        if !self.security.is_resolved_path_readable(&resolved_target) {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(
-                    self.security
-                        .resolved_path_violation_message(&resolved_target),
-                ),
-            });
-        }
+            // Explicit symlink check on the bound handle before readability/target
+            // checks so symlink targets get a consistent, actionable refusal and
+            // are never followed to probe out-of-scope targets. Missing/non-symlink
+            // leaves fall through to the policy checks first so a denied root does
+            // not act as an existence oracle before policy refusal.
+            if let Ok(meta) = parent_dir.symlink_metadata(&file_name)
+                && meta.is_symlink()
+            {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(format!(
+                        "Refusing to edit through symlink: {}",
+                        resolved_target.display()
+                    )),
+                });
+            }
 
-        // ── 9. Read → match → replace → write ─────────────────────
-        let content = match tokio::fs::read_to_string(&resolved_target).await {
-            Ok(c) => c,
-            Err(e) => {
+            if !security.is_resolved_path_allowed(&resolved_target) {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(security.resolved_path_violation_message(&resolved_target)),
+                });
+            }
+
+            // Editing reads existing content, including when only a match diagnostic
+            // is returned. A write-only grant must not expose that content.
+            if !security.is_resolved_path_readable(&resolved_target) {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(security.resolved_path_violation_message(&resolved_target)),
+                });
+            }
+
+            let mut capture = crate::identity_history::Capture::begin(
+                &security,
+                &parent_dir,
+                &resolved_target,
+                history_read,
+            )
+            .map_err(crate::identity_history::capture_error)?;
+            let mut file = match open_file_nofollow(&parent_dir, Path::new(&file_name)) {
+                Ok(file) => file,
+                Err(error) if error.is_denied() => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(format!(
+                            "Refusing to edit through symlink or non-regular file: {}",
+                            resolved_target.display()
+                        )),
+                    });
+                }
+                Err(error) => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(format!("Failed to read file: {error}")),
+                    });
+                }
+            };
+
+            let mut content = String::new();
+            if let Err(e) = file.read_to_string(&mut content) {
                 return Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
                     error: Some(format!("Failed to read file: {e}")),
                 });
             }
-        };
+            drop(file);
 
-        let match_count = content.matches(old_string).count();
+            let match_count = content.matches(old_string.as_str()).count();
 
-        if match_count == 0 {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(no_match_diagnostic(&content, old_string)),
-            });
+            if match_count == 0 {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(no_match_diagnostic(&content, &old_string)),
+                });
+            }
+
+            if match_count > 1 {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(format!(
+                        "old_string matches {match_count} times; must match exactly once"
+                    )),
+                });
+            }
+
+            let new_content = content.replacen(old_string.as_str(), new_string.as_str(), 1);
+
+            if let Some(history) = &mut capture {
+                history
+                    .before(
+                        &parent_dir,
+                        Some(content.as_bytes()),
+                        new_content.as_bytes(),
+                    )
+                    .map_err(crate::identity_history::capture_error)?;
+            }
+            match write_file_atomic(&parent_dir, Path::new(&file_name), new_content.as_bytes()) {
+                Ok(()) => Ok(ToolResult {
+                    success: true,
+                    output: format!(
+                        "Edited {display_path}: replaced 1 occurrence ({} bytes)",
+                        new_content.len()
+                    )
+                    .into(),
+                    error: None,
+                }),
+                Err(error) if error.is_denied() => Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(localize_filesystem_boundary(&error)),
+                }),
+                Err(error) => Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(format!("Failed to write file: {error}")),
+                }),
+            }
+        })
+        .await?
+    }
+}
+
+fn localize_filesystem_boundary(error: &FilesystemBoundaryError) -> String {
+    match error.localization() {
+        Some((key, path)) => {
+            crate::i18n::get_required_tool_string_with_args(key, &[("path", &path)])
         }
-
-        if match_count > 1 {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(format!(
-                    "old_string matches {match_count} times; must match exactly once"
-                )),
-            });
-        }
-
-        let new_content = content.replacen(old_string, new_string, 1);
-
-        match tokio::fs::write(&resolved_target, &new_content).await {
-            Ok(()) => Ok(ToolResult {
-                success: true,
-                output: format!(
-                    "Edited {path}: replaced 1 occurrence ({} bytes)",
-                    new_content.len()
-                )
-                .into(),
-                error: None,
-            }),
-            Err(e) => Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(format!("Failed to write file: {e}")),
-            }),
-        }
+        None => error.to_string(),
     }
 }
 
@@ -301,7 +400,7 @@ fn no_match_diagnostic(content: &str, old_string: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wrappers::{PathGuardedTool, RateLimitedTool};
+    use crate::wrappers::{PathAccessMode, PathGuardedTool, RateLimitedTool};
     use zeroclaw_config::autonomy::AutonomyLevel;
     use zeroclaw_config::policy::SecurityPolicy;
 
@@ -334,7 +433,11 @@ mod tests {
             ..SecurityPolicy::default()
         });
         Box::new(RateLimitedTool::new(
-            PathGuardedTool::new(FileEditTool::new(security.clone()), security.clone()),
+            PathGuardedTool::new(
+                FileEditTool::new(security.clone()),
+                security.clone(),
+                PathAccessMode::Write,
+            ),
             security,
         ))
     }
@@ -742,6 +845,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_edit_file_specific_guardrail_exception_enables_single_file() {
+        // Same contract as file_write: the exception names one file inside
+        // the guardrail-denied `.vscode/` directory, so the edit boundary
+        // must decide on the TARGET's effective permission instead of first
+        // demanding write access to the parent directory.
+        let dir = tempfile::TempDir::new().unwrap();
+        tokio::fs::create_dir_all(dir.path().join(".vscode"))
+            .await
+            .unwrap();
+        tokio::fs::write(
+            dir.path().join(".vscode/settings.json"),
+            "{\"editor.fontSize\": 12}",
+        )
+        .await
+        .unwrap();
+
+        let mut profile = zeroclaw_config::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.guardrail_exceptions = vec![".vscode/settings.json".to_string()];
+        let security = Arc::new(SecurityPolicy::from_risk_profile(&profile, dir.path()));
+        let tool = FileEditTool::new(security);
+
+        let edited = tool
+            .execute(json!({
+                "path": ".vscode/settings.json",
+                "old_string": "12",
+                "new_string": "14"
+            }))
+            .await
+            .unwrap();
+        assert!(
+            edited.success,
+            "the named exception must enable editing the single file: {:?}",
+            edited.error
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(dir.path().join(".vscode/settings.json"))
+                .await
+                .unwrap(),
+            "{\"editor.fontSize\": 14}"
+        );
+
+        tokio::fs::write(dir.path().join(".vscode/tasks.json"), "legacy")
+            .await
+            .unwrap();
+        let refused = tool
+            .execute(json!({
+                "path": ".vscode/tasks.json",
+                "old_string": "legacy",
+                "new_string": "changed"
+            }))
+            .await
+            .unwrap();
+        assert!(
+            !refused.success,
+            "a sibling inside the denied directory stays denied"
+        );
+    }
+
+    #[tokio::test]
     async fn file_edit_blocks_absolute_path() {
         let tool = wrapped_tool(std::env::temp_dir());
         let result = tool
@@ -1024,5 +1186,309 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    fn deny_write_guardrail_tool(workspace: std::path::PathBuf) -> FileEditTool {
+        let profile = zeroclaw_config::schema::RiskProfileConfig::default();
+        let security = Arc::new(SecurityPolicy::from_risk_profile(&profile, &workspace));
+        FileEditTool::new(security)
+    }
+
+    #[tokio::test]
+    async fn file_edit_blocks_mandatory_deny_write_target() {
+        let dir = std::env::temp_dir().join("zeroclaw_test_file_edit_deny_write_env");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::write(dir.join(".env"), "SECRET=old")
+            .await
+            .unwrap();
+
+        let tool = deny_write_guardrail_tool(dir.clone());
+        let result = tool
+            .execute(json!({"path": ".env", "old_string": "old", "new_string": "new"}))
+            .await
+            .unwrap();
+
+        assert!(!result.success, "edit of .env must be denied");
+        let content = tokio::fs::read_to_string(dir.join(".env")).await.unwrap();
+        assert_eq!(
+            content, "SECRET=old",
+            "denied edit must not mutate the file"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn file_edit_blocks_nested_git_config_deny_write_target() {
+        let dir = std::env::temp_dir().join("zeroclaw_test_file_edit_deny_write_git_config");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir.join(".git")).await.unwrap();
+        tokio::fs::write(dir.join(".git/config"), "[core]\nbare = false")
+            .await
+            .unwrap();
+
+        let tool = deny_write_guardrail_tool(dir.clone());
+        let result = tool
+            .execute(json!({"path": ".git/config", "old_string": "false", "new_string": "true"}))
+            .await
+            .unwrap();
+
+        assert!(!result.success, "edit of .git/config must be denied");
+        let content = tokio::fs::read_to_string(dir.join(".git/config"))
+            .await
+            .unwrap();
+        assert_eq!(content, "[core]\nbare = false");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    /// Production registration shape (`RateLimitedTool<PathGuardedTool<..>>`)
+    /// over a policy whose canonical `deny_read` names a workspace-relative
+    /// file. The wrapper's legacy path check admits an absolute path already
+    /// under the workspace, so only the tool's own canonical read check can
+    /// stop this.
+    fn deny_read_wrapped_tool(workspace: &std::path::Path, denied: &str) -> Box<dyn Tool> {
+        // The workspace MUST be the canonical form. With a symlinked temp root
+        // (`/var` -> `/private/var` on macOS) the canonicalized target would not
+        // compare as being under a non-canonical `workspace_dir`, the wrapper's
+        // absolute-path branch would reject it for a reason unrelated to
+        // `deny_read`, and this regression would pass vacuously.
+        let workspace = workspace.canonicalize().expect("workspace exists");
+        let mut profile = zeroclaw_config::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec![denied.to_string()]);
+        let security = Arc::new(SecurityPolicy::from_risk_profile(&profile, &workspace));
+        Box::new(RateLimitedTool::new(
+            PathGuardedTool::new(
+                FileEditTool::new(security.clone()),
+                security.clone(),
+                PathAccessMode::Write,
+            ),
+            security,
+        ))
+    }
+
+    #[tokio::test]
+    async fn file_edit_blocks_deny_read_target_via_absolute_workspace_path() {
+        // `secret.txt` is deliberately NOT a mandatory deny_write guardrail
+        // entry, so the write-side guardrail cannot be what fails this — the
+        // canonical read policy has to.
+        let dir = std::env::temp_dir().join("zeroclaw_test_file_edit_deny_read_absolute");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let target = dir.join("secret.txt");
+        tokio::fs::write(&target, "TOKEN=old").await.unwrap();
+
+        let tool = deny_read_wrapped_tool(&dir, "secret.txt");
+        let absolute = tokio::fs::canonicalize(&target).await.unwrap();
+        let result = tool
+            .execute(json!({
+                "path": absolute.to_string_lossy(),
+                "old_string": "old",
+                "new_string": "new",
+            }))
+            .await
+            .unwrap();
+
+        assert!(
+            !result.success,
+            "an absolute workspace path covered by deny_read must be refused, got {result:?}"
+        );
+        let content = tokio::fs::read_to_string(&target).await.unwrap();
+        assert_eq!(
+            content, "TOKEN=old",
+            "a denied edit must leave the file untouched"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn file_edit_still_edits_a_readable_sibling_under_the_same_policy() {
+        // Companion to the deny_read regression: the read gate must reject the
+        // denied target only, not every file under a policy that has any
+        // deny_read entry.
+        let dir = std::env::temp_dir().join("zeroclaw_test_file_edit_deny_read_sibling");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::write(dir.join("secret.txt"), "TOKEN=old")
+            .await
+            .unwrap();
+        tokio::fs::write(dir.join("notes.txt"), "hello old")
+            .await
+            .unwrap();
+
+        let tool = deny_read_wrapped_tool(&dir, "secret.txt");
+        let result = tool
+            .execute(json!({"path": "notes.txt", "old_string": "old", "new_string": "new"}))
+            .await
+            .unwrap();
+
+        assert!(
+            result.success,
+            "unrelated file must remain editable: {result:?}"
+        );
+        let content = tokio::fs::read_to_string(dir.join("notes.txt"))
+            .await
+            .unwrap();
+        assert_eq!(content, "hello new");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_edit_rejects_fifo_and_preserves_permissions_on_atomic_replace() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let workspace = tokio::fs::canonicalize(&workspace).await.unwrap();
+
+        let target = workspace.join("script.sh");
+        tokio::fs::write(&target, "#!/bin/sh\necho old\n")
+            .await
+            .unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(workspace.join("pipe.txt"))
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let tool = test_tool(workspace.clone());
+
+        let fifo_result = tool
+            .execute(json!({
+                "path": "pipe.txt",
+                "old_string": "a",
+                "new_string": "b"
+            }))
+            .await
+            .unwrap();
+        assert!(!fifo_result.success, "FIFO must be rejected");
+        assert!(
+            fifo_result
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("non-regular"),
+            "unexpected FIFO error: {:?}",
+            fifo_result.error
+        );
+
+        let edit_result = tool
+            .execute(json!({
+                "path": "script.sh",
+                "old_string": "echo old",
+                "new_string": "echo new"
+            }))
+            .await
+            .unwrap();
+        assert!(
+            edit_result.success,
+            "regular file edit failed: {:?}",
+            edit_result.error
+        );
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o750,
+            "atomic replacement must preserve existing file permissions"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&workspace)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 2, "no temp staging files should remain");
+    }
+
+    #[tokio::test]
+    async fn file_edit_blocks_direct_lexical_traversal() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let outside = root.path().join("outside.txt");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        tokio::fs::write(&outside, "secret").await.unwrap();
+
+        // Direct FileEditTool without PathGuardedTool wrapper must still reject
+        // lexical traversal before canonicalizing/opening anything.
+        let tool = test_tool(workspace);
+        let result = tool
+            .execute(json!({
+                "path": "../outside.txt",
+                "old_string": "secret",
+                "new_string": "pwned"
+            }))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(tokio::fs::read_to_string(&outside).await.unwrap(), "secret");
+    }
+
+    #[tokio::test]
+    async fn file_edit_write_only_missing_file_returns_policy_violation_not_not_found() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let write_only = root.path().join("write_only");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        tokio::fs::create_dir_all(&write_only).await.unwrap();
+        let workspace = tokio::fs::canonicalize(&workspace).await.unwrap();
+        let write_only = tokio::fs::canonicalize(&write_only).await.unwrap();
+
+        let existing = write_only.join("existing.txt");
+        tokio::fs::write(&existing, "hello").await.unwrap();
+        let missing = write_only.join("missing.txt");
+
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: workspace,
+            allowed_roots_write_only: vec![write_only],
+            ..SecurityPolicy::default()
+        });
+        let tool = FileEditTool::new(security);
+
+        let existing_res = tool
+            .execute(json!({
+                "path": existing.to_string_lossy(),
+                "old_string": "hello",
+                "new_string": "world"
+            }))
+            .await
+            .unwrap();
+        let missing_res = tool
+            .execute(json!({
+                "path": missing.to_string_lossy(),
+                "old_string": "hello",
+                "new_string": "world"
+            }))
+            .await
+            .unwrap();
+
+        assert!(!existing_res.success);
+        assert!(!missing_res.success);
+        let existing_err = existing_res.error.unwrap_or_default();
+        let missing_err = missing_res.error.unwrap_or_default();
+        assert!(
+            !missing_err.contains("Failed to read file"),
+            "missing file in write-only root must fail with policy violation, got: {missing_err}"
+        );
+        assert!(
+            existing_err.contains("escapes")
+                || existing_err.contains("blocked")
+                || existing_err.contains("not allowed")
+                || existing_err.contains("read"),
+            "unexpected write-only existing error: {existing_err}"
+        );
+        assert!(
+            missing_err.contains("escapes")
+                || missing_err.contains("blocked")
+                || missing_err.contains("not allowed")
+                || missing_err.contains("read"),
+            "unexpected write-only missing error: {missing_err}"
+        );
     }
 }

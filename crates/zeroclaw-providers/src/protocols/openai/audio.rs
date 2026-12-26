@@ -94,7 +94,7 @@ impl TranscriptionClient {
             .send()
             .await
             .context("sending transcription request")?;
-        transcription_text(response).await
+        crate::transcription::parse_whisper_response(response).await
     }
 }
 

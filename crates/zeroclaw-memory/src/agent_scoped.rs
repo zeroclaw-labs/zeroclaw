@@ -1,6 +1,6 @@
 use super::traits::{
     ExportFilter, Memory, MemoryCategory, MemoryEntry, PrincipalScope, ProceduralMessage,
-    StoreOptions,
+    RecallOptions, StoreOptions,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -100,9 +100,7 @@ impl AgentScopedMemory {
 
     fn entry_allowed(&self, entry: &MemoryEntry) -> bool {
         let Some(agent_id) = entry.agent_id.as_deref() else {
-            // Backends intentionally surface legacy, unattributed rows from
-            // recall_for_agents; preserve that compatibility behavior.
-            return true;
+            return false;
         };
         let Some(categories) = self.allowed_categories.get(agent_id) else {
             return false;
@@ -128,12 +126,9 @@ impl AgentScopedMemory {
 
     async fn recall_with_category_refill(
         &self,
-        allowed_agent_ids: &[&str],
         query: &str,
         limit: usize,
-        session_id: Option<&str>,
-        since: Option<&str>,
-        until: Option<&str>,
+        options: RecallOptions<'_>,
     ) -> Result<Vec<MemoryEntry>> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -143,14 +138,7 @@ impl AgentScopedMemory {
         loop {
             let entries = self
                 .inner
-                .recall_for_agents(
-                    allowed_agent_ids,
-                    query,
-                    fetch_limit,
-                    session_id,
-                    since,
-                    until,
-                )
+                .recall_with_options(query, fetch_limit, options)
                 .await?;
             let backend_may_have_more = entries.len() >= fetch_limit;
             let filtered = self.filter_entries(entries);
@@ -407,8 +395,7 @@ impl Memory for AgentScopedMemory {
         since: Option<&str>,
         until: Option<&str>,
     ) -> Result<Vec<MemoryEntry>> {
-        let allowed = self.allowed_slice();
-        self.recall_with_category_refill(&allowed, query, limit, session_id, since, until)
+        self.recall_with_options(query, limit, RecallOptions::new(session_id, since, until))
             .await
     }
 
@@ -421,27 +408,35 @@ impl Memory for AgentScopedMemory {
         since: Option<&str>,
         until: Option<&str>,
     ) -> Result<Vec<MemoryEntry>> {
-        if caller_allowed.is_empty() {
-            let bound: Vec<&str> = self.allowed_agent_ids.iter().map(String::as_str).collect();
-            return self
-                .recall_with_category_refill(&bound, query, limit, session_id, since, until)
-                .await;
-        }
+        let options = RecallOptions::new(session_id, since, until).for_agents(caller_allowed);
+        self.recall_with_options(query, limit, options).await
+    }
 
-        let intersected: Vec<&str> = caller_allowed
-            .iter()
-            .copied()
-            .filter(|id| self.allowed_agent_ids.contains(*id))
-            .collect();
-        if intersected.is_empty() {
+    async fn recall_with_options(
+        &self,
+        query: &str,
+        limit: usize,
+        options: RecallOptions<'_>,
+    ) -> Result<Vec<MemoryEntry>> {
+        let allowed = match options.allowed_agent_ids {
+            None | Some([]) => self.allowed_slice(),
+            Some(ids) => ids
+                .iter()
+                .copied()
+                .filter(|id| self.allowed_agent_ids.contains(*id))
+                .collect(),
+        };
+        if allowed.is_empty() {
             return Ok(Vec::new());
         }
-        self.recall_with_category_refill(&intersected, query, limit, session_id, since, until)
+        self.recall_with_category_refill(query, limit, options.for_agents(&allowed))
             .await
     }
 
     async fn get(&self, key: &str) -> Result<Option<MemoryEntry>> {
-        if let Some(own) = self.inner.get_for_agent(key, &self.agent_id).await? {
+        if let Some(own) = self.inner.get_for_agent(key, &self.agent_id).await?
+            && self.entry_allowed(&own)
+        {
             return Ok(Some(own));
         }
         for sibling in &self.allowed_agent_ids {
@@ -474,6 +469,15 @@ impl Memory for AgentScopedMemory {
     ) -> Result<Vec<MemoryEntry>> {
         let entries = self.inner.list(category, session_id).await?;
         Ok(self.filter_attributed_entries(entries))
+    }
+
+    async fn supersede(&self, ids: &[String], replacement: &str) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.inner
+            .supersede_for_agent(ids, replacement, &self.agent_id)
+            .await
     }
 
     async fn forget(&self, key: &str) -> Result<bool> {
@@ -640,17 +644,11 @@ impl Memory for AgentScopedMemory {
                 {
                     return false;
                 }
-                if let Some(ref since) = filter.since
-                    && e.timestamp.as_str() < since.as_str()
-                {
-                    return false;
-                }
-                if let Some(ref until) = filter.until
-                    && e.timestamp.as_str() > until.as_str()
-                {
-                    return false;
-                }
-                true
+                crate::timestamp_in_range(
+                    &e.timestamp,
+                    filter.since.as_deref(),
+                    filter.until.as_deref(),
+                )
             })
             .collect())
     }
@@ -1495,5 +1493,208 @@ mod tests {
             !hits.iter().any(|e| e.key == "rogue-key"),
             "caller allowlist must be intersected, not unioned"
         );
+    }
+
+    #[tokio::test]
+    async fn export_compares_rfc3339_bounds_as_instants() {
+        let (_tmp, inner) = fresh_sqlite();
+        let alpha = inner.ensure_agent_uuid("alpha").await.unwrap();
+        let wrapper = AgentScopedMemory::new(as_dyn(inner.clone()), &alpha, Vec::<String>::new());
+        let rows = [
+            ("inside", "2026-09-26T12:30:00+08:00"),       // 04:30Z
+            ("previous_day", "2026-09-26T04:30:00+08:00"), // 2026-09-25T20:30Z
+        ];
+        for (key, created_at) in rows {
+            wrapper
+                .store(key, key, MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            inner
+                .connection()
+                .lock()
+                .execute(
+                    "UPDATE memories SET created_at = ?1 WHERE key = ?2",
+                    rusqlite::params![created_at, key],
+                )
+                .unwrap();
+        }
+
+        let filter = ExportFilter {
+            since: Some("2026-09-26T04:00:00Z".into()),
+            until: Some("2026-09-26T05:00:00Z".into()),
+            ..Default::default()
+        };
+        let keys: Vec<_> = wrapper
+            .export(&filter)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.key)
+            .collect();
+        assert_eq!(keys, ["inside"]);
+    }
+
+    #[tokio::test]
+    async fn unattributed_entries_fail_closed_across_recall_get_list_and_count() {
+        struct UnattributedBackend {
+            entries: Vec<MemoryEntry>,
+        }
+
+        impl zeroclaw_api::attribution::Attributable for UnattributedBackend {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::Memory(zeroclaw_api::attribution::MemoryKind::None)
+            }
+
+            fn alias(&self) -> &str {
+                "stub-unattributed"
+            }
+        }
+
+        #[async_trait]
+        impl Memory for UnattributedBackend {
+            fn name(&self) -> &str {
+                "stub-unattributed"
+            }
+
+            async fn store(
+                &self,
+                _key: &str,
+                _content: &str,
+                _category: MemoryCategory,
+                _session_id: Option<&str>,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            async fn store_with_agent(
+                &self,
+                _key: &str,
+                _content: &str,
+                _category: MemoryCategory,
+                _session_id: Option<&str>,
+                _namespace: Option<&str>,
+                _importance: Option<f64>,
+                _agent_id: Option<&str>,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            async fn recall(
+                &self,
+                _query: &str,
+                _limit: usize,
+                _session_id: Option<&str>,
+                _since: Option<&str>,
+                _until: Option<&str>,
+            ) -> Result<Vec<MemoryEntry>> {
+                Ok(self.entries.clone())
+            }
+
+            async fn recall_for_agents(
+                &self,
+                _allowed_agent_ids: &[&str],
+                _query: &str,
+                _limit: usize,
+                _session_id: Option<&str>,
+                _since: Option<&str>,
+                _until: Option<&str>,
+            ) -> Result<Vec<MemoryEntry>> {
+                Ok(self.entries.clone())
+            }
+
+            async fn get(&self, key: &str) -> Result<Option<MemoryEntry>> {
+                Ok(self.entries.iter().find(|e| e.key == key).cloned())
+            }
+
+            async fn get_for_agent(
+                &self,
+                key: &str,
+                _agent_id: &str,
+            ) -> Result<Option<MemoryEntry>> {
+                Ok(self.entries.iter().find(|e| e.key == key).cloned())
+            }
+
+            async fn list(
+                &self,
+                _category: Option<&MemoryCategory>,
+                _session_id: Option<&str>,
+            ) -> Result<Vec<MemoryEntry>> {
+                Ok(self.entries.clone())
+            }
+
+            async fn forget(&self, _key: &str) -> Result<bool> {
+                Ok(false)
+            }
+
+            async fn forget_for_agent(&self, _key: &str, _agent_id: &str) -> Result<bool> {
+                Ok(false)
+            }
+
+            async fn count(&self) -> Result<usize> {
+                Ok(self.entries.len())
+            }
+
+            async fn health_check(&self) -> bool {
+                true
+            }
+        }
+
+        let make_entry = |id: &str, key: &str, agent_id: Option<&str>| MemoryEntry {
+            id: id.to_string(),
+            key: key.to_string(),
+            content: format!("content for {key}"),
+            category: MemoryCategory::Core,
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            session_id: None,
+            score: Some(1.0),
+            namespace: "default".to_string(),
+            importance: None,
+            superseded_by: None,
+            kind: None,
+            pinned: false,
+            tenant_id: None,
+            principal_id: None,
+            agent_id: agent_id.map(str::to_string),
+            agent_alias: None,
+        };
+
+        let backend = Arc::new(UnattributedBackend {
+            entries: vec![
+                make_entry("1", "unattributed-secret", None),
+                make_entry("2", "alpha-own", Some("alpha-uuid")),
+                make_entry("3", "other-agent-secret", Some("gamma-uuid")),
+            ],
+        });
+
+        let wrapper = AgentScopedMemory::new(backend, "alpha-uuid", vec![]);
+
+        let recalled = wrapper
+            .recall("content", 10, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(recalled.len(), 1);
+        assert_eq!(recalled[0].key, "alpha-own");
+
+        let recalled_for = wrapper
+            .recall_for_agents(&["alpha-uuid"], "content", 10, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(recalled_for.len(), 1);
+        assert_eq!(recalled_for[0].key, "alpha-own");
+
+        assert!(
+            wrapper.get("unattributed-secret").await.unwrap().is_none(),
+            "get must not surface unattributed rows"
+        );
+        assert!(
+            wrapper.get("alpha-own").await.unwrap().is_some(),
+            "get must still surface bound agent's attributed row"
+        );
+
+        let listed = wrapper.list(None, None).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key, "alpha-own");
+
+        assert_eq!(wrapper.count().await.unwrap(), 1);
     }
 }

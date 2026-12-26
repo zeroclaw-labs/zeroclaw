@@ -145,8 +145,8 @@ impl std::fmt::Debug for MemoryEntry {
 
 /// Memory kind, orthogonal to [`MemoryCategory`].
 ///
-/// Epic A owns this shared type and storage field. Later epics classify writes
-/// into kinds and use them during recall and context assembly.
+/// This crate owns the shared type and storage field; writers (for example
+/// memory consolidation) classify entries into kinds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryKind {
@@ -238,6 +238,54 @@ pub struct ProceduralMessage {
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+}
+
+/// Search strategy for memory recall.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMode {
+    /// Pure keyword search (FTS5 BM25)
+    Bm25,
+    /// Pure vector/semantic search
+    Embedding,
+    /// Weighted combination of keyword + vector (default)
+    #[default]
+    Hybrid,
+}
+
+/// Parameters for one recall. Wrappers can narrow the scope without
+/// discarding the caller's search strategy or time bounds.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RecallOptions<'a> {
+    pub session_id: Option<&'a str>,
+    pub since: Option<&'a str>,
+    pub until: Option<&'a str>,
+    /// Absent means the backend's configured strategy.
+    pub search_mode: Option<SearchMode>,
+    /// When present, use the same restrictions as [`Memory::recall_for_agents`].
+    pub allowed_agent_ids: Option<&'a [&'a str]>,
+}
+
+impl<'a> RecallOptions<'a> {
+    pub fn new(
+        session_id: Option<&'a str>,
+        since: Option<&'a str>,
+        until: Option<&'a str>,
+    ) -> Self {
+        Self {
+            session_id,
+            since,
+            until,
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn for_agents(mut self, ids: &'a [&'a str]) -> Self {
+        self.allowed_agent_ids = Some(ids);
+        self
+    }
 }
 
 /// Options for storing memory metadata without growing write-method arity.
@@ -343,6 +391,31 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
         since: Option<&str>,
         until: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>>;
+
+    /// Recall with a per-query strategy on backends that support it.
+    /// Fixed-strategy backends and private planes keep their native recall
+    /// path. Always dispatch an agent restriction to the scoped operation.
+    async fn recall_with_options(
+        &self,
+        query: &str,
+        limit: usize,
+        options: RecallOptions<'_>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let RecallOptions {
+            session_id,
+            since,
+            until,
+            allowed_agent_ids,
+            ..
+        } = options;
+        match allowed_agent_ids {
+            Some(ids) => {
+                self.recall_for_agents(ids, query, limit, session_id, since, until)
+                    .await
+            }
+            None => self.recall(query, limit, session_id, since, until).await,
+        }
+    }
 
     /// Get a specific memory by key.
     ///
@@ -532,7 +605,7 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
     }
 
     /// Export every memory row attributed to `agent_alias`, for the agent-
-    /// deletion archive (export-then-delete,). Pairs with
+    /// deletion archive (export-then-delete). Pairs with
     /// [`Self::purge_agent`]: the surface exports these rows to the archive,
     /// then purges. Default: empty (backends without per-agent export).
     async fn export_agent(&self, _agent_alias: &str) -> anyhow::Result<Vec<MemoryEntry>> {
@@ -580,6 +653,19 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
         Ok(())
     }
 
+    /// Retire explicitly selected shared rows owned by `agent_id`. The replacement
+    /// is an active row ID or storage key belonging to the same agent; persist its
+    /// row ID. Reject an ambiguous target or an invalid batch without partial writes.
+    /// A read grant does not authorize this operation.
+    async fn supersede_for_agent(
+        &self,
+        _superseded_ids: &[String],
+        _replacement: &str,
+        _agent_id: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("this memory backend does not support agent-scoped supersession")
+    }
+
     /// Store a procedural "how to" trace from a tool-calling turn.
     ///
     /// Default: no-op. Backends that support procedural storage can override.
@@ -589,6 +675,13 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
         _session_id: Option<&str>,
     ) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Whether a write replaces the row found by an owner-scoped key lookup.
+    /// Opt in only if that row can reuse its slot in each unchanged quota
+    /// scope. Scope counting is independent (see [`Self::count_in_scope`]).
+    fn upserts_by_owner_and_key(&self) -> bool {
+        false
     }
 
     /// Count rows within a namespace/category scope.
@@ -798,8 +891,8 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
     /// Store a memory entry attributed to an explicit agent UUID.
     /// Every backend must implement this explicitly so the agent_id
     /// is never silently dropped at storage time. Backends with
-    /// native agent_id columns (SqliteMemory, PostgresMemory,
-    /// LucidMemory) persist the attribution in SQL; MarkdownMemory
+    /// native agent_id columns (SqliteMemory, PostgresMemory)
+    /// persist the attribution in SQL; MarkdownMemory
     /// attributes via the per-agent directory path; QdrantMemory
     /// persists in the vector payload; NoneMemory is a no-op stub.
     /// `AgentScopedMemory` is the canonical caller.
@@ -846,8 +939,8 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
     /// Look up (or create) the identifier the backend uses to refer
     /// to the agent named by `alias`.
     ///
-    /// Backends with an `agents` table (SqliteMemory, PostgresMemory,
-    /// LucidMemory) return the row's UUID, inserting if absent.
+    /// Backends with an `agents` table (SqliteMemory, PostgresMemory)
+    /// return the row's UUID, inserting if absent.
     /// Backends without (MarkdownMemory, QdrantMemory, NoneMemory)
     /// return the alias verbatim — there is no UUID indirection at
     /// the storage layer, so the alias serves as the agent_id.

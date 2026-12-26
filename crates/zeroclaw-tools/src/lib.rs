@@ -1,8 +1,12 @@
 //! Tool implementations for agent-callable capabilities.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 pub mod attribution;
+mod config_file;
 pub mod helpers;
 pub(crate) mod i18n;
+pub mod identity_history;
 pub mod inventory;
 #[cfg(feature = "tool-microsoft365")]
 pub mod microsoft365;
@@ -71,6 +75,7 @@ pub mod llm_task;
 pub mod mcp_client;
 pub mod mcp_context;
 pub mod mcp_deferred;
+pub mod mcp_oauth;
 pub mod mcp_prompt;
 pub mod mcp_prompts_tool;
 pub mod mcp_protocol;
@@ -97,6 +102,7 @@ pub mod proxy_config;
 #[cfg(feature = "tools-external")]
 pub mod pushover;
 pub mod reaction;
+pub mod read_image;
 #[cfg(feature = "tool-project-intel")]
 pub mod report_template_tool;
 #[cfg(feature = "tool-project-intel")]
@@ -109,6 +115,8 @@ pub mod sessions;
 #[cfg(feature = "tools-external")]
 pub mod text_browser;
 pub mod tool_search;
+pub mod verifiable_intent;
+pub mod verifiable_intent_tool;
 #[cfg(feature = "tools-external")]
 pub mod weather_tool;
 pub mod web_fetch;
@@ -261,4 +269,15 @@ mod session_tool_marker_guard {
             "sessions_current addresses only the caller's own session"
         );
     }
+}
+
+pub mod task_ssh;
+
+#[cfg(all(target_os = "linux", feature = "task-ssh-broker"))]
+pub mod task_ssh_broker;
+
+/// Localized diagnostic for the broker entry point on unsupported platforms.
+#[cfg(not(target_os = "linux"))]
+pub fn unsupported_task_ssh_message() -> String {
+    i18n::get_required_tool_string("tool-ssh-task-unsupported")
 }

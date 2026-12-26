@@ -11,6 +11,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
+use zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS;
 use zeroclaw_api::tool::ToolSpec;
 #[cfg(windows)]
 use zeroclaw_config::platform::native::windows_std_cmd_shell_command;
@@ -20,6 +21,10 @@ const ENDPOINT_PREFIX: &str = "bedrock-runtime";
 /// SigV4 signing service name (AWS uses "bedrock", not "bedrock-runtime").
 const SIGNING_SERVICE: &str = "bedrock";
 const DEFAULT_REGION: &str = "us-east-1";
+
+// Scope a loopback endpoint to one provider construction.
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_BASE_URL: String; }
 
 // ── Authentication ──────────────────────────────────────────────
 
@@ -734,8 +739,11 @@ pub struct BedrockModelProvider {
     region: Option<String>,
     api_url: Option<String>,
     max_tokens: u32,
+    timeout_secs: u64,
     /// Cached SigV4 credentials from `credential_process` (with expiry).
     cred_cache: Mutex<Option<AwsCredentials>>,
+    #[cfg(test)]
+    test_base_url: Option<String>,
 }
 
 /// Typed builder for [`BedrockModelProvider`].
@@ -757,6 +765,7 @@ pub struct BedrockBuilder {
     region: Option<String>,
     api_url: Option<String>,
     max_tokens: Option<u32>,
+    timeout_secs: Option<u64>,
 }
 
 impl BedrockBuilder {
@@ -792,6 +801,14 @@ impl BedrockBuilder {
         self
     }
 
+    /// Override the HTTP request timeout with a positive number of seconds.
+    pub fn timeout_secs(mut self, secs: u64) -> Self {
+        if secs > 0 {
+            self.timeout_secs = Some(secs);
+        }
+        self
+    }
+
     /// Finalize the provider synchronously.
     ///
     /// If `bearer_token` was set, uses it as-is with no ambient probe.
@@ -815,7 +832,10 @@ impl BedrockBuilder {
             max_tokens: self
                 .max_tokens
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_MAX_TOKENS),
+            timeout_secs: self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS),
             cred_cache: Mutex::new(None),
+            #[cfg(test)]
+            test_base_url: TEST_BASE_URL.try_with(Clone::clone).ok(),
         }
     }
 
@@ -837,7 +857,10 @@ impl BedrockBuilder {
             max_tokens: self
                 .max_tokens
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_MAX_TOKENS),
+            timeout_secs: self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS),
             cred_cache: Mutex::new(None),
+            #[cfg(test)]
+            test_base_url: TEST_BASE_URL.try_with(Clone::clone).ok(),
         }
     }
 }
@@ -878,6 +901,7 @@ impl BedrockModelProvider {
             bearer_token: None,
             region: None,
             max_tokens: None,
+            timeout_secs: None,
         }
     }
 
@@ -905,6 +929,11 @@ impl BedrockModelProvider {
     }
 
     fn request_url(&self, region: &str, model_id: &str) -> anyhow::Result<reqwest::Url> {
+        #[cfg(test)]
+        if let Some(base_url) = &self.test_base_url {
+            let uri = format!("{base_url}/model/{model_id}/converse");
+            return reqwest::Url::parse(&uri).map_err(Into::into);
+        }
         let uri = self.api_url.as_ref().map_or_else(
             || Self::endpoint_url(region, model_id),
             |base| format!("{base}/model/{model_id}/converse"),
@@ -1230,38 +1259,32 @@ impl BedrockModelProvider {
             )
         );
 
-        while let Some(start) = remaining.find("[IMAGE:") {
+        while let Some((text_before, after)) = remaining.split_once("[IMAGE:") {
             // Add any text before the marker
-            let text_before = &remaining[..start];
             if !text_before.trim().is_empty() {
                 blocks.push(ContentBlock::Text(TextBlock {
                     text: text_before.to_string(),
                 }));
             }
 
-            let after = &remaining[start + 7..]; // skip "[IMAGE:"
-            if let Some(end) = after.find(']') {
-                let src = &after[..end];
-                remaining = &after[end + 1..];
+            if let Some((src, after_marker)) = after.split_once(']') {
+                remaining = after_marker;
 
                 // Only handle data URIs (base64 encoded images)
                 if let Some(rest) = src.strip_prefix("data:")
-                    && let Some(semi) = rest.find(';')
+                    && let Some((mime, after_semi)) = rest.split_once(';')
+                    && let Some(b64) = after_semi.strip_prefix("base64,")
                 {
-                    let mime = &rest[..semi];
-                    let after_semi = &rest[semi + 1..];
-                    if let Some(b64) = after_semi.strip_prefix("base64,") {
-                        let format = Self::image_format_for_mime(mime);
-                        blocks.push(ContentBlock::Image(ImageWrapper {
-                            image: ImageBlock {
-                                format: format.to_string(),
-                                source: ImageSource {
-                                    bytes: b64.to_string(),
-                                },
+                    let format = Self::image_format_for_mime(mime);
+                    blocks.push(ContentBlock::Image(ImageWrapper {
+                        image: ImageBlock {
+                            format: format.to_string(),
+                            source: ImageSource {
+                                bytes: b64.to_string(),
                             },
-                        }));
-                        continue;
-                    }
+                        },
+                    }));
+                    continue;
                 }
                 // Non-data-uri image: just include as text reference
                 blocks.push(ContentBlock::Text(TextBlock {
@@ -1515,6 +1538,7 @@ impl BedrockModelProvider {
             output_tokens: u.output_tokens,
             cached_input_tokens: None,
             cache_creation_input_tokens: None,
+            ..Default::default()
         });
 
         if let Some(output) = response.output
@@ -1578,6 +1602,7 @@ impl BedrockModelProvider {
         auth: &BedrockAuth,
         model: &str,
         request_body: &ConverseRequest,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
     ) -> anyhow::Result<ConverseResponse> {
         let payload = serde_json::to_vec(request_body)?;
 
@@ -1614,21 +1639,25 @@ impl BedrockModelProvider {
             }
         }
 
+        let client = match budget {
+            Some(_) => crate::bounded::timeout_client("model_provider.bedrock", self.timeout_secs)?,
+            None => self.http_client()?,
+        };
         let response: reqwest::Response = match auth {
             BedrockAuth::BearerToken(token) => {
                 let region = self.region.clone().unwrap_or_else(Self::resolve_region);
                 let url = self.request_url(&region, model)?;
 
-                self.http_client()?
+                let request = client
                     .post(url)
                     .header("content-type", "application/json")
                     .header("Authorization", format!("Bearer {token}"))
-                    .body(payload)
-                    .send()
-                    .await?
+                    .body(payload);
+                crate::bounded::send(request, budget, None).await?
             }
             BedrockAuth::SigV4(credentials) => {
-                let url = self.request_url(&credentials.region, model)?;
+                let region = self.region.as_deref().unwrap_or(&credentials.region);
+                let url = self.request_url(region, model)?;
                 let prefix = url
                     .path()
                     .rsplit_once("/model/")
@@ -1666,8 +1695,7 @@ impl BedrockModelProvider {
                     &now,
                 );
 
-                let mut request = self
-                    .http_client()?
+                let mut request = client
                     .post(url)
                     .header("content-type", "application/json")
                     .header("x-amz-date", &amz_date)
@@ -1677,7 +1705,7 @@ impl BedrockModelProvider {
                     request = request.header("x-amz-security-token", session_token);
                 }
 
-                request.body(payload).send().await?
+                crate::bounded::send(request.body(payload), budget, None).await?
             }
         };
 
@@ -1692,95 +1720,17 @@ impl BedrockModelProvider {
 
 // ── ModelProvider trait implementation ───────────────────────────────
 
-#[async_trait]
-impl ModelProvider for BedrockModelProvider {
-    fn capabilities(&self) -> ProviderCapabilities {
-        ProviderCapabilities {
-            native_tool_calling: true,
-            vision: true,
-            prompt_caching: false,
-            extended_thinking: true,
-        }
-    }
-
-    fn supports_native_tools(&self) -> bool {
-        true
-    }
-
-    fn convert_tools(&self, tools: &[ToolSpec]) -> ToolsPayload {
-        let tool_values: Vec<serde_json::Value> = tools
-            .iter()
-            .map(|t| {
-                serde_json::json!({
-                    "toolSpec": {
-                        "name": t.name,
-                        "description": t.description,
-                        "inputSchema": { "json": t.parameters }
-                    }
-                })
-            })
-            .collect();
-        ToolsPayload::Anthropic { tools: tool_values }
-    }
-
-    async fn chat_with_system(
-        &self,
-        system_prompt: Option<&str>,
-        message: &str,
-        model: &str,
-        temperature: Option<f64>,
-    ) -> anyhow::Result<String> {
-        let auth = self.resolve_auth().await?;
-
-        let supports_caching = bedrock_model_supports_prompt_caching(model);
-        let system = system_prompt.map(|text| {
-            let mut blocks = vec![SystemBlock::Text(TextBlock {
-                text: text.to_string(),
-            })];
-            if supports_caching && Self::should_cache_system(text) {
-                blocks.push(SystemBlock::CachePoint(CachePointWrapper {
-                    cache_point: CachePoint::default_cache(),
-                }));
-            }
-            blocks
-        });
-
-        let mut messages = vec![ConverseMessage {
-            role: "user".to_string(),
-            content: Self::parse_user_content_blocks(message),
-        }];
-        Self::sanitize_empty_content_blocks(&mut messages);
-
-        let request = ConverseRequest {
-            system,
-            messages,
-            inference_config: Some(InferenceConfig {
-                max_tokens: self.max_tokens,
-                temperature,
-            }),
-            tool_config: None,
-            additional_model_request_fields: None,
-        };
-
-        let response = self.send_converse_request(&auth, model, &request).await?;
-
-        Self::parse_converse_response(response).text.ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                "bedrock: empty text in response"
-            );
-            anyhow::Error::msg("No response from Bedrock")
-        })
-    }
-
-    async fn chat(
+impl BedrockModelProvider {
+    async fn chat_inner(
         &self,
         request: ProviderChatRequest<'_>,
         model: &str,
         temperature: Option<f64>,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
     ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
         let auth = self.resolve_auth().await?;
 
         let (system_blocks, mut converse_messages) = Self::convert_messages(request.messages);
@@ -1873,10 +1823,117 @@ impl ModelProvider for BedrockModelProvider {
         };
 
         let response = self
-            .send_converse_request(&auth, model, &converse_request)
+            .send_converse_request(&auth, model, &converse_request, budget)
             .await?;
 
         Ok(Self::parse_converse_response(response))
+    }
+}
+
+#[async_trait]
+impl ModelProvider for BedrockModelProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            native_tool_calling: true,
+            vision: true,
+            prompt_caching: false,
+            extended_thinking: true,
+        }
+    }
+
+    fn supports_native_tools(&self) -> bool {
+        true
+    }
+
+    fn convert_tools(&self, tools: &[ToolSpec]) -> ToolsPayload {
+        let tool_values: Vec<serde_json::Value> = tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "toolSpec": {
+                        "name": t.name,
+                        "description": t.description,
+                        "inputSchema": { "json": t.parameters }
+                    }
+                })
+            })
+            .collect();
+        ToolsPayload::Anthropic { tools: tool_values }
+    }
+
+    async fn chat_with_system(
+        &self,
+        system_prompt: Option<&str>,
+        message: &str,
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        let auth = self.resolve_auth().await?;
+
+        let supports_caching = bedrock_model_supports_prompt_caching(model);
+        let system = system_prompt.map(|text| {
+            let mut blocks = vec![SystemBlock::Text(TextBlock {
+                text: text.to_string(),
+            })];
+            if supports_caching && Self::should_cache_system(text) {
+                blocks.push(SystemBlock::CachePoint(CachePointWrapper {
+                    cache_point: CachePoint::default_cache(),
+                }));
+            }
+            blocks
+        });
+
+        let mut messages = vec![ConverseMessage {
+            role: "user".to_string(),
+            content: Self::parse_user_content_blocks(message),
+        }];
+        Self::sanitize_empty_content_blocks(&mut messages);
+
+        let request = ConverseRequest {
+            system,
+            messages,
+            inference_config: Some(InferenceConfig {
+                max_tokens: self.max_tokens,
+                temperature,
+            }),
+            tool_config: None,
+            additional_model_request_fields: None,
+        };
+
+        let response = self
+            .send_converse_request(&auth, model, &request, None)
+            .await?;
+
+        Self::parse_converse_response(response).text.ok_or_else(|| {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                "bedrock: empty text in response"
+            );
+            anyhow::Error::msg("No response from Bedrock")
+        })
+    }
+
+    async fn chat(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        self.chat_inner(request, model, temperature, None).await
+    }
+
+    async fn chat_with_attempt_budget(
+        &self,
+        request: crate::traits::ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<crate::traits::ChatResponse> {
+        self.chat_inner(request, model, temperature, Some(budget))
+            .await
     }
 
     async fn warmup(&self) -> anyhow::Result<()> {
@@ -2079,7 +2136,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the env lock serializes tests that change process environment, across awaits"
+    )]
     async fn chat_honors_disabled_ec2_metadata() {
         let _env_lock = env_lock();
         let dir = tempfile::tempdir().unwrap();
@@ -2094,10 +2154,12 @@ mod tests {
             http_timeouts: Default::default(),
             alias: "test".to_string(),
             auth: None,
-            max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
             region: None,
             api_url: None,
+            max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: BASELINE_TIMEOUT_SECS,
             cred_cache: Mutex::new(None),
+            test_base_url: None,
         };
         let result = model_provider
             .chat_with_system(None, "hello", "anthropic.claude-sonnet-4-6", Some(0.7))
@@ -2111,7 +2173,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the env lock serializes tests that change process environment, across awaits"
+    )]
     async fn environment_credentials_precede_disabled_imds() {
         let _env_lock = env_lock();
         let _ak = EnvGuard::set("AWS_ACCESS_KEY_ID", Some("FROM_ENV_WHILE_IMDS_DISABLED"));
@@ -2821,10 +2886,12 @@ mod tests {
             http_timeouts: Default::default(),
             alias: "test".to_string(),
             auth: None,
-            max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
             region: None,
             api_url: None,
+            max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: BASELINE_TIMEOUT_SECS,
             cred_cache: Mutex::new(None),
+            test_base_url: None,
         };
         let result = model_provider.warmup().await;
         assert!(result.is_ok());
@@ -2836,10 +2903,12 @@ mod tests {
             http_timeouts: Default::default(),
             alias: "test".to_string(),
             auth: None,
-            max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
             region: None,
             api_url: None,
+            max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: BASELINE_TIMEOUT_SECS,
             cred_cache: Mutex::new(None),
+            test_base_url: None,
         };
         let caps = model_provider.capabilities();
         assert!(caps.native_tool_calling);
@@ -3200,10 +3269,12 @@ credential_process=some-command
             http_timeouts: Default::default(),
             alias: "test".to_string(),
             auth: None,
-            max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
             region: None,
             api_url: None,
+            max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: BASELINE_TIMEOUT_SECS,
             cred_cache: Mutex::new(None),
+            test_base_url: None,
         };
         assert!(model_provider.cached_credentials().is_none());
     }
@@ -3215,10 +3286,12 @@ credential_process=some-command
             http_timeouts: Default::default(),
             alias: "test".to_string(),
             auth: None,
-            max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
             region: None,
             api_url: None,
+            max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: BASELINE_TIMEOUT_SECS,
             cred_cache: Mutex::new(Some(make_creds(Some(future)))),
+            test_base_url: None,
         };
         let cached = model_provider.cached_credentials();
         assert!(cached.is_some());
@@ -3232,10 +3305,12 @@ credential_process=some-command
             http_timeouts: Default::default(),
             alias: "test".to_string(),
             auth: None,
-            max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
             region: None,
             api_url: None,
+            max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: BASELINE_TIMEOUT_SECS,
             cred_cache: Mutex::new(Some(make_creds(Some(past)))),
+            test_base_url: None,
         };
         assert!(model_provider.cached_credentials().is_none());
     }
@@ -3247,13 +3322,114 @@ credential_process=some-command
             http_timeouts: Default::default(),
             alias: "test".to_string(),
             auth: None,
-            max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
             region: None,
             api_url: None,
+            max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: BASELINE_TIMEOUT_SECS,
             cred_cache: Mutex::new(None),
+            test_base_url: None,
         };
         assert!(model_provider.cached_credentials().is_none());
         model_provider.cache_credentials(&make_creds(Some(future)));
         assert!(model_provider.cached_credentials().is_some());
+    }
+
+    #[test]
+    fn builder_defaults_to_baseline_timeout_and_ignores_zero() {
+        let builder = || BedrockModelProvider::builder("test").bearer_token("test-token");
+        assert_eq!(builder().build().timeout_secs, BASELINE_TIMEOUT_SECS);
+        assert_eq!(
+            builder().timeout_secs(0).build().timeout_secs,
+            BASELINE_TIMEOUT_SECS
+        );
+        assert_eq!(builder().timeout_secs(300).build().timeout_secs, 300);
+        assert_eq!(
+            builder()
+                .timeout_secs(300)
+                .timeout_secs(0)
+                .build()
+                .timeout_secs,
+            300
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_obeys_configured_timeout() {
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/model/test-model/converse"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                        "stopReason": "end_turn"
+                    }))
+                    .set_delay(Duration::from_secs(3)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = TEST_BASE_URL.sync_scope(server.uri(), || {
+            BedrockModelProvider::builder("test")
+                .bearer_token("test-token")
+                .timeout_secs(1)
+                .build()
+        });
+        let error = provider
+            .simple_chat("hello", "test-model", None)
+            .await
+            .expect_err("one-second timeout should fire before the mock response");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected request timeout, got {error:#}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod attempt_budget_tests {
+    use super::*;
+    use crate::bounded::tests as fixture;
+
+    #[tokio::test]
+    async fn bedrock_shares_budget_across_calls() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(200, fixture::BEDROCK_OK),
+            fixture::Reply::json(200, fixture::BEDROCK_OK),
+        ])
+        .await;
+        let provider = BedrockModelProvider::builder("fixture")
+            .bearer_token("fixture-key")
+            .build();
+        fixture::assert_two_requests(&provider, &server).await;
+    }
+    #[tokio::test]
+    async fn sigv4_generation_uses_the_shared_transport_budget() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(200, fixture::BEDROCK_OK),
+            fixture::Reply::json(200, fixture::BEDROCK_OK),
+        ])
+        .await;
+        let creds = AwsCredentials {
+            access_key_id: "fixture-key".into(),
+            secret_access_key: "fixture-secret".into(),
+            session_token: None,
+            region: "us-east-1".into(),
+            expires_at: None,
+        };
+        let mut provider = BedrockModelProvider::builder("fixture")
+            .bearer_token("fixture-key")
+            .build();
+        provider.cache_credentials(&creds);
+        provider.auth = Some(BedrockAuth::SigV4(creds));
+        fixture::assert_two_requests(&provider, &server).await;
     }
 }

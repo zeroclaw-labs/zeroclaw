@@ -8,6 +8,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use zeroclaw_config::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
 use zeroclaw_memory::{Memory, MemoryCategory, SqliteMemory};
 
+#[path = "common/install_config_backed.rs"]
+mod install_config_backed;
+
 // Unique sentinel that exists ONLY in the planted Conversation entry: it must
 // not appear in the cron prompt or any system prompt. If it surfaces in the
 // captured request body, the only path it could have taken is the engine's
@@ -38,6 +41,7 @@ async fn spawn_mock_provider() -> (SocketAddr, CapturedBodies) {
 
 #[tokio::test]
 async fn scheduled_run_does_not_leak_conversation_memory_into_provider_request() {
+    install_config_backed::install();
     let tmp = TempDir::new().unwrap();
     let workspace_dir = tmp.path().join("workspace");
     tokio::fs::create_dir_all(&workspace_dir).await.unwrap();

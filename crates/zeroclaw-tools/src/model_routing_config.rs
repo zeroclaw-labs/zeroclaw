@@ -10,8 +10,8 @@ use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::schema::{ClassificationRule, Config, DelegateTargetConfig, ModelRouteConfig};
 use zeroclaw_providers::ProviderDispatch;
 
-const DEFAULT_AGENT_MAX_DEPTH: u32 = 3;
-const DEFAULT_AGENT_MAX_ITERATIONS: usize = 10;
+const DEFAULT_AGENT_MAX_DEPTH: u32 = zeroclaw_config::runtime_defaults::MAX_DELEGATION_DEPTH;
+const DEFAULT_AGENT_MAX_ITERATIONS: usize = zeroclaw_config::runtime_defaults::MAX_TOOL_ITERATIONS;
 const SCENARIO_REQUIRED_STRING_FIELDS: [&str; 2] = ["hint", "model_ref"];
 
 /// Why a model probe failed.
@@ -80,6 +80,116 @@ impl std::fmt::Display for ProbeFailure {
     }
 }
 
+/// Test-only stand-in for the provider probe, keyed by config path so
+/// concurrently running tests do not take each other's gate. An armed gate
+/// holds the probe of the next `set_default` on that config until the test
+/// releases it, so a test can act inside the probe window without a network
+/// endpoint. Inert unless armed.
+#[cfg(test)]
+mod test_probe_gate {
+    use super::ProbeFailure;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use tokio::sync::oneshot;
+
+    /// How the held probe ends. Dropping the sender lets it pass.
+    pub(super) enum Release {
+        Reject,
+        Panic,
+    }
+
+    struct Armed {
+        reached: oneshot::Sender<()>,
+        release: oneshot::Receiver<Release>,
+    }
+
+    static GATES: Mutex<Option<HashMap<PathBuf, Armed>>> = Mutex::new(None);
+
+    pub(super) struct Gate {
+        /// Fires when the probe reaches the gate.
+        pub(super) reached: oneshot::Receiver<()>,
+        pub(super) release: oneshot::Sender<Release>,
+    }
+
+    pub(super) fn arm(config_path: &Path) -> Gate {
+        let (reached_tx, reached) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        GATES
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(
+                config_path.to_path_buf(),
+                Armed {
+                    reached: reached_tx,
+                    release: release_rx,
+                },
+            );
+        Gate { reached, release }
+    }
+
+    /// The outcome of a held probe, or `None` when no gate is armed.
+    pub(super) async fn hold(config_path: &Path) -> Option<Result<(), ProbeFailure>> {
+        let armed = GATES
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|gates| gates.remove(config_path))?;
+        let _ = armed.reached.send(());
+        match armed.release.await {
+            Err(_) => Some(Ok(())),
+            Ok(Release::Reject) => Some(Err(ProbeFailure::Construction {
+                model: None,
+                error: anyhow::Error::msg("rejected by the test probe gate"),
+            })),
+            Ok(Release::Panic) => panic!("test probe gate: probe panicked"),
+        }
+    }
+}
+
+/// Aliases a `set_default` call in this process has written and is still
+/// verifying, by config file: from its first write to the end of its probe
+/// and any rollback.
+static ALIASES_BEING_VERIFIED: std::sync::Mutex<
+    std::collections::BTreeSet<(std::path::PathBuf, String)>,
+> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// One `set_default` call's claim on its alias. An overlapping call on the
+/// same alias would take this call's unvalidated value for the previous one
+/// and could restore it after both probes fail, so it is refused instead.
+/// Dropping the claim releases it, whether the call returns, panics or is
+/// cancelled.
+struct AliasBeingVerified {
+    key: (std::path::PathBuf, String),
+}
+
+impl AliasBeingVerified {
+    fn claim(config_path: &std::path::Path, provider_name: &str) -> anyhow::Result<Self> {
+        let key = (config_path.to_path_buf(), provider_name.to_string());
+        let claimed = ALIASES_BEING_VERIFIED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone());
+        if !claimed {
+            anyhow::bail!(
+                "A change to '{provider_name}' is still being verified; try again once it \
+                 finishes."
+            );
+        }
+        Ok(Self { key })
+    }
+}
+
+impl Drop for AliasBeingVerified {
+    fn drop(&mut self) {
+        ALIASES_BEING_VERIFIED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
+
 pub struct ModelRoutingConfigTool {
     config: crate::llm_task::ModelConfigResolver,
     security: Arc<SecurityPolicy>,
@@ -108,8 +218,13 @@ impl ModelRoutingConfigTool {
     }
 
     fn load_config_without_env(&self) -> anyhow::Result<Config> {
+        let contents = self.read_config_text()?;
+        self.parse_config_text(&contents)
+    }
+
+    fn read_config_text(&self) -> anyhow::Result<String> {
         let config = (self.config)();
-        let contents = fs::read_to_string(&config.config_path).map_err(|error| {
+        fs::read_to_string(&config.config_path).map_err(|error| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -124,10 +239,14 @@ impl ModelRoutingConfigTool {
                 "Failed to read config file {}: {error}",
                 config.config_path.display()
             ))
-        })?;
+        })
+    }
 
+    /// The strict load of `contents`, the text of `config.toml`.
+    fn parse_config_text(&self, contents: &str) -> anyhow::Result<Config> {
+        let config = (self.config)();
         let mut parsed =
-            zeroclaw_config::migration::migrate_to_current(&contents).map_err(|error| {
+            zeroclaw_config::migration::migrate_to_current(contents).map_err(|error| {
                 ::zeroclaw_log::record!(
                     ERROR,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -680,7 +799,14 @@ impl ModelRoutingConfigTool {
             ));
         }
 
-        let mut cfg = self.load_config_without_env()?;
+        // This load-modify-save serializes with the process's other config
+        // writers, which commit under the same lock. It is released before
+        // the probe: holding it across a network call would stall every
+        // config write for as long as the provider takes to answer.
+        let config_write_lock = zeroclaw_config::write_lock::shared_config_write_lock();
+        let save_guard = config_write_lock.lock().await;
+        let contents = self.read_config_text()?;
+        let mut cfg = self.parse_config_text(&contents)?;
 
         let provider_name = match &provider_update {
             MaybeSet::Set(reference) => reference.clone(),
@@ -697,6 +823,8 @@ impl ModelRoutingConfigTool {
                 "tool-model-routing-config-error-provider-clear",
             )),
         };
+        let _verifying = AliasBeingVerified::claim(&cfg.config_path, &provider_name)?;
+        drop(save_guard);
         let active_agent = cfg.resolved_runtime_agent_alias().map(str::to_owned);
         if matches!(model_update, MaybeSet::Unset) && matches!(temperature_update, MaybeSet::Unset)
         {
@@ -707,7 +835,6 @@ impl ModelRoutingConfigTool {
                 )
             );
         }
-        let previous_model = cfg.resolve_model_id(&provider_name);
         zeroclaw_config::provider_registry::editor::update(&mut cfg, |registry| {
             let selected = registry
                 .models
@@ -768,16 +895,13 @@ impl ModelRoutingConfigTool {
                     .unwrap_or("environment-effective model");
                 let probe_error = zeroclaw_providers::sanitize_api_error(&failure.to_string());
                 if failure.is_fatal() {
-                    let rollback = crate::i18n::get_required_tool_string_with_args(
-                        "tool-model-routing-config-reverted",
-                        &[("model", previous_model.as_deref().unwrap_or("(none)"))],
+                    let message = crate::i18n::get_required_tool_string_with_args(
+                        "tool-model-routing-config-probe-failed",
+                        &[("model", model_name), ("error", &probe_error)],
                     );
                     return Ok(ToolResult {
                         success: false,
-                        output: format!(
-                            "Model '{model_name}' is not available: {probe_error}. {rollback}",
-                        )
-                        .into(),
+                        output: message.into(),
                         error: Some(probe_error),
                     });
                 }
@@ -796,7 +920,13 @@ impl ModelRoutingConfigTool {
             }
         };
 
-        cfg.save().await?;
+        // Probe before publishing. A concurrent editor wins over this stale candidate.
+        let _save_guard = config_write_lock.lock().await;
+        anyhow::ensure!(
+            self.read_config_text()? == contents,
+            crate::i18n::get_required_tool_string("tool-model-routing-config-probe-conflict")
+        );
+        cfg.save_dirty().await?;
         Ok(ToolResult {
             success: true,
             output: serde_json::to_string_pretty(&json!({
@@ -857,6 +987,11 @@ impl ModelRoutingConfigTool {
         cfg: &Config,
         provider_name: &str,
     ) -> Result<ModelProbeOutcome, ProbeFailure> {
+        #[cfg(test)]
+        if let Some(outcome) = test_probe_gate::hold(&cfg.config_path).await {
+            return outcome.map(|()| ModelProbeOutcome::Verified);
+        }
+
         // Resolve alias identity, endpoint, credentials, and runtime options
         // from the effective post-reload view of what was just saved — disk
         // decrypted, then the `ZEROCLAW_*` layer applied on top — rather than
@@ -1785,6 +1920,63 @@ mod tests {
             zeroclaw_api::schema::SchemaCleanr::clean_for_openai((*spec.parameters).clone());
         let anthropic =
             zeroclaw_api::schema::SchemaCleanr::clean_for_anthropic((*spec.parameters).clone());
+        let gemini =
+            zeroclaw_api::schema::SchemaCleanr::clean_for_gemini((*spec.parameters).clone());
+
+        assert_eq!(gemini["type"], "object");
+        assert!(gemini.get("properties").is_some());
+        assert_eq!(
+            zeroclaw_api::schema::SchemaCleanr::clean_for_gemini(gemini.clone()),
+            gemini,
+            "cleaning for Gemini must be idempotent"
+        );
+        fn assert_no_unsupported_gemini_keywords(value: &serde_json::Value, path: &str) {
+            if let Some(obj) = value.as_object() {
+                for (key, child) in obj {
+                    assert!(
+                        ![
+                            "if",
+                            "then",
+                            "else",
+                            "dependentRequired",
+                            "dependentSchemas",
+                            "dependencies",
+                            "additionalProperties",
+                        ]
+                        .contains(&key.as_str()),
+                        "unexpected Gemini-unsupported keyword {key} at {path}"
+                    );
+                    if ["allOf", "anyOf", "oneOf"].contains(&key.as_str())
+                        && let Some(items) = child.as_array()
+                    {
+                        assert!(!items.is_empty(), "empty combinator {key} left at {path}");
+                        for (idx, item) in items.iter().enumerate() {
+                            assert!(
+                                item.as_object().is_none_or(|m| !m.is_empty()),
+                                "empty subschema left in {key}[{idx}] at {path}"
+                            );
+                        }
+                    }
+                    if key == "properties"
+                        && let Some(props) = child.as_object()
+                    {
+                        for (prop_name, prop_schema) in props {
+                            assert_no_unsupported_gemini_keywords(
+                                prop_schema,
+                                &format!("{path}.properties.{prop_name}"),
+                            );
+                        }
+                        continue;
+                    }
+                    assert_no_unsupported_gemini_keywords(child, &format!("{path}.{key}"));
+                }
+            } else if let Some(items) = value.as_array() {
+                for (idx, item) in items.iter().enumerate() {
+                    assert_no_unsupported_gemini_keywords(item, &format!("{path}[{idx}]"));
+                }
+            }
+        }
+        assert_no_unsupported_gemini_keywords(&gemini, "$");
 
         for schema in [spec.parameters.as_ref(), &openai, &anthropic] {
             assert_eq!(schema["type"], "object");
@@ -4241,8 +4433,8 @@ preset = "chat.shared"
             "the rejection status must reach the operator: {output}"
         );
         assert!(
-            output.contains("Reverted to 'gpt-known'"),
-            "the result must report the restored model: {output}"
+            output.contains("No changes were saved"),
+            "the result must report the rejected update: {output}"
         );
         assert!(
             result.error.is_some(),
@@ -4256,6 +4448,325 @@ preset = "chat.shared"
             "rollback must restore the previous model on disk, not keep the rejected one"
         );
         assert_eq!(after.model.as_deref(), Some("gpt-known"));
+    }
+
+    /// An endpoint that rejects every model, `delay` after the request: the
+    /// window in which another writer can save while the probe is pending.
+    async fn mount_slow_model_not_found(server: &wiremock::MockServer, delay: std::time::Duration) {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_delay(delay)
+                    .set_body_json(serde_json::json!({
+                        "error": {
+                            "message": "The model `gpt-missing` does not exist or you do not have access to it.",
+                            "type": "invalid_request_error",
+                            "param": "model",
+                            "code": "model_not_found"
+                        }
+                    })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// Save an alias whose model `set_default` will try to replace, keyed and
+    /// pointed at `server` so the probe reaches it.
+    async fn seed_probed_alias(
+        base: &Config,
+        server: &wiremock::MockServer,
+        alias: &str,
+    ) -> Arc<Config> {
+        let mut saved = base.clone();
+        {
+            let entry = saved.providers.models.ensure("openai", alias).unwrap();
+            entry.api_key = Some("sk-test-key".to_string());
+            entry.model = Some("gpt-known".to_string());
+            entry.uri = Some(format!("{}/v1", server.uri()));
+        }
+        saved.save().await.unwrap();
+        Arc::new(saved)
+    }
+
+    /// Wait until the probe reaches `server`. Bounded, so a probe that went
+    /// elsewhere fails the test instead of hanging it.
+    async fn wait_for_probe_request(server: &wiremock::MockServer) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let seen = server
+                    .received_requests()
+                    .await
+                    .map_or(0, |requests| requests.len());
+                if seen >= 1 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the probe reaches the mock endpoint");
+    }
+
+    /// Another config writer in this process, writing the way the gateway and
+    /// RPC commits do: under the shared config write lock, saving only the
+    /// path it changed.
+    async fn set_prop_as_another_writer(tmp: &TempDir, path: &str, value: &str) {
+        let _commit = zeroclaw_config::write_lock::shared_config_write_lock()
+            .lock_owned()
+            .await;
+        let cfg_path = tmp.path().join("config.toml");
+        let contents = tokio::fs::read_to_string(&cfg_path).await.unwrap();
+        let mut other = zeroclaw_config::migration::migrate_to_current(&contents).unwrap();
+        other.config_path = cfg_path.clone();
+        other.data_dir = tmp.path().join("data");
+        other.loaded_from = Some(cfg_path);
+        if let Some(reference) = path
+            .strip_prefix("providers.models.")
+            .and_then(|name| name.strip_suffix(".model"))
+        {
+            zeroclaw_config::provider_registry::editor::update(&mut other, |registry| {
+                let zeroclaw_config::provider_registry::ModelDefinition::Chat(model) = registry
+                    .models
+                    .get_mut(&zeroclaw_config::provider_registry::ModelRef::from(
+                        reference,
+                    ))
+                    .unwrap()
+                else {
+                    panic!("expected chat model")
+                };
+                model.model = Some(value.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        } else {
+            other.set_prop_persistent(path, value).unwrap();
+        }
+        other.save_dirty().await.unwrap();
+    }
+
+    /// A probe can take as long as the provider takes to answer. A config
+    /// write another component saves in that window must survive the
+    /// rollback: the rollback undoes what this call wrote, not the file.
+    #[tokio::test]
+    async fn set_default_rollback_keeps_a_config_write_made_during_the_probe() {
+        let _env_guard = env_override_test_lock().await;
+        // The proxy_config tests route `model_provider.openai` through a
+        // proxy while they run; the probe must reach the mock endpoint.
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        const ALIAS: &str = "rollback_concurrent_write_case";
+        let server = wiremock::MockServer::start().await;
+        mount_slow_model_not_found(&server, std::time::Duration::from_millis(1000)).await;
+        let saved = Box::pin(seed_probed_alias(
+            &*Box::pin(test_config(&tmp)).await,
+            &server,
+            ALIAS,
+        ))
+        .await;
+        let tool = ModelRoutingConfigTool::new(saved, test_security());
+
+        // Keep the config-loading writer out of join!'s inline future state.
+        let other_writer = Box::pin(async {
+            wait_for_probe_request(&server).await;
+            Box::pin(set_prop_as_another_writer(
+                &tmp,
+                "runtime.docker.cpu_limit",
+                "2.5",
+            ))
+            .await;
+            let written = std::fs::read_to_string(&cfg_path).unwrap();
+            assert!(
+                written.contains("cpu_limit")
+                    && written.contains("gpt-known")
+                    && !written.contains("gpt-missing"),
+                "precondition: the other write landed while the probe was pending:\n{written}"
+            );
+        });
+        let (result, ()) = tokio::join!(
+            tool.execute(json!({
+                "action": "set_default",
+                "model_provider": format!("openai.{ALIAS}"),
+                "model": "gpt-missing"
+            })),
+            other_writer
+        );
+
+        let result = result.unwrap();
+        assert!(!result.success, "the probe must fail: {result:?}");
+        assert!(
+            result.output.contains("No changes were saved"),
+            "{result:?}"
+        );
+        assert_eq!(
+            read_saved_provider_entry(&cfg_path, "openai", ALIAS)
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("gpt-known")
+        );
+        let after = std::fs::read_to_string(&cfg_path).unwrap();
+        let reloaded = zeroclaw_config::migration::migrate_to_current(&after).unwrap();
+        assert_eq!(
+            reloaded.runtime.docker.cpu_limit,
+            Some(2.5),
+            "the rollback reverted a config write made during the probe:\n{after}"
+        );
+    }
+
+    /// When another writer sets the same model during the probe, that value
+    /// is no longer this call's to undo.
+    #[tokio::test]
+    async fn set_default_rollback_keeps_another_writers_model_for_the_same_alias() {
+        let _env_guard = env_override_test_lock().await;
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        const ALIAS: &str = "rollback_same_key_case";
+        let server = wiremock::MockServer::start().await;
+        mount_slow_model_not_found(&server, std::time::Duration::from_millis(1000)).await;
+        let saved = Box::pin(seed_probed_alias(
+            &*Box::pin(test_config(&tmp)).await,
+            &server,
+            ALIAS,
+        ))
+        .await;
+        let tool = ModelRoutingConfigTool::new(saved, test_security());
+
+        // Keep the config-loading writer out of join!'s inline future state.
+        let other_writer = Box::pin(async {
+            wait_for_probe_request(&server).await;
+            Box::pin(set_prop_as_another_writer(
+                &tmp,
+                &format!("providers.models.openai.{ALIAS}.model"),
+                "gpt-operator",
+            ))
+            .await;
+        });
+        let (result, ()) = tokio::join!(
+            tool.execute(json!({
+                "action": "set_default",
+                "model_provider": format!("openai.{ALIAS}"),
+                "model": "gpt-missing"
+            })),
+            other_writer
+        );
+
+        let result = result.unwrap();
+        assert!(!result.success, "the probe must fail: {result:?}");
+        assert!(
+            !result.output.contains("Reverted to"),
+            "nothing was reverted: {result:?}"
+        );
+        assert!(
+            result.output.contains("No changes were saved"),
+            "{result:?}"
+        );
+        assert_eq!(
+            read_saved_provider_entry(&cfg_path, "openai", ALIAS)
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("gpt-operator")
+        );
+    }
+
+    /// The save is a read-modify-write of the whole file, so it waits for any
+    /// other writer that holds the shared config write lock.
+    #[tokio::test]
+    async fn set_default_does_not_save_while_another_writer_holds_the_write_lock() {
+        let _env_guard = env_override_test_lock().await;
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        let tool = ModelRoutingConfigTool::new(test_config(&tmp).await, test_security());
+        let before = std::fs::read_to_string(&cfg_path).unwrap();
+
+        let lock = zeroclaw_config::write_lock::shared_config_write_lock();
+        let held = lock.lock().await;
+        let (result, ()) = tokio::join!(
+            tool.execute(json!({
+                "action": "set_default",
+                "model_provider": "chat.fixture",
+                "model": "gpt-held"
+            })),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                assert_eq!(
+                    std::fs::read_to_string(&cfg_path).unwrap(),
+                    before,
+                    "set_default saved while another writer held the config write lock"
+                );
+                drop(held);
+            }
+        );
+
+        let result = result.unwrap();
+        assert!(result.success, "{result:?}");
+        assert_eq!(
+            read_saved_provider_entry(&cfg_path, "chat", "fixture")
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("gpt-held")
+        );
+    }
+
+    /// Another writer can hold the lock while the probe fails. No candidate may be visible.
+    #[tokio::test]
+    async fn set_default_rollback_does_not_save_while_another_writer_holds_the_write_lock() {
+        let _env_guard = env_override_test_lock().await;
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        const ALIAS: &str = "rollback_write_lock_case";
+        let server = wiremock::MockServer::start().await;
+        mount_slow_model_not_found(&server, std::time::Duration::from_millis(200)).await;
+        // Boxed: both futures hold a whole `Config`, which an unoptimized
+        // build would otherwise carry in this test's own frame.
+        let base = Box::pin(test_config(&tmp)).await;
+        let saved = Box::pin(seed_probed_alias(&base, &server, ALIAS)).await;
+        let tool = ModelRoutingConfigTool::new(saved, test_security());
+
+        let lock = zeroclaw_config::write_lock::shared_config_write_lock();
+        let (result, ()) = tokio::join!(
+            tool.execute(json!({
+                "action": "set_default",
+                "model_provider": format!("openai.{ALIAS}"),
+                "model": "gpt-missing"
+            })),
+            async {
+                wait_for_probe_request(&server).await;
+                let held = lock.lock().await;
+                // The probe fails while this writer holds the lock.
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                assert_eq!(
+                    read_saved_provider_entry(&cfg_path, "openai", ALIAS)
+                        .unwrap()
+                        .model
+                        .as_deref(),
+                    Some("gpt-known"),
+                    "the unverified candidate must never be published"
+                );
+                drop(held);
+            }
+        );
+
+        let result = result.unwrap();
+        assert!(!result.success, "the probe must fail: {result:?}");
+        assert!(
+            result.output.contains("No changes were saved"),
+            "{result:?}"
+        );
+        assert_eq!(
+            read_saved_provider_entry(&cfg_path, "openai", ALIAS)
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("gpt-known")
+        );
     }
 
     /// When the environment overrides the alias model, the probe validates the
@@ -4364,5 +4875,505 @@ preset = "chat.shared"
             .is_fatal(),
             "a non-retryable request failure must still roll back"
         );
+    }
+
+    /// Answers the Qwen token exchange and chat completions as a task on the
+    /// calling runtime, counting token requests. On a current-thread runtime
+    /// the task only runs while that runtime's single worker is free.
+    async fn qwen_endpoint_on_this_runtime()
+    -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&token_requests);
+        zeroclaw_spawn::spawn!(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let counted = Arc::clone(&counted);
+                zeroclaw_spawn::spawn!(async move {
+                    let mut reader = BufReader::new(stream);
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).await.is_err() {
+                        return;
+                    }
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0u8; content_length];
+                    if reader.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let reply = if request_line.starts_with("POST /oauth2/token ") {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        json!({"access_token": "refreshed-access", "expires_in": 3600})
+                    } else {
+                        json!({
+                            "id": "probe",
+                            "object": "chat.completion",
+                            "model": "qwen-probe",
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "OK"},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                        })
+                    }
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = reader.get_mut().write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (addr, token_requests)
+    }
+
+    /// Building a Qwen alias that carries a refresh token exchanges it with a
+    /// blocking HTTP client. The probe must build off the async worker: this
+    /// test runtime is current-thread and also serves the token endpoint, so a
+    /// build on the worker would wait out the refresh timeout and fail.
+    #[tokio::test]
+    #[serial_test::serial(qwen_oauth_endpoint)]
+    async fn probe_model_builds_an_oauth_provider_off_the_async_worker() {
+        use zeroclaw_config::schema::{ModelProviderConfig, QwenModelProviderConfig};
+
+        let _env_guard = env_override_test_lock().await;
+        let tmp = TempDir::new().unwrap();
+        let (addr, token_requests) = qwen_endpoint_on_this_runtime().await;
+        let _reset = scopeguard::guard((), |()| {
+            zeroclaw_providers::set_qwen_oauth_endpoint_for_test(None);
+        });
+        zeroclaw_providers::set_qwen_oauth_endpoint_for_test(Some(format!(
+            "http://{addr}/oauth2/token"
+        )));
+        let mut cfg = (*test_config(&tmp).await).clone();
+        cfg.providers.models.qwen.insert(
+            "probe".to_string(),
+            QwenModelProviderConfig {
+                // `uri` keeps the chat request on this loopback server; without
+                // it the alias resolves to the default Qwen endpoint.
+                base: ModelProviderConfig {
+                    api_key: Some("unused-key".to_string()),
+                    uri: Some(format!("http://{addr}/v1")),
+                    model: Some("qwen-probe".to_string()),
+                    ..Default::default()
+                },
+                endpoint: Default::default(),
+                auth_mode: None,
+                oauth_refresh_token: Some("refresh-token".to_string()),
+                oauth_client_id: None,
+                oauth_resource_url: None,
+            },
+        );
+        let tool = ModelRoutingConfigTool::new(Arc::new(cfg.clone()), test_security());
+
+        let result = tool.probe_model(&cfg, "qwen.probe").await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(token_requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // ── What set_default writes, and what its rollback undoes ───────────
+
+    /// A tool whose config file holds exactly `contents`.
+    fn tool_over_file(
+        tmp: &TempDir,
+        contents: &str,
+    ) -> (std::path::PathBuf, ModelRoutingConfigTool) {
+        let cfg_path = tmp.path().join("config.toml");
+        std::fs::write(&cfg_path, contents).unwrap();
+        let config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: cfg_path.clone(),
+            ..Config::default()
+        };
+        (
+            cfg_path,
+            ModelRoutingConfigTool::new(Arc::new(config), test_security()),
+        )
+    }
+
+    /// Another writer in this process changing the file text under the shared
+    /// config write lock, including keys the schema does not know.
+    async fn edit_file_as_another_writer(
+        cfg_path: &std::path::Path,
+        edit: impl FnOnce(&str) -> String,
+    ) {
+        let _commit = zeroclaw_config::write_lock::shared_config_write_lock()
+            .lock_owned()
+            .await;
+        let before = std::fs::read_to_string(cfg_path).unwrap();
+        let after = edit(&before);
+        assert_ne!(
+            before, after,
+            "precondition: the other writer changes the file"
+        );
+        std::fs::write(cfg_path, after).unwrap();
+    }
+
+    /// Every file in `dir`, by name, with its bytes.
+    fn dir_snapshot(dir: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let bytes = if entry.path().is_file() {
+                    std::fs::read(entry.path()).unwrap()
+                } else {
+                    Vec::new()
+                };
+                (name, bytes)
+            })
+            .collect()
+    }
+
+    /// Rejecting a candidate must preserve fields added by a concurrent editor.
+    #[tokio::test]
+    async fn set_default_rejection_keeps_fields_another_writer_added() {
+        for added in ["deployment = \"operator\"\n", "review_label = \"keep\"\n"] {
+            let tmp = TempDir::new().unwrap();
+            let (cfg_path, tool) = tool_over_file(
+                &tmp,
+                "schema_version = 4\n[providers.models.azure.trial]\nmodel = \"existing\"\n",
+            );
+            let test_probe_gate::Gate { reached, release } = test_probe_gate::arm(&cfg_path);
+            let other_writer = async {
+                reached.await.unwrap();
+                edit_file_as_another_writer(&cfg_path, |text| {
+                    text.replace(
+                        "[providers.models.azure.trial]\n",
+                        &format!("[providers.models.azure.trial]\n{added}"),
+                    )
+                })
+                .await;
+                let _ = release.send(test_probe_gate::Release::Reject);
+            };
+            let (result, ()) = tokio::join!(
+                tool.execute(json!({
+                    "action": "set_default",
+                    "model_provider": "azure.trial",
+                    "model": "candidate",
+                    "temperature": 0.75
+                })),
+                other_writer
+            );
+
+            let result = result.unwrap();
+            assert!(!result.success, "{added}: {result:?}");
+            let after = std::fs::read_to_string(&cfg_path).unwrap();
+            assert!(
+                after.contains(added),
+                "{added}: the other writer's field is gone:\n{after}"
+            );
+            let entry = read_saved_provider_entry(&cfg_path, "azure", "trial")
+                .unwrap_or_else(|| panic!("{added}: the alias was removed:\n{after}"));
+            assert_eq!(entry.model.as_deref(), Some("existing"), "{after}");
+            assert_eq!(entry.temperature, None, "{after}");
+            assert!(
+                result.output.contains("No changes were saved"),
+                "{result:?}"
+            );
+        }
+    }
+
+    /// Two overlapping `set_default` calls on one alias: the second would
+    /// capture the first one's unvalidated value as "previous" and could
+    /// restore it after both probes fail. It is refused at once instead, and
+    /// writes nothing.
+    #[tokio::test]
+    async fn a_second_set_default_for_an_alias_still_being_verified_is_refused() {
+        let _env_guard = env_override_test_lock().await;
+        let tmp = TempDir::new().unwrap();
+        let (cfg_path, tool) = tool_over_file(
+            &tmp,
+            "schema_version = 4\n\n[providers.models.openai.trial]\nmodel = \"old\"\n",
+        );
+        let test_probe_gate::Gate { reached, release } = test_probe_gate::arm(&cfg_path);
+        let second = async {
+            reached.await.unwrap();
+            let before = dir_snapshot(tmp.path());
+            let second = tool
+                .execute(json!({
+                    "action": "set_default",
+                    "model_provider": "openai.trial",
+                    "model": "second"
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                dir_snapshot(tmp.path()),
+                before,
+                "a refused call leaves config.toml and its siblings as they were"
+            );
+            let _ = release.send(test_probe_gate::Release::Reject);
+            second
+        };
+        let (first, second) = tokio::join!(
+            tool.execute(json!({
+                "action": "set_default",
+                "model_provider": "openai.trial",
+                "model": "first"
+            })),
+            second
+        );
+
+        assert!(!second.success, "{second:?}");
+        assert!(
+            second
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("still being verified")),
+            "{second:?}"
+        );
+        let first = first.unwrap();
+        assert!(!first.success, "{first:?}");
+        assert_eq!(
+            read_saved_provider_entry(&cfg_path, "openai", "trial")
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("old")
+        );
+    }
+
+    /// The marker that refuses an overlapping call is released however the
+    /// first call ends, including a cancelled or panicking probe.
+    #[tokio::test]
+    async fn an_alias_is_released_when_its_set_default_is_cancelled_or_panics() {
+        let _env_guard = env_override_test_lock().await;
+        for ending in ["cancelled", "panicked"] {
+            let tmp = TempDir::new().unwrap();
+            let (cfg_path, tool) = tool_over_file(
+                &tmp,
+                "schema_version = 4\n\n[providers.models.openai.trial]\nmodel = \"old\"\n",
+            );
+            let tool = Arc::new(tool);
+            let test_probe_gate::Gate { reached, release } = test_probe_gate::arm(&cfg_path);
+            let first_tool = Arc::clone(&tool);
+            let first = zeroclaw_spawn::spawn!(async move {
+                first_tool
+                    .execute(json!({
+                        "action": "set_default",
+                        "model_provider": "openai.trial",
+                        "model": "first"
+                    }))
+                    .await
+            });
+            reached.await.unwrap();
+            if ending == "cancelled" {
+                first.abort();
+                assert!(first.await.unwrap_err().is_cancelled());
+            } else {
+                let _ = release.send(test_probe_gate::Release::Panic);
+                assert!(first.await.unwrap_err().is_panic());
+            }
+
+            let next = tool
+                .execute(json!({
+                    "action": "set_default",
+                    "model_provider": "openai.trial",
+                    "model": "next"
+                }))
+                .await
+                .unwrap();
+            assert!(next.success, "{ending}: {next:?}");
+        }
+    }
+
+    /// Rejecting temperature edits must leave a concurrent model change intact.
+    #[tokio::test]
+    async fn rejected_temperature_edit_does_not_revert_a_concurrent_model_edit() {
+        let tmp = TempDir::new().unwrap();
+        let (cfg_path, tool) = tool_over_file(
+            &tmp,
+            "schema_version = 4\n\n[providers.models.openai.trial]\nmodel = \"old\"\n\
+             temperature = 0.25\n",
+        );
+        let test_probe_gate::Gate { reached, release } = test_probe_gate::arm(&cfg_path);
+        // Keep the config-loading writer out of join!'s inline future state.
+        let other_writer = Box::pin(async {
+            reached.await.unwrap();
+            set_prop_as_another_writer(&tmp, "providers.models.openai.trial.model", "other").await;
+            let _ = release.send(test_probe_gate::Release::Reject);
+        });
+        let (result, ()) = tokio::join!(
+            tool.execute(json!({
+                "action": "set_default",
+                "model_provider": "openai.trial",
+                "temperature": 0.75
+            })),
+            other_writer
+        );
+
+        let result = result.unwrap();
+        assert!(!result.success, "{result:?}");
+        assert!(!result.output.contains("Reverted to"), "{result:?}");
+        assert!(
+            result.output.contains("No changes were saved"),
+            "{result:?}"
+        );
+        let entry = read_saved_provider_entry(&cfg_path, "openai", "trial").unwrap();
+        assert_eq!(entry.model.as_deref(), Some("other"));
+        assert_eq!(entry.temperature, Some(0.25));
+    }
+
+    /// `set_default` writes only the alias values it changes. A key the
+    /// schema does not know, elsewhere in the file or inside the alias, is
+    /// still there afterwards; a full save of the typed config dropped both.
+    #[tokio::test]
+    async fn set_default_keeps_keys_the_schema_does_not_know() {
+        let _env_guard = env_override_test_lock().await;
+        let tmp = TempDir::new().unwrap();
+        let (cfg_path, tool) = tool_over_file(
+            &tmp,
+            "schema_version = 4\n\n[review_extension]\nmarker = \"keep\"\n\n\
+             [providers.models.openai.trial]\nmodel = \"old\"\nreview_label = \"keep\"\n",
+        );
+        let result = tool
+            .execute(json!({
+                "action": "set_default",
+                "model_provider": "openai.trial",
+                "model": "candidate"
+            }))
+            .await
+            .unwrap();
+        assert!(result.success, "{result:?}");
+        let after = std::fs::read_to_string(&cfg_path).unwrap();
+        let table: toml::Table = toml::from_str::<toml::Table>(&after).unwrap();
+        assert_eq!(
+            table["review_extension"]["marker"].as_str(),
+            Some("keep"),
+            "{after}"
+        );
+        assert_eq!(
+            table["providers"]["models"]["openai"]["trial"]["review_label"].as_str(),
+            Some("keep"),
+            "{after}"
+        );
+        assert_eq!(
+            table["providers"]["models"]["openai"]["trial"]["model"].as_str(),
+            Some("candidate")
+        );
+    }
+
+    /// Current-schema files in the form a full save writes them, none holding
+    /// a key the schema does not know.
+    const CURRENT_FILES: [&str; 6] = [
+        "schema_version = 4\n",
+        "schema_version = 4\n\n# operator note\n[gateway]\nport = 9000\nhost = \"10.0.0.5\"\n\n\
+         [providers.models.openai.trial]\nmodel = \"old\"\ntemperature = 0.25\n",
+        "schema_version = 4\n\n[providers.models.anthropic.other]\nmodel = \"claude-a\"\n\n\
+         [web_search]\nprovider = \"brave\"\nmax_results = 7\n",
+        "schema_version = 4\n\n[providers.models.openai.trial]\nmodel = \"old\"\n\n\
+         [providers.models.openai.\"gpt-4.1\"]\nmodel = \"gpt-4.1\"\n\n\
+         [runtime.docker]\ncpu_limit = 2.5\n",
+        "schema_version = 4\n\n[tools]\noptional = [\"web_search\"]\n\n\
+         [proxy]\nenabled = true\nhttp_proxy = \"http://proxy.example:8080\"\n",
+        "schema_version = 4\n\n[providers.models.azure.trial]\nmodel = \"old\"\n\
+         deployment = \"prod\"\n\n[providers.models.ollama.local]\nmodel = \"llama\"\n",
+    ];
+
+    /// `contents` after one full save, the form the saver writes.
+    async fn as_a_full_save_writes_it(dir: &std::path::Path, contents: &str) -> String {
+        let path = dir.join("config.toml");
+        std::fs::write(&path, contents).unwrap();
+        let mut cfg = zeroclaw_config::migration::migrate_to_current(contents).unwrap();
+        cfg.config_path = path.clone();
+        cfg.loaded_from = Some(path.clone());
+        cfg.save().await.unwrap();
+        std::fs::read_to_string(&path).unwrap()
+    }
+
+    /// Existing references must match a full save. Missing references must not change the file.
+    #[tokio::test]
+    async fn set_default_writes_what_a_full_save_wrote_on_a_current_file() {
+        let _env_guard = env_override_test_lock().await;
+        let calls = [
+            ("openai", "trial", Some("candidate"), None),
+            ("openai", "trial", None, Some(0.9)),
+            ("openai", "second", Some("m2"), Some(0.5)),
+            ("anthropic", "fresh", Some("claude-x"), None),
+            ("openai", "gpt-4.1", Some("gpt-4.1-mini"), None),
+            ("azure", "trial", Some("candidate"), Some(0.75)),
+        ];
+        for file in CURRENT_FILES {
+            let staging = TempDir::new().unwrap();
+            let file = as_a_full_save_writes_it(staging.path(), file).await;
+            for (family, alias, model, temperature) in calls {
+                let tmp = TempDir::new().unwrap();
+                let (cfg_path, tool) = tool_over_file(&tmp, &file);
+                let mut args = json!({
+                    "action": "set_default",
+                    "model_provider": format!("{family}.{alias}"),
+                });
+                if let Some(model) = model {
+                    args["model"] = json!(model);
+                }
+                if let Some(temperature) = temperature {
+                    args["temperature"] = json!(temperature);
+                }
+                let result = tool.execute(args).await.unwrap();
+                let written = std::fs::read_to_string(&cfg_path).unwrap();
+                let mut cfg = zeroclaw_config::migration::migrate_to_current(&file).unwrap();
+                let reference = format!("{family}.{alias}");
+                if !cfg.is_configured_model_ref(&reference) {
+                    assert!(
+                        !result.success,
+                        "unknown model unexpectedly created: {reference}"
+                    );
+                    assert_eq!(written, file);
+                    continue;
+                }
+                assert!(result.success, "{file}\n{family}.{alias}: {result:?}");
+                let full = TempDir::new().unwrap();
+                let full_path = full.path().join("config.toml");
+                std::fs::write(&full_path, &file).unwrap();
+                cfg.config_path = full_path.clone();
+                cfg.loaded_from = Some(full_path.clone());
+                zeroclaw_config::provider_registry::editor::update(&mut cfg, |registry| {
+                    let zeroclaw_config::provider_registry::ModelDefinition::Chat(entry) = registry
+                        .models
+                        .get_mut(&zeroclaw_config::provider_registry::ModelRef::from(
+                            reference.as_str(),
+                        ))
+                        .unwrap()
+                    else {
+                        panic!("expected chat model")
+                    };
+                    if let Some(model) = model {
+                        entry.model = Some(model.to_owned());
+                    }
+                    if let Some(temperature) = temperature {
+                        entry.options.temperature = Some(
+                            zeroclaw_config::provider_registry::Override::Set(temperature),
+                        );
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                cfg.save().await.unwrap();
+                let saved_whole = std::fs::read_to_string(&full_path).unwrap();
+
+                assert_eq!(
+                    written.parse::<toml::Table>().unwrap(),
+                    saved_whole.parse::<toml::Table>().unwrap(),
+                    "{family}.{alias} on\n{file}\nincremental:\n{written}\nfull save:\n{saved_whole}"
+                );
+            }
+        }
     }
 }

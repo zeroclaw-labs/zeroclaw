@@ -80,6 +80,7 @@ pub enum QwenAuth {
         #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
         refresh_token: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
         client_id: Option<String>,
     },
 }
@@ -110,6 +111,7 @@ pub enum GeminiAuth {
     #[serde(rename = "oauth")]
     OAuth {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
         client_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
@@ -133,16 +135,26 @@ impl GeminiAuth {
 pub type MinimaxAuth = QwenAuth;
 
 macro_rules! strict_struct {
-    ($name:ident { $($field:ident: $type:ty),* $(,)? }) => {
+    ($name:ident { $($(#[$attr:meta])* $field:ident: $type:ty),* $(,)? }) => {
         #[derive(Debug, Clone, Default, Serialize, Deserialize)]
         #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
         #[serde(default, deny_unknown_fields)]
-        pub struct $name { $(pub $field: $type,)* }
+        pub struct $name { $($(#[$attr])* pub $field: $type,)* }
         impl $name { pub const FIELDS: &'static [&'static str] = &[$(stringify!($field)),*]; }
     };
 }
-strict_struct!(AzureExtra { resource: String, api_version: Option<String> });
-strict_struct!(GeminiExtra { project: Option<String> });
+strict_struct!(AzureExtra {
+    resource: String,
+    api_version: Option<String>,
+    #[serde(skip_serializing_if = "crate::schema::AzureOpenAiAuthMethod::is_api_key")]
+    auth_method: crate::schema::AzureOpenAiAuthMethod,
+    managed_identity_client_id: Option<String>,
+});
+strict_struct!(GeminiExtra {
+    project: Option<String>,
+    api_mode: Option<crate::schema::GeminiApiMode>,
+    oauth_mode: Option<crate::schema::GeminiOAuthMode>,
+});
 strict_struct!(BedrockExtra { region: Option<String> });
 strict_struct!(QwenExtra {
     endpoint: QwenEndpoint
@@ -204,6 +216,8 @@ macro_rules! connection_struct {
 }
 connection_struct!(CompatibleConnection {
     uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_uri: Option<String>,
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     extra_headers: BTreeMap<String, String>,
     tls_ca_cert_path: Option<String>,
@@ -342,6 +356,8 @@ connection_struct!(AsrConnection {
 });
 connection_struct!(LocalWhisperConnection {
     uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_uri: Option<String>,
     auth: Option<ApiKeyAuth>,
     api: WhisperApi,
 });
@@ -467,6 +483,14 @@ macro_rules! provider_connections {
                 match self { $(Self::$variant(_) => <$type>::FIELDS.contains(&name),)* }
             }
             pub fn uri(&self) -> Option<&str> { match self { $(Self::$variant(c) => ConnectionSettings::uri(c),)* } }
+            /// Live PCM is available only on the explicitly configured ASR adapters.
+            pub fn transcription_stream_uri(&self) -> Option<&str> {
+                match self {
+                    Self::LocalWhisper(c) => c.stream_uri.as_deref(),
+                    Self::Custom(c) | Self::OpenAiCompatible(c) => c.stream_uri.as_deref(),
+                    _ => None,
+                }
+            }
             pub fn api_key(&self) -> Option<&str> { match self { $(Self::$variant(c) => ConnectionSettings::api_key(c),)* } }
             pub fn extra_headers(&self) -> Option<&BTreeMap<String, String>> { match self { $(Self::$variant(c) => ConnectionSettings::extra_headers(c),)* } }
             pub fn chat_api(&self) -> Option<&ChatApiConfig> { match self { $(Self::$variant(c) => ConnectionSettings::chat_api(c),)* } }
@@ -489,6 +513,7 @@ macro_rules! provider_connections {
 const CONNECTION_SECRET_KEYS: &[&str] = &[
     "api_key",
     "refresh_token",
+    "client_id",
     "client_secret",
     "management_api_key",
 ];
@@ -745,6 +770,21 @@ provider_connections! {
     Nvidia(HttpChatConnection) = "nvidia" [Chat],
     Vercel(HttpChatConnection) = "vercel" [Chat],
     Cloudflare(HttpChatConnection) = "cloudflare" [Chat],
+    Opper(HttpChatConnection) = "opper" [Chat],
+    StandardCompute(HttpChatConnection) = "standardcompute" [Chat],
+    Bf16(HttpChatConnection) = "bf16" [Chat],
+    LowRefusal(HttpChatConnection) = "lowrefusal" [Chat],
+    Hopscotch(HttpChatConnection) = "hopscotch" [Chat],
+    Obscurify(HttpChatConnection) = "obscurify" [Chat],
+    TrustedRouter(HttpChatConnection) = "trustedrouter" [Chat],
+    InferenceNet(HttpChatConnection) = "inference_net" [Chat],
+    Sidehop(HttpChatConnection) = "sidehop" [Chat],
+    Martllm(HttpChatConnection) = "martllm" [Chat],
+    Atmorouter(HttpChatConnection) = "atmorouter" [Chat],
+    Aigrow(HttpChatConnection) = "aigrow" [Chat],
+    Synap402(HttpChatConnection) = "synap402" [Chat],
+    GmiCloud(HttpChatConnection) = "gmicloud" [Chat],
+    Llmtr(HttpChatConnection) = "llmtr" [Chat],
     AtlasCloud(HttpChatConnection) = "atlascloud" [Chat],
     Ovh(FixedChatConnection) = "ovh" [Chat],
     Copilot(FixedChatConnection) = "copilot" [Chat],
@@ -1173,6 +1213,25 @@ impl ConnectionSettings for GeminiConnection {
             out.push(Capability::Chat);
         }
         out
+    }
+}
+impl AzureConnection {
+    pub fn model_provider_config(
+        &self,
+        deployment: Option<String>,
+        api_key: Option<&str>,
+    ) -> crate::schema::AzureModelProviderConfig {
+        crate::schema::AzureModelProviderConfig {
+            resource: Some(self.extra.resource.clone()),
+            deployment,
+            api_version: self.extra.api_version.clone(),
+            auth_method: self.extra.auth_method,
+            managed_identity_client_id: self.extra.managed_identity_client_id.clone(),
+            base: crate::schema::ModelProviderConfig {
+                api_key: api_key.map(ToOwned::to_owned),
+                ..Default::default()
+            },
+        }
     }
 }
 impl ConnectionSettings for AzureConnection {

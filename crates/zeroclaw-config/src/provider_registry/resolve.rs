@@ -27,6 +27,24 @@ impl ProviderRegistry {
         name: &super::ProviderId,
         connection: &ProviderConnection,
     ) -> Result<(), RegistryError> {
+        if let ProviderConnection::Azure(azure) = connection {
+            azure
+                .model_provider_config(None, connection.api_key())
+                .validate_connection_auth(name.as_str())
+                .map_err(|err| {
+                    RegistryError::connection(name, "extra.auth_method", err.to_string())
+                })?;
+        }
+        if let Some(uri) = connection.transcription_stream_uri()
+            && (!connection.supports(Capability::Asr)
+                || !crate::schema::live_transcription_url_allowed(uri))
+        {
+            return Err(RegistryError::connection(
+                name,
+                "stream_uri",
+                "live transcription requires an ASR connection and WSS or loopback WS",
+            ));
+        }
         if let Some(path) = connection.speech_path()
             && (!path.starts_with('/') || path.starts_with("//") || path.contains(['?', '#']))
         {
@@ -253,6 +271,14 @@ impl ProviderRegistry {
             crate::schema::validate_temperature(temperature)
                 .map_err(|error| RegistryError::model(name, "options.temperature", error))?;
         }
+        if let Some(value) = effective.options.top_p {
+            crate::schema::validate_top_p(value)
+                .map_err(|error| RegistryError::model(name, "options.top_p", error))?;
+        }
+        if let Some(value) = effective.options.min_p {
+            crate::schema::validate_min_p(value)
+                .map_err(|error| RegistryError::model(name, "options.min_p", error))?;
+        }
         if let Some(pricing) = &config.metadata.pricing {
             for (field, value) in [
                 ("input_per_mtok", pricing.input_per_mtok),
@@ -281,6 +307,16 @@ impl ProviderRegistry {
                 "api.wire_api",
                 "connection kind does not support a model-level wire API override",
             ));
+        }
+        if let ProviderConnection::Azure(azure) = connection {
+            let deployment = match config.extra.as_ref() {
+                Some(super::ChatModelExtra::Azure(extra)) => Some(extra.deployment.clone()),
+                _ => config.model.clone(),
+            };
+            azure
+                .model_provider_config(deployment, connection.api_key())
+                .validate_auth(name.as_str())
+                .map_err(|err| RegistryError::model(name, "extra.deployment", err.to_string()))?;
         }
         if let Some(extra) = &config.extra {
             extra

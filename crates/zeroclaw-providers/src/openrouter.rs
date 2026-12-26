@@ -32,6 +32,9 @@ pub struct OpenRouterModelProvider {
     read_timeout_secs: Option<u64>,
     read_timeout_disabled: bool,
     max_tokens: Option<u32>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    min_p: Option<f64>,
     extra_body: Option<serde_json::Value>,
     tool_result_image_policy: ToolResultImagePolicy,
     #[cfg(test)]
@@ -53,6 +56,12 @@ struct ChatRequest {
     messages: Vec<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
 }
@@ -115,6 +124,12 @@ struct NativeChatRequest {
     messages: Vec<NativeMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<NativeToolSpec>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,6 +244,9 @@ pub struct OpenRouterBuilder {
     read_timeout_secs: Option<u64>,
     read_timeout_disabled: bool,
     max_tokens: Option<u32>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    min_p: Option<f64>,
     extra_body: Option<serde_json::Value>,
     tool_result_image_policy: ToolResultImagePolicy,
     #[cfg(test)]
@@ -283,6 +301,21 @@ impl OpenRouterBuilder {
         self
     }
 
+    pub fn top_p(mut self, top_p: Option<f64>) -> Self {
+        self.top_p = top_p;
+        self
+    }
+
+    pub fn top_k(mut self, top_k: Option<u32>) -> Self {
+        self.top_k = top_k;
+        self
+    }
+
+    pub fn min_p(mut self, min_p: Option<f64>) -> Self {
+        self.min_p = min_p;
+        self
+    }
+
     /// Set extra JSON parameters to merge into every API request body.
     /// Keys in `extra` are inserted at the top level of the serialized
     /// request, overriding any existing keys with the same name.
@@ -316,10 +349,15 @@ impl OpenRouterBuilder {
             read_timeout_secs: self.read_timeout_secs,
             read_timeout_disabled: self.read_timeout_disabled,
             max_tokens: self.max_tokens,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             extra_body: self.extra_body,
             tool_result_image_policy: self.tool_result_image_policy,
             #[cfg(test)]
-            test_base_url: self.test_base_url,
+            test_base_url: self
+                .test_base_url
+                .or_else(|| tests::FACTORY_URL.try_with(Clone::clone).ok()),
         }
     }
 }
@@ -338,6 +376,9 @@ impl OpenRouterModelProvider {
             read_timeout_secs: None,
             read_timeout_disabled: false,
             max_tokens: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             extra_body: None,
             tool_result_image_policy: ToolResultImagePolicy::default(),
             #[cfg(test)]
@@ -635,6 +676,9 @@ impl OpenRouterModelProvider {
             model: model.to_string(),
             messages,
             temperature,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             max_tokens,
         }
     }
@@ -828,6 +872,106 @@ impl OpenRouterModelProvider {
     }
 }
 
+impl OpenRouterModelProvider {
+    async fn chat_inner(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
+        let credential = self.credential.as_ref().ok_or_else(|| {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"missing": "credentials"})),
+                "openrouter: API key not configured"
+            );
+            anyhow::Error::msg(
+                "OpenRouter API key not set. Run `zeroclaw quickstart` or `zeroclaw config set` to configure.",
+            )
+        })?;
+
+        let tools = Self::convert_tools(request.tools);
+        let native_request = NativeChatRequest {
+            model: model.to_string(),
+            messages: Self::convert_messages_with_policy(
+                request.messages,
+                self.tool_result_image_policy,
+            ),
+            temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
+            tool_choice: tools
+                .as_ref()
+                .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
+            tools,
+            max_tokens: self.max_tokens,
+            stream: None,
+        };
+
+        let body = self.merge_extra_body(&native_request)?;
+        let client = match budget {
+            Some(_) => {
+                crate::bounded::timeout_client("model_provider.openrouter", self.timeout_secs)?
+            }
+            None => self.http_client()?,
+        };
+        let request = client
+            .post(self.chat_completions_url())
+            .header("Authorization", format!("Bearer {credential}"))
+            .header("HTTP-Referer", "https://github.com/zeroclaw-labs/zeroclaw")
+            .header("X-Title", "ZeroClaw")
+            .header("X-OpenRouter-Categories", "personal-agent,cli-agent")
+            .json(&body);
+        let response = crate::bounded::send(request, budget, None).await?;
+
+        if !response.status().is_success() {
+            return Err(super::api_error("OpenRouter", response).await);
+        }
+
+        let resp_body = Self::read_response_body("OpenRouter", response).await?;
+        let native_response = Self::parse_response_body::<NativeChatResponse>(
+            "OpenRouter",
+            &resp_body,
+            "native chat",
+        )?;
+        // OpenRouter surfaces cached-token accounting via
+        // `usage.prompt_tokens_details.cached_tokens` when the upstream
+        // provider supports prompt caching. For providers without caching
+        // the field is absent and we report `None`.
+        let usage = native_response.usage.map(|u| TokenUsage {
+            input_tokens: u.prompt_tokens,
+            output_tokens: u.completion_tokens,
+            cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
+            cache_creation_input_tokens: None,
+            ..Default::default()
+        });
+        let message = native_response
+            .choices
+            .into_iter()
+            .next()
+            .map(|c| c.message)
+            .ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                    "openrouter: empty choices in response"
+                );
+                anyhow::Error::msg("No response from OpenRouter")
+            })?;
+        let mut result = Self::parse_native_response(message);
+        result.usage = usage;
+        Ok(result)
+    }
+}
+
 #[async_trait]
 impl ModelProvider for OpenRouterModelProvider {
     // ── ModelProvider-family defaults ──
@@ -907,13 +1051,16 @@ impl ModelProvider for OpenRouterModelProvider {
             )
         })?;
 
-        let request = Self::build_chat_with_system_request(
+        let mut request = Self::build_chat_with_system_request(
             system_prompt,
             message,
             model,
             temperature,
             self.max_tokens,
         );
+        request.top_p = self.top_p;
+        request.top_k = self.top_k;
+        request.min_p = self.min_p;
 
         let body = self.merge_extra_body(&request)?;
         let response = self
@@ -977,6 +1124,9 @@ impl ModelProvider for OpenRouterModelProvider {
             model: model.to_string(),
             messages: Self::convert_messages_with_policy(messages, self.tool_result_image_policy),
             temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             tools: None,
             tool_choice: None,
             max_tokens: self.max_tokens,
@@ -1028,84 +1178,19 @@ impl ModelProvider for OpenRouterModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
-        let credential = self.credential.as_ref().ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({"missing": "credentials"})),
-                "openrouter: API key not configured"
-            );
-            anyhow::Error::msg(
-                "OpenRouter API key not set. Run `zeroclaw quickstart` or `zeroclaw config set` to configure.",
-            )
-        })?;
+        self.chat_inner(request, model, temperature, None).await
+    }
 
-        let tools = Self::convert_tools(request.tools);
-        let native_request = NativeChatRequest {
-            model: model.to_string(),
-            messages: Self::convert_messages_with_policy(
-                request.messages,
-                self.tool_result_image_policy,
-            ),
-            temperature,
-            tool_choice: tools
-                .as_ref()
-                .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
-            tools,
-            max_tokens: self.max_tokens,
-            stream: None,
-        };
-
-        let body = self.merge_extra_body(&native_request)?;
-        let response = self
-            .http_client()?
-            .post(self.chat_completions_url())
-            .header("Authorization", format!("Bearer {credential}"))
-            .header("HTTP-Referer", "https://github.com/zeroclaw-labs/zeroclaw")
-            .header("X-Title", "ZeroClaw")
-            .header("X-OpenRouter-Categories", "personal-agent,cli-agent")
-            .json(&body)
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(super::api_error("OpenRouter", response).await);
-        }
-
-        let resp_body = Self::read_response_body("OpenRouter", response).await?;
-        let native_response = Self::parse_response_body::<NativeChatResponse>(
-            "OpenRouter",
-            &resp_body,
-            "native chat",
-        )?;
-        // OpenRouter surfaces cached-token accounting via
-        // `usage.prompt_tokens_details.cached_tokens` when the upstream
-        // provider supports prompt caching. For providers without caching
-        // the field is absent and we report `None`.
-        let usage = native_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-            cache_creation_input_tokens: None,
-        });
-        let message = native_response
-            .choices
-            .into_iter()
-            .next()
-            .map(|c| c.message)
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "openrouter: empty choices in response"
-                );
-                anyhow::Error::msg("No response from OpenRouter")
-            })?;
-        let mut result = Self::parse_native_response(message);
-        result.usage = usage;
-        Ok(result)
+    async fn chat_with_attempt_budget(
+        &self,
+        request: crate::traits::ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<crate::traits::ChatResponse> {
+        self.chat_inner(request, model, temperature, Some(budget))
+            .await
     }
 
     fn supports_native_tools(&self) -> bool {
@@ -1152,6 +1237,9 @@ impl ModelProvider for OpenRouterModelProvider {
                 self.tool_result_image_policy,
             ),
             temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             tool_choice: tools
                 .as_ref()
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
@@ -1187,7 +1275,6 @@ impl ModelProvider for OpenRouterModelProvider {
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
         let handle = ::zeroclaw_spawn::spawn!(async move {
-            let timeouts = timeouts.start();
             let response = match client
                 .post(endpoint_url)
                 .header("Authorization", format!("Bearer {credential}"))
@@ -1203,9 +1290,9 @@ impl ModelProvider for OpenRouterModelProvider {
                 Err(e) => {
                     let _ = tx
                         .send(Err(if e.is_connect() {
-                            StreamError::ConnectFailed(timeouts.error_message(&e))
+                            StreamError::ConnectFailed(super::format_error_chain(&e))
                         } else {
-                            StreamError::Http(timeouts.error_message(&e))
+                            StreamError::Http(super::format_error_chain(&e))
                         }))
                         .await;
                     return;
@@ -1226,7 +1313,7 @@ impl ModelProvider for OpenRouterModelProvider {
                 return;
             }
 
-            let mut event_stream = sse_bytes_to_events(response, count_tokens, timeouts);
+            let mut event_stream = sse_bytes_to_events(response, count_tokens, timeouts.start());
             while let Some(event) = event_stream.next().await {
                 if tx.send(event).await.is_err() {
                     break;
@@ -1300,6 +1387,9 @@ impl ModelProvider for OpenRouterModelProvider {
             model: model.to_string(),
             messages: native_messages,
             temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
             tool_choice: native_tools
                 .as_ref()
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
@@ -1339,6 +1429,7 @@ impl ModelProvider for OpenRouterModelProvider {
             output_tokens: u.completion_tokens,
             cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
             cache_creation_input_tokens: None,
+            ..Default::default()
         });
         let message = native_response
             .choices
@@ -1385,6 +1476,10 @@ impl ::zeroclaw_api::attribution::Attributable for OpenRouterModelProvider {
 
 #[cfg(test)]
 mod tests {
+    // Scope the loopback endpoint to one synchronous factory call. Other
+    // tests and production builds keep the fixed OpenRouter endpoint.
+    tokio::task_local! { pub(super) static FACTORY_URL: String; }
+
     use super::*;
     use crate::traits::{ChatMessage, ModelProvider};
 
@@ -1429,6 +1524,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -1470,6 +1566,7 @@ mod tests {
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -1557,6 +1654,7 @@ data: [DONE]
                 messages: &messages,
                 tools: None,
                 thinking: None,
+                thinking_level: None,
             };
             let mut stream = provider.stream_chat(
                 request,
@@ -1602,7 +1700,7 @@ data: [DONE]
     #[tokio::test]
     async fn streaming_client_times_out_when_response_body_is_silent() {
         use futures_util::StreamExt as _;
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
@@ -1617,6 +1715,14 @@ data: [DONE]
                 .accept()
                 .await
                 .expect("accept OpenRouter idle-timeout test request");
+            let mut request_head = Vec::new();
+            while !request_head.ends_with(b"\r\n\r\n") {
+                assert!(
+                    request_head.len() < 8192,
+                    "fixture request head exceeds limit"
+                );
+                request_head.push(socket.read_u8().await.expect("read fixture request head"));
+            }
             socket
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n7\r\ninitial\r\n",
@@ -1667,6 +1773,9 @@ data: [DONE]
             model: "anthropic/claude-haiku-4-5".into(),
             messages: vec![],
             temperature: Some(0.0),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             tools: None,
             tool_choice: None,
             max_tokens: None,
@@ -1682,6 +1791,9 @@ data: [DONE]
             model: "anthropic/claude-haiku-4-5".into(),
             messages: vec![],
             temperature: Some(0.0),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             tools: None,
             tool_choice: None,
             max_tokens: None,
@@ -1779,6 +1891,7 @@ data: [DONE]
         let request = ProviderChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
         let result = model_provider
@@ -1903,6 +2016,7 @@ data: [DONE]
                         messages: &history,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "test/model",
                     Some(0.0),
@@ -1912,6 +2026,27 @@ data: [DONE]
             assert_eq!(
                 native_body, body,
                 "history and native chat must agree on the wire"
+            );
+            use crate::factory::FamilyProviderFactory;
+            let options = crate::ModelProviderRuntimeOptions {
+                tool_result_image_policy: policy,
+                ..Default::default()
+            };
+            let config = zeroclaw_config::schema::OpenRouterModelProviderConfig::default();
+            let configured = FACTORY_URL.sync_scope(base.clone(), || {
+                config.create_provider("test", Some("test-key"), None, &options)
+            })?;
+            let tools = [
+                json!({"type": "function", "function": {"name": "preview", "parameters": {"type": "object"}}}),
+            ];
+            let result = configured
+                .chat_with_tools(&history, &tools, "test/model", Some(0.0))
+                .await?;
+            let sent: Value = serde_json::from_str(result.text.as_deref().expect("echo"))?;
+            assert_eq!(sent["tools"][0]["function"]["name"], "preview");
+            assert_eq!(
+                sent["messages"], body["messages"],
+                "factory and chat_with_tools must preserve the configured image policy"
             );
             assert_eq!(body["model"], "test/model");
             assert_eq!(body["max_tokens"], 64);
@@ -2365,6 +2500,7 @@ data: [DONE]
                 output_tokens: u.completion_tokens,
                 cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
                 cache_creation_input_tokens: None,
+                ..Default::default()
             })
             .expect("usage should be Some");
         assert_eq!(usage.input_tokens, Some(25000));
@@ -2386,6 +2522,7 @@ data: [DONE]
                 output_tokens: u.completion_tokens,
                 cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
                 cache_creation_input_tokens: None,
+                ..Default::default()
             })
             .expect("usage should be Some");
         assert!(
@@ -2713,6 +2850,9 @@ data: [DONE]
             model: "test-model".into(),
             messages: vec![],
             temperature: Some(0.5),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             max_tokens: None,
         };
 
@@ -2731,6 +2871,9 @@ data: [DONE]
             model: "test-model".into(),
             messages: vec![],
             temperature: Some(0.5),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             max_tokens: None,
         };
 
@@ -2749,6 +2892,9 @@ data: [DONE]
             model: "test-model".into(),
             messages: vec![],
             temperature: Some(0.5),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             max_tokens: None,
         };
 
@@ -2772,12 +2918,40 @@ data: [DONE]
             model: "test-model".into(),
             messages: vec![],
             temperature: Some(0.5),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             max_tokens: None,
         };
 
         let merged = model_provider.merge_extra_body(&request).unwrap();
         let obj = merged.as_object().unwrap();
         assert_eq!(obj.get("temperature").unwrap(), 0.9);
+    }
+
+    #[test]
+    fn sampling_params_serialize_and_allow_extra_body_override() {
+        let model_provider = OpenRouterModelProvider::builder("test")
+            .credential(Some("key"))
+            .top_p(Some(0.9))
+            .top_k(Some(40))
+            .min_p(Some(0.05))
+            .extra_body(serde_json::json!({"top_p": 0.7}))
+            .build();
+        let request = ChatRequest {
+            model: "test-model".into(),
+            messages: vec![],
+            temperature: Some(0.5),
+            top_p: model_provider.top_p,
+            top_k: model_provider.top_k,
+            min_p: model_provider.min_p,
+            max_tokens: None,
+        };
+
+        let merged = model_provider.merge_extra_body(&request).unwrap();
+        assert_eq!(merged["top_p"], serde_json::json!(0.7));
+        assert_eq!(merged["top_k"], serde_json::json!(40));
+        assert_eq!(merged["min_p"], serde_json::json!(0.05));
     }
 
     #[test]
@@ -2790,6 +2964,9 @@ data: [DONE]
             model: "test-model".into(),
             messages: vec![],
             temperature: Some(0.5),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             max_tokens: None,
         };
 
@@ -2811,6 +2988,9 @@ data: [DONE]
             model: "anthropic/claude-sonnet-4".into(),
             messages: vec![],
             temperature: Some(0.7),
+            top_p: None,
+            top_k: None,
+            min_p: None,
             tools: None,
             tool_choice: None,
             max_tokens: None,
@@ -2843,6 +3023,7 @@ data: [DONE]
             ChatRequest {
                 messages: &messages,
                 tools: None,
+                thinking_level: None,
                 thinking: None,
             },
             "anthropic/claude-haiku-4-5",
@@ -3000,5 +3181,24 @@ data: [DONE]
         assert_eq!(converted[0].role, "tool");
         let value = serde_json::to_value(converted[0].content.as_ref().unwrap()).unwrap();
         assert_eq!(value.as_str(), Some(body));
+    }
+}
+
+#[cfg(test)]
+mod attempt_budget_tests {
+    use super::*;
+    use crate::bounded::tests as fixture;
+
+    #[tokio::test]
+    async fn openrouter_shares_budget_across_calls() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(200, fixture::CHAT_OK),
+            fixture::Reply::json(200, fixture::CHAT_OK),
+        ])
+        .await;
+        let provider = OpenRouterModelProvider::builder("fixture")
+            .credential(Some("fixture-key"))
+            .build();
+        fixture::assert_two_requests(&provider, &server).await;
     }
 }

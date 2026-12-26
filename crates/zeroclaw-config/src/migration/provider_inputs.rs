@@ -249,7 +249,8 @@ fn project_provider_tables(
             TranscriptionProviderEntry::Deepgram(value) => serde_json::to_value(value),
             TranscriptionProviderEntry::AssemblyAi(value) => serde_json::to_value(value),
             TranscriptionProviderEntry::Google(value) => serde_json::to_value(value),
-            TranscriptionProviderEntry::LocalWhisper(value) => serde_json::to_value(value),
+            TranscriptionProviderEntry::LocalWhisper(value)
+            | TranscriptionProviderEntry::Custom(value) => serde_json::to_value(value),
         }
         .map_err(|error| {
             registry::RegistryError::new(
@@ -404,6 +405,12 @@ fn asr_definition(
     registry::ProviderConnection,
     ModelDefinition<serde_json::Value>,
 )> {
+    // Legacy custom ASR shared the local Whisper transport and its upload limits.
+    let family = if family == "custom" {
+        "local_whisper"
+    } else {
+        family
+    };
     let mut connection = json!({"kind": family});
     if let Some(uri) = raw
         .get("uri")
@@ -431,6 +438,9 @@ fn asr_definition(
         connection["auth"] = json!({"mode":"api_key", "api_key":key});
     }
     if family == "local_whisper" {
+        if let Some(uri) = raw.get("stream_uri").filter(|value| !value.is_null()) {
+            connection["stream_uri"] = uri.clone();
+        }
         let mut api = json!({});
         for (old, new) in [
             ("timeout_secs", "request_timeout_secs"),
@@ -847,6 +857,9 @@ pub(crate) fn legacy_env_segments(config: &Config, parts: &[&str]) -> Option<Vec
             | "oauth_client_id"
             | "oauth_client_secret" => target.push("auth".into()),
             "uri" | "extra_headers" | "tls_ca_cert_path" => target.push(field.into()),
+            "auth_method" | "managed_identity_client_id" if kind == "azure" => {
+                target.extend(["extra".into(), field.into()]);
+            }
             "oauth_resource_url" if kind == "qwen" => target.push("uri".into()),
             "endpoint"
                 if matches!(
@@ -1165,6 +1178,12 @@ fn validate_legacy_numeric_fields(config: &Config) -> Result<()> {
     for (family, alias, profile) in config.providers.models.iter_entries() {
         let profile_ref = format!("{family}.{alias}");
         check_temperature(&profile_ref, profile.temperature)?;
+        if let Some(value) = profile.top_p {
+            crate::schema::validate_top_p(value).map_err(anyhow::Error::msg)?;
+        }
+        if let Some(value) = profile.min_p {
+            crate::schema::validate_min_p(value).map_err(anyhow::Error::msg)?;
+        }
         check_context_window(&profile_ref, profile.context_window)?;
         for (model_alias, entry) in &profile.models {
             let model_ref = format!("{profile_ref}.{model_alias}");

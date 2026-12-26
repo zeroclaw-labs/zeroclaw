@@ -47,6 +47,10 @@ macro_rules! options_patch {
 
 options_patch!(ChatOptionsPatch {
     temperature: Override<f64>,
+    top_p: f64,
+    top_k: u32,
+    min_p: f64,
+    reasoning_key: String,
     max_tokens: Override<u32>,
     think: Override<bool>,
     cache_ttl: Override<CacheTtl>,

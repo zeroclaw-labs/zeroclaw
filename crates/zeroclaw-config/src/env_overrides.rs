@@ -355,7 +355,7 @@ fn resolve_path(tail: &str, config: &mut Config) -> Result<String> {
                     .with_attrs(::serde_json::json!({
                         "section": section.path,
                         "alias": alias,
-                        "error": format!("{}", e),
+                        "error": e,
                     })),
                 "env override alias rejected by validator"
             );
@@ -394,6 +394,24 @@ fn resolve_path(tail: &str, config: &mut Config) -> Result<String> {
         })
 }
 
+/// Use the same longest matching alias as the setter. Resolve before
+/// mutating the map so deleting a dotted name cannot reassign its references.
+pub(crate) fn model_profile_field<'a>(
+    source: &Config,
+    path: &'a str,
+) -> Option<(&'a str, &'a str, String)> {
+    let profile = path.strip_prefix("providers.models.")?;
+    let (family, _) = profile.split_once('.')?;
+    let (alias, field) = crate::helpers::route_hashmap_path(
+        profile,
+        "",
+        family,
+        "",
+        source.providers.models.aliases_of(family),
+    )?;
+    Some((family, alias, field))
+}
+
 pub(crate) fn raw_value_for_path(source: &Config, path: &str) -> Option<String> {
     if path.starts_with("/providers/") {
         return crate::provider_registry::env_input::snapshot(source, path).ok();
@@ -419,14 +437,51 @@ pub(crate) fn raw_value_for_path(source: &Config, path: &str) -> Option<String> 
                 .unwrap_or_else(|| value.to_string()),
         );
     }
+    if let Some((family, alias, field)) = model_profile_field(source, path) {
+        let models = toml::Value::try_from(&source.providers.models).ok()?;
+        return raw_table_value(models.get(family)?.get(alias)?, &field);
+    }
+    // Model routes serialize as an array, but their property paths use the
+    // route hint. Match the same (possibly dotted) hint as the config setter.
+    if path.starts_with("model_routes.") {
+        let crate::helpers::VecRoute::Hit { index, inner_name } = crate::helpers::route_vec_path(
+            path,
+            "",
+            "model_routes",
+            "",
+            source
+                .model_routes
+                .iter()
+                .enumerate()
+                .map(|(i, route)| (i, route.hint.as_str())),
+        ) else {
+            return None;
+        };
+        return raw_table_value(source.model_routes.get(index)?, &inner_name);
+    }
+    raw_table_value(source, path)
+}
+
+fn raw_table_value(source: &impl serde::Serialize, path: &str) -> Option<String> {
     let table = toml::Value::try_from(source).ok()?;
     let mut current: &toml::Value = &table;
-    for segment in path.split('.') {
+    let mut rest = Some(path);
+    while let Some(path) = rest {
         let tbl = current.as_table()?;
+        // The setter keeps everything after a map such as `extra_headers` as
+        // one key, dots included, so a value stored under the whole remainder
+        // comes first. A table there is another entry whose name contains it.
+        let (segment, tail) = match path.split_once('.') {
+            Some((segment, tail)) if tbl.get(path).is_none_or(toml::Value::is_table) => {
+                (segment, Some(tail))
+            }
+            _ => (path, None),
+        };
         current = match tbl.get(segment) {
             Some(v) => v,
             None => tbl.get(&segment.replace('-', "_"))?,
         };
+        rest = tail;
     }
     Some(match current {
         toml::Value::String(s) => s.clone(),
@@ -521,6 +576,119 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn raw_profile_keys_match_every_typed_provider_family() {
+        let mut config = Config::default();
+        let families = crate::providers::ModelProviders::slot_names();
+        for family in families {
+            config
+                .providers
+                .models
+                .ensure(family, "a.b")
+                .unwrap()
+                .api_key = Some("op://test/fixture/key".into());
+        }
+        let fields = config
+            .prop_fields()
+            .into_iter()
+            .filter(|p| {
+                p.is_secret
+                    && p.name.starts_with("providers.models.")
+                    && p.name.ends_with(".a.b.api_key")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(fields.len(), families.len());
+        for p in fields {
+            assert_eq!(
+                raw_value_for_path(&config, &p.name).as_deref(),
+                Some("op://test/fixture/key"),
+                "{}",
+                p.name
+            );
+        }
+    }
+
+    #[test]
+    fn raw_profile_values_use_the_same_dotted_alias_as_the_setter() {
+        let mut config: Config = Config {
+            providers: toml::from_str::<toml::Value>(
+                r#"
+[providers.models.anthropic.fable]
+api_key = "op://test/short/key"
+
+[providers.models.anthropic."fable.52"]
+api_key = "op://test/long/key"
+
+[providers.models.anthropic."fable.52".extra_headers]
+"X-User.Name" = "op://test/long/header"
+"#,
+            )
+            .unwrap()["providers"]
+                .clone()
+                .try_into()
+                .unwrap(),
+            ..Config::default()
+        };
+
+        let path = "providers.models.anthropic.fable.52.api_key";
+        let header = "providers.models.anthropic.fable.52.extra_headers.X-User.Name";
+        assert_eq!(
+            raw_value_for_path(&config, path).as_deref(),
+            Some("op://test/long/key")
+        );
+        assert_eq!(
+            raw_value_for_path(&config, header).as_deref(),
+            Some("op://test/long/header")
+        );
+        config.set_prop(path, "replacement").unwrap();
+        assert_eq!(
+            raw_value_for_path(&config, path).as_deref(),
+            Some("replacement")
+        );
+        assert_eq!(
+            raw_value_for_path(&config, "providers.models.anthropic.fable.api_key").as_deref(),
+            Some("op://test/short/key")
+        );
+    }
+
+    #[test]
+    fn a_raw_value_is_read_from_the_entry_the_setter_writes() {
+        let config: Config = Config {
+            providers: toml::from_str::<toml::Value>(
+                r#"
+[providers.models.custom.a]
+api_key = "key-a"
+provider_extra = { nested = "kept" }
+
+[providers.models.custom.a.extra_headers]
+"X-Foo" = "plain"
+"X-Foo.bar" = "dotted"
+
+[providers.models.custom."a.api_key"]
+api_key = "key-b"
+"#,
+            )
+            .unwrap()["providers"]
+                .clone()
+                .try_into()
+                .unwrap(),
+            ..Config::default()
+        };
+
+        let read =
+            |path: &str| raw_value_for_path(&config, &format!("providers.models.custom.{path}"));
+
+        assert_eq!(read("a.extra_headers.X-Foo").as_deref(), Some("plain"));
+        assert_eq!(read("a.extra_headers.X-Foo.bar").as_deref(), Some("dotted"));
+        assert_eq!(read("a.extra_headers.X-Foo.other"), None);
+        assert_eq!(
+            read("a.provider_extra").as_deref(),
+            Some(r#"{"nested":"kept"}"#)
+        );
+        // Another profile whose name contains the path is a different entry.
+        assert_eq!(read("a.api_key").as_deref(), Some("key-a"));
     }
 
     #[tokio::test]
@@ -905,6 +1073,29 @@ embedding_model_ref="embedding.main"
     }
 
     #[tokio::test]
+    async fn walker_resolves_web_search_perplexity_api_key() {
+        let _guard = super::env_test_lock().await;
+        const NAME: &str = "ZEROCLAW_web_search__perplexity_api_key";
+        let env = EnvSnapshot::clear(&[NAME]);
+        env.set(NAME, "env-key");
+        let mut config = Config::default();
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+        assert!(applied.paths.contains("web_search.perplexity_api_key"));
+        assert_eq!(
+            config.web_search.perplexity_api_key.as_deref(),
+            Some("env-key")
+        );
+
+        // A blank value stays a recorded override with no key.
+        env.set(NAME, "");
+        let mut config = Config::default();
+        config.web_search.perplexity_api_key = Some("stored-key".to_string());
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+        assert!(applied.paths.contains("web_search.perplexity_api_key"));
+        assert_eq!(config.web_search.perplexity_api_key, None);
+    }
+
+    #[tokio::test]
     async fn walker_resolves_grok_cli_stdout_limit() {
         let _guard = super::env_test_lock().await;
         let _v = EnvVarGuard::set(
@@ -1023,6 +1214,34 @@ embedding_model_ref="embedding.main"
         let connection = serde_json::to_value(&config.providers.connections["gemini"]).unwrap();
         assert_eq!(connection["auth"]["mode"], "oauth");
         assert_eq!(connection["auth"]["client_secret"], "client-secret");
+    }
+
+    #[tokio::test]
+    async fn walker_resolves_sandbox_policy_leaf_under_a_risk_profile_alias() {
+        // The canonical sandbox fields must be reachable from the same public
+        // surfaces as every other config leaf. This resolves through the
+        // `risk_profiles` map-key section into the nested `sandbox_policy`
+        // struct, which only works while that field carries `#[nested]`.
+        let _guard = super::env_test_lock().await;
+        let _v = EnvVarGuard::set(
+            "ZEROCLAW_risk_profiles__default__sandbox_policy__deny_read",
+            "/etc/shadow",
+        );
+
+        let mut config = Config::default();
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+
+        assert!(
+            applied
+                .paths
+                .contains("risk_profiles.default.sandbox_policy.deny_read"),
+            "sandbox_policy leaf must resolve as an env-overridable path: {:?}",
+            applied.paths,
+        );
+        assert_eq!(
+            config.risk_profiles["default"].sandbox_policy.deny_read,
+            Some(vec!["/etc/shadow".to_string()]),
+        );
     }
 
     #[tokio::test]
@@ -1284,6 +1503,20 @@ embedding_model_ref="embedding.main"
             .connection
             .api_key()
             .map(str::to_owned)
+    }
+
+    #[tokio::test]
+    async fn an_env_override_for_a_retired_voice_duplex_channel_is_ignored() {
+        let _lock = env_test_lock().await;
+        let _var = EnvVarGuard::set("ZEROCLAW_channels__voice_duplex__default__enabled", "true");
+        let mut config = Config::default();
+        let applied = apply_env_overrides(&mut config).expect("a retired key does not fail");
+        assert!(applied.paths.is_empty());
+        assert!(config.migration_notices.iter().any(|notice| matches!(
+            notice,
+            crate::migration::MigrationNotice::IgnoredEnvOverride { variable, .. }
+                if variable == "ZEROCLAW_channels__voice_duplex__default__enabled"
+        )));
     }
 
     #[tokio::test]
