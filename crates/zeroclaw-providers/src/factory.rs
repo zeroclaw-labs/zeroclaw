@@ -167,6 +167,9 @@ pub(crate) trait CompatFamilySpec {
     /// change the request body.
     const OMITS_REASONING_EFFORT: bool = false;
 
+    /// A runtime wire override cannot enable an endpoint the gateway lacks.
+    const CHAT_COMPLETIONS_ONLY: bool = false;
+
     /// Build the base compat provider with both catalog consts applied. Use
     /// this from inside `build_compat` overrides so the catalog hooks ride
     /// along with any family-specific modifiers.
@@ -246,15 +249,17 @@ impl<T: CompatFamilySpec> FamilyProviderFactory for T {
         } else {
             opts
         };
-        if let Some(p) = build_responses_provider_if_requested(
-            self.wire_api(),
-            alias,
-            api_url.or(Some(Self::DEFAULT_URL)),
-            key,
-            opts,
-            false,
-            None,
-        ) {
+        if !T::CHAT_COMPLETIONS_ONLY
+            && let Some(p) = build_responses_provider_if_requested(
+                self.wire_api(),
+                alias,
+                api_url.or(Some(Self::DEFAULT_URL)),
+                key,
+                opts,
+                false,
+                None,
+            )
+        {
             return Ok(p);
         }
         Ok(apply_compat_options(
@@ -842,8 +847,7 @@ impl CompatFamilySpec for LlmtrModelProviderConfig {
     /// `reasoning_effort` or `reasoning_effort_passthrough` is dropped here so
     /// it never reaches the request body.
     const OMITS_REASONING_EFFORT: bool = true;
-    // Chat completions only. `wire_api` stays the trait default (`None`), so a
-    // stored `responses` value cannot select `POST /v1/responses`.
+    const CHAT_COMPLETIONS_ONLY: bool = true;
 }
 impl CompatFamilySpec for SyntheticModelProviderConfig {
     const DISPLAY: &'static str = "Synthetic";
