@@ -355,6 +355,8 @@ pub enum SessionUpdate {
         content: String,
         client_turn_generation: Option<u64>,
         message_count: Option<usize>,
+        /// The accepted serving call can differ from the configured profile.
+        served: Option<(String, String)>,
     },
     /// Recorded spend reached `cost.warn_at_percent` of the daily or monthly
     /// limit. The turn continues; this is a heads-up only.
@@ -500,6 +502,17 @@ pub fn parse_session_update(params: &serde_json::Value) -> Option<SessionUpdate>
         }),
         "turn_complete" => Some(SessionUpdate::TurnComplete {
             session_id: sid,
+            served: params.get("usage").and_then(|usage| {
+                let provider = usage.get("provider_ref")?.as_str()?;
+                let model = usage.get("model")?.as_str()?;
+                if provider.trim().is_empty()
+                    || model.trim().is_empty()
+                    || provider.chars().chain(model.chars()).any(char::is_control)
+                {
+                    return None;
+                }
+                Some((provider.to_owned(), model.to_owned()))
+            }),
             outcome: TurnEndOutcome::from_wire(params.get("outcome")),
             content: params
                 .get("content")

@@ -16,6 +16,38 @@ remote host.
 - [Remote setup (WSS)](./remote.md): connect to a daemon on another machine.
 - [Environment pass-through](./environment.md): how env vars reach agent shells.
 
+## Choose a provider for one session or the agent
+
+In Code or Chat, type `/model-provider` and press Enter, or click the provider
+in the session header. Select a configured profile with the arrow keys.
+
+- **This session**. Press Enter or click a row to override the provider for
+  this conversation. The saved agent default stays unchanged.
+- **Save as agent default**. Press Space or click the default action. Check
+  the agent and profile, then press Ctrl+S or click Save. Enter and Escape
+  cancel the confirmation. Keys and clicks sent before it appears are ignored.
+  Widen a small terminal if the target cannot fit. Current session overrides
+  keep their priority.
+
+These are the default shortcuts. The picker shows your configured bindings.
+The default action writes `agents.<alias>.model_provider` through the daemon.
+If any setting changes while the picker is open, nothing is saved. Reopen the
+picker and check the selection again. A default that comes from an environment
+variable cannot be saved here.
+
+On a daemon with live switching, **Pending** means the session has yet to
+adopt the saved selection. A running response finishes on its original model.
+**Applied live** confirms that session's adoption. A save alone does not
+confirm a live switch. Press **s** in [Config](./config.md) for the daemon's
+recent results, including any separate daemon reload requirement. After a save
+in Config, that view lists only the results of that save.
+
+**Last reply** identifies the provider and model reported for the latest
+completed turn. A fallback can serve one response without changing the saved
+default. A provider you choose afterwards appears before it until the next reply
+completes. The label is removed when a refreshed conversation has a newer
+reply, because stored history does not record which provider served it.
+
 ## Transcript times
 
 The transcript uses dividers before prompts after a day change or at least 15 minutes of inactivity. A finished turn that lasts at least one minute has a duration footer. Times use the viewer's local timezone, a 24-hour clock (`HH:MM`), and ISO dates (`YYYY-MM-DD`) in every locale. Labels such as "Today" and "Yesterday" and duration units use the selected language.

@@ -52,6 +52,8 @@ use context_menu::{
 
 mod entry_time;
 mod message_queue;
+mod provider_default;
+mod provider_picker;
 mod session_lookup;
 mod transcript_layout;
 use message_queue::{AdmissionError, MessageQueue, QueuePauseReason};
@@ -1468,7 +1470,8 @@ impl Chat {
                 loading: true,
             },
         );
-        if let ChatPhase::Active(state) = prior {
+        if let ChatPhase::Active(mut state) = prior {
+            state.cancel_provider_confirmation();
             self.last_focused_sid = Some(state.session_id.clone());
             self.background.push(*state);
         }
@@ -1533,7 +1536,8 @@ impl Chat {
         // Swap with the focused session; a non-Active phase (picker, error)
         // is simply replaced — clicking a session row leaves those flows.
         match std::mem::replace(&mut self.phase, ChatPhase::Active(Box::new(incoming))) {
-            ChatPhase::Active(prev) => {
+            ChatPhase::Active(mut prev) => {
+                prev.cancel_provider_confirmation();
                 self.last_focused_sid = Some(prev.session_id.clone());
                 self.background.push(*prev);
             }
@@ -1571,7 +1575,8 @@ impl Chat {
                 let needs_terminal_recovery = entry.interrupted || entry.recovery_required;
                 let resumed_id = state.session_id.clone();
                 match std::mem::replace(&mut self.phase, ChatPhase::Active(Box::new(state))) {
-                    ChatPhase::Active(previous) => {
+                    ChatPhase::Active(mut previous) => {
+                        previous.cancel_provider_confirmation();
                         self.last_focused_sid = Some(previous.session_id.clone());
                         self.background.push(*previous);
                     }
@@ -2445,6 +2450,9 @@ impl Chat {
 
     pub(crate) fn on_pane_blur(&mut self) {
         self.cancel_entry_retry();
+        if let ChatPhase::Active(state) = &mut self.phase {
+            state.cancel_provider_confirmation();
+        }
     }
 
     pub(crate) async fn refresh_if_inactive(&mut self) {
@@ -3043,7 +3051,9 @@ impl Chat {
                     state.mark_dirty_full();
                 }
             }
-            ModelPickerOverlay::Loading | ModelPickerOverlay::None => {}
+            ModelPickerOverlay::ConfirmDefault { .. }
+            | ModelPickerOverlay::Loading
+            | ModelPickerOverlay::None => {}
         }
     }
 
@@ -4461,9 +4471,11 @@ impl Chat {
         let now = Instant::now();
         if let ChatPhase::Active(state) = &mut self.phase {
             state.expire_local_file_diffs(now, connected);
+            state.update_provider_feedback(connected);
         }
         for state in &mut self.background {
             state.expire_local_file_diffs(now, connected);
+            state.update_provider_feedback(connected);
         }
     }
 
@@ -4889,6 +4901,29 @@ impl Chat {
             use crate::keymap::ModalAction;
 
             let action = ModalAction::from_chord(&key);
+            if matches!(
+                state.model_picker,
+                ModelPickerOverlay::ConfirmDefault { .. }
+            ) {
+                if matches!(action, Some(ModalAction::Confirm | ModalAction::Cancel)) {
+                    state.cancel_provider_confirmation();
+                } else if key.kind == crossterm::event::KeyEventKind::Press
+                    && provider_picker::save_chords()
+                        .iter()
+                        .any(|chord| chord.matches(&key))
+                {
+                    state.save_provider_default(&self.rpc);
+                }
+                return false;
+            }
+            if matches!(
+                state.model_picker,
+                ModelPickerOverlay::ConfiguredProviderStage(_)
+            ) && action == Some(ModalAction::Toggle)
+            {
+                state.confirm_provider_default(&self.rpc).await;
+                return false;
+            }
             let up = action == Some(ModalAction::Up);
             let down = action == Some(ModalAction::Down);
 
@@ -4903,7 +4938,9 @@ impl Chat {
                             p.move_down();
                         }
                     }
-                    ModelPickerOverlay::Loading | ModelPickerOverlay::None => {}
+                    ModelPickerOverlay::ConfirmDefault { .. }
+                    | ModelPickerOverlay::Loading
+                    | ModelPickerOverlay::None => {}
                 }
                 state.mark_dirty_full();
                 return false;
@@ -4916,6 +4953,13 @@ impl Chat {
                     return false;
                 }
                 Some(ModalAction::Confirm) => {
+                    if matches!(
+                        state.model_picker,
+                        ModelPickerOverlay::ConfiguredProviderStage(_)
+                    ) && state.provider_picker_drawn.is_none()
+                    {
+                        return false;
+                    }
                     let rpc = self.rpc.clone();
                     Self::confirm_model_picker_selection(&rpc, state).await;
                     return false;
@@ -5640,7 +5684,39 @@ impl Chat {
         area: Rect,
         state: &mut ChatState,
     ) {
-        let Some(modal_rect) = model_picker_overlay_area(&state.model_picker, area) else {
+        if let Some((picker, confirm)) = state.model_picker.provider_view() {
+            let Some(view) = provider_picker::layout(area, picker, &state.agent_alias, confirm)
+            else {
+                return;
+            };
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                use provider_picker::Hit;
+                match view.hit(mouse.column, mouse.row) {
+                    Some(Hit::Save) if confirm && view.can_save => state.save_provider_default(rpc),
+                    Some(Hit::Save) if view.can_save => state.confirm_provider_default(rpc).await,
+                    Some(Hit::Row(index)) if !confirm && view.can_save => {
+                        if let Some(p) = state.model_picker.picker_mut()
+                            && index < p.items.len()
+                        {
+                            p.cursor = index;
+                            Self::confirm_model_picker_selection(rpc, state).await;
+                        }
+                    }
+                    Some(Hit::Cancel) => state.close_provider_picker(),
+                    None if !mouse::in_rect(mouse.column, mouse.row, view.panel) => {
+                        state.close_provider_picker()
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if confirm {
+                return;
+            }
+        }
+        let Some(modal_rect) =
+            model_picker_overlay_area(&state.model_picker, area, &state.agent_alias)
+        else {
             return;
         };
 
@@ -5873,30 +5949,44 @@ impl Chat {
 
         match rpc.session_configure(&state.session_id, overrides).await {
             Ok(result) => {
+                state.set_session_overrides(&result.overrides);
                 let model = result.overrides.model.unwrap_or_default();
                 let model_provider = result.overrides.model_provider.unwrap_or_default();
-                let summary = if !model_provider.is_empty() {
-                    crate::i18n::t_args(
-                        "zc-model-switch-provider-ok",
-                        &[("provider", &model_provider), ("model", &model)],
-                    )
-                } else {
-                    crate::i18n::t_args("zc-model-switch-model-ok", &[("model", &model)])
-                };
-                state.info_message = Some(crate::widgets::InfoMessage::note(summary));
                 let provider_ref = (!model_provider.is_empty()).then_some(model_provider.as_str());
                 let resolved_model = if !model.is_empty() {
-                    Some(model.clone())
+                    Some(model)
                 } else if let Some(r) = provider_ref {
                     Self::configured_model(rpc, r).await
                 } else {
                     None
                 };
-                state.set_model_identity(provider_ref, resolved_model.as_deref());
-                // A model_provider switch changes the catalog — drop the cache
-                // so the next `/model` use refetches.
-                if provider_ref.is_some() {
-                    state.input_bar.set_model_catalog(String::new(), Vec::new());
+                let summary = if let Some(provider) = provider_ref {
+                    crate::i18n::t_args(
+                        "zc-model-switch-provider-ok",
+                        &[
+                            ("provider", provider),
+                            ("model", resolved_model.as_deref().unwrap_or("—")),
+                        ],
+                    )
+                } else {
+                    crate::i18n::t_args(
+                        "zc-model-switch-model-ok",
+                        &[("model", resolved_model.as_deref().unwrap_or("—"))],
+                    )
+                };
+                state.set_info_notice(summary);
+                if let Some(provider) = provider_ref {
+                    state.set_model_identity(Some(provider), resolved_model.as_deref());
+                } else {
+                    // A model-only reply omits the inherited provider. It can
+                    // have changed since this session was opened. A fallback
+                    // that served the previous turn is not the default either.
+                    let current = Self::resolve_model_provider_ref(rpc, &state.agent_alias).await;
+                    if current.is_none() {
+                        state.model_provider_ref = None;
+                        state.input_bar.set_model_catalog(String::new(), Vec::new());
+                    }
+                    state.set_model_identity(current.as_deref(), resolved_model.as_deref());
                 }
             }
             Err(e) => {
@@ -5949,6 +6039,20 @@ impl Chat {
         })
     }
 
+    /// A reply may have come from a fallback or an updated agent default.
+    /// Only pickers need to resolve that ambiguity. Avoid RPCs on idle frames.
+    async fn picker_provider(rpc: &RpcClient, state: &ChatState) -> Option<String> {
+        let selected = state.model_provider_ref.as_deref();
+        let differs = state
+            .last_served
+            .as_ref()
+            .is_some_and(|(provider, _)| selected != Some(provider.as_str()));
+        if selected.is_none() || (differs && !state.session_provider_override) {
+            return Self::resolve_model_provider_ref(rpc, &state.agent_alias).await;
+        }
+        state.model_provider_ref.clone()
+    }
+
     /// Read the model configured for a dotted model_provider ref
     /// (`providers.models.<family>.<alias>.model`), used to pre-select the
     /// current model in the picker.
@@ -5982,10 +6086,7 @@ impl Chat {
         model_fetch_tx: &mpsc::Sender<ModelFetchResult>,
         state: &mut ChatState,
     ) {
-        let active_provider = match state.model_provider_ref.clone() {
-            Some(r) => Some(r),
-            None => Self::resolve_model_provider_ref(rpc, &state.agent_alias).await,
-        };
+        let active_provider = Self::picker_provider(rpc, state).await;
         let Some(model_provider_ref) = active_provider else {
             state.info_message = Some(crate::widgets::InfoMessage::error(crate::i18n::t(
                 "zc-model-catalog-no-provider",
@@ -5996,11 +6097,15 @@ impl Chat {
         // Warm cache: open immediately, no fetch, no loading state.
         // The full configured reference is the cache identity: two aliases in
         // one family may have different endpoints, headers, and catalogs.
+        let session_model = state.model.clone().filter(|_| {
+            state.session_model_override
+                || state.model_provider_ref.as_deref() == Some(model_provider_ref.as_str())
+        });
         if state.input_bar.model_catalog_provider() == Some(model_provider_ref.as_str())
             && !state.input_bar.model_catalog().is_empty()
         {
             let models = state.input_bar.model_catalog().to_vec();
-            let current = match state.model.clone() {
+            let current = match session_model {
                 Some(m) => Some(m),
                 None => Self::configured_model(rpc, &model_provider_ref).await,
             };
@@ -6025,7 +6130,6 @@ impl Chat {
         let rpc = rpc.clone();
         let tx = model_fetch_tx.clone();
         let session_id = state.session_id.clone();
-        let session_model = state.model.clone();
         let model_provider_ref_c = model_provider_ref.clone();
         tokio::spawn(async move {
             let catalog = Self::fetch_models(&rpc, &model_provider_ref_c).await;
@@ -6097,6 +6201,9 @@ impl Chat {
 
     /// Open stage 1 of the two-stage model_provider picker.
     async fn open_provider_picker(rpc: &RpcClient, state: &mut ChatState) {
+        // Read before the list, so a change between the two reads makes a save
+        // stale instead of vouching for a list that predates it.
+        let revision = provider_default::current_revision(rpc).await;
         match rpc.quickstart_state().await {
             Ok(snap) => {
                 let providers = snap.model_providers;
@@ -6107,11 +6214,10 @@ impl Chat {
                     state.mark_dirty_full();
                     return;
                 }
-                let current = match state.model_provider_ref.clone() {
-                    Some(r) => Some(r),
-                    None => Self::resolve_model_provider_ref(rpc, &state.agent_alias).await,
-                };
+                let current = Self::picker_provider(rpc, state).await;
                 state.input_bar.set_provider_catalog(providers.clone());
+                state.provider_picker_drawn = None;
+                state.provider_picker_revision = revision;
                 state.model_picker = ModelPickerOverlay::ConfiguredProviderStage(
                     crate::widgets::PickerState::new(providers, current.as_deref()),
                 );
@@ -7611,13 +7717,12 @@ fn render_with_plan_placement(
             )
             .render(f, area);
         }
-        ModelPickerOverlay::ConfiguredProviderStage(picker) => {
-            crate::widgets::PickerModal::new(
-                &crate::i18n::t("zc-model-provider-picker-title"),
-                &picker.items,
-                picker.cursor,
-            )
-            .render(f, area);
+        ModelPickerOverlay::ConfiguredProviderStage(_)
+        | ModelPickerOverlay::ConfirmDefault { .. } => {
+            if let Some((picker, confirm)) = state.model_picker.provider_view() {
+                state.provider_picker_drawn =
+                    provider_picker::draw(f, area, picker, &state.agent_alias, confirm);
+            }
         }
         ModelPickerOverlay::None => {}
     }
@@ -7625,7 +7730,11 @@ fn render_with_plan_placement(
     state.input_bar.render_explorer_overlay(f, area);
 }
 
-fn model_picker_overlay_area(model_picker: &ModelPickerOverlay, area: Rect) -> Option<Rect> {
+fn model_picker_overlay_area(
+    model_picker: &ModelPickerOverlay,
+    area: Rect,
+    agent: &str,
+) -> Option<Rect> {
     match model_picker {
         ModelPickerOverlay::Loading => {
             let title = crate::i18n::t("zc-model-catalog-loading");
@@ -7637,12 +7746,10 @@ fn model_picker_overlay_area(model_picker: &ModelPickerOverlay, area: Rect) -> O
             &picker.items,
             area,
         ),
-        ModelPickerOverlay::ConfiguredProviderStage(picker) => {
-            crate::widgets::PickerModal::area_for(
-                &crate::i18n::t("zc-model-provider-picker-title"),
-                &picker.items,
-                area,
-            )
+        ModelPickerOverlay::ConfiguredProviderStage(_)
+        | ModelPickerOverlay::ConfirmDefault { .. } => {
+            let (picker, confirm) = model_picker.provider_view()?;
+            provider_picker::layout(area, picker, agent, confirm).map(|view| view.panel)
         }
         ModelPickerOverlay::None => None,
     }
@@ -11625,9 +11732,25 @@ enum ModelPickerOverlay {
     /// Single-stage model picker over the active model_provider's catalog.
     Model(crate::widgets::PickerState),
     ConfiguredProviderStage(crate::widgets::PickerState),
+    ConfirmDefault {
+        picker: crate::widgets::PickerState,
+        /// The configuration the picker listed.
+        revision: crate::wire::PublishedConfigRevision,
+        /// Where the confirmation was when earlier input was discarded. Save
+        /// does nothing until then.
+        armed: Option<Rect>,
+    },
 }
 
 impl ModelPickerOverlay {
+    fn provider_view(&self) -> Option<(&crate::widgets::PickerState, bool)> {
+        match self {
+            Self::ConfiguredProviderStage(picker) => Some((picker, false)),
+            Self::ConfirmDefault { picker, .. } => Some((picker, true)),
+            _ => None,
+        }
+    }
+
     fn is_open(&self) -> bool {
         !matches!(self, Self::None)
     }
@@ -11636,14 +11759,14 @@ impl ModelPickerOverlay {
         match self {
             Self::Model(p) | Self::ConfiguredProviderStage(p) => p.items.len(),
             Self::Loading => 1,
-            Self::None => 0,
+            Self::None | Self::ConfirmDefault { .. } => 0,
         }
     }
 
     fn picker_mut(&mut self) -> Option<&mut crate::widgets::PickerState> {
         match self {
             Self::Model(p) | Self::ConfiguredProviderStage(p) => Some(p),
-            Self::Loading | Self::None => None,
+            Self::Loading | Self::None | Self::ConfirmDefault { .. } => None,
         }
     }
 }
@@ -11764,6 +11887,16 @@ pub struct ChatState {
     session_name: Option<String>,
     model_provider_ref: Option<String>,
     model: Option<String>,
+    /// Observed serving identity, independent of the selected profile and its catalog.
+    last_served: Option<(String, String)>,
+    /// The selection changed after the last completed reply.
+    selection_changed: bool,
+    session_provider_override: bool,
+    session_model_override: bool,
+    default_change: Option<provider_default::Change>,
+    /// The panel in the last frame, or `None` when it did not fit.
+    provider_picker_drawn: Option<Rect>,
+    provider_picker_revision: Option<crate::wire::PublishedConfigRevision>,
     /// Working directory for this session (shown above input bar).
     pub cwd: Option<String>,
     /// Cached git branch for `cwd`, refreshed by the daemon on a polling
@@ -11976,6 +12109,13 @@ impl ChatState {
             session_name: None,
             model_provider_ref: None,
             model: None,
+            last_served: None,
+            selection_changed: false,
+            session_provider_override: false,
+            session_model_override: false,
+            default_change: None,
+            provider_picker_drawn: None,
+            provider_picker_revision: None,
             cwd: None,
             git_branch: None,
             first_message: None,
@@ -13588,16 +13728,25 @@ impl ChatState {
 
     fn title_parts(&self) -> Vec<(Option<TitleHitTarget>, String)> {
         let short = self.session_id.get(..7).unwrap_or(self.session_id.as_str());
-        let mut parts: Vec<(Option<TitleHitTarget>, String)> = Vec::with_capacity(5);
+        let mut parts: Vec<(Option<TitleHitTarget>, String)> = Vec::with_capacity(8);
         parts.push((Some(TitleHitTarget::Agent), self.agent_alias.clone()));
         if let Some(ref name) = self.session_name {
             parts.push((None, format!("— {name}")));
         }
         parts.push((None, short.to_string()));
-        if let Some(ref provider) = self.model_provider_ref {
-            parts.push((Some(TitleHitTarget::ModelProvider), provider.clone()));
+        // A reply can show that an older selection is out of date: another
+        // client may have changed the agent, or a fallback may have answered.
+        if self.selection_changed || self.last_served.is_none() {
+            if let Some(ref provider) = self.model_provider_ref {
+                parts.push((Some(TitleHitTarget::ModelProvider), provider.clone()));
+            }
+            if let Some(ref model) = self.model {
+                parts.push((Some(TitleHitTarget::Model), model.clone()));
+            }
         }
-        if let Some(ref model) = self.model {
+        if let Some((provider, model)) = &self.last_served {
+            parts.push((None, crate::i18n::t("zc-chat-provider-last")));
+            parts.push((Some(TitleHitTarget::ModelProvider), provider.clone()));
             parts.push((Some(TitleHitTarget::Model), model.clone()));
         }
         parts
@@ -13647,7 +13796,12 @@ impl ChatState {
     }
 
     pub fn set_model_identity(&mut self, model_provider_ref: Option<&str>, model: Option<&str>) {
+        self.selection_changed = true;
         if let Some(r) = model_provider_ref {
+            if self.model_provider_ref.as_deref() != Some(r) {
+                self.model = None;
+                self.input_bar.set_model_catalog(String::new(), Vec::new());
+            }
             self.model_provider_ref = Some(r.to_string());
         }
         if let Some(m) = model {
@@ -14166,6 +14320,7 @@ impl ChatState {
             SessionUpdate::TurnComplete {
                 client_turn_generation,
                 message_count,
+                served,
                 outcome,
                 content,
                 ..
@@ -14190,6 +14345,8 @@ impl ChatState {
                 }
                 match outcome {
                     TurnEndOutcome::Completed => {
+                        self.last_served = served;
+                        self.selection_changed = false;
                         self.last_error = None;
                         self.commit_turn(content, true);
                     }
@@ -14972,6 +15129,9 @@ impl ChatState {
         self.first_message = None;
         self.transcript_layout.reset();
         self.clear_transcript_selection();
+        // The lost updates may include a reply, and history does not say who
+        // served one.
+        self.last_served = None;
         self.load_history(messages, strip_runtime_enrichment);
         let notice_text = match notice {
             ResyncNotice::TurnFinished => crate::i18n::t("zc-chat-resynced-turn-finished"),
@@ -15204,6 +15364,19 @@ impl ChatState {
 
         // All fallible anchor checks precede the replacement.
         let old_ranges = self.transcript_layout.view().cached_screen_ranges.clone();
+        // History does not say who served a reply, so keep the known identity
+        // only while its reply is still the latest.
+        let latest_reply = |rows: &[ChatEntry]| {
+            rows.iter().rposition(|row| {
+                matches!(
+                    row,
+                    ChatEntry::AgentMessage(_) | ChatEntry::AgentMessageContinuation(_)
+                )
+            })
+        };
+        if latest_reply(&self.entries).and_then(|index| mapped[index]) != latest_reply(&entries) {
+            self.last_served = None;
+        }
         let retain_prefix_cache = append_only
             && start == self.transcript_layout.view().cached_render_start
             && self.entry_times.as_slice() == &entry_times[..self.entries.len()];
@@ -15473,6 +15646,12 @@ impl ChatState {
         self.session_name = name;
         self.model_provider_ref = None;
         self.model = None;
+        self.last_served = None;
+        self.selection_changed = false;
+        self.session_provider_override = false;
+        self.session_model_override = false;
+        self.default_change = None;
+        self.close_provider_picker();
         self.input_bar.reset();
         let mut cleanup_report = self.input_bar.take_cleanup_report();
         self.clear_local_file_diffs();
@@ -21426,6 +21605,545 @@ mod tests {
     }
 
     #[test]
+    fn provider_default_last_reply_is_not_a_session_override() {
+        let mut s = state();
+        s.set_model_identity(Some("custom.primary"), Some("primary"));
+        let complete = |generation| {
+            parse_session_update(&serde_json::json!({
+                "type":"turn_complete", "session_id":"sess-1","outcome":"completed",
+                "client_turn_generation":generation,
+                "usage":{"provider_ref":"custom.fallback", "model":"served"}
+            }))
+            .unwrap()
+        };
+        s.apply_update(complete(s.turn_generation + 1));
+        assert!(s.last_served.is_none());
+        s.apply_update(complete(s.turn_generation));
+        assert_eq!(s.model_provider_ref.as_deref(), Some("custom.primary"));
+        assert_eq!(s.model.as_deref(), Some("primary"));
+        let area = Rect::new(0, 0, 120, 1);
+        assert_eq!(
+            s.layout_title(area).to_string(),
+            "◆ myagent  sess-1  Last reply  custom.fallback  served"
+        );
+        // A new selection does not change who served the last reply.
+        s.set_model_identity(Some("custom.next"), Some("next"));
+        assert_eq!(
+            s.layout_title(area).to_string(),
+            "◆ myagent  sess-1  custom.next  next  Last reply  custom.fallback  served"
+        );
+        s.apply_update(complete(s.turn_generation));
+        assert_eq!(
+            s.layout_title(area).to_string(),
+            "◆ myagent  sess-1  Last reply  custom.fallback  served"
+        );
+        s.reset_for_session("other".into(), None, Default::default());
+        assert!(s.last_served.is_none());
+    }
+
+    fn provider_default_dialog() -> ModelPickerOverlay {
+        ModelPickerOverlay::ConfirmDefault {
+            picker: crate::widgets::PickerState::new(vec!["custom.chosen".into()], None),
+            revision: crate::wire::PublishedConfigRevision {
+                epoch: "test".into(),
+                sequence: 1,
+            },
+            armed: Some(Rect::new(0, 0, 66, 9)),
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_default_model_only_override_uses_the_new_inherited_profile() {
+        use serde_json::json;
+        let (tx, mut requests) = mpsc::channel(4);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = RpcClient::with_rpc(rpc.clone());
+        let mut s = state();
+        s.set_model_identity(Some("custom.first"), Some("original"));
+        s.input_bar
+            .set_model_catalog("custom.first".into(), vec!["original".into()]);
+        s.last_served = Some(("custom.fallback".into(), "served".into()));
+        let server = async {
+            let req = next_rpc_request(&mut requests, "override").await;
+            assert_eq!(req["method"], "session/configure");
+            assert_eq!(req["params"]["overrides"], json!({"model":"alternate"}));
+            respond_ok(&rpc, &req, json!({"overrides":{"model":"alternate"}}));
+            let read = next_rpc_request(&mut requests, "inherited profile").await;
+            assert_eq!(read["method"], "config/list");
+            let path = "agents.myagent.model_provider";
+            assert_eq!(read["params"]["prefix"], path);
+            respond_ok(
+                &rpc,
+                &read,
+                json!({"entries":[{
+                    "path":path,"category":"agents","type_hint":"string","kind":"string",
+                    "is_secret":false,"populated":true,"description":"","value":"custom.second"
+                }]}),
+            );
+        };
+        tokio::join!(
+            Chat::apply_session_override(
+                &client,
+                &mut s,
+                crate::client::SessionOverrides {
+                    model: Some("alternate".into()),
+                    ..Default::default()
+                }
+            ),
+            server
+        );
+        assert_eq!(s.model_provider_ref.as_deref(), Some("custom.second"));
+        assert_eq!(s.model.as_deref(), Some("alternate"));
+        assert_eq!(
+            s.last_served,
+            Some(("custom.fallback".into(), "served".into()))
+        );
+        assert!(s.input_bar.model_catalog().is_empty());
+        assert!(s.session_model_override && !s.session_provider_override);
+    }
+
+    #[tokio::test]
+    async fn provider_default_confirmation_is_cancelled_by_enter_and_blur() {
+        use crossterm::event::KeyCode;
+        let (mut chat, mut requests) = test_chat();
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        let mut term = key_term();
+        active_state(&mut chat).model_picker = provider_default_dialog();
+        chat.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+            .await;
+        assert!(!active_state(&mut chat).model_picker.is_open());
+        active_state(&mut chat).model_picker = provider_default_dialog();
+        chat.on_pane_blur();
+        assert!(!active_state(&mut chat).model_picker.is_open());
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn provider_default_does_not_overwrite_a_changed_revision() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(rpc.clone()));
+        let mut s = state();
+        s.model_picker = provider_default_dialog();
+        s.save_provider_default(&client);
+        let status = next_rpc_request(&mut rx, "check original revision").await;
+        assert_eq!(status["method"], "config/status");
+        respond_ok(
+            &rpc,
+            &status,
+            serde_json::json!({"application":{
+                "published_revision":{"epoch":"test","sequence":2},
+                "records":[],"record_limit":8,"truncated":false
+            }}),
+        );
+        tokio::task::yield_now().await;
+        s.update_provider_feedback(true);
+        assert!(s.default_change.is_none());
+        assert_eq!(
+            s.info_message.unwrap().text,
+            crate::i18n::t("zc-chat-provider-stale")
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_default_tracks_only_its_session_and_retains_an_explicit_override() {
+        use serde_json::json;
+        let (tx, mut rx) = mpsc::channel(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(rpc.clone()));
+        let mut s = state();
+        s.set_model_identity(Some("custom.pinned"), Some("pinned"));
+        s.session_provider_override = true;
+        s.model_picker = provider_default_dialog();
+        s.save_provider_default(&client);
+        let status = next_rpc_request(&mut rx, "status before write").await;
+        assert_eq!(status["method"], "config/status");
+        respond_ok(
+            &rpc,
+            &status,
+            json!({"application":{
+                "published_revision":{"epoch":"test","sequence":1},
+                "records":[],"record_limit":8,"truncated":false
+            }}),
+        );
+        let write = next_rpc_request(&mut rx, "single config edit").await;
+        assert_eq!(write["method"], "config/set");
+        assert_eq!(
+            write["params"],
+            json!({"prop":"agents.myagent.model_provider","value":"custom.chosen"})
+        );
+        let rev = json!({"epoch":"test","sequence":2});
+        respond_ok(&rpc, &write, json!({"revision":rev}));
+        let status = next_rpc_request(&mut rx, "confirm save").await;
+        assert_eq!(status["method"], "config/status");
+        respond_ok(
+            &rpc,
+            &status,
+            json!({"application":{
+                "published_revision":rev,"record_limit":8,"truncated":false,
+                "records":[{"revision":rev,"path":["agents","myagent","model_provider"],
+                            "target":{"kind":"daemon"},"outcome":"queued_for_reload"},
+                           {"revision":rev,"path":["agents","myagent","model_provider"],
+                            "target":{"kind":"session","id":"other","generation":2},"outcome":"applied_live"}]
+            }}),
+        );
+        tokio::task::yield_now().await;
+        s.update_provider_feedback(true);
+        assert!(s.default_change.is_none());
+        assert_eq!(
+            s.info_message.as_ref().unwrap().text,
+            crate::i18n::t("zc-chat-provider-overridden")
+        );
+        assert_eq!(s.model_provider_ref.as_deref(), Some("custom.pinned"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Stand-in daemon for the agent default. It answers by method, so a test
+    /// does not depend on how many reads the client makes or in which order.
+    struct DefaultDaemon {
+        sequence: u64,
+        value: String,
+        from_environment: bool,
+        refuse_writes: bool,
+        records: serde_json::Value,
+        writes: Vec<serde_json::Value>,
+    }
+
+    impl DefaultDaemon {
+        const PATH: &'static str = "agents.myagent.model_provider";
+
+        fn start() -> (Arc<RpcClient>, Arc<std::sync::Mutex<Self>>) {
+            let (tx, mut rx) = mpsc::channel::<String>(16);
+            let outbound = Arc::new(RpcOutbound::new(tx));
+            let client = Arc::new(RpcClient::with_rpc(Arc::clone(&outbound)));
+            let daemon = Arc::new(std::sync::Mutex::new(Self {
+                sequence: 1,
+                value: "custom.first".into(),
+                from_environment: false,
+                refuse_writes: false,
+                records: serde_json::json!([]),
+                writes: Vec::new(),
+            }));
+            let served = Arc::clone(&daemon);
+            tokio::spawn(async move {
+                while let Some(raw) = rx.recv().await {
+                    let request: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                    let answer = served.lock().unwrap().answer(&request);
+                    match answer {
+                        Some(result) => respond_ok(&outbound, &request, result),
+                        None => respond_err(
+                            &outbound,
+                            &request,
+                            crate::jsonrpc::error_codes::SESSION_BUSY,
+                            "retry after the turn finishes",
+                        ),
+                    }
+                }
+            });
+            (client, daemon)
+        }
+
+        /// `None` refuses the request.
+        fn answer(&mut self, request: &serde_json::Value) -> Option<serde_json::Value> {
+            use serde_json::json;
+            let params = &request["params"];
+            Some(match request["method"].as_str().unwrap() {
+                "quickstart/state" => json!({
+                    "quickstart_completed": true, "agents": ["myagent"],
+                    "risk_profiles": [], "runtime_profiles": [], "channels": [], "storage": [],
+                    "model_providers": ["custom.first", "custom.second"]
+                }),
+                "config/status" => json!({"application": {
+                    "published_revision": {"epoch": "test", "sequence": self.sequence},
+                    "records": self.records, "record_limit": 8, "truncated": false
+                }}),
+                "config/list" if params["prefix"] == Self::PATH => json!({"entries": [{
+                    "path": Self::PATH, "category": "agents", "type_hint": "string",
+                    "kind": "string", "is_secret": false, "populated": true,
+                    "description": "", "value": self.value,
+                    "is_env_overridden": self.from_environment
+                }]}),
+                "config/list" => json!({"entries": []}),
+                "config/set" => {
+                    self.writes.push(params.clone());
+                    if self.refuse_writes {
+                        return None;
+                    }
+                    self.sequence += 1;
+                    self.value = params["value"].as_str().unwrap().into();
+                    json!({"revision": {"epoch": "test", "sequence": self.sequence}})
+                }
+                other => panic!("unexpected request {other}"),
+            })
+        }
+    }
+
+    fn draw_chat(chat: &mut Chat, area: Rect) {
+        let backend = ratatui::backend::TestBackend::new(area.width, area.height);
+        let mut screen = ratatui::Terminal::new(backend).unwrap();
+        screen.draw(|frame| chat.draw(frame, area)).unwrap();
+    }
+
+    /// Whether the event loop discards waiting input after the last frame.
+    fn discards_input(chat: &mut Chat) -> bool {
+        let mut discarded = false;
+        chat.arm_provider_confirmation(|| {
+            discarded = true;
+            Ok(())
+        })
+        .unwrap();
+        discarded
+    }
+
+    async fn finish_default_change(state: &mut ChatState) -> String {
+        tokio::time::timeout(Duration::from_secs(600), async {
+            while state.default_change.is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                state.update_provider_feedback(true);
+            }
+        })
+        .await
+        .expect("the save should finish");
+        state.info_message.as_ref().unwrap().text.clone()
+    }
+
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn provider_default_ignores_input_sent_before_its_confirmation() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        async fn save(chat: &mut Chat, click: bool, area: Rect) {
+            if !click {
+                let key = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+                chat.handle_key(key, &mut key_term()).await;
+                return;
+            }
+            let (picker, confirm) = active_state(chat).model_picker.provider_view().unwrap();
+            let view = provider_picker::layout(area, picker, "myagent", confirm).unwrap();
+            let (column, row) = (0..area.height)
+                .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+                .find(|(x, y)| view.hit(*x, *y) == Some(provider_picker::Hit::Save))
+                .unwrap();
+            let mouse = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            chat.handle_mouse(mouse, area).await;
+        }
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        for click in [false, true] {
+            let (client, daemon) = DefaultDaemon::start();
+            let mut chat = Chat::new(client.clone(), PaneKind::Chat);
+            chat.phase = ChatPhase::Active(Box::new(state()));
+            Chat::open_provider_picker(&client, active_state(&mut chat)).await;
+            let area = Rect::new(0, 0, 100, 30);
+            draw_chat(&mut chat, area);
+            assert!(!discards_input(&mut chat), "a list is not a confirmation");
+            for code in [KeyCode::Down, KeyCode::Char(' ')] {
+                chat.handle_key(KeyEvent::from(code), &mut key_term()).await;
+            }
+            save(&mut chat, false, area).await;
+            draw_chat(&mut chat, area);
+            save(&mut chat, click, area).await;
+            assert!(
+                active_state(&mut chat).default_change.is_none(),
+                "saved by earlier input (click: {click})"
+            );
+            assert!(discards_input(&mut chat));
+            draw_chat(&mut chat, area);
+            assert!(!discards_input(&mut chat), "nothing moved");
+            let smaller = Rect::new(0, 0, 80, 24);
+            draw_chat(&mut chat, smaller);
+            assert!(discards_input(&mut chat), "the buttons moved");
+            save(&mut chat, click, smaller).await;
+            finish_default_change(active_state(&mut chat)).await;
+            assert_eq!(
+                daemon.lock().unwrap().writes,
+                [serde_json::json!({"prop": DefaultDaemon::PATH, "value": "custom.second"})]
+            );
+        }
+    }
+
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
+    #[tokio::test]
+    async fn provider_default_is_never_saved_by_the_key_that_opens_it() {
+        use crate::keymap::{Chord, overrides};
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let _guard = overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        overrides::reset();
+        let save = vec![Chord::char(' '), Chord::ctrl('s')];
+        let keys = [("config_editor.save".to_string(), save)].into();
+        overrides::set_active(crate::config::keybindings::build_override_table(keys).unwrap());
+        let (client, _daemon) = DefaultDaemon::start();
+        let mut chat = Chat::new(client.clone(), PaneKind::Chat);
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        Chat::open_provider_picker(&client, active_state(&mut chat)).await;
+        let space = KeyEvent::from(KeyCode::Char(' '));
+        for _ in 0..2 {
+            draw_chat(&mut chat, Rect::new(0, 0, 100, 30));
+            discards_input(&mut chat);
+            chat.handle_key(space, &mut key_term()).await;
+        }
+        assert!(active_state(&mut chat).default_change.is_none());
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        chat.handle_key(ctrl_s, &mut key_term()).await;
+        overrides::reset();
+        assert!(active_state(&mut chat).default_change.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_default_is_saved_only_from_settings_it_can_keep() {
+        use crate::i18n::{t, t_args};
+        let (client, daemon) = DefaultDaemon::start();
+        let saved = t_args("zc-chat-provider-saved", &[("profile", "custom.first")]);
+        for (case, notice) in [
+            ("unchanged settings", saved),
+            ("a change after the list", t("zc-chat-provider-stale")),
+            ("an environment value", t("zc-chat-provider-environment")),
+            ("an unknown revision", t("zc-chat-provider-unavailable")),
+        ] {
+            let mut chat = Chat::new(client.clone(), PaneKind::Chat);
+            chat.phase = ChatPhase::Active(Box::new(state()));
+            Chat::open_provider_picker(&client, active_state(&mut chat)).await;
+            draw_chat(&mut chat, Rect::new(0, 0, 100, 30));
+            daemon.lock().unwrap().from_environment = case == "an environment value";
+            match case {
+                "a change after the list" => daemon.lock().unwrap().sequence += 1,
+                "an unknown revision" => active_state(&mut chat).provider_picker_revision = None,
+                _ => {}
+            }
+            active_state(&mut chat)
+                .confirm_provider_default(&client)
+                .await;
+            draw_chat(&mut chat, Rect::new(0, 0, 100, 30));
+            discards_input(&mut chat);
+            active_state(&mut chat).save_provider_default(&client);
+            let shown = finish_default_change(active_state(&mut chat)).await;
+            assert_eq!(shown, notice, "{case}");
+            assert_eq!(daemon.lock().unwrap().writes.len(), 1, "{case}");
+        }
+    }
+
+    /// A daemon can refuse the save, for example while the agent is replying.
+    /// Report it, keep the current selection, and leave the retry to the user.
+    #[tokio::test(start_paused = true)]
+    async fn provider_default_reports_a_refused_save_without_retrying() {
+        let (client, daemon) = DefaultDaemon::start();
+        daemon.lock().unwrap().refuse_writes = true;
+        // The pane shows the same notice when a worker disappears, so check
+        // that this one reports the refusal itself.
+        let (updates, _receiver) = mpsc::channel(2);
+        let revision = provider_default::current_revision(&client).await.unwrap();
+        let result = provider_default::publish(
+            &client,
+            "myagent",
+            "sess-1",
+            "custom.chosen",
+            revision,
+            &updates,
+        )
+        .await;
+        assert_eq!(result, provider_default::Feedback::Failed);
+        assert_eq!(daemon.lock().unwrap().writes.len(), 1);
+
+        let mut s = state();
+        s.set_model_identity(Some("custom.current"), Some("current"));
+        s.model_picker = provider_default_dialog();
+        s.save_provider_default(&client);
+        assert_eq!(
+            finish_default_change(&mut s).await,
+            crate::i18n::t("zc-chat-provider-failed")
+        );
+        assert_eq!(s.model_provider_ref.as_deref(), Some("custom.current"));
+        assert_eq!(s.model.as_deref(), Some("current"));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(daemon.lock().unwrap().writes.len(), 2, "one for each save");
+    }
+
+    /// The daemon switches only a session that follows its agent, so a receipt
+    /// corrects an override it no longer has. A newer choice still wins.
+    #[tokio::test(start_paused = true)]
+    async fn provider_default_receipt_corrects_only_an_older_session_override() {
+        use crate::i18n::{t, t_args};
+        let pinned = crate::client::SessionOverrides {
+            model_provider: Some("custom.pinned".into()),
+            ..Default::default()
+        };
+        let applied = t_args("zc-chat-provider-applied", &[("profile", "custom.chosen")]);
+        for (chosen_since, notice, provider) in [
+            (false, applied, "custom.chosen"),
+            (true, t("zc-chat-provider-overridden"), "custom.pinned"),
+        ] {
+            let (client, daemon) = DefaultDaemon::start();
+            daemon.lock().unwrap().records = serde_json::json!([{
+                "revision": {"epoch": "test", "sequence": 2},
+                "path": ["agents", "myagent", "model_provider"],
+                "target": {"kind": "session", "id": "sess-1", "generation": 4},
+                "outcome": "applied_live"
+            }]);
+            let mut s = state();
+            s.set_model_identity(Some("custom.pinned"), Some("pinned"));
+            s.set_session_overrides(&pinned);
+            s.model_picker = provider_default_dialog();
+            s.save_provider_default(&client);
+            if chosen_since {
+                s.set_session_overrides(&pinned);
+            }
+            assert_eq!(finish_default_change(&mut s).await, notice);
+            assert_eq!(s.model_provider_ref.as_deref(), Some(provider));
+            assert_eq!(s.session_provider_override, chosen_since);
+        }
+    }
+
+    /// Stored history does not say who served a reply.
+    #[test]
+    fn provider_default_last_reply_is_dropped_when_its_reply_is_not_the_latest() {
+        let served = || Some(("custom.first".to_string(), "first".to_string()));
+        let own = [("user", "ask"), ("assistant", "answer")];
+        let newer = [
+            own[0],
+            own[1],
+            ("user", "elsewhere"),
+            ("assistant", "answer"),
+        ];
+        let mut s = state();
+        s.load_history(refresh_messages(&own), false);
+        s.push_entry(ChatEntry::SystemMessage("local notice".into()));
+        for (case, rows, expected) in [
+            ("same reply", &own[..], served()),
+            ("another client's reply", &newer[..], None),
+            ("reply removed", &own[..], None),
+        ] {
+            s.last_served = served();
+            s.refresh_history(refresh_messages(rows), false).unwrap();
+            assert_eq!(s.last_served, expected, "{case}");
+        }
+        s.last_served = served();
+        s.replace_history_after_notification_resync(
+            refresh_messages(&own),
+            false,
+            ResyncNotice::Idle,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(s.last_served, None, "updates were lost");
+    }
+
+    #[test]
     fn model_provider_picker_overlay_rows_are_hit_testable() {
         let mut s = state();
         s.model_picker =
@@ -21435,7 +22153,7 @@ mod tests {
             ));
 
         let area = Rect::new(0, 0, 80, 20);
-        let modal = model_picker_overlay_area(&s.model_picker, area).unwrap();
+        let modal = model_picker_overlay_area(&s.model_picker, area, &s.agent_alias).unwrap();
 
         assert_eq!(
             mouse::list_click_index(modal.y + 1, modal, 0, s.model_picker.item_count()),
@@ -22466,6 +23184,7 @@ mod tests {
 
     fn turn_complete(sid: &str, outcome: TurnEndOutcome, content: &str) -> SessionUpdate {
         SessionUpdate::TurnComplete {
+            served: None,
             session_id: sid.to_string(),
             outcome,
             content: content.to_string(),
@@ -39253,6 +39972,7 @@ mod tests {
                 outcome: TurnEndOutcome::Cancelled,
                 content: String::new(),
                 client_turn_generation: Some(stale_generation),
+                served: None,
                 message_count: None,
             },
         ];
