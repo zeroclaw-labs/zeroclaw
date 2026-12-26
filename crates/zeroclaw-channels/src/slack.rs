@@ -121,7 +121,7 @@ fn installation_method_cooldowns(bot_token: &str) -> MethodCooldowns {
 }
 
 #[derive(Clone, Copy, Default)]
-enum SocketModeHealth {
+enum InboundHealth {
     #[default]
     Pending,
     ReceivingUntil(TokioInstant),
@@ -129,11 +129,11 @@ enum SocketModeHealth {
 }
 
 /// Mark the connection down even when the supervisor drops the listener future.
-struct SocketModeHealthGuard<'a>(&'a parking_lot::Mutex<SocketModeHealth>);
+struct InboundHealthGuard<'a>(&'a parking_lot::Mutex<InboundHealth>);
 
-impl Drop for SocketModeHealthGuard<'_> {
+impl Drop for InboundHealthGuard<'_> {
     fn drop(&mut self) {
-        *self.0.lock() = SocketModeHealth::Unhealthy;
+        *self.0.lock() = InboundHealth::Unhealthy;
     }
 }
 
@@ -141,8 +141,9 @@ impl Drop for SocketModeHealthGuard<'_> {
 pub struct SlackChannel {
     bot_token: String,
     app_token: Option<String>,
-    /// The read loop publishes its inbound frame deadline for the supervisor.
-    socket_mode_health: parking_lot::Mutex<SocketModeHealth>,
+    /// A socket frame or complete polling pass is evidence of current service.
+    inbound_health: parking_lot::Mutex<InboundHealth>,
+    report_poll_health: bool,
     channel_ids: Vec<String>,
     /// The alias key under `[channels.slack.<alias>]` this handle is
     /// bound to. Used to scope peer-group writes and resolver lookups.
@@ -302,6 +303,9 @@ const ASSISTANT_STATUS_CLEAR_ATTEMPTS: usize = 3;
 const ASSISTANT_STATUS_CLEAR_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 const SLACK_HISTORY_MAX_RETRIES: u32 = 3;
+/// Allow a 30-second HTTP timeout and the polling interval before declaring
+/// an old success stale. Long retry delays must not prove current readiness.
+const SLACK_POLL_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bound first-interaction thread hydration independently from the number of
 /// messages retained in the prompt. Retries consume the same budget, so this
 /// is also the hard upper bound on Slack API requests for one hydration.
@@ -565,7 +569,8 @@ impl SlackChannel {
         Self {
             bot_token,
             app_token,
-            socket_mode_health: parking_lot::Mutex::default(),
+            inbound_health: parking_lot::Mutex::default(),
+            report_poll_health: false,
             channel_ids,
             alias: alias.into(),
             peer_resolver,
@@ -693,6 +698,74 @@ impl SlackChannel {
     pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
         self.proxy_url = proxy_url;
         self
+    }
+
+    /// Only supervised polling listeners participate in activation receipts.
+    pub(crate) fn with_supervised_poll_health(mut self) -> Self {
+        self.report_poll_health = true;
+        self
+    }
+
+    /// Check bot identity without opening a Socket Mode endpoint. Only the
+    /// installed receiver can subsequently prove actual delivery readiness.
+    pub(crate) async fn verify_listener_start(cfg: &zeroclaw_config::schema::SlackConfig) -> bool {
+        if !cfg.enabled {
+            return false;
+        }
+        Self::verify_listener_at(cfg, "https://slack.com/api/auth.test").await
+    }
+
+    async fn verify_listener_at(
+        cfg: &zeroclaw_config::schema::SlackConfig,
+        endpoint: &str,
+    ) -> bool {
+        let Some(token) = cfg.resolved_bot_token() else {
+            return false;
+        };
+        let proxy = cfg
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty());
+        // A malformed explicit route must not silently fall back to direct
+        // access or include the rejected proxy value in logs.
+        if proxy.is_some_and(|url| reqwest::Proxy::all(url).is_err()) {
+            return false;
+        }
+        let Ok(client) = zeroclaw_config::schema::apply_channel_proxy_to_builder(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(2))
+                .connect_timeout(Duration::from_secs(1)),
+            "channel.slack",
+            proxy,
+        )
+        .build() else {
+            return false;
+        };
+        let Ok(mut response) = client.get(endpoint).bearer_auth(token).send().await else {
+            return false;
+        };
+        if !response.status().is_success() {
+            return false;
+        }
+        let mut body = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) if body.len() + chunk.len() <= 64 * 1024 => {
+                    body.extend_from_slice(&chunk)
+                }
+                Ok(None) => break,
+                _ => return false,
+            }
+        }
+        let Ok(reply) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return false;
+        };
+        reply["ok"] == true
+            && reply["user_id"]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty())
     }
 
     #[cfg(test)]
@@ -4408,7 +4481,7 @@ impl SlackChannel {
                     url
                 }
                 Err(e) => {
-                    *self.socket_mode_health.lock() = SocketModeHealth::Unhealthy;
+                    *self.inbound_health.lock() = InboundHealth::Unhealthy;
                     let wait = Self::compute_socket_mode_retry_delay(open_url_attempt);
                     ::zeroclaw_log::record!(
                         WARN,
@@ -4444,7 +4517,7 @@ impl SlackChannel {
                     connection
                 }
                 Err(e) => {
-                    *self.socket_mode_health.lock() = SocketModeHealth::Unhealthy;
+                    *self.inbound_health.lock() = InboundHealth::Unhealthy;
                     let wait = Self::compute_socket_mode_retry_delay(socket_reconnect_attempt);
                     ::zeroclaw_log::record!(
                         WARN,
@@ -4467,15 +4540,15 @@ impl SlackChannel {
                 "Socket Mode: websocket connected"
             );
 
-            let health_guard = SocketModeHealthGuard(&self.socket_mode_health);
+            let health_guard = InboundHealthGuard(&self.inbound_health);
             let connected_at = TokioInstant::now();
             let first_frame_deadline = connected_at + SLACK_SOCKET_MODE_STALL_TIMEOUT;
             let mut ping_at = connected_at + SLACK_SOCKET_MODE_PING_INTERVAL;
             let mut max_age_at = None;
 
             let disconnect_reason: String = loop {
-                let stall_at = match *self.socket_mode_health.lock() {
-                    SocketModeHealth::ReceivingUntil(deadline) => deadline,
+                let stall_at = match *self.inbound_health.lock() {
+                    InboundHealth::ReceivingUntil(deadline) => deadline,
                     _ => first_frame_deadline,
                 };
                 let deadline = max_age_at.unwrap_or(stall_at).min(stall_at);
@@ -4508,7 +4581,7 @@ impl SlackChannel {
                 };
                 let received_at = TokioInstant::now();
                 let stall_at = received_at + SLACK_SOCKET_MODE_STALL_TIMEOUT;
-                *self.socket_mode_health.lock() = SocketModeHealth::ReceivingUntil(stall_at);
+                *self.inbound_health.lock() = InboundHealth::ReceivingUntil(stall_at);
                 ping_at = received_at + SLACK_SOCKET_MODE_PING_INTERVAL;
 
                 let deadline = max_age_at.unwrap_or(stall_at).min(stall_at);
@@ -6106,6 +6179,11 @@ impl Channel for SlackChannel {
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
+        let poll = self.report_poll_health && self.configured_app_token().is_none();
+        let _poll_guard = poll.then(|| {
+            *self.inbound_health.lock() = InboundHealth::Pending;
+            InboundHealthGuard(&self.inbound_health)
+        });
         // Cache the bot user id on the struct so `self_handle` (sync,
         // called by the orchestrator's self-loop guard on every inbound)
         // resolves without an additional `auth.test` round-trip.
@@ -6162,6 +6240,7 @@ impl Channel for SlackChannel {
         loop {
             tokio::time::sleep(Duration::from_secs(3)).await;
 
+            let mut sweep_ok = true;
             let target_channels = if let Some(ref channel_ids) = scoped_channels {
                 channel_ids.clone()
             } else {
@@ -6186,6 +6265,10 @@ impl Channel for SlackChannel {
                             discovered_channels = channels;
                         }
                         Err(e) => {
+                            sweep_ok = false;
+                            if poll {
+                                *self.inbound_health.lock() = InboundHealth::Unhealthy;
+                            }
                             ::zeroclaw_log::record!(
                                 WARN,
                                 ::zeroclaw_log::Event::new(
@@ -6205,6 +6288,9 @@ impl Channel for SlackChannel {
             };
 
             if target_channels.is_empty() {
+                if poll {
+                    *self.inbound_health.lock() = InboundHealth::Unhealthy;
+                }
                 ::zeroclaw_log::record!(
                     DEBUG,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
@@ -6234,7 +6320,16 @@ impl Channel for SlackChannel {
                     ("oldest", cursor_ts),
                 ];
 
-                let Some(data) = self.fetch_history_with_retry(&channel_id, &params).await else {
+                let history = self.fetch_history_with_retry(&channel_id, &params).await;
+                if poll
+                    && !history
+                        .as_ref()
+                        .is_some_and(|reply| reply["ok"] == true && reply["messages"].is_array())
+                {
+                    sweep_ok = false;
+                    *self.inbound_health.lock() = InboundHealth::Unhealthy;
+                }
+                let Some(data) = history else {
                     continue;
                 };
 
@@ -6377,6 +6472,11 @@ impl Channel for SlackChannel {
                 }
             }
 
+            if poll && sweep_ok {
+                *self.inbound_health.lock() =
+                    InboundHealth::ReceivingUntil(TokioInstant::now() + SLACK_POLL_STALL_TIMEOUT);
+            }
+
             // Poll active threads for new replies via conversations.replies.
             Self::evict_stale_threads(&mut active_threads, Instant::now());
             let thread_snapshot: Vec<(String, String, String)> = active_threads
@@ -6494,13 +6594,15 @@ impl Channel for SlackChannel {
     }
 
     fn listener_health(&self) -> Option<ListenerHealth> {
-        self.configured_app_token()?;
-        Some(match *self.socket_mode_health.lock() {
-            SocketModeHealth::Pending => ListenerHealth::Pending,
-            SocketModeHealth::ReceivingUntil(deadline) if TokioInstant::now() < deadline => {
+        if !self.report_poll_health {
+            self.configured_app_token()?;
+        }
+        Some(match *self.inbound_health.lock() {
+            InboundHealth::Pending => ListenerHealth::Pending,
+            InboundHealth::ReceivingUntil(deadline) if TokioInstant::now() < deadline => {
                 ListenerHealth::Healthy
             }
-            SocketModeHealth::ReceivingUntil(_) | SocketModeHealth::Unhealthy => {
+            InboundHealth::ReceivingUntil(_) | InboundHealth::Unhealthy => {
                 ListenerHealth::Unhealthy
             }
         })
@@ -8930,6 +9032,152 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn supervised_poll_health_expires_without_another_history_sweep() {
+        let channel = SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec!["C_TEST".into()],
+            "fixture",
+            Arc::new(Vec::new),
+        )
+        .with_supervised_poll_health();
+        assert_eq!(channel.listener_health(), Some(ListenerHealth::Pending));
+        *channel.inbound_health.lock() =
+            InboundHealth::ReceivingUntil(TokioInstant::now() + SLACK_POLL_STALL_TIMEOUT);
+        assert_eq!(channel.listener_health(), Some(ListenerHealth::Healthy));
+        tokio::time::advance(SLACK_POLL_STALL_TIMEOUT).await;
+        assert_eq!(channel.listener_health(), Some(ListenerHealth::Unhealthy));
+    }
+
+    #[tokio::test]
+    async fn supervised_poll_health_requires_a_complete_sweep_and_observes_listener_exit() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth.test"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "user_id": "U_FIXTURE"
+            })))
+            .mount(&server)
+            .await;
+        // The first history call is refused; a subsequent success in the
+        // same sweep must not mask the failure of the first conversation.
+        Mock::given(method("GET"))
+            .and(path("/conversations.history"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": false, "error": "not_in_channel"
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/conversations.history"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "messages": []
+            })))
+            .mount(&server)
+            .await;
+
+        let channel = SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec!["C_ONE".into(), "C_TWO".into()],
+            "fixture",
+            Arc::new(Vec::new),
+        )
+        .with_api_base_url(server.uri())
+        .with_supervised_poll_health();
+        assert_eq!(channel.listener_health(), Some(ListenerHealth::Pending));
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let observe = async {
+            for expected in [ListenerHealth::Unhealthy, ListenerHealth::Healthy] {
+                while channel.listener_health() != Some(expected) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            let requests = server.received_requests().await.unwrap();
+            assert!(
+                requests
+                    .iter()
+                    .filter(|r| r.url.path() == "/conversations.history")
+                    .count()
+                    >= 4
+            );
+        };
+        tokio::select! {
+            _ = channel.listen(tx) => panic!("listener exited before proving readiness"),
+            result = tokio::time::timeout(Duration::from_secs(15), observe) => result.unwrap(),
+        }
+        assert_eq!(channel.listener_health(), Some(ListenerHealth::Unhealthy));
+    }
+
+    #[tokio::test]
+    async fn supervised_listener_probe_checks_identity_without_opening_socket_or_redirecting() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let api = MockServer::start().await;
+        let mut cfg = zeroclaw_config::schema::SlackConfig {
+            enabled: false,
+            bot_token: Some("  synthetic-bot  ".into()),
+            app_token: Some("synthetic-app".into()),
+            ..Default::default()
+        };
+        assert!(!SlackChannel::verify_listener_start(&cfg).await);
+        cfg.enabled = true;
+        let success = serde_json::json!({"ok":true, "user_id":"U_FIXTURE"});
+        for (route, reply, accepted) in [
+            (
+                "valid",
+                ResponseTemplate::new(200).set_body_json(&success),
+                true,
+            ),
+            (
+                "error",
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":false})),
+                false,
+            ),
+            (
+                "missing",
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true})),
+                false,
+            ),
+            (
+                "refused",
+                ResponseTemplate::new(401).set_body_json(&success),
+                false,
+            ),
+            (
+                "redirect",
+                ResponseTemplate::new(302).insert_header("Location", "/valid"),
+                false,
+            ),
+            (
+                "oversize",
+                ResponseTemplate::new(200)
+                    .set_body_string(format!("{}{success}", " ".repeat(64 * 1024))),
+                false,
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/{route}")))
+                .and(header("authorization", "Bearer synthetic-bot"))
+                .respond_with(reply)
+                .expect(1)
+                .mount(&api)
+                .await;
+            assert_eq!(
+                SlackChannel::verify_listener_at(&cfg, &format!("{}/{route}", api.uri())).await,
+                accepted,
+                "{route}"
+            );
+        }
+        assert_eq!(api.received_requests().await.unwrap().len(), 6);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn socket_mode_listener_health_expires_without_inbound_frames() {
         let mut channel = SlackChannel::new(
             unique_test_bot_token(),
@@ -8940,8 +9188,8 @@ mod tests {
         );
         assert_eq!(channel.listener_health(), Some(ListenerHealth::Pending));
 
-        *channel.socket_mode_health.lock() =
-            SocketModeHealth::ReceivingUntil(TokioInstant::now() + SLACK_SOCKET_MODE_STALL_TIMEOUT);
+        *channel.inbound_health.lock() =
+            InboundHealth::ReceivingUntil(TokioInstant::now() + SLACK_SOCKET_MODE_STALL_TIMEOUT);
         assert_eq!(channel.listener_health(), Some(ListenerHealth::Healthy));
         tokio::time::advance(SLACK_SOCKET_MODE_STALL_TIMEOUT).await;
         assert_eq!(channel.listener_health(), Some(ListenerHealth::Unhealthy));

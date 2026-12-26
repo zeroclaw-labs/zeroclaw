@@ -219,6 +219,11 @@ A running Telegram listener takes over a new token for the bot it already
 serves without a reload. It keeps its update offset, so no message is skipped
 or read twice.
 
+Turning one Telegram or Slack channel on or off starts or stops only its own
+listener. Turning it off also drops the messages it has queued and cancels the
+turns it started. A scheduled job that still has the older config can't send
+through it either.
+
 Review reload-sensitive changes by checking:
 
 - whether the changed value is saved to `config.toml`;
