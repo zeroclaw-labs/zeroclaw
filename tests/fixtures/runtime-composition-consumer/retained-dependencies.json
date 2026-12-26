@@ -37,6 +37,10 @@
       "owner": "crates/zeroclaw-kernel/src/tools/mod.rs",
       "reason": "The compatibility native registry owns host-coupled tool handles and the existing tier1/tier2 tools; ScopedToolRegistry owns policy/MCP/skill filtering. Generic supplied-tool requests must not invoke the native factory. Application composition owns default adapter selection; retention cannot justify constructing native tools on the consumer path."
     },
+    "zeroclaw-goal": {
+      "owner": "crates/zeroclaw-kernel/src/control_plane/goal_task.rs",
+      "reason": "The control plane re-exports Goal task types and registry contracts, and its SQLite store implements that registry; Goal policy stays in zeroclaw-goal and this edge adds no concrete adapter selection."
+    },
     "zeroclaw-plugins": {
       "owner": "crates/zeroclaw-kernel/src/tools/mod.rs",
       "reason": "Existing optional runtime plugin adapter boundary and host lifetime; policy and reservations remain enforced by the registry. Optionality does not excuse concrete construction on a supplied-capability path."
