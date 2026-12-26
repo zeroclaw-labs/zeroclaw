@@ -18,6 +18,14 @@ install keeps the newest 200 events in a rolling JSONL at
 `~/.zeroclaw/data/state/runtime-trace.jsonl`, which holds up to 250 between
 trims, and the dashboard's Logs page works without further configuration.
 
+On a running supervised daemon, a published edit to
+`observability.log_persistence_max_entries` takes effect when the rolling
+writer next appends a row. If an edit is being published at that moment, the
+row trims nothing and a later one applies the limit. The same 25% trim margin
+applies. Lowering the limit can discard earlier rows, and raising it cannot
+restore them. Changing the destination or switching persistence modes still
+requires a reload. Until then the open log keeps the last limit read for it.
+
 `log_persistence = "none"` disables persistence entirely but does not gate the broadcast stream used by dashboard SSE or native OTLP export. The optional typed `Observer` bridge is also independent of persistence, but it receives canonical log events only when explicitly bound; the current production bootstrap does not install that binding.
 
 Persistence is not a transactional audit guarantee. Ordinary and metadata-only events go to the Observer bridge, native OTLP queue and live stream before the persistence queue. For captured tool I/O the writer first offers persistence and pins the destinations under the reload guard, then invokes the other sinks. A full queue makes the caller wait for the writer rather than lose the event. An event can still miss JSONL when the writer is stalled for 10 seconds or more, when its write fails, or when the process dies with events queued; the first two are counted and [recorded in the log](#events-that-were-not-written). Periodic sync covers the current active file; daily rotation before a new UTC day's first append and size rotation after a threshold-crossing append can rename the active file without first syncing it, so the cadence does not bound durability for a just-rotated archive. See [Logging architecture](../architecture/logging.md#delivery-surfaces-have-different-guarantees) for the separate delivery contracts.
