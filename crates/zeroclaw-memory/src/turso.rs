@@ -1031,6 +1031,93 @@ mod quota_tests;
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "child of mvcc_recovers_only_acknowledged_writes_after_process_death"]
+    async fn mvcc_crash_writer() -> Result<()> {
+        use std::io::Read;
+        let root = std::path::PathBuf::from(std::env::var_os("ZC_MVCC_TEST_DIR").expect("parent"));
+        let store = root.join("scratch");
+        std::fs::create_dir(&store)?; // Never open an existing store in the child.
+        let db = TursoMemory::new(&store, TursoJournalMode::Mvcc);
+        db.store("tree", "cedar", MemoryCategory::Core, None)
+            .await?;
+        db.store("flower", "lily", MemoryCategory::Core, None)
+            .await?;
+        let original = db.get("tree").await?.unwrap().id;
+        let mut writer = db.connection().await?;
+        let pending = writer
+            .transaction_with_behavior(TransactionBehavior::Concurrent)
+            .await?;
+        assert_eq!(
+            pending
+                .execute("UPDATE shared SET content='birch' WHERE key='tree'", ())
+                .await?,
+            1
+        );
+        assert_eq!(
+            pending
+                .execute("DELETE FROM shared WHERE key='flower'", ())
+                .await?,
+            1
+        );
+
+        // A second writer commits *after* the first writer's uncommitted changes.
+        db.store("bird", "kestrel", MemoryCategory::Core, None)
+            .await?;
+        let committed = db.get("bird").await?.unwrap().id;
+        assert!(!pending.is_autocommit()?);
+        std::fs::write(root.join("pending"), format!("{original}\n{committed}"))?;
+        std::fs::rename(root.join("pending"), root.join("ack"))?;
+        // The parent kills us here. EOF also releases the child if the parent exits.
+        std::io::stdin().read_exact(&mut [0])?;
+        anyhow::bail!("unexpected input from parent")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mvcc_recovers_only_acknowledged_writes_after_process_death() -> Result<()> {
+        use std::{os::unix::process::ExitStatusExt, process::Stdio, time::Duration};
+        use tokio::time::{sleep, timeout};
+        let dir = tempfile::tempdir()?;
+        let mut writer = tokio::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "turso::tests::mvcc_crash_writer", "--ignored"])
+            .env("ZC_MVCC_TEST_DIR", dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let ack = dir.path().join("ack");
+        timeout(Duration::from_secs(30), async {
+            while !ack.try_exists()? {
+                ensure!(
+                    writer.try_wait()?.is_none(),
+                    "writer exited before commit acknowledgement"
+                );
+                sleep(Duration::from_millis(10)).await;
+            }
+            writer.start_kill()?;
+            assert_eq!(writer.wait().await?.signal(), Some(libc::SIGKILL));
+            anyhow::Ok(())
+        })
+        .await??;
+
+        let ids = std::fs::read_to_string(ack)?;
+        let (original, committed) = ids.split_once('\n').unwrap();
+        let db = TursoMemory::new(&dir.path().join("scratch"), TursoJournalMode::Mvcc);
+        for (key, term) in [("tree", "cedar"), ("flower", "lily"), ("bird", "kestrel")] {
+            let row = db.get(key).await?.expect("committed row");
+            assert_eq!(row.content, term);
+            let hits = db.recall(term, 2, None, None, None).await?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, row.id);
+        }
+        assert_eq!(db.get("tree").await?.unwrap().id, original);
+        assert_eq!(db.get("bird").await?.unwrap().id, committed);
+        assert!(db.recall("birch", 1, None, None, None).await?.is_empty());
+        Ok(())
+    }
+
     async fn keys(db: &TursoMemory, owner: &str, term: &str, room: &str) -> Result<Vec<String>> {
         Ok(db
             .recall_for_agents(&[owner], term, 1, Some(room), None, None)

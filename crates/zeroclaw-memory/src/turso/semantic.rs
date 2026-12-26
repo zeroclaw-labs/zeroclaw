@@ -337,9 +337,9 @@ mod tests {
             texts
                 .iter()
                 .map(|t| match *t {
-                    "mariner" => Ok(vec![1., 0.]),
+                    "mariner" | "mariner mariner mariner" => Ok(vec![1., 0.]),
                     "pilot vessel" => Ok(vec![0.8, 0.2]),
-                    "pressed flowers" => Ok(vec![0., 1.]),
+                    "pressed flowers" | "mariner among the pressed flowers" => Ok(vec![0., 1.]),
                     "outage" => anyhow::bail!("fixture outage"),
                     _ => panic!("unexpected inference; private or unrelated note?"),
                 })
@@ -446,6 +446,70 @@ mod tests {
                     keys(m.recall("*", 10, None, None, until).await?),
                     ["a", "b", "c", "d"]
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hybrid_grants_refill_past_denied_hits_for_each_search_source() -> Result<()> {
+        use crate::{
+            AgentMemoryGrant, AgentScopedMemory,
+            MemoryCategory::{Conversation, Daily},
+            SqliteMemory,
+        };
+        for mode in [
+            None,
+            Some(TursoJournalMode::Wal),
+            Some(TursoJournalMode::Mvcc),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let db: Arc<dyn Memory> = match mode {
+                None => Arc::new(SqliteMemory::with_embedder(
+                    "sqlite",
+                    dir.path(),
+                    Arc::new(Fixture),
+                    0.7,
+                    0.3,
+                    32,
+                    None,
+                    SearchMode::Hybrid,
+                )?),
+                Some(journal) => Arc::new(db_with_journal(dir.path(), journal)),
+            };
+            let author = db.ensure_agent_uuid("author").await?;
+            let reader = db.ensure_agent_uuid("reader").await?;
+            let writer = AgentScopedMemory::new(db.clone(), &author, []);
+            for i in 0..8 {
+                writer
+                    .store(&format!("denied{i}"), "mariner mariner mariner", Core, None)
+                    .await?;
+            }
+            // Orthogonal to the query vector; the other note has no matching word.
+            writer
+                .store("word", "mariner among the pressed flowers", Daily, None)
+                .await?;
+            writer
+                .store("meaning", "pilot vessel", Conversation, None)
+                .await?;
+            let ranked = writer.recall("mariner", 10, None, None, None).await?;
+            assert_eq!(ranked.len(), 10, "{mode:?}");
+            assert!(
+                ranked[..8].iter().all(|hit| hit.category == Core),
+                "{mode:?}"
+            );
+            for (category, expected) in [(Daily, "word"), (Conversation, "meaning")] {
+                let view = AgentScopedMemory::new_with_grants(
+                    db.clone(),
+                    &reader,
+                    [AgentMemoryGrant {
+                        agent_id: author.clone(),
+                        categories: Some([category.to_string()].into()),
+                    }],
+                );
+                let hits = view.recall("mariner", 1, None, None, None).await?;
+                assert_eq!(hits.len(), 1, "{mode:?}, {category}");
+                assert_eq!(hits[0].key, expected, "{mode:?}, {category}");
             }
         }
         Ok(())
@@ -736,6 +800,56 @@ mod tests {
             Fixture.embed(texts).await
         }
     }
+    #[tokio::test]
+    async fn late_store_embedding_cannot_attach_to_the_same_text_again() -> Result<()> {
+        use tokio::time::{Duration, timeout};
+        for journal in [TursoJournalMode::Wal, TursoJournalMode::Mvcc] {
+            for recreate in [false, true] {
+                let dir = tempfile::tempdir()?;
+                let mut m = db_with_journal(dir.path(), journal);
+                let (asked, mut seen) = tokio::sync::mpsc::unbounded_channel();
+                m.search.as_mut().unwrap().provider = Arc::new(Paused { asked });
+                let id = timeout(Duration::from_secs(10), async {
+                    let first = m.store("note", "pilot vessel", Core, None);
+                    tokio::pin!(first);
+                    let old = tokio::select! {
+                        res = &mut first => panic!("first inference ended early: {res:?}"),
+                        gate = seen.recv() => gate.unwrap(),
+                    };
+                    let original = m.get("note").await?.unwrap().id;
+                    if recreate {
+                        assert!(m.forget("note").await?);
+                    } else {
+                        m.store("note", "pressed flowers", Core, None).await?;
+                    }
+                    let last = m.store("note", "pilot vessel", Core, None);
+                    tokio::pin!(last);
+                    let current = tokio::select! {
+                        res = &mut last => panic!("last inference ended early: {res:?}"),
+                        gate = seen.recv() => gate.unwrap(),
+                    };
+                    let id = m.get("note").await?.unwrap().id;
+                    assert_eq!(original != id, recreate);
+                    // The key and text match, and the vector slot is empty. Only the
+                    // row ID (recreate) or revision (A -> B -> A) can reject this result.
+                    old.send(()).unwrap();
+                    first.await?;
+                    assert!(m.recall("mariner", 1, None, None, None).await?.is_empty());
+                    current.send(()).unwrap();
+                    last.await?;
+                    anyhow::Ok(id)
+                })
+                .await??;
+                drop(m);
+                let reopened = db_with_journal(dir.path(), journal);
+                let hits = reopened.recall("mariner", 1, None, None, None).await?;
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].id, id);
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn repair_cancellation_then_resume_does_not_attach_a_stale_vector() -> Result<()> {
         for journal in [TursoJournalMode::Mvcc, TursoJournalMode::Wal] {
