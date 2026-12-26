@@ -11,6 +11,7 @@
 
 # Keep the DISMISSED status marker literal when translating the surrounding text.
 tool-ask-user-result-dismissed = DISMISSED: the question was closed without a choice.
+tool-ask-user-timeout-secs-argument = 'timeout_secs' must be a non-negative whole number of seconds
 # Keep the DISMISSED status marker literal when translating the surrounding text.
 tool-escalate-result-dismissed = DISMISSED: the escalation was closed without a reply.
 
@@ -64,6 +65,7 @@ tool-cloud-ops = Cloud transformation advisory tool. Analyzes IaC plans, assesse
 tool-cloud-patterns = Cloud pattern library. Given a workload description, suggests applicable cloud-native architectural patterns (containerization, serverless, database modernization, etc.).
 
 tool-composio = Execute actions on 1000+ apps via Composio (Gmail, Notion, GitHub, Slack, etc.). Use action='list' to see available actions (includes parameter names). action='execute' with action_name/tool_slug and params to run an action. If you are unsure of the exact params, pass 'text' instead with a natural-language description of what you want (Composio will resolve the correct parameters via NLP). action='list_accounts' or action='connected_accounts' to list OAuth-connected accounts. action='connect' with app/auth_config_id to get OAuth URL. connected_account_id is auto-resolved when omitted.
+tool-composio-params-argument = 'params' must be a JSON object keyed by the action's parameter names
 
 tool-content-search = Search file contents by regex pattern within the workspace. Supports ripgrep (rg) with grep or internal fallback. Output modes: 'content' (matching lines with context), 'files_with_matches' (file paths only), 'count' (match counts per file). Example: pattern='fn main', include='*.rs', output_mode='content'.
 
@@ -90,6 +92,7 @@ tool-escalate-to-human-error-send-failed-alerts-failed = Failed to send escalati
 tool-escalate-to-human-error-no-reply-origin-failed = Channel '{ $channel }' could not take the escalation ({ $error }), so it was sent to `[escalation] alert_channels` instead, and { $alerted } accepted it. Those channels cannot return a reply to this turn, so `wait_for_response` cannot be honored. The escalation has been delivered; do not send it again.
 tool-escalate-to-human-error-no-reply-undeliverable-origin = Channel '{ $channel }' cannot deliver an escalation message, so it was sent to `[escalation] alert_channels` instead, and { $delivered } accepted it. Those channels cannot return a reply to this turn, so `wait_for_response` cannot be honored. The escalation has been delivered; do not send it again.
 tool-escalate-to-human-note-delivered-via-alerts = Channel '{ $channel }' could not take the escalation; it was delivered to the configured alert channels instead.
+tool-escalate-to-human-timeout-secs-argument = 'timeout_secs' must be a non-negative whole number of seconds
 tool-escalate-to-human-note-no-alert-accepted = No configured `[escalation] alert_channels` accepted this alert; only the origin channel received it.
 
 tool-file-edit = Edit a file by replacing an exact string match with new content
@@ -164,6 +167,20 @@ tool-git-operations-error-not-in-repo = Not in a Git repository at '{ $path }'. 
 tool-git-operations-error-repository-outside-authorized-roots = No Git repository is reachable within the authorized roots for '{ $path }'. Choose a path inside a repository covered by the applicable allowed root, or initialize a repository before running git_operations.
 tool-git-operations-error-repository-not-authorized = Git repository metadata at '{ $path }' is not authorized for this operation. Choose a repository covered by the applicable allowed root.
 tool-git-operations-error-path-not-authorized = Git path '{ $path }' is not authorized for this operation. Choose a path covered by the applicable allowed root.
+tool-git-operations-error-preflight-read-denied = { $operation } blocked: '{ $path }' is denied by the current read policy
+tool-git-operations-error-preflight-write-denied = { $operation } blocked: '{ $path }' is denied by the current write policy
+tool-git-operations-error-pathset-unlisted = { $operation } blocked: cannot determine which files it would affect: { $error }
+tool-git-operations-error-pathset-trailing-bytes = { $operation } blocked: preflight could not prove the affected pathset (NUL-delimited git output ended with trailing non-NUL bytes)
+tool-git-operations-error-pathset-empty-entry = { $operation } blocked: preflight could not prove the affected pathset (empty entry inside NUL-delimited git output)
+tool-git-operations-error-pathset-non-utf8 = { $operation } blocked: preflight could not prove the affected pathset (repository path is not valid UTF-8: { $path }); refusing to authorize a pathname that cannot be matched exactly against the policy
+tool-git-operations-error-worktree-remove-unlisted = Worktree remove blocked: cannot enumerate '{ $path }': { $error }
+tool-git-operations-error-worktree-remove-uninspectable = Worktree remove blocked: cannot inspect '{ $path }': { $error }
+tool-git-operations-error-branch-moved = branch '{ $branch }' moved or vanished between resolution and execution; HEAD can no longer be attached to the pinned commit '{ $pinned }' — the working tree stays detached at the authorized commit
+tool-git-operations-error-branch-occupied = branch '{ $branch }' is already checked out in worktree at '{ $holder }'; refusing to attach HEAD — the working tree stays detached at the pinned commit '{ $pinned }'
+tool-git-operations-error-remote-ref-moved = { $operation } failed: remote-tracking ref '{ $refname }' moved between resolution and execution ('{ $tip }' is not the pinned commit '{ $pinned }'); refusing to create '{ $branch }' anywhere but at the pinned commit
+tool-git-operations-error-stash-empty = No stash entries found.
+tool-git-operations-error-stash-base-changed = Stash pop blocked because tracked paths were removed or changed type since the stash was created. Git may restore files to unchecked destinations. The stash is unchanged.
+tool-git-operations-note-stash-kept = Restored stash entry '{ $commit }'. It stays in the stash list: Git can drop a stash entry only by position, which another Git process can change, so removing it is left to you (the stash drop action, or git stash drop).
 
 tool-git-forge-error-requires-field = { $resource }.{ $action } requires '{ $field }'.
 tool-git-forge-error-requires-number = { $resource }.{ $action } requires 'number'.
@@ -195,8 +212,10 @@ tool-jira = Interact with Jira: read tickets, search with JQL, add comments, lis
 
 tool-knowledge = Manage a knowledge graph of architecture decisions, solution patterns, lessons learned, experts, and relationship links.
 tool-knowledge-desc-filters = Filter by node type, source project and all listed tags. Text search returns the 20 highest-ranked matches across the filtered nodes.
+tool-knowledge-capture-tags-argument = 'tags' for capture must be an array of strings
 
 tool-linkedin = Manage LinkedIn: create posts, list your posts, comment, react, delete posts, view engagement, get profile info, and read the configured content strategy. Requires LINKEDIN_* credentials in .env file.
+tool-linkedin-scheduled-at-argument = 'scheduled_at' must be an RFC 3339 timestamp with a UTC offset, e.g. '2026-03-17T08:00:00Z'
 
 tool-discord-search = Search Discord message history stored in discord.db. Use to find past messages, summarize channel activity, or look up what users said. Supports keyword search and optional filters: channel_id, since, until.
 
@@ -208,10 +227,13 @@ tool-memory-purge-session = Purged { $count } memories from session '{ $session_
 tool-memory-purge-error-session = Failed to purge session: { $error }
 
 tool-memory-recall = Search long-term memory for relevant facts, preferences, or context. Returns scored results ranked by relevance. Omit the query or pass bare * to return recent memories.
+tool-memory-recall-search-mode = Override the configured strategy for this SQLite search. Choose bm25 (keywords), embedding (semantic), or hybrid (both). Private memory and other backends keep their native search.
+tool-memory-recall-invalid-search-mode = Invalid search_mode. Use bm25, embedding, or hybrid.
 
 tool-memory-store = Store a fact, preference, or note in long-term memory. Use category 'core' for permanent facts, 'daily' for session notes, 'conversation' for chat context, or a custom category name.
 
 tool-microsoft365 = Microsoft 365 integration: manage Outlook mail, Teams messages, Calendar events, OneDrive files, and SharePoint search via Microsoft Graph API
+tool-microsoft365-attendees-argument = attendees must be an array of email addresses
 
 tool-model-routing-config = Manage default model settings, scenario-based provider/model routes, classification rules, and aliased agent profiles
 tool-model-routing-config-invalid-scenario = Invalid upsert_scenario arguments. Supply nonempty strings for: { $required }. Fix missing, non-string, or blank fields: { $invalid }.
@@ -395,6 +417,13 @@ tool-web-search-tool-error-searchapi-config-parse-line = , line={ $line }
 tool-web-search-tool-error-searchapi-invalid-response = Invalid SearchApi API response
 tool-web-search-tool-error-searchapi-api = SearchApi returned an error: { $message }
 tool-web-search-tool-searchapi-no-title = No title
+tool-web-search-tool-error-tinyfish-api-key-not-configured = TinyFish API key not configured. Set [web_search] tinyfish_api_key in config.toml (or ZEROCLAW_web_search__tinyfish_api_key). Obtain one at https://agent.tinyfish.ai/api-keys
+tool-web-search-tool-error-tinyfish-api-key-decrypted-empty = TinyFish API key not configured (decrypted value is empty)
+tool-web-search-tool-error-tinyfish-config-read = Failed to read config file { $path } for TinyFish API key: { $error }
+tool-web-search-tool-error-tinyfish-config-parse = Failed to parse config file { $path } for TinyFish API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-tinyfish-config-parse-line = , line={ $line }
+tool-web-search-tool-error-tinyfish-invalid-response = Invalid TinyFish API response
+tool-web-search-tool-tinyfish-no-title = No title
 tool-web-search-tool-error-perplexity-api-key-not-configured = Perplexity API key not configured. Set [web_search] perplexity_api_key in config.toml (or ZEROCLAW_web_search__perplexity_api_key). Obtain one at https://console.perplexity.ai
 tool-web-search-tool-error-perplexity-api-key-decrypted-empty = Perplexity API key not configured (decrypted value is empty)
 tool-web-search-tool-error-perplexity-config-read = Failed to read config file { $path } for Perplexity API key: { $error }
@@ -433,6 +462,8 @@ tool-a2a-send-desc-message = The task prompt to send to the peer agent.
 tool-a2a-send-desc-return-immediately = Default false (block for a terminal state). Set true to return immediately with a non-terminal (working/input-required) task for polling.
 tool-a2a-send-desc-context-id = Optional context ID for multi-turn continuation (from a prior send's response).
 tool-a2a-send-desc-task-id = Optional task ID for continuing an existing task (e.g. after INPUT_REQUIRED).
+tool-a2a-send-return-immediately-argument = 'return_immediately' must be a boolean (true or false)
+tool-llm-task-temperature-argument = 'temperature' must be a number
 tool-a2a-get-task = Retrieve the current state and artifacts of an in-flight A2A task on a peer. Use to poll a task that a2a_send returned in a non-terminal state (working/input-required).
 tool-a2a-get-task-desc-peer = Configured peer name hosting the task.
 tool-a2a-get-task-desc-task-id = The task id returned by a2a_send.
@@ -448,6 +479,7 @@ tool-http-credential-missing = Scoped HTTP credential unavailable
 tool-http-credential-invalid = Invalid stored HTTP credential
 tool-http-credential-origin = Scoped HTTP credential does not allow this HTTPS origin
 tool-http-credential-argument = 'credential' must be a string
+tool-http-body-argument = 'body' must be a string; serialize JSON payloads to a string first
 tool-http-credential-host = A custom Host header is forbidden when using a scoped credential.
 tool-http-credential-alias = Credential alias must contain 1 to 64 ASCII letters, numbers, underscores, or hyphens.
 tool-http-credential-not-granted = HTTP Request is not authorized to use this credential
