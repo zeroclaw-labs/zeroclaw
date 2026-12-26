@@ -6468,6 +6468,12 @@ impl Config {
                 .get(alias)
                 .map(ActiveStorage::Postgres)
                 .unwrap_or(ActiveStorage::None),
+            "mariadb" | "mysql" => self
+                .storage
+                .mariadb
+                .get(alias)
+                .map(ActiveStorage::Mariadb)
+                .unwrap_or(ActiveStorage::None),
             "qdrant" => self
                 .storage
                 .qdrant
@@ -6497,6 +6503,8 @@ pub enum ActiveStorage<'a> {
     Sqlite(&'a SqliteStorageConfig),
     /// PostgreSQL storage instance.
     Postgres(&'a PostgresStorageConfig),
+    /// MariaDB/MySQL storage instance.
+    Mariadb(&'a MariadbStorageConfig),
     /// Qdrant storage instance.
     Qdrant(&'a QdrantStorageConfig),
     /// Markdown directory storage instance.
@@ -6511,6 +6519,7 @@ impl ActiveStorage<'_> {
             ActiveStorage::None => "none",
             ActiveStorage::Sqlite(_) => "sqlite",
             ActiveStorage::Postgres(_) => "postgres",
+            ActiveStorage::Mariadb(_) => "mariadb",
             ActiveStorage::Qdrant(_) => "qdrant",
             ActiveStorage::Markdown(_) => "markdown",
         }
@@ -8784,10 +8793,14 @@ pub struct CostConfig {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "cost.enforcement"]
 pub struct CostEnforcementConfig {
-    /// Enforcement mode: "warn", "block", or "route_down".
+    /// What happens when a shared daily or monthly limit is exceeded:
+    /// "block" (default) refuses the request, and "warn" logs a warning and
+    /// lets it through. "route_down" does not substitute a model yet and
+    /// refuses like "block", as does any other value. A delegated agent's
+    /// per-hop cost ceiling refuses that agent's own calls in every mode.
     #[serde(default = "default_cost_enforcement_mode")]
     pub mode: String,
-    /// Model hint to route to when budget is exceeded (used with "route_down" mode).
+    /// Model hint for "route_down" mode, which does not substitute it yet.
     #[serde(default)]
     pub route_down_model: Option<String>,
     /// Reserve this percentage of budget for critical operations.
@@ -8796,7 +8809,7 @@ pub struct CostEnforcementConfig {
 }
 
 fn default_cost_enforcement_mode() -> String {
-    "warn".to_string()
+    "block".to_string()
 }
 
 fn default_reserve_percent() -> u8 {
@@ -14543,7 +14556,8 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 /// parallel to `[providers.models.<type>.<alias>]`. Each backend has its own typed
 /// config struct. `MemoryConfig.backend` carries a dotted reference (`"sqlite.default"`,
 /// `"postgres.work"`) that resolves to one of these entries via
-/// [`Config::resolve_active_storage`].
+/// [`Config::resolve_active_storage`]. Supported kinds: SQLite (default),
+/// PostgreSQL, MariaDB/MySQL, Qdrant, and Markdown.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "storage"]
@@ -14556,6 +14570,11 @@ pub struct StorageConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub postgres: HashMap<String, PostgresStorageConfig>,
+    /// MariaDB/MySQL storage instances (`[storage.mariadb.<alias>]`).
+    /// Keyword recall only; embeddings/vector search are not stored.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub mariadb: HashMap<String, MariadbStorageConfig>,
     /// Qdrant storage instances (`[storage.qdrant.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -14616,6 +14635,50 @@ impl Default for PostgresStorageConfig {
             connect_timeout_secs: None,
             vector_enabled: false,
             vector_dimensions: default_pgvector_dimensions(),
+        }
+    }
+}
+
+/// MariaDB/MySQL storage backend (`[storage.mariadb.<alias>]`).
+///
+/// Mirrors the PostgreSQL connection fields. Persists memory rows without
+/// embeddings: CRUD plus case-insensitive substring recall. `[memory]
+/// embedding_*`, `search_mode`, and vector settings have no effect while this
+/// backend is active. Native MariaDB `VECTOR` support is not implemented.
+/// Requires MariaDB 11.4.5+ (CI tests 11.8) or MySQL 8.0.17+ for the NO PAD
+/// collation used by exact keys and scope identifiers; recall also uses
+/// `CAST(... AS DOUBLE)`.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "storage_mariadb"]
+#[serde(default)]
+pub struct MariadbStorageConfig {
+    /// Connection URL (e.g. `"mysql://user:pass@host:3306/zeroclaw"`).
+    /// Accepts legacy aliases: dbURL, database_url, databaseUrl.
+    #[serde(alias = "dbURL", alias = "database_url", alias = "databaseUrl")]
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub db_url: Option<String>,
+    /// Optional database name. Empty uses the database from `db_url`;
+    /// the PostgreSQL default `"public"` is treated as unset for
+    /// MariaDB/MySQL compatibility.
+    pub schema: String,
+    /// Table name for memory entries.
+    pub table: String,
+    /// Optional connection timeout in seconds.
+    pub connect_timeout_secs: Option<u64>,
+    /// Require TLS for the connection.
+    pub tls: bool,
+}
+
+impl Default for MariadbStorageConfig {
+    fn default() -> Self {
+        Self {
+            db_url: None,
+            schema: String::new(),
+            table: default_storage_table(),
+            connect_timeout_secs: None,
+            tls: false,
         }
     }
 }
@@ -18895,6 +18958,11 @@ pub struct ChannelsConfig {
     /// not forwarded as individual channel messages. Default: `false`.
     #[serde(default = "default_false")]
     pub show_tool_calls: bool,
+    /// Controls the tool-round progress status emitted into streaming channel
+    /// drafts. Applies globally to orchestrated channels and CLI streaming,
+    /// and is read from live config at turn start.
+    #[serde(default)]
+    pub tool_status_mode: ToolStatusMode,
     /// Periodic plain-text liveness notices during channel turns. Zero disables
     /// them (default). Nonzero values are clamped to 15..3600 seconds. Notices
     /// contain no tool arguments, model reasoning or completion claims.
@@ -19503,6 +19571,7 @@ impl Default for ChannelsConfig {
             ack_reaction_done: default_ack_reaction_done(),
             ack_reaction_error: default_ack_reaction_error(),
             show_tool_calls: false,
+            tool_status_mode: ToolStatusMode::default(),
             message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -19619,6 +19688,23 @@ pub enum StreamReasoningMode {
     Status,
     /// Emit raw provider reasoning text into the Matrix progress draft.
     Full,
+}
+
+/// What the runtime emits as the tool-round progress status on streaming
+/// channel drafts after the model requests tool calls.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ToolStatusMode {
+    /// Emit the legacy tool-round summary with tool-call count and duration.
+    Detailed,
+    /// Emit the liveness-only thinking status line (default).
+    #[default]
+    Thinking,
+    /// Emit nothing for the tool-round status.
+    Off,
 }
 
 /// Base policy for Matrix single-message tool argument progress.
@@ -30815,6 +30901,8 @@ impl Config {
     /// custom endpoint.
     ///
     /// This returns the same structured error used by [`Config::validate`].
+    /// Goal execution admission calls this against the current config at each
+    /// Start, Resume, and execution acquisition. Do not cache its result.
     pub fn validate_goal_config(&self) -> Result<()> {
         if let Err(error) = self.goal.validate() {
             match error {
@@ -31365,6 +31453,23 @@ impl Config {
         Ok(config_path)
     }
 
+    fn finish_dirty_save(&mut self) {
+        // The writer intentionally skips restoring references at explicitly
+        // edited paths. Retire those old references only after the write
+        // succeeds, before this config is published or used for another save.
+        self.onepassword_reference_snapshots.retain(|path, _| {
+            if self.dirty_paths.contains(path) {
+                return false;
+            }
+            // Removing a route marks the whole entry dirty. Match the
+            // full hint so deleting "fast" preserves "fast.code".
+            path.strip_prefix("model_routes.")
+                .and_then(|field| field.strip_suffix(".api_key"))
+                .is_none_or(|hint| self.model_routes.iter().any(|r| r.hint == hint))
+        });
+        self.clear_dirty();
+    }
+
     /// Incremental save: only the paths in `self.dirty_paths` are written
     /// against the existing on-disk file. Non-dirty entries (including
     /// secret ciphertext) are left untouched; dirty paths whose value
@@ -31420,7 +31525,7 @@ impl Config {
                     // This value just created the file; `written` is the
                     // path the full save actually wrote.
                     self.loaded_from = Some(written);
-                    self.clear_dirty();
+                    self.finish_dirty_save();
                     Ok(())
                 }
                 Err(e) => Err(e),
@@ -31558,7 +31663,7 @@ impl Config {
         write_config_atomically(&config_path, &toml_str).await?;
         log_migration_saved(&migrated);
         log_retirements_saved(&retired);
-        self.clear_dirty();
+        self.finish_dirty_save();
         Ok(())
     }
 }
@@ -40620,6 +40725,7 @@ auto_save = true
         let storage = StorageConfig::default();
         assert!(storage.sqlite.is_empty());
         assert!(storage.postgres.is_empty());
+        assert!(storage.mariadb.is_empty());
         assert!(storage.qdrant.is_empty());
         assert!(storage.markdown.is_empty());
     }
@@ -40650,6 +40756,59 @@ auto_save = true
         assert_eq!(pg.vector_dimensions, 1536);
         assert_eq!(pg.schema, "public");
         assert_eq!(pg.table, "memories");
+    }
+
+    #[test]
+    async fn storage_mariadb_defaults_and_roundtrip() {
+        let toml = r#"
+            [mariadb.default]
+            dbURL = "mysql://user:pw@host:3306/zeroclaw"
+        "#;
+        let parsed: StorageConfig = toml::from_str(toml).unwrap();
+        let db = parsed.mariadb.get("default").expect("alias present");
+        assert_eq!(
+            db.db_url.as_deref(),
+            Some("mysql://user:pw@host:3306/zeroclaw")
+        );
+        assert_eq!(db.schema, "");
+        assert_eq!(db.table, "memories");
+        assert!(!db.tls);
+
+        let toml = r#"
+            [mariadb.work]
+            db_url = "mysql://user:pw@host:3306/zeroclaw"
+            schema = "zeroclaw_mem"
+            table = "agent_memories"
+            connect_timeout_secs = 5
+            tls = true
+        "#;
+        let parsed: StorageConfig = toml::from_str(toml).unwrap();
+        let db = parsed.mariadb.get("work").expect("alias present");
+        assert_eq!(db.schema, "zeroclaw_mem");
+        assert_eq!(db.table, "agent_memories");
+        assert_eq!(db.connect_timeout_secs, Some(5));
+        assert!(db.tls);
+    }
+
+    #[test]
+    async fn resolve_active_storage_accepts_mariadb_and_mysql_names() {
+        let mut config = Config::default();
+        config
+            .storage
+            .mariadb
+            .insert("default".to_string(), MariadbStorageConfig::default());
+
+        config.memory.backend = "mariadb.default".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mariadb(_)
+        ));
+
+        config.memory.backend = "mysql.default".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mariadb(_)
+        ));
     }
 
     #[test]
@@ -40904,9 +41063,34 @@ auto_save = true
         assert!(c.discord.is_empty());
         assert!(c.wecom_ws.is_empty());
         assert!(!c.show_tool_calls);
+        assert_eq!(c.tool_status_mode, ToolStatusMode::Thinking);
         assert_eq!(
             c.max_concurrent_per_channel,
             default_channel_max_concurrent_per_channel()
+        );
+    }
+
+    #[test]
+    async fn channels_tool_status_mode_defaults_and_round_trips() {
+        let parsed: ChannelsConfig = toml::from_str("cli = true").unwrap();
+        assert_eq!(parsed.tool_status_mode, ToolStatusMode::Thinking);
+
+        for (raw, expected) in [
+            ("thinking", ToolStatusMode::Thinking),
+            ("detailed", ToolStatusMode::Detailed),
+            ("off", ToolStatusMode::Off),
+        ] {
+            let parsed: ChannelsConfig =
+                toml::from_str(&format!("cli = true\ntool_status_mode = \"{raw}\"")).unwrap();
+            assert_eq!(parsed.tool_status_mode, expected);
+            let reparsed: ChannelsConfig =
+                toml::from_str(&toml::to_string(&parsed).unwrap()).unwrap();
+            assert_eq!(reparsed.tool_status_mode, expected);
+        }
+
+        assert!(
+            toml::from_str::<ChannelsConfig>("cli = true\ntool_status_mode = \"internal\"")
+                .is_err()
         );
     }
 
@@ -41274,6 +41458,7 @@ auto_save = true
                 max_in_flight_messages: default_channel_max_in_flight_messages(),
                 ack_reactions: true,
                 show_tool_calls: true,
+                tool_status_mode: ToolStatusMode::default(),
                 message_progress_interval_secs: 0,
                 model_fallback_notice: ModelFallbackNotice::default(),
                 provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -44434,6 +44619,7 @@ access_token = "tok"
             max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: true,
+            tool_status_mode: ToolStatusMode::default(),
             message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -45125,6 +45311,7 @@ allowed_numbers = ["+1", "+2"]
             max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: true,
+            tool_status_mode: ToolStatusMode::default(),
             message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -54915,6 +55102,30 @@ channel = "notion"
             "{written}"
         );
 
+        // The same aliases for a MariaDB store's `db_url`, under a keyed alias.
+        for alias in ["dbURL", "database_url", "databaseUrl"] {
+            let (written, reloaded) = edit_incrementally(
+                &format!("{current}\n[storage.mariadb.main]\n{alias} = \"mysql://keep\"\n"),
+                |config| {
+                    config.storage.mariadb.get_mut("main").unwrap().db_url =
+                        Some("mysql://edited".to_string());
+                    vec!["storage.mariadb.main.db_url"]
+                },
+            )
+            .await;
+            assert_eq!(
+                reloaded.storage.mariadb["main"].db_url.as_deref(),
+                Some("mysql://edited"),
+                "alias `{alias}`:\n{written}"
+            );
+            let parsed: toml::Value = toml::from_str(&written).unwrap();
+            let main = parsed["storage"]["mariadb"]["main"].as_table().unwrap();
+            assert!(
+                main.contains_key("db_url") && !main.contains_key(alias),
+                "edit must replace alias `{alias}` with `db_url`:\n{written}"
+            );
+        }
+
         // `allowed_paths` for a risk profile's `allowed_roots`.
         let (written, reloaded) = edit_incrementally(
             &format!("{current}\n[risk_profiles.default]\nallowed_paths = [\"/srv/keep\"]\n"),
@@ -55495,21 +55706,26 @@ channel = "notion"
                 &format!("{section}.enabled"),
             ));
         }
-        for spellings in [
-            ["db_url", "dbURL"],
-            ["db_url", "database_url"],
-            ["db_url", "databaseUrl"],
-            ["dbURL", "database_url"],
-            ["dbURL", "databaseUrl"],
-            ["database_url", "databaseUrl"],
+        for (backend, values) in [
+            ("postgres", ["\"postgres://keep\"", "\"postgres://other\""]),
+            ("mariadb", ["\"mysql://keep\"", "\"mysql://other\""]),
         ] {
-            cases.push(spelling_case(
-                &["storage", "postgres", ANY_KEY],
-                "storage.postgres.work",
-                spellings,
-                ["\"postgres://keep\"", "\"postgres://other\""],
-                "storage.postgres.work.db_url",
-            ));
+            for spellings in [
+                ["db_url", "dbURL"],
+                ["db_url", "database_url"],
+                ["db_url", "databaseUrl"],
+                ["dbURL", "database_url"],
+                ["dbURL", "databaseUrl"],
+                ["database_url", "databaseUrl"],
+            ] {
+                cases.push(spelling_case(
+                    &["storage", backend, ANY_KEY],
+                    &format!("storage.{backend}.work"),
+                    spellings,
+                    values,
+                    &format!("storage.{backend}.work.db_url"),
+                ));
+            }
         }
         for (spellings, values) in [
             (
@@ -56849,7 +57065,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn cost_enforcement_config_defaults() {
         let config = CostEnforcementConfig::default();
-        assert_eq!(config.mode, "warn");
+        assert_eq!(config.mode, "block");
         assert_eq!(config.route_down_model, None);
         assert_eq!(config.reserve_percent, 10);
     }
@@ -56857,7 +57073,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn cost_config_includes_enforcement() {
         let config = CostConfig::default();
-        assert_eq!(config.enforcement.mode, "warn");
+        assert_eq!(config.enforcement.mode, "block");
         assert_eq!(config.enforcement.reserve_percent, 10);
     }
 
@@ -58638,6 +58854,70 @@ api_key = "op://zeroclaw/provider/openai-api-key"
         );
     }
 
+    /// A header name can contain dots. Losing its reference at load would make
+    /// every direct model edit look like drift, and a full save write the
+    /// resolved value.
+    #[cfg(unix)]
+    #[test]
+    async fn onepassword_reference_under_a_dotted_header_survives_loading() {
+        let _env_guard = env_override_lock().await;
+        let dir = TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        write_fake_op(&bin_dir, "#!/bin/sh\nprintf '%s\\n' 'resolved-header'\n");
+        let path = match std::env::var_os("PATH") {
+            Some(existing) if !existing.is_empty() => {
+                format!("{}:{}", bin_dir.display(), existing.to_string_lossy())
+            }
+            _ => bin_dir.display().to_string(),
+        };
+        let _path_guard = EnvValueGuard::set("PATH", path);
+        let _config_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", dir.path());
+        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+schema_version = 4
+
+[risk_profiles.default]
+
+[agents.research]
+model_provider = "custom.old"
+risk_profile = "default"
+
+[providers.models.custom.old]
+model = "test-model"
+uri = "http://127.0.0.1:9001"
+
+[providers.models.custom.new]
+model = "test-model"
+uri = "http://127.0.0.1:9002"
+
+[providers.models.custom.new.extra_headers]
+"X-Foo.bar" = "op://test/header/key"
+"#,
+        )
+        .unwrap();
+
+        let config = Config::load_or_init().await.unwrap();
+        let (_, _, profile) = config.providers.models.find_by_name("custom.new").unwrap();
+        assert_eq!(profile.extra_headers["X-Foo.bar"], "resolved-header");
+        config
+            .check_model_edit_base("research", "custom.new")
+            .await
+            .expect("nothing changed on disk");
+
+        config.save().await.unwrap();
+        let saved: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            saved["providers"]["models"]["custom"]["new"]["extra_headers"]["X-Foo.bar"].as_str(),
+            Some("op://test/header/key")
+        );
+    }
+
     #[cfg(unix)]
     #[expect(
         clippy::disallowed_methods,
@@ -58768,6 +59048,140 @@ api_key = "op://zeroclaw/provider/openai-api-key"
 
     #[cfg(unix)]
     #[test]
+    async fn model_edit_guard_keeps_loaded_route_references_and_encrypted_oauth() {
+        check_loaded_route_references("op://test/route/key", "resolved-route-fixture").await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    async fn model_edit_guard_distinguishes_overlapping_route_references() {
+        check_loaded_route_references("op://test/route/code", "resolved-code-fixture").await;
+    }
+
+    #[cfg(unix)]
+    async fn check_loaded_route_references(code_ref: &str, code_value: &str) {
+        let _env_guard = env_override_lock().await;
+        let dir = TempDir::new().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let op = write_fake_op(
+            &bin,
+            r#"#!/bin/sh
+test "$1" = read || exit 65
+case "$2" in
+    op://test/route/key) echo resolved-route-fixture ;;
+    op://test/route/code) echo resolved-code-fixture ;;
+    *) exit 65 ;;
+esac
+echo "$2" >> "$0.log"
+"#,
+        );
+        let existing = std::env::var_os("PATH").unwrap_or_default();
+        let search_path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&existing)))
+                .unwrap();
+        let _path_guard = EnvValueGuard::set("PATH", search_path);
+        let _config_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", dir.path());
+        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+        let path = dir.path().join("config.toml");
+        let store = crate::secrets::SecretStore::new(dir.path(), true);
+        let token = store.encrypt("oauth-fixture").unwrap();
+        let input = format!(
+            r#"
+schema_version = 4
+[secrets]
+encrypt = true
+[providers.models.custom.old]
+model = "old"
+uri = "http://127.0.0.1:9001"
+[providers.models.qwen.selected]
+model = "new"
+oauth_refresh_token = "{token}"
+[agents.research]
+model_provider = "custom.old"
+[[model_routes]]
+hint = "fast"
+model_provider = "custom.old"
+model = "old"
+api_key = "op://test/route/key"
+[[model_routes]]
+hint = "fast.code"
+model_provider = "qwen.selected"
+model = "new"
+api_key = "{code_ref}"
+"#
+        );
+        std::fs::write(&path, &input).unwrap();
+        let mut config = Config::load_or_init().await.unwrap();
+        assert_eq!(
+            config.model_routes[0].api_key.as_deref(),
+            Some("resolved-route-fixture")
+        );
+        assert_eq!(config.model_routes[1].api_key.as_deref(), Some(code_value));
+        assert_eq!(
+            config.providers.models.qwen["selected"]
+                .oauth_refresh_token
+                .as_deref(),
+            Some("oauth-fixture")
+        );
+        config
+            .check_model_edit_base("research", "qwen.selected")
+            .await
+            .unwrap();
+
+        for (changed, expected) in [
+            (
+                // In the distinct case, only the longer hint changes.
+                input.replace(code_ref, "op://test/route/other"),
+                crate::ModelEditError::RoutesDrift,
+            ),
+            (
+                input.replace(&token, &store.encrypt("rotated-fixture").unwrap()),
+                crate::ModelEditError::ProviderSettingsDrift,
+            ),
+        ] {
+            std::fs::write(&path, &changed).unwrap();
+            let error = config
+                .check_model_edit_base("research", "qwen.selected")
+                .await
+                .unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+        }
+        std::fs::write(&path, input).unwrap();
+        config
+            .set_prop_persistent("agents.research.model_provider", "qwen.selected")
+            .unwrap();
+        config.save_dirty().await.unwrap();
+        config
+            .check_model_edit_base("research", "custom.old")
+            .await
+            .unwrap();
+        assert!(config.delete_map_key("model_routes", "fast").unwrap());
+        config.mark_dirty("model_routes.fast");
+        config.save_dirty().await.unwrap();
+        config
+            .check_model_edit_base("research", "custom.old")
+            .await
+            .unwrap();
+        config.save().await.unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let parsed: toml::Value = toml::from_str(&saved).unwrap();
+        let routes = parsed["model_routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0]["hint"].as_str(), Some("fast.code"));
+        assert_eq!(routes[0]["api_key"].as_str(), Some(code_ref));
+        assert!(!saved.contains(code_value));
+        assert!(!saved.contains("resolved-route-fixture"));
+        // No additional reads during comparison, drift rejection, or either save.
+        let log = std::fs::read_to_string(op.with_extension("log")).unwrap();
+        let mut reads: Vec<_> = log.lines().collect();
+        reads.sort_unstable();
+        assert_eq!(reads, [code_ref, "op://test/route/key"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     async fn dirty_onepassword_secret_edit_replaces_reference() {
         let _env_guard = env_override_lock().await;
         let dir = TempDir::new().unwrap();
@@ -58831,6 +59245,14 @@ api_key = "op://zeroclaw/provider/openai-api-key"
             .unwrap();
         let store = crate::secrets::SecretStore::new(dir.path(), true);
         assert_eq!(store.decrypt(encrypted).unwrap(), "sk-proj-new-direct-key");
+        config
+            .check_model_edit_base("research", "openai.default")
+            .await
+            .unwrap();
+        config.save().await.unwrap();
+        let saved = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!saved.contains("op://zeroclaw/provider/openai-api-key"));
+        assert!(!saved.contains("sk-proj-new-direct-key"));
     }
 
     #[test]
@@ -61060,6 +61482,10 @@ allowed_users = []
         assert!(
             direct_channel_paths.contains(&"channels.show_tool_calls"),
             "root [channels] settings should include show_tool_calls: {direct_channel_paths:?}"
+        );
+        assert!(
+            direct_channel_paths.contains(&"channels.tool_status_mode"),
+            "root [channels] settings should include tool_status_mode: {direct_channel_paths:?}"
         );
         assert!(
             direct_channel_paths.contains(&"channels.ack_reactions"),

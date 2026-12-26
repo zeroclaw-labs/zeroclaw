@@ -21,8 +21,8 @@ use crate::attachment::{
     CleanupReport, PendingAttachment, build_attachments_json, cleanup_attachment_temps,
 };
 use crate::client::{
-    ApprovalDecision, RpcClient, RpcNotification, SessionEntry, SessionStateResult, SessionUpdate,
-    TurnEndOutcome, method, parse_session_update,
+    ApprovalDecision, PlanPersistenceOperation, PlanPersistenceState, RpcClient, RpcNotification,
+    SessionEntry, SessionStateResult, SessionUpdate, TurnEndOutcome, method, parse_session_update,
 };
 use crate::diff;
 use crate::file_explorer::{ExplorerAction, FileExplorerState};
@@ -801,6 +801,8 @@ struct SessionResyncSnapshot {
     messages: Vec<crate::client::MessageEntry>,
     message_count: usize,
     plan: Option<Vec<crate::wire::PlanEntry>>,
+    /// Active ACP plan-persistence failure state reported by `session/state`.
+    plan_persistence: Option<PlanPersistenceState>,
     /// `Reattach` only: the daemon reported a live turn in the one
     /// `session/state` read that precedes the transcript snapshot. The
     /// daemon persists a turn's messages only at its terminal frame
@@ -3173,17 +3175,23 @@ impl Chat {
                             attempt.invalidated = true;
                         }
                         let mut terminal_reconcile = false;
-                        if !self.session_resync_in_flight.contains_key(&sid)
-                            && let Some(state) = self.state_for_session_mut(&sid)
-                            && state.last_error != Some(SessionError::ResyncFailed)
-                        {
-                            // A re-attached own turn streamed entries into
-                            // the durable store while the resync gate was
-                            // closed; its terminal frame is the signal to
-                            // reload the transcript once more instead of
-                            // trusting the frame alone (`lag_reattach`).
-                            // Stale generations keep the regular ignore path.
-                            if state
+                        let resync_gated = self.session_resync_in_flight.contains_key(&sid);
+                        if let Some(state) = self.state_for_session_mut(&sid) {
+                            if resync_gated || state.last_error == Some(SessionError::ResyncFailed)
+                            {
+                                // Retain notices that arrive while gated so a
+                                // failure emitted after `session/state` ran
+                                // (and before the gate drops) is reconciled
+                                // once resynchronization finishes.
+                                if let SessionUpdate::PlanPersistence {
+                                    operation, status, ..
+                                } = update
+                                {
+                                    state.record_pending_plan_persistence_notice(
+                                        PlanPersistenceState { operation, status },
+                                    );
+                                }
+                            } else if state
                                 .lag_reattach
                                 .as_ref()
                                 .is_some_and(|lag| lag.generation == state.turn_generation)
@@ -3473,13 +3481,13 @@ impl Chat {
         // terminal confirmation in either case.
         let _ = rpc.session_cancel(session_id).await;
         let deadline = Instant::now() + SESSION_RECOVERY_TERMINAL_TIMEOUT;
-        let plan = loop {
+        let (plan, plan_persistence) = loop {
             let state = rpc
                 .session_state(session_id)
                 .await
                 .map_err(|error| format!("terminal-state check failed: {error}"))?;
             if state.state != "running" && state.turn_id.is_none() {
-                break state.plan;
+                break (state.plan, state.plan_persistence);
             }
             if Instant::now() >= deadline {
                 return Err(format!(
@@ -3497,6 +3505,7 @@ impl Chat {
                 message_count: messages.total,
                 messages: messages.messages,
                 plan,
+                plan_persistence,
                 turn_running: false,
             })
             .map_err(|error| format!("transcript reload failed: {error}"))?;
@@ -3547,6 +3556,7 @@ impl Chat {
             message_count: messages.total,
             messages: messages.messages,
             plan: state.plan,
+            plan_persistence: state.plan_persistence,
             turn_running,
         })
     }
@@ -3591,6 +3601,15 @@ impl Chat {
                         if let Some(plan) = snapshot.plan {
                             state.todo_tracker.set_plan(plan);
                         }
+                        // Reconcile the daemon's `session/state` persistence
+                        // status and any notice received while gated against
+                        // notices already visible in the kept transcript so a
+                        // dropped failure surfaces immediately without
+                        // duplicating across repeated running-turn reattaches.
+                        state.reconcile_plan_persistence_after_resync(
+                            snapshot.plan_persistence,
+                            true,
+                        );
                     } else if snapshot.turn_running
                         && in_flight.is_some_and(|entry| entry.owned_turn.is_some())
                     {
@@ -3652,6 +3671,10 @@ impl Chat {
                         if let Some(plan) = snapshot.plan {
                             state.todo_tracker.set_plan(plan);
                         }
+                        state.reconcile_plan_persistence_after_resync(
+                            snapshot.plan_persistence,
+                            false,
+                        );
                     }
                 }
                 if own_turn_ended {
@@ -3768,6 +3791,7 @@ impl Chat {
                     messages: messages.messages,
                     message_count: messages.total,
                     plan: after.plan,
+                    plan_persistence: after.plan_persistence,
                     turn_running: false,
                 })
             })
@@ -3813,6 +3837,9 @@ impl Chat {
                             if state.todo_tracker.is_visible() != visible {
                                 state.todo_tracker.toggle();
                             }
+                        }
+                        if let Some(plan_persistence) = snapshot.plan_persistence {
+                            state.push_plan_persistence_notice(plan_persistence);
                         }
                         crate::widgets::InfoMessage::note(crate::i18n::t("zc-chat-refreshed"))
                     }
@@ -11849,6 +11876,13 @@ pub struct ChatState {
     /// reload finishes (success or failure) and when a fresh `Reattach` or
     /// `Cancel` resync supersedes it.
     lag_reattach: Option<LagReattach>,
+    /// Plan-persistence failure notices received via `session/update` while
+    /// this session was gated by an in-flight resync. Merged with
+    /// `session/state.plan_persistence` when the resync completes so a failure
+    /// emitted after `session/state` ran (and before the gate drops) is not
+    /// lost. Cleared when a new resync begins, when a resync completes, and on
+    /// `reset_for_session`.
+    pending_plan_persistence_notices: Vec<PlanPersistenceState>,
     show_thoughts: bool,
     /// Browse mode cursor (most-recently moved position).
     browse_cursor: Option<usize>,
@@ -12002,6 +12036,7 @@ impl ChatState {
             turn_status: TurnStatus::Idle,
             turn_started_at: Instant::now(),
             lag_reattach: None,
+            pending_plan_persistence_notices: Vec::new(),
             show_thoughts: true,
             browse_cursor: None,
             browse_anchor: None,
@@ -13853,7 +13888,8 @@ impl ChatState {
             | SessionUpdate::TurnComplete { session_id, .. }
             | SessionUpdate::Plan { session_id, .. }
             | SessionUpdate::DelegateActivity { session_id, .. }
-            | SessionUpdate::BudgetWarning { session_id, .. } => session_id.as_str(),
+            | SessionUpdate::BudgetWarning { session_id, .. }
+            | SessionUpdate::PlanPersistence { session_id, .. } => session_id.as_str(),
         };
         if update_sid != self.session_id {
             return;
@@ -14214,6 +14250,65 @@ impl ChatState {
             // already enforced by the session_id check above.
             SessionUpdate::Plan { entries, .. } => {
                 self.todo_tracker.set_plan(entries);
+            }
+            SessionUpdate::PlanPersistence {
+                operation, status, ..
+            } => {
+                self.push_plan_persistence_notice(PlanPersistenceState { operation, status });
+            }
+        }
+    }
+
+    fn plan_persistence_notice_text(notice: PlanPersistenceState) -> String {
+        let key = match (notice.operation, notice.status) {
+            (PlanPersistenceOperation::Load, crate::client::PlanPersistenceStatus::Unavailable) => {
+                "zc-chat-plan-persistence-load-unavailable"
+            }
+            (
+                PlanPersistenceOperation::Write,
+                crate::client::PlanPersistenceStatus::Unavailable,
+            ) => "zc-chat-plan-persistence-write-unavailable",
+        };
+        crate::i18n::t(key)
+    }
+
+    fn has_displayed_plan_persistence_notice(&self, notice: PlanPersistenceState) -> bool {
+        let text = Self::plan_persistence_notice_text(notice);
+        self.entries.iter().any(|entry| {
+            matches!(entry, ChatEntry::SystemMessage(existing) if existing.as_ref() == text.as_str())
+        })
+    }
+
+    fn push_plan_persistence_notice(&mut self, notice: PlanPersistenceState) {
+        self.entries.push(ChatEntry::SystemMessage(Arc::<str>::from(
+            Self::plan_persistence_notice_text(notice),
+        )));
+        self.mark_dirty_append();
+    }
+
+    fn record_pending_plan_persistence_notice(&mut self, notice: PlanPersistenceState) {
+        if !self.pending_plan_persistence_notices.contains(&notice) {
+            self.pending_plan_persistence_notices.push(notice);
+        }
+    }
+
+    fn reconcile_plan_persistence_after_resync(
+        &mut self,
+        snapshot_state: Option<PlanPersistenceState>,
+        dedupe_displayed: bool,
+    ) {
+        let mut notices = Vec::new();
+        if let Some(state) = snapshot_state {
+            notices.push(state);
+        }
+        for gated in std::mem::take(&mut self.pending_plan_persistence_notices) {
+            if !notices.contains(&gated) {
+                notices.push(gated);
+            }
+        }
+        for notice in notices {
+            if !dedupe_displayed || !self.has_displayed_plan_persistence_notice(notice) {
+                self.push_plan_persistence_notice(notice);
             }
         }
     }
@@ -14839,6 +14934,7 @@ impl ChatState {
         // A fresh cancel supersedes any reload a kept turn still owed; the
         // new snapshot decides the outcome instead.
         self.lag_reattach = None;
+        self.pending_plan_persistence_notices.clear();
         self.set_info_notice(crate::i18n::t("zc-chat-resyncing"));
     }
 
@@ -14856,6 +14952,7 @@ impl ChatState {
         if mode == SessionResyncMode::Reattach {
             self.lag_reattach = None;
         }
+        self.pending_plan_persistence_notices.clear();
         self.set_info_notice(crate::i18n::t("zc-chat-resyncing"));
     }
 
@@ -15525,6 +15622,7 @@ impl ChatState {
         // Budget warnings shown are per-session too: a new session gets its
         // own first notice.
         self.budget_warnings_shown.clear();
+        self.pending_plan_persistence_notices.clear();
         // The TodoWrite plan is per-session; drop it (and its show/hide state)
         // so a switched-to session doesn't inherit the previous plan's tasks.
         // Rebuilding from freshly resolved settings also applies any Config-pane
@@ -20486,6 +20584,7 @@ mod tests {
                     priority: crate::wire::PlanPriority::Medium,
                     active_form: None,
                 }]),
+                plan_persistence: None,
                 turn_running: false,
             }))
             .unwrap();
@@ -32752,6 +32851,1043 @@ mod tests {
     }
 
     #[test]
+    fn plan_persistence_update_adds_visible_system_notice() {
+        let mut s = state();
+        s.apply_update(SessionUpdate::PlanPersistence {
+            session_id: "sess-1".to_string(),
+            operation: PlanPersistenceOperation::Load,
+            status: crate::client::PlanPersistenceStatus::Unavailable,
+        });
+
+        assert!(matches!(
+            s.entries().last(),
+            Some(ChatEntry::SystemMessage(text))
+                if text.contains("TodoWrite plan storage is unavailable")
+                    && text.contains("No saved plan could be loaded")
+        ));
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_failure_routes_through_client_and_renders() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (tx, _rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(rpc));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        let mut active = state();
+        active.turn_in_flight = true;
+        chat.phase = ChatPhase::Active(Box::new(active));
+
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "plan_persistence",
+                "session_id": "sess-1",
+                "operation": "write",
+                "status": "unavailable",
+            }),
+        );
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "agent_message_chunk",
+                "session_id": "sess-1",
+                "text": "final answer still arrives",
+            }),
+        );
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "turn_complete",
+                "session_id": "sess-1",
+                "outcome": "completed",
+                "content": "",
+            }),
+        );
+        chat.drain_notifications();
+
+        let state = active_state(&mut chat);
+        assert!(!state.turn_in_flight, "completion must settle the turn");
+        assert_eq!(state.turn_status, TurnStatus::Idle);
+        assert_eq!(state.last_error, None);
+
+        let area = Rect::new(0, 0, 120, 18);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| render(frame, state, area, PaneKind::Acp))
+            .expect("render Code pane");
+        let buffer = terminal.backend().buffer();
+        let rendered = buffer
+            .content
+            .chunks(usize::from(buffer.area.width))
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            rendered.contains("TodoWrite plan storage is unavailable"),
+            "plan persistence failure notice must reach the rendered Code pane: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("final answer still arrives"),
+            "a storage notice must not hide the completed turn output: {rendered:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_load_failure_survives_interrupted_session_recovery() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(outbound.clone()));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        let mut interrupted = resume_entry("sess-1", "alpha", true);
+        interrupted.interrupted = true;
+        chat.resume_focused = Some(interrupted);
+
+        let responder_outbound = outbound.clone();
+        let responder_client = chat.rpc.clone();
+        let responder = tokio::spawn(async move {
+            let new_req = next_rpc_request(&mut writer_rx, "resume sends session/new").await;
+            assert_eq!(new_req["method"], method::SESSION_NEW);
+            // Daemon emits the plan load-failure notice during `session/new`
+            // before ZeroCode installs the interrupted-session recovery gate.
+            responder_client.push_notification_for_test(
+                "session/update",
+                serde_json::json!({
+                    "type": "plan_persistence",
+                    "session_id": "sess-1",
+                    "operation": "load",
+                    "status": "unavailable",
+                }),
+            );
+            respond_ok(
+                &responder_outbound,
+                &new_req,
+                serde_json::json!({
+                    "session_id": "sess-1",
+                    "agent": "alpha",
+                    "message_count": 2,
+                    "workspace_dir": "/tmp/work",
+                }),
+            );
+
+            let cfg_req = next_rpc_request(
+                &mut writer_rx,
+                "start refreshes model identity via config/list",
+            )
+            .await;
+            assert_eq!(cfg_req["method"], method::CONFIG_LIST);
+            respond_ok(
+                &responder_outbound,
+                &cfg_req,
+                serde_json::json!({ "entries": [] }),
+            );
+
+            let msgs_req = next_rpc_request(
+                &mut writer_rx,
+                "resume replays transcript via session/messages",
+            )
+            .await;
+            assert_eq!(msgs_req["method"], method::SESSION_MESSAGES);
+            respond_ok(
+                &responder_outbound,
+                &msgs_req,
+                serde_json::json!({
+                    "messages": [
+                        { "role": "user", "content": "prior prompt" },
+                        { "role": "assistant", "content": "prior answer" }
+                    ],
+                    "total": 2,
+                }),
+            );
+
+            writer_rx
+        });
+
+        let outcome = chat.start_session("alpha", None).await;
+        assert_eq!(outcome, SessionStartOutcome::Started);
+        let mut writer_rx = responder.await.expect("resume responder task");
+        assert!(
+            chat.session_resync_in_flight.contains_key("sess-1"),
+            "interrupted resume must install the recovery gate before draining notifications"
+        );
+
+        // Drain the queued load-failure notification while the recovery gate is active.
+        chat.drain_notifications();
+
+        let cancel_req =
+            next_rpc_request(&mut writer_rx, "recovery cancels the interrupted turn").await;
+        assert_eq!(cancel_req["method"], method::SESSION_CANCEL);
+        respond_ok(
+            &outbound,
+            &cancel_req,
+            serde_json::json!({ "session_id": "sess-1", "cancelled": true }),
+        );
+        let state_req =
+            next_rpc_request(&mut writer_rx, "recovery checks terminal session/state").await;
+        assert_eq!(state_req["method"], method::SESSION_STATE);
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({ "session_id": "sess-1", "state": "idle" }),
+        );
+        let reload_msgs =
+            next_rpc_request(&mut writer_rx, "recovery reloads session/messages").await;
+        assert_eq!(reload_msgs["method"], method::SESSION_MESSAGES);
+        respond_ok(
+            &outbound,
+            &reload_msgs,
+            serde_json::json!({
+                "messages": [
+                    { "role": "user", "content": "prior prompt" },
+                    { "role": "assistant", "content": "prior answer" }
+                ],
+                "total": 2,
+            }),
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("interrupted-session recovery must finish");
+        chat.tick_transport_events();
+
+        assert!(!chat.session_resync_in_flight.contains_key("sess-1"));
+        let state = active_state(&mut chat);
+        assert!(
+            state.entries().iter().any(|entry| matches!(
+                entry,
+                ChatEntry::SystemMessage(text)
+                    if text.contains("TodoWrite plan storage is unavailable")
+                        && text.contains("No saved plan could be loaded")
+            )),
+            "load-failure notice must survive interrupted-session recovery: {:?}",
+            state.entries()
+        );
+
+        let area = Rect::new(0, 0, 120, 20);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| render(frame, state, area, PaneKind::Acp))
+            .expect("render recovered Code pane");
+        let buffer = terminal.backend().buffer();
+        let rendered = buffer
+            .content
+            .chunks(usize::from(buffer.area.width))
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("No saved plan could be loaded"),
+            "load-failure notice must render after recovery: {rendered:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_write_failure_survives_active_resync_gate() {
+        let (tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(outbound.clone()));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        let mut active = state();
+        active.push_user_message(Some("update plan".to_string()), Vec::new());
+        chat.phase = ChatPhase::Active(Box::new(active));
+        chat.session_order = vec!["sess-1".to_string()];
+
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::Reattach);
+        assert!(chat.session_resync_in_flight.contains_key("sess-1"));
+
+        // Write-failure notice arrives while the resync gate is active (twice
+        // to verify client-side retention also avoids duplicating it).
+        for _ in 0..2 {
+            chat.rpc.push_notification_for_test(
+                "session/update",
+                serde_json::json!({
+                    "type": "plan_persistence",
+                    "session_id": "sess-1",
+                    "operation": "write",
+                    "status": "unavailable",
+                }),
+            );
+        }
+        chat.drain_notifications();
+
+        let state_req = next_rpc_request(&mut writer_rx, "reattach checks session/state").await;
+        assert_eq!(state_req["method"], method::SESSION_STATE);
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({ "session_id": "sess-1", "state": "idle" }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "reattach reloads session/messages").await;
+        assert_eq!(msgs_req["method"], method::SESSION_MESSAGES);
+        respond_ok(
+            &outbound,
+            &msgs_req,
+            serde_json::json!({
+                "messages": [
+                    { "role": "user", "content": "update plan" },
+                    { "role": "assistant", "content": "plan updated in memory" }
+                ],
+                "total": 2,
+            }),
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reattach resync must finish");
+        chat.tick_transport_events();
+
+        assert!(!chat.session_resync_in_flight.contains_key("sess-1"));
+        let state = active_state(&mut chat);
+        let write_notices = state
+            .entries()
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    ChatEntry::SystemMessage(text)
+                        if text.contains("TodoWrite plan storage is unavailable")
+                            && text.contains("could not be saved")
+                )
+            })
+            .count();
+        assert_eq!(
+            write_notices,
+            1,
+            "write-failure notice received while gated must appear once after recovery: {:?}",
+            state.entries()
+        );
+    }
+
+    #[test]
+    fn reset_for_session_clears_pending_plan_persistence_notices() {
+        let mut s = state();
+        s.record_pending_plan_persistence_notice(PlanPersistenceState {
+            operation: PlanPersistenceOperation::Write,
+            status: crate::client::PlanPersistenceStatus::Unavailable,
+        });
+        assert_eq!(s.pending_plan_persistence_notices.len(), 1);
+
+        s.reset_for_session(
+            "sess-2".to_string(),
+            None,
+            crate::todo_tracker::TodoTrackerSettings::default(),
+        );
+        assert!(
+            s.pending_plan_persistence_notices.is_empty(),
+            "session reset must not leak queued plan-persistence notices into a new session"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_notice_does_not_repeat_across_multiple_running_reattaches() {
+        let (tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(outbound.clone()));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        let mut active = state();
+        active.turn_in_flight = true;
+        active.turn_generation = 7;
+        chat.phase = ChatPhase::Active(Box::new(active));
+        chat.session_order = vec!["sess-1".to_string()];
+
+        // First running-turn reattach with a gated write-failure notice and
+        // matching `session/state.plan_persistence` projection.
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::Reattach);
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "plan_persistence",
+                "session_id": "sess-1",
+                "operation": "write",
+                "status": "unavailable",
+            }),
+        );
+        chat.drain_notifications();
+
+        let state_req = next_rpc_request(&mut writer_rx, "first reattach session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "running",
+                "turn_id": "turn-1",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "first reattach session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req,
+            serde_json::json!({ "messages": [], "total": 0 }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first reattach must finish");
+        chat.tick_transport_events();
+
+        let count_write_notices = |chat: &mut Chat| {
+            active_state(chat)
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry,
+                        ChatEntry::SystemMessage(text)
+                            if text.contains("TodoWrite plan storage is unavailable")
+                                && text.contains("could not be saved")
+                    )
+                })
+                .count()
+        };
+        assert_eq!(count_write_notices(&mut chat), 1);
+
+        // Second notification overflow while the same turn is still running:
+        // must not append a duplicate warning onto the kept transcript.
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::Reattach);
+        let state_req2 = next_rpc_request(&mut writer_rx, "second reattach session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req2,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "running",
+                "turn_id": "turn-1",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req2 = next_rpc_request(&mut writer_rx, "second reattach session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req2,
+            serde_json::json!({ "messages": [], "total": 0 }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second reattach must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            1,
+            "a second running-turn reattach must not repeat an already displayed notice"
+        );
+
+        // Terminal follow-up reloads the transcript wholesale and restores the
+        // notice exactly once while the failure remains active.
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::ReattachTerminal);
+        let state_req3 = next_rpc_request(&mut writer_rx, "terminal reload session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req3,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "idle",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req3 = next_rpc_request(&mut writer_rx, "terminal reload session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req3,
+            serde_json::json!({
+                "messages": [{ "role": "assistant", "content": "done" }],
+                "total": 1,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("terminal reload must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            1,
+            "wholesale terminal reload must re-apply the retained notice once"
+        );
+        assert!(
+            active_state(&mut chat)
+                .pending_plan_persistence_notices
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_warning_before_resync_survives_until_recovery_and_resets_cleanly() {
+        let (tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(outbound.clone()));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        let mut active = state();
+        active.push_user_message(Some("update plan".to_string()), Vec::new());
+        chat.phase = ChatPhase::Active(Box::new(active));
+        chat.session_order = vec!["sess-1".to_string()];
+
+        let count_write_notices = |chat: &mut Chat| {
+            active_state(chat)
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry,
+                        ChatEntry::SystemMessage(text)
+                            if text.contains("TodoWrite plan storage is unavailable")
+                                && text.contains("could not be saved")
+                    )
+                })
+                .count()
+        };
+
+        // Normal live operation surfaces the write-failure warning before any
+        // resync exists.
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "plan_persistence",
+                "session_id": "sess-1",
+                "operation": "write",
+                "status": "unavailable",
+            }),
+        );
+        chat.drain_notifications();
+        assert_eq!(count_write_notices(&mut chat), 1);
+
+        // Subsequent idle `Reattach` reloads the transcript wholesale: while
+        // the failure remains active on the daemon, `session/state` keeps the
+        // warning visible exactly once.
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::Reattach);
+        let state_req = next_rpc_request(&mut writer_rx, "idle reattach session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "idle",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "idle reattach session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req,
+            serde_json::json!({
+                "messages": [{ "role": "user", "content": "update plan" }],
+                "total": 1,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("idle reattach must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            1,
+            "warning shown before idle resync must remain visible once while still active"
+        );
+
+        // Now exercise a running turn where the warning is already shown before
+        // overflow, reattaches while running (no duplicate), and finishes with
+        // a wholesale `ReattachTerminal` reload (still visible once).
+        {
+            let state = active_state(&mut chat);
+            state.turn_in_flight = true;
+            state.turn_generation = 4;
+        }
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::Reattach);
+        let state_req = next_rpc_request(&mut writer_rx, "running reattach session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "running",
+                "turn_id": "turn-4",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "running reattach session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req,
+            serde_json::json!({ "messages": [], "total": 0 }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("running reattach must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            1,
+            "running reattach must not duplicate an already displayed warning"
+        );
+
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::ReattachTerminal);
+        let state_req = next_rpc_request(&mut writer_rx, "terminal reload session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "idle",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "terminal reload session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req,
+            serde_json::json!({
+                "messages": [{ "role": "assistant", "content": "finished" }],
+                "total": 1,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("terminal reload must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            1,
+            "warning must survive wholesale terminal reload while failure persists"
+        );
+
+        // Once a later durable write succeeds, `session/state` omits
+        // `plan_persistence`; the next reload clears the stale warning.
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::Reattach);
+        let state_req = next_rpc_request(&mut writer_rx, "post-recovery session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({ "session_id": "sess-1", "state": "idle" }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "post-recovery session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req,
+            serde_json::json!({
+                "messages": [{ "role": "assistant", "content": "recovered" }],
+                "total": 1,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("post-recovery resync must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            0,
+            "stale warning must not persist after storage recovery clears session/state"
+        );
+
+        // Re-introducing a warning and switching sessions must not leak it.
+        active_state(&mut chat).apply_update(SessionUpdate::PlanPersistence {
+            session_id: "sess-1".to_string(),
+            operation: PlanPersistenceOperation::Write,
+            status: crate::client::PlanPersistenceStatus::Unavailable,
+        });
+        assert_eq!(count_write_notices(&mut chat), 1);
+        active_state(&mut chat).reset_for_session(
+            "sess-2".to_string(),
+            None,
+            crate::todo_tracker::TodoTrackerSettings::default(),
+        );
+        assert_eq!(count_write_notices(&mut chat), 0);
+        assert!(
+            active_state(&mut chat)
+                .pending_plan_persistence_notices
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_dropped_in_broadcast_overflow_recovers_via_session_state() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(outbound.clone()));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        let active = state();
+        chat.phase = ChatPhase::Active(Box::new(active));
+        chat.session_order = vec!["sess-1".to_string()];
+
+        let count_write_notices = |chat: &mut Chat| {
+            active_state(chat)
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry,
+                        ChatEntry::SystemMessage(text)
+                            if text.contains("TodoWrite plan storage is unavailable")
+                                && text.contains("could not be saved")
+                    )
+                })
+                .count()
+        };
+
+        // Emit `PlanPersistence(Write, Unavailable)` first, then overflow the
+        // 64-slot bounded broadcast channel with 65 subsequent frames so the
+        // persistence-failure frame is genuinely evicted before `notif_rx` reads.
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "plan_persistence",
+                "session_id": "sess-1",
+                "operation": "write",
+                "status": "unavailable",
+            }),
+        );
+        for index in 0..65 {
+            chat.rpc.push_notification_for_test(
+                "session/update",
+                serde_json::json!({
+                    "type": "agent_message_chunk",
+                    "session_id": "sess-1",
+                    "text": format!("chunk-{index}"),
+                }),
+            );
+        }
+
+        chat.drain_notifications();
+        assert!(
+            chat.session_resync_in_flight.contains_key("sess-1"),
+            "broadcast Lagged must start a Reattach resync"
+        );
+        assert!(
+            active_state(&mut chat)
+                .pending_plan_persistence_notices
+                .is_empty(),
+            "the dropped PlanPersistence frame must never have reached pending_plan_persistence_notices"
+        );
+        assert_eq!(
+            count_write_notices(&mut chat),
+            0,
+            "the dropped PlanPersistence frame must not be visible before resync"
+        );
+
+        // Resync recovers the active failure state from `session/state`.
+        let state_req = next_rpc_request(&mut writer_rx, "overflow resync session/state").await;
+        assert_eq!(state_req["method"], method::SESSION_STATE);
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "idle",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "overflow resync session/messages").await;
+        assert_eq!(msgs_req["method"], method::SESSION_MESSAGES);
+        respond_ok(
+            &outbound,
+            &msgs_req,
+            serde_json::json!({
+                "messages": [
+                    { "role": "user", "content": "save plan" },
+                    { "role": "assistant", "content": "plan active in memory" }
+                ],
+                "total": 2,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("overflow resync must finish");
+        chat.tick_transport_events();
+
+        assert_eq!(
+            count_write_notices(&mut chat),
+            1,
+            "dropped PlanPersistence frame must recover once from session/state"
+        );
+
+        let area = Rect::new(0, 0, 120, 20);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let rendered_state = active_state(&mut chat);
+        terminal
+            .draw(|frame| render(frame, rendered_state, area, PaneKind::Acp))
+            .expect("render recovered Code pane");
+        let buffer = terminal.backend().buffer();
+        let rendered = buffer
+            .content
+            .chunks(usize::from(buffer.area.width))
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("TodoWrite plan storage is unavailable")
+                && rendered.contains("could not be saved"),
+            "recovered failure notice must render visibly: {rendered:?}"
+        );
+
+        // After a subsequent write succeeds, `session/state` omits
+        // `plan_persistence` and the next resync clears the notice.
+        for _ in 0..65 {
+            chat.rpc
+                .push_notification_for_test("session/update", serde_json::Value::Null);
+        }
+        chat.drain_notifications();
+        let state_req2 =
+            next_rpc_request(&mut writer_rx, "post-recovery overflow session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req2,
+            serde_json::json!({ "session_id": "sess-1", "state": "idle" }),
+        );
+        let msgs_req2 =
+            next_rpc_request(&mut writer_rx, "post-recovery overflow session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req2,
+            serde_json::json!({
+                "messages": [
+                    { "role": "user", "content": "save plan" },
+                    { "role": "assistant", "content": "plan persisted" }
+                ],
+                "total": 2,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("post-recovery overflow resync must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            0,
+            "recovered storage must clear the prior failure notice on reload"
+        );
+
+        // A later failure episode after recovery surfaces normally again.
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "plan_persistence",
+                "session_id": "sess-1",
+                "operation": "write",
+                "status": "unavailable",
+            }),
+        );
+        chat.drain_notifications();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            1,
+            "a fresh failure after recovery must notify again"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_persistence_dropped_during_running_turn_recovers_and_clears_on_terminal_reload() {
+        let (tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(outbound.clone()));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        let mut active = state();
+        active.turn_in_flight = true;
+        active.turn_generation = 9;
+        chat.phase = ChatPhase::Active(Box::new(active));
+        chat.session_order = vec!["sess-1".to_string()];
+
+        let count_write_notices = |chat: &mut Chat| {
+            active_state(chat)
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry,
+                        ChatEntry::SystemMessage(text)
+                            if text.contains("TodoWrite plan storage is unavailable")
+                                && text.contains("could not be saved")
+                    )
+                })
+                .count()
+        };
+
+        // Drop the write-failure notification in a real broadcast overflow
+        // while the pane's own turn is still running.
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "plan_persistence",
+                "session_id": "sess-1",
+                "operation": "write",
+                "status": "unavailable",
+            }),
+        );
+        for index in 0..65 {
+            chat.rpc.push_notification_for_test(
+                "session/update",
+                serde_json::json!({
+                    "type": "agent_message_chunk",
+                    "session_id": "sess-1",
+                    "text": format!("stream-{index}"),
+                }),
+            );
+        }
+        chat.drain_notifications();
+        assert!(
+            active_state(&mut chat)
+                .pending_plan_persistence_notices
+                .is_empty()
+        );
+        assert_eq!(count_write_notices(&mut chat), 0);
+
+        // First running-turn reattach recovers the dropped notice immediately.
+        let state_req = next_rpc_request(&mut writer_rx, "running overflow session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "running",
+                "turn_id": "turn-9",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req = next_rpc_request(&mut writer_rx, "running overflow session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req,
+            serde_json::json!({ "messages": [], "total": 0 }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first running overflow reattach must finish");
+        chat.tick_transport_events();
+        assert_eq!(count_write_notices(&mut chat), 1);
+
+        // Second overflow while still running must not duplicate the notice.
+        for _ in 0..65 {
+            chat.rpc
+                .push_notification_for_test("session/update", serde_json::Value::Null);
+        }
+        chat.drain_notifications();
+        let state_req2 = next_rpc_request(&mut writer_rx, "second running session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req2,
+            serde_json::json!({
+                "session_id": "sess-1",
+                "state": "running",
+                "turn_id": "turn-9",
+                "plan_persistence": { "operation": "write", "status": "unavailable" },
+            }),
+        );
+        let msgs_req2 = next_rpc_request(&mut writer_rx, "second running session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req2,
+            serde_json::json!({ "messages": [], "total": 0 }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second running overflow reattach must finish");
+        chat.tick_transport_events();
+        assert_eq!(count_write_notices(&mut chat), 1);
+
+        // Storage recovers before the turn ends: `ReattachTerminal` sees no
+        // active failure in `session/state` and leaves no stale warning.
+        chat.begin_session_resync("sess-1".to_string(), SessionResyncMode::ReattachTerminal);
+        let state_req3 = next_rpc_request(&mut writer_rx, "terminal session/state").await;
+        respond_ok(
+            &outbound,
+            &state_req3,
+            serde_json::json!({ "session_id": "sess-1", "state": "idle" }),
+        );
+        let msgs_req3 = next_rpc_request(&mut writer_rx, "terminal session/messages").await;
+        respond_ok(
+            &outbound,
+            &msgs_req3,
+            serde_json::json!({
+                "messages": [{ "role": "assistant", "content": "done and persisted" }],
+                "total": 1,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("terminal reload must finish");
+        chat.tick_transport_events();
+        assert_eq!(
+            count_write_notices(&mut chat),
+            0,
+            "recovered storage must not leave a stale notice after ReattachTerminal"
+        );
+    }
+
+    #[test]
     fn legacy_history_trimmed_update_reports_message_count() {
         let mut s = state();
         s.apply_update(SessionUpdate::HistoryTrimmed {
@@ -40158,6 +41294,7 @@ mod tests {
                 messages: Vec::new(),
                 message_count: 0,
                 plan: None,
+                plan_persistence: None,
                 turn_running: false,
             }),
         });
@@ -40279,6 +41416,7 @@ mod tests {
                 messages: Vec::new(),
                 message_count: 0,
                 plan: None,
+                plan_persistence: None,
                 turn_running: false,
             }),
         });

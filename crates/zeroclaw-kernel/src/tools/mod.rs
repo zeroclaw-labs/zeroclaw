@@ -3562,9 +3562,10 @@ fn all_tools_with_runtime_on_thread(
         #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
         late_tool_search_observer::record("knowledge-open", "actual", 0, 0);
         let db_path = root_config.knowledge.resolved_db_path();
-        match zeroclaw_memory::knowledge_graph::KnowledgeGraph::new(
+        match zeroclaw_memory::knowledge_graph::KnowledgeGraph::new_with_live_config(
             &db_path,
             root_config.knowledge.max_nodes,
+            live_config.clone(),
         ) {
             Ok(graph) => {
                 register_tool!("knowledge", Arc::new(KnowledgeTool::new(Arc::new(graph))));
@@ -6755,6 +6756,82 @@ permissions = ["http_client"]
             cfg!(feature = "tools-external")
         );
         assert!(names.contains(&"proxy_config"));
+    }
+
+    #[tokio::test]
+    async fn installed_knowledge_tool_observes_node_limits_without_reopening_the_graph() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = test_config(&tmp);
+        cfg.knowledge.enabled = true;
+        // Only the connection that wrote them can see these rows.
+        cfg.knowledge.db_path = ":memory:".into();
+        cfg.knowledge.max_nodes = 2;
+        let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let built = all_tools_with_runtime(
+            Arc::new(cfg.clone()),
+            &Arc::new(SecurityPolicy::default()),
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            Arc::new(NativeRuntime::new()),
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap()),
+            None,
+            None,
+            &BrowserConfig::default(),
+            &zeroclaw_config::schema::HttpRequestConfig::default(),
+            &zeroclaw_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(live.handle()),
+        )
+        .unwrap();
+        let tool = built
+            .tools
+            .iter()
+            .find(|t| t.name() == "knowledge")
+            .unwrap();
+        let capture = |title| {
+            serde_json::json!({
+                "action": "capture", "node_type": "lesson", "title": title, "content": "Example"
+            })
+        };
+        assert!(tool.execute(capture("first")).await.unwrap().success);
+        cfg.knowledge.max_nodes = 1;
+        live.publish(live.next_revision().unwrap(), cfg.clone())
+            .unwrap();
+        let blocked = tool.execute(capture("second")).await.unwrap();
+        assert!(!blocked.success, "a retained tool must observe a lower cap");
+        assert!(blocked.error.unwrap().contains("node limit reached (1/1)"));
+        cfg.knowledge.max_nodes = 3;
+        live.publish(live.next_revision().unwrap(), cfg.clone())
+            .unwrap();
+        assert!(tool.execute(capture("second")).await.unwrap().success);
+        assert!(tool.execute(capture("third")).await.unwrap().success);
+        let new_path = tmp.path().join("next.db");
+        cfg.knowledge.db_path = new_path.display().to_string();
+        cfg.knowledge.max_nodes = 10;
+        live.publish(live.next_revision().unwrap(), cfg.clone())
+            .unwrap();
+        let blocked = tool.execute(capture("wrong database")).await.unwrap();
+        assert!(!blocked.success);
+        assert!(blocked.error.unwrap().contains("database path changed"));
+        assert!(!new_path.exists());
+        cfg.knowledge.db_path = ":memory:".into();
+        cfg.knowledge.max_nodes = 3;
+        live.publish(live.next_revision().unwrap(), cfg).unwrap();
+        let blocked = tool.execute(capture("fourth")).await.unwrap();
+        assert!(!blocked.success);
+        assert!(blocked.error.unwrap().contains("node limit reached (3/3)"));
     }
 
     #[test]
