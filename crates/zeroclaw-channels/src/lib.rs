@@ -1,11 +1,9 @@
 //! Channel implementations and orchestration for messaging platform integrations.
 
-#![allow(
-    clippy::to_string_in_format_args,
-    clippy::useless_format,
-    clippy::explicit_auto_deref
-)]
 #![cfg_attr(feature = "channel-matrix", recursion_limit = "256")]
+// Release builds abort on panic, so a `&text[a..b]` that misses a character
+// boundary ends the daemon. Slice with `get`, `split_once` and friends.
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 
 pub mod allowlist;
 // Ungated: the reader-aligned paired-identity writer is now shared by every
@@ -20,6 +18,11 @@ pub mod login_relink;
 pub(crate) mod model_picker_delivery;
 pub mod orchestrator;
 pub mod paced_channel;
+/// Sentence and paragraph boundaries for streaming voice replies.
+#[cfg(feature = "channel-telegram")]
+pub(crate) mod speech_segment;
+#[cfg(feature = "channel-telegram")]
+pub(crate) mod tts;
 pub mod util;
 
 // Always-compiled channels and utilities (no feature gate)
@@ -64,6 +67,8 @@ pub mod matrix;
 pub mod mattermost;
 #[cfg(feature = "channel-mochat")]
 pub mod mochat;
+#[cfg(feature = "channel-msteams")]
+pub mod msteams;
 #[cfg(feature = "channel-nextcloud")]
 pub mod nextcloud_talk;
 #[cfg(feature = "channel-nostr")]
@@ -100,3 +105,10 @@ pub mod whatsapp;
 pub mod whatsapp_storage;
 #[cfg(feature = "whatsapp-web")]
 pub mod whatsapp_web;
+#[cfg(feature = "channel-xmpp")]
+pub mod xmpp;
+
+#[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
+mod xmpp_omemo;
+#[cfg(feature = "channel-zulip")]
+pub mod zulip;

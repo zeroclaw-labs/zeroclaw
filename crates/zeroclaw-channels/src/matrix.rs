@@ -82,22 +82,21 @@ mod markers {
                 continue;
             }
 
-            let rest = &text[start + 1..];
-            let Some(close_rel) = rest.find(']') else {
+            // `start` is the `char_indices` position of a one-byte `[`.
+            let Some((inner, _)) = text.get(start + 1..).and_then(|rest| rest.split_once(']'))
+            else {
                 out.push(ch);
                 continue;
             };
-            if rest[..close_rel].contains('\n') {
+            if inner.contains('\n') {
                 out.push(ch);
                 continue;
             }
-            let inner = &rest[..close_rel];
-            let Some(colon) = inner.find(':') else {
+            let Some((kw, target)) = inner.split_once(':') else {
                 out.push(ch);
                 continue;
             };
-            let kw = &inner[..colon];
-            let target = inner[colon + 1..].trim();
+            let target = target.trim();
 
             let Some(kind) = MarkerKind::from_keyword(kw) else {
                 out.push(ch);
@@ -112,7 +111,7 @@ mod markers {
                 kind,
                 target: target.to_string(),
             });
-            let consume_until = start + 1 + close_rel + 1;
+            let consume_until = start + 1 + inner.len() + 1;
             while let Some(&(idx, _)) = chars.peek() {
                 if idx >= consume_until {
                     break;
@@ -228,13 +227,37 @@ mod allowlist {
         None
     }
 
+    fn room_entry_matches(entry: &str, room_id: &str) -> bool {
+        entry == room_id || entry.eq_ignore_ascii_case(room_id)
+    }
+
     pub(super) fn room_allowed_static(allowed_rooms: &[String], room_id: &str) -> bool {
         if allowed_rooms.is_empty() {
             return true;
         }
         allowed_rooms
             .iter()
-            .any(|r| r == room_id || r.eq_ignore_ascii_case(room_id))
+            .any(|entry| room_entry_matches(entry, room_id))
+    }
+
+    /// `allowed_rooms` entries that match none of the `joined` room IDs.
+    /// A room created through the Admin/Client API with a custom room ID has
+    /// no `:server` suffix, and the inbound gate compares literally (ASCII
+    /// case-insensitive), so an entry written against such a room with a
+    /// suffix — or any typo — silences the channel completely. An empty
+    /// allowlist allows every room, so there is nothing to validate.
+    pub(super) fn unmatched_allowed_rooms(
+        allowed_rooms: &[String],
+        joined: &[String],
+    ) -> Vec<String> {
+        if allowed_rooms.is_empty() {
+            return Vec::new();
+        }
+        allowed_rooms
+            .iter()
+            .filter(|entry| !joined.iter().any(|room| room_entry_matches(entry, room)))
+            .cloned()
+            .collect()
     }
 
     /// The peer list with every `*` grant removed, keeping named grants and
@@ -251,6 +274,8 @@ mod allowlist {
             .collect()
     }
 }
+
+mod approval_args;
 
 // ─── approval ──────────────────────────────────────────────────────────────
 mod approval {
@@ -271,6 +296,7 @@ mod approval {
         pub destination: String,
         pub registration: Arc<()>,
         pub message_id: Option<String>,
+        pub strict_session_prompt_approval: bool,
     }
 
     #[derive(Default)]
@@ -285,6 +311,7 @@ mod approval {
             sender: tokio::sync::oneshot::Sender<ChannelApprovalResponse>,
             destination: String,
             registration: Arc<()>,
+            strict_session_prompt_approval: bool,
             mut generate: impl FnMut() -> String,
         ) -> anyhow::Result<String> {
             for _ in 0..16 {
@@ -299,6 +326,7 @@ mod approval {
                         destination,
                         registration,
                         message_id: None,
+                        strict_session_prompt_approval,
                     },
                 );
                 return Ok(token);
@@ -351,6 +379,11 @@ mod approval {
                 return PendingApprovalResolution::NotFound;
             };
             if !responder_allowed || destination.is_empty() || pending.destination != destination {
+                return PendingApprovalResolution::Rejected;
+            }
+            if pending.strict_session_prompt_approval
+                && response == ChannelApprovalResponse::AlwaysApprove
+            {
                 return PendingApprovalResolution::Rejected;
             }
             let Some(pending) = self.pending.remove(token) else {
@@ -462,18 +495,29 @@ mod approval {
         bot_user_id: Option<&matrix_sdk::ruma::UserId>,
         typed_instructions: bool,
     ) -> String {
-        if bot_user_id.is_none() {
-            return crate::util::build_approve_deny_approval_prompt(
+        if zeroclaw_api::is_strict_session_prompt_approval(request) {
+            return crate::util::build_approve_deny_approval_prompt_with_policy(
                 token,
                 &request.tool_name,
                 &request.arguments_summary,
+                request.position_counter(),
+                true,
+            );
+        }
+        let tool_name = super::approval_args::inert(&request.tool_name);
+        let arguments = super::approval_args::inert(&request.arguments_summary);
+        if bot_user_id.is_none() {
+            return crate::util::build_approve_deny_approval_prompt(
+                token,
+                &tool_name,
+                &arguments,
                 request.position_counter(),
             );
         }
         let header = crate::util::build_approval_prompt_header(
             token,
-            &request.tool_name,
-            &request.arguments_summary,
+            &tool_name,
+            &arguments,
             request.position_counter(),
         );
         let react =
@@ -638,10 +682,19 @@ mod approval {
 
     /// Build the outbound `SendMessage` for an approval prompt: the rendered
     /// prompt text to the requesting recipient, with voice synthesis
-    /// suppressed. Kept as a small, pure helper so tests can assert its shape
-    /// (recipient, voice suppression) without standing up a live client.
-    pub(super) fn build_prompt_message(prompt: String, recipient: &str) -> SendMessage {
-        SendMessage::new(prompt, recipient).suppress_voice()
+    /// suppressed and inline attachments off, so a file marker in the tool's
+    /// arguments is shown to the operator rather than uploaded. Kept as a
+    /// small, pure helper so tests can assert its shape (recipient, voice
+    /// suppression) without standing up a live client.
+    pub(super) fn build_prompt_message(
+        prompt: String,
+        recipient: &str,
+        thread_ts: Option<String>,
+    ) -> SendMessage {
+        SendMessage::new(prompt, recipient)
+            .in_thread(thread_ts)
+            .suppress_voice()
+            .with_inline_attachments(false)
     }
 
     /// Try to parse an approval reply. Returns `Some((token, response))` if the
@@ -2466,7 +2519,7 @@ mod client {
 // ─── inbound ───────────────────────────────────────────────────────────────
 mod inbound {
     use std::{
-        collections::HashSet,
+        collections::{HashMap, HashSet},
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -2479,9 +2532,10 @@ mod inbound {
         config::SyncSettings,
         event_handler::RawEvent,
         ruma::{
-            OwnedEventId, OwnedUserId, UserId,
+            OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
             events::{
                 AnySyncTimelineEvent,
+                direct::DirectEventContent,
                 reaction::{OriginalSyncReactionEvent, ReactionEventContent},
                 relation::Annotation,
                 room::{
@@ -2509,7 +2563,7 @@ mod inbound {
         /// construction can scope by bot instance.
         pub alias: String,
         /// Resolves inbound external peers from canonical state at message-time.
-        /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+        /// No cache (see AGENTS.md "Single Source Of Truth").
         pub peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
         pub transcription: Option<super::TranscriptionResolver>,
         pub workspace_dir: Option<Arc<std::path::PathBuf>>,
@@ -2523,6 +2577,16 @@ mod inbound {
         /// could not be decrypted. Tracked so the bot reacts ❓ exactly once
         /// per event across sync catchup deliveries.
         pub undecryptable_seen: Arc<TokioMutex<HashSet<OwnedEventId>>>,
+        /// SDK client for outbound side-effects that must bypass the
+        /// orchestrator (the owner notice DM). `None` in unit tests that
+        /// drive `handle_message` without a logged-in client.
+        pub client: Option<Client>,
+        /// Shared with [`super::MatrixChannel`]: DM room cache for the owner
+        /// notice, keyed by the configured owner user ID.
+        pub owner_notice_room: Arc<TokioMutex<Option<(String, OwnedRoomId)>>>,
+        /// Shared with [`super::MatrixChannel`]: owner-notice throttle map.
+        pub owner_notice_throttle:
+            Arc<std::sync::Mutex<HashMap<(String, String), std::time::Instant>>>,
     }
 
     /// Register the inbound event handlers on `client`. The returned guards
@@ -2637,6 +2701,7 @@ mod inbound {
             )));
         }
         ctx.initial_sync_done.store(true, Ordering::SeqCst);
+        log_effective_gates(&client, &ctx).await;
         client.sync(sync_settings).await.map_err(|e| {
             ::zeroclaw_log::record!(
                 ERROR,
@@ -2650,6 +2715,48 @@ mod inbound {
             );
             anyhow::Error::msg(format!("matrix sync loop failed: {e}"))
         })
+    }
+
+    /// Log the isolation gates that will actually run, once, right after the
+    /// initial sync when the joined-room list is known. Everything is
+    /// resolved from the canonical config and client state at this moment
+    /// and nothing is retained. Two lines matter for operations:
+    /// the INFO summary shows what loaded, and one WARN per `allowed_rooms`
+    /// entry that matches no joined room surfaces the class of misconfig
+    /// (suffix, typo, foreign room) that otherwise silences the channel
+    /// with no visible symptom.
+    async fn log_effective_gates(client: &Client, ctx: &HandlerCtx) {
+        let joined: Vec<String> = client
+            .rooms()
+            .into_iter()
+            .filter(|room| room.state() == RoomState::Joined)
+            .map(|room| room.room_id().to_string())
+            .collect();
+        let peers = (ctx.peer_resolver)();
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({
+                    "alias": &ctx.alias,
+                    "allowed_rooms": &ctx.config.allowed_rooms,
+                    "joined_rooms": joined.len(),
+                    "peers": peers.len(),
+                    "mention_only": ctx.config.mention_only,
+                })
+            ),
+            "matrix: effective gates (allowed_rooms, joined count, peer count, mention_only)"
+        );
+        for entry in allowlist::unmatched_allowed_rooms(&ctx.config.allowed_rooms, &joined) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({
+                        "allowed_rooms_entry": entry,
+                        "joined_rooms": &joined,
+                    })),
+                "matrix: allowed_rooms entry matches no joined room"
+            );
+        }
     }
 
     /// React ❓ on any inbound event the SDK delivered as still-encrypted
@@ -2672,7 +2779,7 @@ mod inbound {
             return;
         }
         ::zeroclaw_log::record!(
-            DEBUG,
+            INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
             &format!(
                 "matrix: reacting ❓ to undecryptable event {} from {}",
@@ -2866,6 +2973,266 @@ mod inbound {
         }
     }
 
+    /// Minimum interval between owner notices for the same (sender, room)
+    /// pair. Matrix has no transport-level flood gate (unlike Telegram's Bot
+    /// API), so the channel throttles its own notices — without this a
+    /// determined spammer could turn the operator's DM into a firehose.
+    const OWNER_NOTICE_THROTTLE: Duration = Duration::from_secs(300);
+
+    /// Sliding-window throttle admission: returns true (and records `now`)
+    /// when both the (sender, room) pair and the per-alias aggregate are
+    /// outside the [`OWNER_NOTICE_THROTTLE`] window, false otherwise.
+    ///
+    /// The per-pair slot alone cannot bound the operator's DM: a spammer
+    /// rotating senders (or rooms) would keep every pair inside its own
+    /// budget while the total flow to the owner stays a firehose. The
+    /// aggregate slot caps the whole alias at one notice per window. It
+    /// lives in the same map under `(alias, "")` — a real pair can never
+    /// collide with it because a room id is never empty. The map stays
+    /// bounded in practice because every admission rewrites its slot and
+    /// keys are only created by real turn-away events.
+    pub(super) fn owner_notice_throttle_admits(
+        throttle: &mut HashMap<(String, String), std::time::Instant>,
+        alias: &str,
+        sender: &str,
+        room_id: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        let pair = (sender.to_string(), room_id.to_string());
+        let aggregate = (alias.to_string(), String::new());
+        let pair_ready = match throttle.get(&pair) {
+            Some(last) => now.duration_since(*last) >= OWNER_NOTICE_THROTTLE,
+            None => true,
+        };
+        let aggregate_ready = match throttle.get(&aggregate) {
+            Some(last) => now.duration_since(*last) >= OWNER_NOTICE_THROTTLE,
+            None => true,
+        };
+        if !pair_ready || !aggregate_ready {
+            return false;
+        }
+        throttle.insert(pair, now);
+        throttle.insert(aggregate, now);
+        true
+    }
+
+    /// Bounded single-line preview of the turned-away message for the owner
+    /// notice: whitespace-collapsed, `PREVIEW_MAX_CHARS` cap with an
+    /// ellipsis — the same contract as the Telegram owner notice.
+    pub(super) fn owner_notice_preview(body: &str) -> String {
+        const PREVIEW_MAX_CHARS: usize = 160;
+        let collapsed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut preview: String = collapsed.chars().take(PREVIEW_MAX_CHARS).collect();
+        if collapsed.chars().count() > PREVIEW_MAX_CHARS {
+            preview.push('…');
+        }
+        preview
+    }
+
+    /// Compose the operator-facing heads-up for a message the sender
+    /// allowlist turned away. The authorization hint is static copy: Matrix
+    /// admits users through `peer_groups` configuration, so unlike the
+    /// Telegram notice there is no bind command to name.
+    pub(super) fn compose_owner_notice(
+        sender: &str,
+        room_id: &str,
+        preview: &str,
+        alias: &str,
+    ) -> String {
+        zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+            "channel-matrix-unauthorized-owner-notice",
+            &[
+                ("sender", sender),
+                ("room", room_id),
+                ("preview", preview),
+                ("alias", alias),
+            ],
+        )
+    }
+
+    /// Gate and compose an owner notice for a turned-away sender. Returns
+    /// `(notice, owner, client)` when the alias configures `owner_user_id`
+    /// (non-blank), the (sender, room) pair is outside the throttle window,
+    /// and a logged-in client is available; `None` otherwise, in which case
+    /// the drop stays exactly as silent as before this feature.
+    pub(super) fn prepare_owner_notice(
+        ctx: &HandlerCtx,
+        sender: &str,
+        room_id: &str,
+        body: &str,
+    ) -> Option<(String, String, Client)> {
+        let owner = ctx.config.owner_user_id.as_deref()?.trim();
+        if owner.is_empty() {
+            return None;
+        }
+        {
+            let mut throttle = ctx.owner_notice_throttle.lock().ok()?;
+            if !owner_notice_throttle_admits(
+                &mut throttle,
+                &ctx.alias,
+                sender,
+                room_id,
+                std::time::Instant::now(),
+            ) {
+                return None;
+            }
+        }
+        let notice = compose_owner_notice(sender, room_id, &owner_notice_preview(body), &ctx.alias);
+        let client = ctx.client.clone()?;
+        Some((notice, owner.to_string(), client))
+    }
+
+    /// Prepare a replacement for the account's direct-room mapping only
+    /// when the existing account data can be read and decoded. A successful
+    /// lookup with no event is the only case that starts with an empty map.
+    pub(super) fn owner_notice_direct_mapping(
+        current: matrix_sdk::Result<Option<Raw<DirectEventContent>>>,
+        user_id: &UserId,
+        room_id: &RoomId,
+    ) -> anyhow::Result<DirectEventContent> {
+        let mut direct = current?
+            .map(|raw| raw.deserialize())
+            .transpose()?
+            .unwrap_or_default();
+        // Replace only the owner's entry: it may hold a stale room the
+        // owner left. Keep every other user's DM classification intact.
+        direct.insert(user_id.to_owned().into(), vec![room_id.to_owned()]);
+        Ok(direct)
+    }
+
+    /// Resolve the persisted owner DM when its delivery is still appropriate.
+    async fn reusable_owner_dm(client: &Client, owner: &UserId) -> Option<Room> {
+        use matrix_sdk::{RoomMemberships, ruma::events::room::member::MembershipState};
+
+        let room = client.get_dm_room(owner)?;
+        let member = room.get_member(owner).await.ok()??;
+        match member.membership() {
+            MembershipState::Join => Some(room),
+            MembershipState::Invite => {
+                // The owner cannot read the room yet. Only reuse a pending
+                // DM containing the bot and the owner as its active participants.
+                let bot = client.user_id()?;
+                let members = room.members(RoomMemberships::ACTIVE).await.ok()?;
+                let private = members.len() == 2
+                    && members
+                        .iter()
+                        .all(|member| member.user_id() == bot || member.user_id() == owner);
+                private.then_some(room)
+            }
+            _ => None,
+        }
+    }
+
+    /// Deliver the owner heads-up DM off the serial inbound loop. Reuses the
+    /// cached DM room while it still belongs to the configured owner, falls
+    /// back to an existing DM with that user, and creates one (`is_direct`,
+    /// encrypted when the SDK's e2e feature is on) as a last resort. Any
+    /// failure is logged as a failure event — never silently dropped — and
+    /// never re-fires anything at the turned-away sender, who by design
+    /// receives no public stub.
+    async fn deliver_owner_notice(
+        client: Client,
+        room_cache: Arc<TokioMutex<Option<(String, OwnedRoomId)>>>,
+        owner: String,
+        notice: String,
+        alias: String,
+    ) {
+        let result = async {
+            let user_id: OwnedUserId = owner.parse().map_err(|e| {
+                anyhow::Error::msg(format!(
+                    "matrix: owner_user_id {owner:?} is not a valid MXID: {e}"
+                ))
+            })?;
+            let room = {
+                let mut cache = room_cache.lock().await;
+                let cached = cache
+                    .as_ref()
+                    .filter(|(cached_owner, _)| cached_owner == &owner)
+                    .and_then(|(_, room_id)| client.get_room(room_id));
+                match cached {
+                    Some(room) => room,
+                    None => {
+                        // `get_dm_room` resolves through the persisted
+                        // `m.direct` account data, which can point at a room
+                        // the owner already left (typical after a bot
+                        // restart): a notice sent there would land in a room
+                        // the owner no longer reads, with no error. Reuse a
+                        // DM with a joined owner or a safe pending invitation.
+                        let existing = reusable_owner_dm(&client, &user_id).await;
+                        let room =
+                            match existing {
+                                Some(room) => room,
+                                None => {
+                                    let room = client.create_dm(&user_id).await.map_err(|e| {
+                                        anyhow::Error::msg(format!(
+                                            "matrix: failed to create owner DM: {e}"
+                                        ))
+                                    })?;
+                                    // Classify the fresh room as a DM in the
+                                    // bot's account data: the homeserver does
+                                    // not manage `m.direct`, so without this
+                                    // clients (Element) render the owner notice
+                                    // room as an ordinary room instead of under
+                                    // People. Best-effort — a failure here only
+                                    // degrades presentation, never the notice.
+                                    let account = client.account();
+                                    let result: anyhow::Result<()> = async {
+                                        let direct = owner_notice_direct_mapping(
+                                            account.account_data::<DirectEventContent>().await,
+                                            &user_id,
+                                            room.room_id(),
+                                        )?;
+                                        account.set_account_data(direct).await?;
+                                        Ok(())
+                                    }
+                                    .await;
+                                    if let Err(e) = result {
+                                        ::zeroclaw_log::record!(
+                                            WARN,
+                                            ::zeroclaw_log::Event::new(
+                                                module_path!(),
+                                                ::zeroclaw_log::Action::Note
+                                            )
+                                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                            .with_attrs(::serde_json::json!({
+                                                "error": e.to_string(),
+                                            })),
+                                            "matrix: failed to mark owner DM as direct"
+                                        );
+                                    }
+                                    room
+                                }
+                            };
+                        *cache = Some((owner.clone(), room.room_id().to_owned()));
+                        room
+                    }
+                }
+            };
+            room.send(
+                matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(
+                    &notice,
+                ),
+            )
+            .await
+            .map_err(|e| anyhow::Error::msg(format!("matrix: owner notice send failed: {e}")))?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(err) = result {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "alias": alias,
+                        "owner": owner,
+                        "error": err.to_string(),
+                    })),
+                "matrix: owner notice delivery failed; owner was not notified"
+            );
+        }
+    }
+
     async fn handle_message(
         ctx: HandlerCtx,
         ev: OriginalSyncRoomMessageEvent,
@@ -2898,8 +3265,34 @@ mod inbound {
         }
 
         if !sender_allowed {
+            // Isolation-gate drops are security-relevant: they must be
+            // visible at the default log level, or a misconfigured gate is
+            // indistinguishable from a dead channel.
+            //
+            // Owner heads-up: unlike Telegram's public stub, a Matrix
+            // turn-away is invisible to everyone, so when the alias
+            // configures `owner_user_id` the operator gets a throttled DM
+            // naming the sender, the room, and a bounded preview. Composed
+            // inline (deterministic for tests); the DM round-trips off the
+            // serial inbound loop so a slow homeserver cannot head-of-line
+            // block authorized traffic behind a rejected one.
+            if let Some((notice, owner, client)) =
+                prepare_owner_notice(&ctx, sender, room_id, &body)
+            {
+                let delivery = deliver_owner_notice(
+                    client,
+                    ctx.owner_notice_room.clone(),
+                    owner,
+                    notice,
+                    ctx.alias.clone(),
+                );
+                #[cfg(test)]
+                delivery.await;
+                #[cfg(not(test))]
+                let _delivery_task = ::zeroclaw_spawn::spawn!(delivery);
+            }
             ::zeroclaw_log::record!(
-                DEBUG,
+                WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_attrs(::serde_json::json!({"sender": sender})),
                 "matrix: drop message from non-allowed sender"
@@ -2908,7 +3301,7 @@ mod inbound {
         }
         if !room_allowed {
             ::zeroclaw_log::record!(
-                DEBUG,
+                INFO,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_attrs(::serde_json::json!({"room_id": room_id})),
                 "matrix: drop message from non-allowed room"
@@ -2965,7 +3358,7 @@ mod inbound {
             };
             if !mention::admit_group_message(mentioned, reply_to_bot) {
                 ::zeroclaw_log::record!(
-                    DEBUG,
+                    INFO,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_attrs(::serde_json::json!({"sender": sender})),
                     "matrix: drop unmentioned message from"
@@ -2974,21 +3367,67 @@ mod inbound {
             }
         }
 
-        let thread_id = extract_thread_id(&raw);
+        // An edit (`m.replace`) carries no thread relation of its own and can
+        // never be a thread root, so it takes its session and reply anchor
+        // from the event it replaces. When that event cannot be fetched the
+        // edit's conversation is unknown, so it is dropped rather than
+        // filed under a guessed session.
+        let (anchor_event_id, thread_id) = match extract_replaced_event_id(&raw) {
+            Some(original) => match room.event(&original, None).await {
+                Ok(timeline_event) => {
+                    let original_json = timeline_event.into_raw().json().get().to_owned();
+                    match replacement_target_thread(&original_json, sender) {
+                        Ok(thread_id) => (original, thread_id),
+                        Err(reason) => {
+                            ::zeroclaw_log::record!(
+                                DEBUG,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Note
+                                )
+                                .with_attrs(::serde_json::json!({
+                                    "edit": ev.event_id,
+                                    "replaced": original,
+                                    "reason": reason,
+                                })),
+                                "matrix: dropping invalid edit"
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(e) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "error": format!("{e}"),
+                                "edit": ev.event_id,
+                                "replaced": original,
+                            })),
+                        "matrix: dropping edit whose replaced event could not be fetched"
+                    );
+                    return Ok(());
+                }
+            },
+            None => (ev.event_id.clone(), extract_thread_id(&raw)),
+        };
         let mut content = body.clone();
+        // The preamble must not change how the runtime reads the message: it
+        // goes after a leading `/think:` directive, and runtime slash commands
+        // (`/new`, `/stop`) get none. Those still count as the thread's first
+        // visit, as their own threaded reply would anyway.
         if let Some(tid) = thread_id.as_ref()
             && ctx_mod::claim_first_visit(&ctx.threads_seen, tid).await
+            && let Some(at) = crate::orchestrator::context_insertion_point("matrix", &body)
         {
             match room.event(tid, None).await {
                 Ok(timeline_event) => {
                     if let Some((root_sender, root_body)) =
                         extract_root_summary(timeline_event.into_raw())
                     {
-                        content = format!(
-                            "{}{}",
-                            ctx_mod::format_preamble(&root_sender, &root_body),
-                            content
-                        );
+                        content.insert_str(at, &ctx_mod::format_preamble(&root_sender, &root_body));
                     }
                 }
                 Err(e) => ::zeroclaw_log::record!(
@@ -3080,18 +3519,21 @@ mod inbound {
         }
         let attachments: Vec<MediaAttachment> = Vec::new();
 
-        let outbound_anchor =
-            resolve_outbound_anchor(thread_id.as_ref(), &ev.event_id, ctx.config.reply_in_thread);
+        let outbound_anchor = resolve_outbound_anchor(
+            thread_id.as_ref(),
+            &anchor_event_id,
+            ctx.config.reply_in_thread,
+        );
         // When the bot is the one starting the thread, mark its root seen
         // so the next inbound that lands inside it does not re-fetch and
         // re-inject a root preamble (the agent already saw the root in this
         // same turn).
         if thread_id.is_none() && ctx.config.reply_in_thread {
-            ctx_mod::mark_seen(&ctx.threads_seen, ev.event_id.clone()).await;
+            ctx_mod::mark_seen(&ctx.threads_seen, anchor_event_id.clone()).await;
         }
 
         let interruption_scope =
-            interruption_scope_from_anchor(outbound_anchor.as_deref(), &ev.event_id);
+            interruption_scope_from_anchor(outbound_anchor.as_deref(), &anchor_event_id);
 
         let msg = ChannelMessage {
             id: ev.event_id.to_string(),
@@ -3174,14 +3616,63 @@ mod inbound {
     }
 
     pub(super) fn extract_thread_id(raw: &RawEvent) -> Option<OwnedEventId> {
-        let v: JsonValue = serde_json::from_str(raw.get()).ok()?;
+        thread_root_from_json(raw.get())
+    }
+
+    pub(super) fn thread_root_from_json(event_json: &str) -> Option<OwnedEventId> {
+        related_event_id(event_json, "m.thread")
+    }
+
+    /// Validate the event an edit replaces and return its thread root.
+    ///
+    /// Matrix ignores a replacement whose target has another sender or event
+    /// type, is a state event, is itself a replacement, or has been redacted,
+    /// so such edits are rejected rather than given the target's conversation.
+    pub(super) fn replacement_target_thread(
+        original_json: &str,
+        edit_sender: &str,
+    ) -> Result<Option<OwnedEventId>, &'static str> {
+        let v: JsonValue = serde_json::from_str(original_json).map_err(|_| "unparseable target")?;
+        if v.get("type").and_then(JsonValue::as_str) != Some("m.room.message") {
+            return Err("target is not m.room.message");
+        }
+        if v.get("sender").and_then(JsonValue::as_str) != Some(edit_sender) {
+            return Err("target has another sender");
+        }
+        if v.get("state_key").is_some() {
+            return Err("target is a state event");
+        }
+        if v.get("unsigned")
+            .and_then(|u| u.get("redacted_because"))
+            .is_some()
+        {
+            return Err("target is redacted");
+        }
+        let target_rel_type = v
+            .get("content")
+            .and_then(|c| c.get("m.relates_to"))
+            .and_then(|r| r.get("rel_type"))
+            .and_then(JsonValue::as_str);
+        if target_rel_type == Some("m.replace") {
+            return Err("target is itself an edit");
+        }
+        Ok(thread_root_from_json(original_json))
+    }
+
+    /// The event an `m.replace` edit replaces.
+    pub(super) fn extract_replaced_event_id(raw: &RawEvent) -> Option<OwnedEventId> {
+        related_event_id(raw.get(), "m.replace")
+    }
+
+    fn related_event_id(event_json: &str, wanted_rel_type: &str) -> Option<OwnedEventId> {
+        let v: JsonValue = serde_json::from_str(event_json).ok()?;
         let relates = v.get("content")?.get("m.relates_to")?;
         let rel_type = relates.get("rel_type")?.as_str()?;
-        if rel_type != "m.thread" {
+        if rel_type != wanted_rel_type {
             return None;
         }
-        let root = relates.get("event_id")?.as_str()?;
-        root.parse().ok()
+        let target = relates.get("event_id")?.as_str()?;
+        target.parse().ok()
     }
 
     pub(super) fn extract_in_reply_to(raw: &RawEvent) -> Option<OwnedEventId> {
@@ -3555,6 +4046,89 @@ mod inbound {
         })?;
         manager.transcribe(&bytes, file_name).await.map(Some)
     }
+
+    #[cfg(test)]
+    mod owner_notice_delivery_tests {
+        use super::*;
+        use matrix_sdk::ruma::{event_id, events::room::member::MembershipState};
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use matrix_sdk_test::{JoinedRoomBuilder, TestRoom, User, event_factory::EventFactory};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        #[tokio::test]
+        async fn cold_cache_reuses_joined_or_private_pending_owner_dm() {
+            let owner = User::Carol;
+            let user_id: &UserId = owner.into();
+            let room_id: &RoomId = TestRoom::Default.into();
+            for (membership, other_member, reuse) in [
+                (MembershipState::Join, None, true),
+                (MembershipState::Invite, None, true),
+                (MembershipState::Leave, None, false),
+                (MembershipState::Invite, Some(MembershipState::Join), false),
+                (
+                    MembershipState::Invite,
+                    Some(MembershipState::Invite),
+                    false,
+                ),
+            ] {
+                let matrix = MatrixMockServer::new().await;
+                let client = matrix.client_builder().build().await;
+                let event = EventFactory::new().room(room_id).sender(User::Default);
+                let mut room = JoinedRoomBuilder::new(room_id)
+                    .add_state_event(event.member(User::Default))
+                    .add_state_event(event.member(owner).membership(membership.clone()));
+                let mut members = vec![
+                    event.member(User::Default).into_raw(),
+                    event.member(owner).membership(membership).into_raw(),
+                ];
+                if let Some(state) = other_member {
+                    room = room.add_state_event(event.member(User::Bob).membership(state.clone()));
+                    members.push(event.member(User::Bob).membership(state).into_raw());
+                }
+                matrix
+                    .mock_sync()
+                    .ok_and_run(&client, |builder| {
+                        builder.add_joined_room(room).add_global_account_data(
+                            event.direct().add_user(owner, TestRoom::Default),
+                        );
+                    })
+                    .await;
+                assert_eq!(client.get_dm_room(user_id).unwrap().room_id(), room_id);
+                matrix.mock_get_members().ok(members).mount().await;
+                matrix.mock_room_state_encryption().plain().mount().await;
+                matrix
+                    .mock_room_send()
+                    .for_room(room_id)
+                    .ok(event_id!("$owner-notice"))
+                    .expect(if reuse { 1 } else { 0 })
+                    .mount()
+                    .await;
+                Mock::given(method("POST"))
+                    .and(path("/_matrix/client/v3/createRoom"))
+                    .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                        "errcode": "M_FORBIDDEN", "error": "test prevents actual room creation"
+                    })))
+                    .expect(if reuse { 0 } else { 1 })
+                    .mount(matrix.server())
+                    .await;
+
+                let cache = Arc::new(TokioMutex::new(None));
+                deliver_owner_notice(
+                    client,
+                    Arc::clone(&cache),
+                    user_id.to_string(),
+                    "owner notice".to_owned(),
+                    "matrix.test".to_owned(),
+                )
+                .await;
+                assert_eq!(
+                    cache.lock().await.as_ref().map(|(_, id)| id.as_str()),
+                    reuse.then(|| room_id.as_str())
+                );
+            }
+        }
+    }
 }
 
 /// Registers every configured provider — legacy `[transcription]` and typed
@@ -3686,11 +4260,8 @@ mod outbound {
         if text.len() <= max_bytes {
             return text;
         }
-        let mut end = max_bytes.min(text.len());
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        &text[..end]
+        let end = text.floor_char_boundary(max_bytes);
+        text.get(..end).unwrap_or_default()
     }
 
     fn next_prefix_after_oversize(text: &str, actual: usize, max: usize) -> &str {
@@ -3837,8 +4408,7 @@ mod outbound {
     #[derive(Debug)]
     pub(super) enum ValidateError {
         /// Trust-boundary refusal: disallowed scheme, no workspace
-        /// configured, or path resolved outside the workspace. The target
-        /// was a real, reachable resource that policy declined.
+        /// configured, or a path failing workspace containment checks.
         Refused(anyhow::Error),
         /// The path didn't resolve to anything on disk (ENOENT or similar
         /// during canonicalize). Treated as a delivery failure, not a
@@ -3941,13 +4511,18 @@ mod outbound {
             .with_context(|| format!("canonicalize workspace {}", workspace.display()))
             .map_err(ValidateError::Refused)?;
 
-        let target_path = Path::new(target);
-        let absolute = if target_path.is_absolute() {
-            target_path.to_path_buf()
-        } else {
-            workspace_canon.join(target_path)
-        };
-        let target_canon = match std::fs::canonicalize(&absolute) {
+        let (candidate, _) = crate::util::check_workspace_attachment_path(
+            Path::new(target),
+            workspace,
+            &workspace_canon,
+        )
+        .ok_or_else(|| {
+            ValidateError::Refused(anyhow::Error::msg(format!(
+                "matrix: marker target {target} is outside workspace_dir {}; refusing",
+                workspace_canon.display()
+            )))
+        })?;
+        let target_canon = match std::fs::canonicalize(&candidate) {
             Ok(p) => p,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 ::zeroclaw_log::record!(
@@ -4221,11 +4796,24 @@ mod outbound {
         })
     }
 
+    /// The text to send for `message` and the markers to deliver from it.
+    /// With inline attachments off, the content is sent as written and no
+    /// marker is taken from it.
+    pub(super) fn outbound_text_and_markers(
+        message: &SendMessage,
+    ) -> (String, Vec<markers::Marker>) {
+        if message.inline_attachments {
+            markers::parse(&message.content)
+        } else {
+            (message.content.clone(), Vec::new())
+        }
+    }
+
     pub(super) async fn send(outbox: &Outbox<'_>, message: &SendMessage) -> Result<OwnedEventId> {
         let room =
             resolve_joined_room(outbox.client, outbox.alias_cache, &message.recipient).await?;
 
-        let (text, ms) = markers::parse(&message.content);
+        let (text, ms) = outbound_text_and_markers(message);
 
         // Build the thread anchor used by both attachment uploads and the
         // text reply, so attachments live in the same thread instead of
@@ -4924,7 +5512,7 @@ pub struct MatrixChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     state_dir: PathBuf,
     workspace_dir: Option<Arc<PathBuf>>,
@@ -4942,6 +5530,17 @@ pub struct MatrixChannel {
     bot_display_name: Arc<TokioRwLock<Option<String>>>,
     initial_sync_done: Arc<AtomicBool>,
     undecryptable_seen: Arc<TokioMutex<HashSet<OwnedEventId>>>,
+    /// Cached DM room for the configured owner-notice target: `(owner_user_id,
+    /// room_id)`. Refreshed when the configured owner changes, so switching
+    /// `owner_user_id` re-targets the notice instead of writing into the
+    /// previous owner's DM.
+    owner_notice_room: Arc<TokioMutex<Option<(String, OwnedRoomId)>>>,
+    /// Sliding-window throttle timestamps for owner notices, keyed by
+    /// `(sender, room_id)`: at most one notice per pair per
+    /// [`inbound::OWNER_NOTICE_THROTTLE`]. Matrix has no transport-level
+    /// flood gate like Telegram's, so without this a determined spammer
+    /// would turn the operator's DM into a firehose.
+    owner_notice_throttle: Arc<std::sync::Mutex<HashMap<(String, String), std::time::Instant>>>,
     /// Resolved `ack_reactions` for this Matrix instance — the
     /// per-channel `MatrixConfig.ack_reactions` override falls back to
     /// `[channels].ack_reactions` here at construction time, so the
@@ -4959,7 +5558,7 @@ impl MatrixChannel {
         room_id: &OwnedRoomId,
         event_id: &OwnedEventId,
         still_live: bool,
-        recipient: &str,
+        prompt: &SendMessage,
         token: &str,
     ) {
         let attrs = || {
@@ -4975,8 +5574,7 @@ impl MatrixChannel {
             let (failed_tx, failed_rx) = oneshot::channel();
             let fallback = async {
                 if failed_rx.await.is_ok() {
-                    self.send_hidden_typed_commands(client, recipient, token)
-                        .await;
+                    self.send_hidden_typed_commands(client, prompt, token).await;
                 }
             };
             tokio::join!(
@@ -5015,19 +5613,19 @@ impl MatrixChannel {
                     .with_attrs(attrs()),
                 "matrix: approval room missing; skipping reactions"
             );
-            self.send_hidden_typed_commands(client, recipient, token)
-                .await;
+            self.send_hidden_typed_commands(client, prompt, token).await;
         }
     }
 
     /// Sends the typed approval commands when `approval_typed_instructions`
     /// left them out of the prompt. Failure is logged; the prompt stands.
-    async fn send_hidden_typed_commands(&self, client: &Client, recipient: &str, token: &str) {
+    async fn send_hidden_typed_commands(&self, client: &Client, prompt: &SendMessage, token: &str) {
         if self.config.approval_typed_instructions {
             return;
         }
         let reply = crate::util::build_approve_deny_reply_instruction(token);
-        let message = approval::build_prompt_message(reply, recipient);
+        let recipient = &prompt.recipient;
+        let message = approval::build_prompt_message(reply, recipient, prompt.thread_ts.clone());
         if let Err(error) = outbound::send(&self.outbox(client), &message).await {
             ::zeroclaw_log::record!(
                 WARN,
@@ -5084,6 +5682,10 @@ impl MatrixChannel {
             bot_display_name: Arc::new(TokioRwLock::new(None)),
             initial_sync_done: Arc::new(AtomicBool::new(false)),
             undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+            owner_notice_room: Arc::new(TokioMutex::new(None)),
+            owner_notice_throttle: Arc::new(
+                std::sync::Mutex::new(std::collections::HashMap::new()),
+            ),
             ack_reactions,
         })
     }
@@ -5468,20 +6070,28 @@ impl MatrixChannel {
                     // slicing anything with it; a restart remaps to 0.
                     let remapped =
                         crate::orchestrator::remap_confirmed_offset(&multi.confirmed_prefix, text);
-                    multi.confirmed_prefix = text[..remapped].to_string();
+                    // A remap lands on a `\n\n` boundary or 0; a miss is
+                    // treated as a restart.
+                    multi.confirmed_prefix = text.get(..remapped).unwrap_or_default().to_string();
                 }
                 let sent_so_far = multi.confirmed_prefix.len();
                 if text.len() == sent_so_far {
                     return Ok(());
                 }
                 // `sent_so_far` is a byte-verified prefix of `text` (or a
-                // remap result on a `\n\n` boundary), so this slice cannot
-                // split a UTF-8 character.
-                let unsent = &text[sent_so_far..];
+                // remap result on a `\n\n` boundary) and `break_at` indexes
+                // an ASCII newline, so neither split can miss; a miss would
+                // leave the rest to finalization.
+                let Some(unsent) = text.get(sent_so_far..) else {
+                    return Ok(());
+                };
                 let Some(break_at) = streaming::next_paragraph_break(unsent) else {
                     return Ok(());
                 };
-                let paragraph = unsent[..break_at].trim().to_string();
+                let Some(paragraph) = unsent.get(..break_at) else {
+                    return Ok(());
+                };
+                let paragraph = paragraph.trim().to_string();
                 (
                     paragraph,
                     sent_so_far + break_at + 2,
@@ -5502,7 +6112,11 @@ impl MatrixChannel {
             // non-empty send returns above and remains eligible for finalization.
             let mut state = self.streaming_state.write().await;
             if let Some(multi) = streaming::multi_for_update(&mut state, &key) {
-                multi.confirmed_prefix = text[..new_confirmed].to_string();
+                // Just past the `\n\n` found above.
+                let Some(confirmed) = text.get(..new_confirmed) else {
+                    return Ok(());
+                };
+                multi.confirmed_prefix = confirmed.to_string();
             }
         }
     }
@@ -5601,6 +6215,9 @@ impl Channel for MatrixChannel {
             bot_display_name: self.bot_display_name.clone(),
             initial_sync_done: self.initial_sync_done.clone(),
             undecryptable_seen: self.undecryptable_seen.clone(),
+            client: Some(client.clone()),
+            owner_notice_room: self.owner_notice_room.clone(),
+            owner_notice_throttle: self.owner_notice_throttle.clone(),
         };
         inbound::run_sync_loop(client, ctx).await
     }
@@ -5628,6 +6245,11 @@ impl Channel for MatrixChannel {
             let _ = room.typing_notice(false).await;
         }
         Ok(())
+    }
+
+    /// Outbound attachments are uploaded to the room, in the reply's thread.
+    fn supports_outbound_attachments(&self) -> bool {
+        true
     }
 
     fn supports_draft_updates(&self) -> bool {
@@ -6049,11 +6671,11 @@ impl Channel for MatrixChannel {
                 } else {
                     crate::orchestrator::remap_confirmed_offset(&state.confirmed_prefix, text)
                 };
-                let remainder = if text.len() > sent_so_far {
-                    text[sent_so_far..].trim().to_string()
-                } else {
-                    String::new()
-                };
+                let remainder = text
+                    .get(sent_so_far..)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
                 if !remainder.is_empty() {
                     let mut msg = SendMessage::new(remainder, recipient);
                     msg.thread_ts = state.thread_anchor.as_ref().map(|e| e.to_string());
@@ -6191,6 +6813,8 @@ impl Channel for MatrixChannel {
         request: &ChannelApprovalRequest,
     ) -> Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
         let client = self.ensure_client().await?;
+        let strict_session_prompt_approval =
+            zeroclaw_api::is_strict_session_prompt_approval(request);
         let room_id = client::resolve_room(client, &self.alias_cache, recipient).await?;
         let destination = room_id.to_string();
         let (tx, rx) = oneshot::channel();
@@ -6199,6 +6823,7 @@ impl Channel for MatrixChannel {
             tx,
             destination,
             Arc::clone(&registration),
+            strict_session_prompt_approval,
             approval::generate_token_default,
         )?;
         let mut guard = approval::Guard::new(
@@ -6213,20 +6838,47 @@ impl Channel for MatrixChannel {
             self.config.approval_typed_instructions,
         );
 
-        let send_msg = approval::build_prompt_message(prompt, recipient);
-        let event_id = match outbound::send(&self.outbox(client), &send_msg).await {
+        let send_msg = approval::build_prompt_message(prompt, recipient, request.thread_ts.clone());
+        let send_result = if strict_session_prompt_approval {
+            // The proposed text is approval data, not an outbound instruction:
+            // bypass marker expansion, Markdown rendering and body truncation.
+            async {
+                let room =
+                    outbound::resolve_joined_room(client, &self.alias_cache, recipient).await?;
+                let mut content =
+                    matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(
+                        &send_msg.content,
+                    );
+                if let Some(anchor) =
+                    outbound::thread_anchor_from_message(&self.outbox(client), &send_msg)
+                {
+                    use matrix_sdk::ruma::events::{relation::Thread, room::message::Relation};
+                    content.relates_to =
+                        Some(Relation::Thread(Thread::plain(anchor.clone(), anchor)));
+                }
+                // An explicit empty mention set also disables legacy push rules
+                // that could interpret proposed @room text as a notification.
+                content.mentions = Some(matrix_sdk::ruma::events::Mentions::new());
+                Ok(room.send(content).await?.response.event_id)
+            }
+            .await
+        } else {
+            outbound::send(&self.outbox(client), &send_msg).await
+        };
+        let event_id = match send_result {
             Ok(event_id) => event_id,
             Err(e) => {
                 guard.remove().await;
                 return Err(e);
             }
         };
-        let still_live =
-            self.pending_approvals
-                .lock()
-                .await
-                .bind(&token, &registration, event_id.to_string());
-        if !still_live {
+        let still_live = !strict_session_prompt_approval
+            && self.pending_approvals.lock().await.bind(
+                &token,
+                &registration,
+                event_id.to_string(),
+            );
+        if !strict_session_prompt_approval && !still_live {
             ::zeroclaw_log::record!(
                 DEBUG,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -6241,10 +6893,12 @@ impl Channel for MatrixChannel {
         // Catch-up and seeding must not delay a typed answer or stretch the
         // timeout. Dropping the request cancels both alongside the decision wait.
         let seed = async {
-            self.prepare_approval_reactions(
-                client, &room_id, &event_id, still_live, recipient, &token,
-            )
-            .await;
+            if !strict_session_prompt_approval {
+                self.prepare_approval_reactions(
+                    client, &room_id, &event_id, still_live, &send_msg, &token,
+                )
+                .await;
+            }
             std::future::pending().await
         };
 
@@ -6300,6 +6954,168 @@ fn streaming_key(recipient: &str, message_id: &str) -> Result<streaming::DraftKe
 // ─── tests ─────────────────────────────────────────────────────────────────
 #[cfg(test)]
 mod tests {
+    mod strict_approval_delivery {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use matrix_sdk::ruma::{event_id, room_id};
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use zeroclaw_api::channel::{
+            ApprovalSource, Channel, ChannelApprovalRequest, ChannelApprovalResponse,
+        };
+        use zeroclaw_config::schema::MatrixConfig;
+
+        use super::super::MatrixChannel;
+
+        /// A refused SDK send releases the pending token rather than parking it.
+        #[tokio::test]
+        async fn strict_preview_send_failure_removes_pending() {
+            use wiremock::matchers::{method, path_regex};
+            use wiremock::{Mock, ResponseTemplate};
+
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.mock_room_state_encryption().plain().mount().await;
+            let room_id = room_id!("!approval:localhost");
+            matrix.sync_joined_room(&client, room_id).await;
+            Mock::given(method("PUT"))
+                .and(path_regex(r"/send/m\.room\.message/"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(
+                    serde_json::json!({"errcode": "M_BAD_JSON", "error": "synthetic rejection"}),
+                ))
+                .expect(1)
+                .mount(matrix.server())
+                .await;
+            let workspace = tempfile::TempDir::new().expect("synthetic workspace");
+            let channel = MatrixChannel::new(
+                MatrixConfig {
+                    homeserver: matrix.server().uri(),
+                    access_token: Some("test-token".into()),
+                    ..MatrixConfig::default()
+                },
+                "approval-test",
+                Arc::new(Vec::new),
+                workspace.path().to_path_buf(),
+            )
+            .expect("Matrix channel");
+            assert!(channel.client.set(client).is_ok());
+            let request = ChannelApprovalRequest {
+                tool_name: "session_prompt_set".into(),
+                arguments_summary: "[FILE:report.txt]".into(),
+                raw_arguments: None,
+                position: None,
+                thread_ts: None,
+                strict_session_prompt_approval: true,
+            };
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    channel.request_approval_attributed(room_id.as_str(), &request),
+                )
+                .await
+                .expect("bounded delivery")
+                .is_err()
+            );
+            assert!(channel.pending_approvals.lock().await.pending.is_empty());
+        }
+
+        /// Real SDK delivery must leave proposed file/media markers visible,
+        /// without uploading workspace data before the operator decides.
+        #[tokio::test]
+        async fn strict_preview_is_literal_and_never_expands_attachments() {
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.mock_room_state_encryption().plain().mount().await;
+            let room_id = room_id!("!approval:localhost");
+            matrix.sync_joined_room(&client, room_id).await;
+            matrix
+                .mock_room_send()
+                .ok(event_id!("$approval"))
+                .expect(1)
+                .mount()
+                .await;
+
+            let workspace = tempfile::TempDir::new().expect("synthetic workspace");
+            std::fs::write(workspace.path().join("report.txt"), "private-test-report")
+                .expect("synthetic attachment");
+            let channel = MatrixChannel::new(
+                MatrixConfig {
+                    homeserver: matrix.server().uri(),
+                    access_token: Some("test-token".into()),
+                    approval_timeout_secs: 1,
+                    ..MatrixConfig::default()
+                },
+                "approval-test",
+                Arc::new(Vec::new),
+                workspace.path().to_path_buf(),
+            )
+            .expect("Matrix channel")
+            .with_workspace_dir(workspace.path().to_path_buf());
+            assert!(channel.client.set(client).is_ok());
+            let marker_host = wiremock::MockServer::start().await;
+            let summary = format!(
+                "content_escaped: \"[FILE:report.txt] [image:{}/x.png] **literal** @room <b>text</b>\"",
+                marker_host.uri()
+            );
+            let request = ChannelApprovalRequest {
+                tool_name: "session_prompt_set".into(),
+                arguments_summary: summary.clone(),
+                raw_arguments: None,
+                position: None,
+                thread_ts: None,
+                strict_session_prompt_approval: true,
+            };
+
+            let response = tokio::time::timeout(
+                Duration::from_secs(10),
+                channel.request_approval_attributed(room_id.as_str(), &request),
+            )
+            .await
+            .expect("bounded approval delivery")
+            .expect("literal send")
+            .expect("timeout decision");
+            assert_eq!(response.response, ChannelApprovalResponse::Deny);
+            assert_eq!(response.source, ApprovalSource::TimedOut);
+            assert!(channel.pending_approvals.lock().await.pending.is_empty());
+
+            let requests = matrix
+                .server()
+                .received_requests()
+                .await
+                .expect("HTTP requests");
+            let sends: Vec<_> = requests
+                .iter()
+                .filter(|request| request.url.path().contains("/send/m.room.message/"))
+                .collect();
+            assert_eq!(sends.len(), 1);
+            let body: serde_json::Value = sends[0].body_json().expect("message event");
+            assert_eq!(body["msgtype"], "m.text");
+            assert!(body["body"].as_str().expect("text body").contains(&summary));
+            assert!(body.get("formatted_body").is_none());
+            assert!(body.get("format").is_none());
+            assert_eq!(body["m.mentions"], serde_json::json!({}));
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| !(request.url.path().contains("/media/")
+                        && request.url.path().contains("/upload"))),
+                "unexpected media upload endpoints: {:?}",
+                requests
+                    .iter()
+                    .map(|request| request.url.path())
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                marker_host
+                    .received_requests()
+                    .await
+                    .expect("marker requests")
+                    .is_empty()
+            );
+            assert!(sends.iter().all(|request| request.method == "PUT"));
+        }
+    }
+
     /// Regression: Matrix
     /// streams paragraphs via `update_draft` and does NOT implement the
     /// `flush_draft_turn` narration contract, so it must NOT opt into the
@@ -6460,6 +7276,7 @@ mod tests {
                 OpenAITtsProviderConfig {
                     base: TtsProviderConfig {
                         api_key: Some("test-key".to_string()),
+                        model: Some("tts-1".to_string()),
                         uri: Some(uri),
                         response_format: Some("opus".to_string()),
                         ..TtsProviderConfig::default()
@@ -6582,6 +7399,63 @@ mod tests {
                 Some(1),
                 "the TTS endpoint must be asked to synthesize exactly once"
             );
+        }
+
+        /// With inline attachments off, a marker naming a real workspace file
+        /// reaches the room as literal text and nothing is uploaded.
+        #[tokio::test]
+        async fn a_message_without_inline_attachments_sends_its_marker_as_text() {
+            let room_id = owned_room_id!("!room:server");
+            let homeserver = homeserver_with_room(room_id.as_str()).await;
+            mount_room_members(&homeserver, room_id.as_str(), &["@alice:server"]).await;
+
+            Mock::given(method("PUT"))
+                .and(path_regex(
+                    r"^/_matrix/client/(v3|r0)/rooms/.*/send/m\.room\.message/.*$",
+                ))
+                .and(body_partial_json(serde_json::json!({
+                    "msgtype": "m.text",
+                    "body": "see [image:a.png]"
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "event_id": "$text:server"
+                })))
+                .expect(1)
+                .mount(&homeserver)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex(r"^.*/upload$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "content_uri": "mxc://server/image"
+                })))
+                .expect(0)
+                .mount(&homeserver)
+                .await;
+
+            let state_dir = TempDir::new().expect("temp state dir");
+            let workspace = TempDir::new().expect("temp workspace");
+            std::fs::write(workspace.path().join("a.png"), b"\x89PNG\r\n\x1a\n")
+                .expect("write workspace image");
+            let channel = channel_for(&homeserver, Config::default(), Vec::new(), &state_dir)
+                .await
+                .with_workspace_dir(workspace.path().to_path_buf());
+
+            let client = channel.ensure_client().await.expect("matrix client");
+            client
+                .sync_once(SyncSettings::default())
+                .await
+                .expect("mock sync populates the joined room");
+
+            channel
+                .send(
+                    &SendMessage::new("see [image:a.png]", room_id.as_str())
+                        .with_inline_attachments(false),
+                )
+                .await
+                .expect("text is delivered");
+
+            // Mock `.expect` assertions verify on drop: one text event with
+            // the marker in its body and no media upload.
         }
 
         /// The event wrapper was always encrypted by `send_raw`; the audio was
@@ -7716,6 +8590,11 @@ mod tests {
                 bot_display_name: Arc::new(TokioRwLock::new(None)),
                 initial_sync_done: Arc::new(AtomicBool::new(true)),
                 undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+                client: None,
+                owner_notice_room: Arc::new(TokioMutex::new(None)),
+                owner_notice_throttle: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
             }
         }
 
@@ -8457,6 +9336,278 @@ mod tests {
             );
             assert_stt_received_the_wav(&stt.received_requests().await.unwrap(), &wav);
         }
+        fn text_event(
+            event_id: &str,
+            body: &str,
+            relates_to: serde_json::Value,
+        ) -> serde_json::Value {
+            let mut content = serde_json::json!({ "msgtype": "m.text", "body": body });
+            if !relates_to.is_null() {
+                content["m.relates_to"] = relates_to;
+            }
+            serde_json::json!({
+                "type": "m.room.message",
+                "event_id": event_id,
+                "sender": "@alice:localhost",
+                "origin_server_ts": 1_000_000u64,
+                "content": content,
+            })
+        }
+
+        fn edit_event(event_id: &str, replaces: &str) -> serde_json::Value {
+            serde_json::json!({
+                "type": "m.room.message",
+                "event_id": event_id,
+                "sender": "@alice:localhost",
+                "origin_server_ts": 1_000_010u64,
+                "content": {
+                    "msgtype": "m.text",
+                    "body": "* fixed",
+                    "m.new_content": { "msgtype": "m.text", "body": "fixed" },
+                    "m.relates_to": { "rel_type": "m.replace", "event_id": replaces },
+                }
+            })
+        }
+
+        async fn mount_room_event(matrix: &MatrixMockServer, response: ResponseTemplate) {
+            Mock::given(method("GET"))
+                .and(path_regex(format!(
+                    r"^/_matrix/client/v3/rooms/{}/event/[^/]+$",
+                    test_room()
+                )))
+                .respond_with(response)
+                .mount(matrix.server())
+                .await;
+        }
+
+        /// Sync `events` through the registered inbound handler and return
+        /// what it forwarded. `fetched` answers every `/event/` lookup.
+        async fn forward_events(
+            fetched: &serde_json::Value,
+            events: &[serde_json::Value],
+            threads_seen: Arc<TokioRwLock<HashSet<matrix_sdk::ruma::OwnedEventId>>>,
+        ) -> Vec<zeroclaw_api::channel::ChannelMessage> {
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.sync_joined_room(&client, test_room()).await;
+            mount_room_event(&matrix, ResponseTemplate::new(200).set_body_json(fetched)).await;
+            let workspace = tempfile::tempdir().unwrap();
+            let (tx, mut rx) = mpsc::channel(8);
+            let mut ctx = handler_ctx_with_resolver(None, workspace.path(), tx);
+            ctx.threads_seen = threads_seen;
+            let _guards = register_event_handlers(&client, &ctx);
+            let mut builder = JoinedRoomBuilder::new(test_room());
+            for event in events {
+                builder = builder.add_timeline_event(timeline_raw(event));
+            }
+            matrix.sync_room(&client, builder).await;
+            let mut out = Vec::new();
+            for _ in events {
+                out.push(recv_forwarded(&mut rx).await);
+            }
+            out
+        }
+
+        #[tokio::test]
+        async fn thread_command_reaches_runtime_without_root_preamble() {
+            let root = text_event("$root:localhost", "root text", serde_json::Value::Null);
+            let in_thread =
+                serde_json::json!({ "rel_type": "m.thread", "event_id": "$root:localhost" });
+            let threads_seen = Arc::new(TokioRwLock::new(HashSet::new()));
+            let forwarded = forward_events(
+                &root,
+                &[text_event("$cmd:localhost", "/NEW@bot", in_thread)],
+                Arc::clone(&threads_seen),
+            )
+            .await;
+
+            assert_eq!(
+                forwarded[0].content, "/NEW@bot",
+                "a command in an unseen thread must keep its leading slash"
+            );
+            assert_eq!(forwarded[0].thread_ts.as_deref(), Some("$root:localhost"));
+            assert!(
+                threads_seen
+                    .read()
+                    .await
+                    .contains(&matrix_sdk::ruma::owned_event_id!("$root:localhost")),
+                "the command consumes the thread's first visit"
+            );
+        }
+
+        #[tokio::test]
+        async fn thread_control_text_keeps_directive_semantics() {
+            let root = text_event("$root:localhost", "root text", serde_json::Value::Null);
+            let thread =
+                |root: &str| serde_json::json!({ "rel_type": "m.thread", "event_id": root });
+            let forwarded = forward_events(
+                &root,
+                &[
+                    text_event(
+                        "$think:localhost",
+                        "/think:off explain briefly",
+                        thread("$r1:localhost"),
+                    ),
+                    text_event("$bare:localhost", "/think:off", thread("$r3:localhost")),
+                ],
+                Arc::new(TokioRwLock::new(HashSet::new())),
+            )
+            .await;
+
+            assert_eq!(
+                forwarded[0].content,
+                "/think:off [Thread root from @alice:localhost]: root text\n\nexplain briefly",
+                "the directive stays leading and the question keeps the root context"
+            );
+            for message in [&forwarded[0], &forwarded[1]] {
+                assert_eq!(
+                    zeroclaw_runtime::agent::thinking::parse_thinking_directive(&message.content)
+                        .map(|(level, _)| level),
+                    Some(zeroclaw_runtime::agent::thinking::ThinkingLevel::Off),
+                    "the forwarded directive must still parse: {:?}",
+                    message.content
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn thread_path_message_still_gets_root_preamble() {
+            let root = text_event("$root:localhost", "root text", serde_json::Value::Null);
+            let in_thread =
+                serde_json::json!({ "rel_type": "m.thread", "event_id": "$root:localhost" });
+            let forwarded = forward_events(
+                &root,
+                &[text_event(
+                    "$path:localhost",
+                    "/etc/hosts is the one",
+                    in_thread,
+                )],
+                Arc::new(TokioRwLock::new(HashSet::new())),
+            )
+            .await;
+
+            assert_eq!(
+                forwarded[0].content,
+                "[Thread root from @alice:localhost]: root text\n\n/etc/hosts is the one",
+                "a path is not a command and keeps the root context"
+            );
+        }
+
+        #[tokio::test]
+        async fn edit_in_thread_takes_thread_root_of_replaced_event() {
+            let original = text_event(
+                "$orig:localhost",
+                "typo",
+                serde_json::json!({ "rel_type": "m.thread", "event_id": "$root:localhost" }),
+            );
+            // The root context preamble is already established for this thread.
+            let threads_seen = Arc::new(TokioRwLock::new(HashSet::from([
+                matrix_sdk::ruma::owned_event_id!("$root:localhost"),
+            ])));
+            let forwarded = forward_events(
+                &original,
+                &[edit_event("$edit:localhost", "$orig:localhost")],
+                threads_seen,
+            )
+            .await;
+
+            assert_eq!(forwarded[0].id, "$edit:localhost");
+            assert_eq!(
+                forwarded[0].thread_ts.as_deref(),
+                Some("$root:localhost"),
+                "an edit belongs to the thread of the message it replaces"
+            );
+            assert_eq!(
+                forwarded[0].interruption_scope_id.as_deref(),
+                Some("$root:localhost")
+            );
+        }
+
+        #[tokio::test]
+        async fn edit_is_dropped_when_replaced_event_cannot_be_fetched() {
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.sync_joined_room(&client, test_room()).await;
+            mount_room_event(
+                &matrix,
+                ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                    "errcode": "M_NOT_FOUND",
+                    "error": "Event not found"
+                })),
+            )
+            .await;
+            let workspace = tempfile::tempdir().unwrap();
+            let (tx, mut rx) = mpsc::channel(8);
+            let ctx = handler_ctx_with_resolver(None, workspace.path(), tx);
+            let _guards = register_event_handlers(&client, &ctx);
+            matrix
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(test_room()).add_timeline_event(timeline_raw(
+                        &edit_event("$edit:localhost", "$orig:localhost"),
+                    )),
+                )
+                .await;
+
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), rx.recv())
+                    .await
+                    .is_err(),
+                "an edit whose conversation cannot be resolved must not be forwarded"
+            );
+        }
+
+        #[tokio::test]
+        async fn edit_of_another_senders_message_is_dropped() {
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.sync_joined_room(&client, test_room()).await;
+            let mut original = text_event(
+                "$orig:localhost",
+                "theirs",
+                serde_json::json!({ "rel_type": "m.thread", "event_id": "$root:localhost" }),
+            );
+            original["sender"] = serde_json::json!("@mallory:localhost");
+            mount_room_event(&matrix, ResponseTemplate::new(200).set_body_json(&original)).await;
+            let workspace = tempfile::tempdir().unwrap();
+            let (tx, mut rx) = mpsc::channel(8);
+            let ctx = handler_ctx_with_resolver(None, workspace.path(), tx);
+            let _guards = register_event_handlers(&client, &ctx);
+            matrix
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(test_room()).add_timeline_event(timeline_raw(
+                        &edit_event("$edit:localhost", "$orig:localhost"),
+                    )),
+                )
+                .await;
+
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), rx.recv())
+                    .await
+                    .is_err(),
+                "an edit Matrix would reject must not inherit the target's conversation"
+            );
+        }
+
+        #[tokio::test]
+        async fn edit_of_top_level_message_anchors_on_replaced_event() {
+            let original = text_event("$orig:localhost", "typo", serde_json::Value::Null);
+            let forwarded = forward_events(
+                &original,
+                &[edit_event("$edit:localhost", "$orig:localhost")],
+                Arc::new(TokioRwLock::new(HashSet::new())),
+            )
+            .await;
+
+            assert_eq!(
+                forwarded[0].thread_ts.as_deref(),
+                Some("$orig:localhost"),
+                "an edit is never a thread root; it reuses the replaced message's thread"
+            );
+            assert_eq!(forwarded[0].interruption_scope_id, None);
+        }
+
         #[tokio::test]
         async fn sync_ingress_reaction_winner_consumes_late_replies_but_preserves_unknown_chat() {
             let matrix = MatrixMockServer::new().await;
@@ -8470,6 +9621,7 @@ mod tests {
             ctx.pending_approvals.lock().await.pending.insert(
                 "APPROVAL".to_string(),
                 crate::matrix::approval::Pending {
+                    strict_session_prompt_approval: false,
                     sender,
                     destination: test_room().to_string(),
 
@@ -8580,6 +9732,7 @@ mod tests {
                 ctx.pending_approvals.lock().await.pending.insert(
                     token.to_string(),
                     crate::matrix::approval::Pending {
+                        strict_session_prompt_approval: false,
                         sender,
                         destination: test_room().to_string(),
                         registration: Arc::clone(&registration),
@@ -8661,6 +9814,11 @@ mod tests {
                 bot_display_name: Arc::new(TokioRwLock::new(None)),
                 initial_sync_done: Arc::new(AtomicBool::new(true)),
                 undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+                client: None,
+                owner_notice_room: Arc::new(TokioMutex::new(None)),
+                owner_notice_throttle: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
             };
             let (approved_tx, approved_rx) = oneshot::channel();
             let (wrong_tx, _wrong_rx) = oneshot::channel();
@@ -8670,6 +9828,7 @@ mod tests {
                 approvals.pending.insert(
                     "AUTH0001".into(),
                     crate::matrix::approval::Pending {
+                        strict_session_prompt_approval: false,
                         registration: std::sync::Arc::new(()),
                         message_id: None,
                         sender: approved_tx,
@@ -8679,6 +9838,7 @@ mod tests {
                 approvals.pending.insert(
                     "WRONG001".into(),
                     crate::matrix::approval::Pending {
+                        strict_session_prompt_approval: false,
                         registration: std::sync::Arc::new(()),
                         message_id: None,
                         sender: wrong_tx,
@@ -8688,6 +9848,7 @@ mod tests {
                 approvals.pending.insert(
                     "OTHER001".into(),
                     crate::matrix::approval::Pending {
+                        strict_session_prompt_approval: false,
                         registration: std::sync::Arc::new(()),
                         message_id: None,
                         sender: unauthorized_tx,
@@ -8873,6 +10034,11 @@ mod tests {
                 bot_display_name: Arc::new(TokioRwLock::new(None)),
                 initial_sync_done: Arc::new(AtomicBool::new(true)),
                 undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+                client: None,
+                owner_notice_room: Arc::new(TokioMutex::new(None)),
+                owner_notice_throttle: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
             }
         }
 
@@ -9223,6 +10389,7 @@ mod tests {
                 pending.lock().await.pending.insert(
                     "APPROVAL".to_string(),
                     crate::matrix::approval::Pending {
+                        strict_session_prompt_approval: false,
                         sender: tx,
                         destination: room.to_string(),
 
@@ -9302,6 +10469,7 @@ mod tests {
             pending.lock().await.pending.insert(
                 "APPROVAL".into(),
                 crate::matrix::approval::Pending {
+                    strict_session_prompt_approval: false,
                     sender,
                     destination: room.into(),
                     registration: std::sync::Arc::new(()),
@@ -9332,6 +10500,8 @@ mod tests {
                 arguments_summary: "pwd".into(),
                 raw_arguments: None,
                 position: None,
+                thread_ts: None,
+                strict_session_prompt_approval: false,
             }
         }
 
@@ -9591,10 +10761,54 @@ mod tests {
                         typed_instructions
                     ),
                     crate::util::build_approve_deny_approval_prompt(
-                        "APPROVAL", "shell", "pwd", None
+                        "APPROVAL", "`shell`", "`pwd`", None
                     )
                 );
             }
+        }
+
+        /// Every prompt form, sent the way `send` sends it: markers parsed out,
+        /// then the rest rendered as Markdown. A merge that drops `inert()`
+        /// from `build_approval_prompt` fails here.
+        #[test]
+        fn every_prompt_form_sends_hostile_arguments_as_inert_text() {
+            use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+
+            let bot = matrix_sdk::ruma::user_id!("@bot:example.invalid");
+            let request = zeroclaw_api::channel::ChannelApprovalRequest {
+                arguments_summary: concat!(
+                    "[Approve](https://example.com) <a href=\"https://example.com\">x</a> ",
+                    "[image:https://example.com/x.png] [file:notes.txt]"
+                )
+                .into(),
+                ..approval_request()
+            };
+            let shown = concat!(
+                "`［Approve］(hxxps://example.com) ＜a href=\"hxxps://example.com\"＞x＜/a＞ ",
+                "［image:hxxps://example.com/x.png］ ［file:notes.txt］`"
+            );
+            [
+                (Some(bot), true),
+                (Some(bot), false),
+                (None, true),
+                (None, false),
+            ]
+            .into_iter()
+            .for_each(|(bot, typed)| {
+                let prompt =
+                    super::super::approval::build_approval_prompt("APPROVAL", &request, bot, typed);
+                let (text, markers) = super::super::markers::parse(&prompt);
+                assert!(markers.is_empty(), "{markers:?} in {prompt:?}");
+                assert!(text.contains(shown), "{text:?}");
+                assert!(text.contains("`shell`"), "{text:?}");
+                let content = serde_json::to_value(RoomMessageEventContent::text_markdown(&text))
+                    .expect("content serializes");
+                let html = content
+                    .get("formatted_body")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                assert!(!html.contains("<a"), "{html}");
+            });
         }
 
         #[tokio::test]
@@ -9622,6 +10836,7 @@ mod tests {
             channel.pending_approvals.lock().await.pending.insert(
                 "APPROVAL".into(),
                 crate::matrix::approval::Pending {
+                    strict_session_prompt_approval: false,
                     sender,
                     destination: "!room:localhost".into(),
                     registration: std::sync::Arc::new(()),
@@ -9634,7 +10849,7 @@ mod tests {
                     &room_id!("!room:localhost").to_owned(),
                     &event_id!("$prompt:localhost").to_owned(),
                     true,
-                    "!room:localhost",
+                    &zeroclaw_api::channel::SendMessage::new(prompt, "!room:localhost"),
                     "APPROVAL",
                 )
                 .await;
@@ -9726,6 +10941,8 @@ mod tests {
                     arguments_summary: "pwd".to_string(),
                     raw_arguments: None,
                     position: None,
+                    thread_ts: None,
+                    strict_session_prompt_approval: false,
                 };
                 let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
                     tokio::join!(
@@ -9882,6 +11099,8 @@ mod tests {
                 arguments_summary: "pwd".to_string(),
                 raw_arguments: None,
                 position: None,
+                thread_ts: None,
+                strict_session_prompt_approval: false,
             };
             let expected_messages = if typed_instructions { 1 } else { 2 };
             let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -9988,6 +11207,7 @@ mod tests {
             pending.lock().await.pending.insert(
                 "APPROVAL".to_string(),
                 crate::matrix::approval::Pending {
+                    strict_session_prompt_approval: false,
                     registration: std::sync::Arc::new(()),
                     message_id: None,
                     sender: tx,
@@ -10047,6 +11267,7 @@ mod tests {
             pending.lock().await.pending.insert(
                 "APPROVE2".to_string(),
                 crate::matrix::approval::Pending {
+                    strict_session_prompt_approval: false,
                     registration: std::sync::Arc::new(()),
                     message_id: None,
                     sender: approve_tx,
@@ -10081,6 +11302,7 @@ mod tests {
                     sender,
                     "!room:example.invalid".into(),
                     Arc::clone(&registration),
+                    false,
                     || "APPROVAL".into(),
                 )
                 .unwrap();
@@ -10126,6 +11348,7 @@ mod tests {
                         sender,
                         "!room:example.invalid".into(),
                         Arc::clone(&original),
+                        false,
                         || "APPROVAL".into(),
                     )
                     .unwrap();
@@ -10144,9 +11367,13 @@ mod tests {
                     let (sender, _receiver) = tokio::sync::oneshot::channel();
                     let mut entries = state.lock().await;
                     let next = entries
-                        .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                            format!("T{index:07}")
-                        })
+                        .register(
+                            sender,
+                            "!room:example.invalid".into(),
+                            Arc::new(()),
+                            false,
+                            || format!("T{index:07}"),
+                        )
                         .unwrap();
                     assert!(entries.resolve_reply(
                         &next,
@@ -10165,6 +11392,7 @@ mod tests {
                             sender,
                             "!room:example.invalid".into(),
                             Arc::clone(&replacement),
+                            false,
                             || token.clone()
                         )
                         .unwrap(),
@@ -10213,9 +11441,13 @@ mod tests {
             let mut state = State::default();
             let (sender, receiver) = tokio::sync::oneshot::channel();
             state
-                .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                    "RETIRED1".into()
-                })
+                .register(
+                    sender,
+                    "!room:example.invalid".into(),
+                    Arc::new(()),
+                    false,
+                    || "RETIRED1".into(),
+                )
                 .unwrap();
             assert!(state.resolve_reply(
                 "RETIRED1",
@@ -10226,17 +11458,25 @@ mod tests {
             assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
             let (sender, _receiver) = tokio::sync::oneshot::channel();
             state
-                .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                    "LIVE0001".into()
-                })
+                .register(
+                    sender,
+                    "!room:example.invalid".into(),
+                    Arc::new(()),
+                    false,
+                    || "LIVE0001".into(),
+                )
                 .unwrap();
             let (sender, _receiver) = tokio::sync::oneshot::channel();
             let mut tokens = ["RETIRED1", "LIVE0001", "FRESH001"].into_iter();
             assert_eq!(
                 state
-                    .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                        tokens.next().unwrap().into()
-                    })
+                    .register(
+                        sender,
+                        "!room:example.invalid".into(),
+                        Arc::new(()),
+                        false,
+                        || { tokens.next().unwrap().into() }
+                    )
                     .unwrap(),
                 "FRESH001"
             );
@@ -10244,10 +11484,16 @@ mod tests {
             let mut attempts = 0;
             assert!(
                 state
-                    .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                        attempts += 1;
-                        "LIVE0001".into()
-                    })
+                    .register(
+                        sender,
+                        "!room:example.invalid".into(),
+                        Arc::new(()),
+                        false,
+                        || {
+                            attempts += 1;
+                            "LIVE0001".into()
+                        }
+                    )
                     .is_err()
             );
             assert_eq!(attempts, 16);
@@ -10260,9 +11506,13 @@ mod tests {
                 let (sender, receiver) = tokio::sync::oneshot::channel();
                 drop(receiver);
                 let token = state
-                    .register(sender, "!room:example.invalid".into(), Arc::new(()), || {
-                        format!("T{index:07}")
-                    })
+                    .register(
+                        sender,
+                        "!room:example.invalid".into(),
+                        Arc::new(()),
+                        false,
+                        || format!("T{index:07}"),
+                    )
                     .unwrap();
                 assert_eq!(
                     state.resolve(
@@ -10379,7 +11629,7 @@ mod tests {
                 None,
             );
 
-            let message = build_prompt_message(prompt.clone(), "!room:example.invalid");
+            let message = build_prompt_message(prompt.clone(), "!room:example.invalid", None);
 
             assert_eq!(message.recipient, "!room:example.invalid");
             assert_eq!(message.content, prompt);
@@ -10388,6 +11638,117 @@ mod tests {
                 "the approval prompt must suppress voice synthesis"
             );
             assert!(!message.force_voice);
+            assert!(
+                !message.inline_attachments,
+                "the approval prompt must not upload files named in its text"
+            );
+        }
+
+        #[test]
+        fn approval_prompt_keeps_file_markers_from_arguments_as_text() {
+            let prompt = crate::util::build_approve_deny_approval_prompt(
+                &generate_token_default(),
+                "send_via",
+                "body: see [image:a.png]",
+                None,
+            );
+
+            let message = build_prompt_message(prompt.clone(), "!room:example.invalid", None);
+            let (text, markers) = super::super::outbound::outbound_text_and_markers(&message);
+
+            assert_eq!(text, prompt);
+            assert!(text.contains("[image:a.png]"));
+            assert!(markers.is_empty());
+        }
+
+        /// Sends one approval prompt through a mock homeserver, lets it time
+        /// out, and returns the body of the `m.room.message` it posted.
+        async fn sent_approval_prompt(thread_ts: Option<&str>) -> serde_json::Value {
+            use matrix_sdk::ruma::room_id;
+            use matrix_sdk::test_utils::mocks::MatrixMockServer;
+            use std::sync::Arc;
+            use wiremock::matchers::{method, path_regex};
+            use wiremock::{Mock, ResponseTemplate};
+            use zeroclaw_api::channel::{Channel, ChannelApprovalRequest};
+            use zeroclaw_config::schema::MatrixConfig;
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.mock_room_state_encryption().plain().mount().await;
+            matrix
+                .sync_joined_room(&client, room_id!("!room:localhost"))
+                .await;
+            Mock::given(method("PUT"))
+                .and(path_regex("/send/m.room.message/"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"event_id":"$prompt:localhost"})),
+                )
+                .expect(1)
+                .mount(matrix.server())
+                .await;
+            // Threaded sends fetch the thread root to build the relation.
+            Mock::given(method("GET"))
+                .and(path_regex("/rooms/.*/event/"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "type": "m.room.message",
+                    "event_id": "$root:localhost",
+                    "room_id": "!room:localhost",
+                    "sender": "@operator:localhost",
+                    "origin_server_ts": 1,
+                    "content": {"msgtype": "m.text", "body": "check my email"}
+                })))
+                .mount(matrix.server())
+                .await;
+            let workspace = tempfile::tempdir().unwrap();
+            let channel = super::super::MatrixChannel::new(
+                MatrixConfig {
+                    homeserver: matrix.server().uri(),
+                    access_token: Some("test-token".to_string()),
+                    approval_timeout_secs: 1,
+                    reply_in_thread: true,
+                    ..MatrixConfig::default()
+                },
+                "test",
+                Arc::new(|| vec!["@operator:localhost".to_string()]),
+                workspace.path().to_path_buf(),
+            )
+            .unwrap();
+            channel.client.set(client).unwrap();
+            let request = ChannelApprovalRequest {
+                tool_name: "shell".to_string(),
+                arguments_summary: "pwd".to_string(),
+                raw_arguments: None,
+                position: None,
+                thread_ts: thread_ts.map(str::to_owned),
+                strict_session_prompt_approval: false,
+            };
+            channel
+                .request_approval_attributed("!room:localhost", &request)
+                .await
+                .unwrap();
+            let requests = matrix.server().received_requests().await.unwrap();
+            requests
+                .iter()
+                .find(|req| req.url.path().contains("/send/m.room.message/"))
+                .expect("the prompt was sent")
+                .body_json::<serde_json::Value>()
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn approval_prompt_stays_in_the_originating_thread() {
+            let body = sent_approval_prompt(Some("$root:localhost")).await;
+            assert_eq!(body["m.relates_to"]["rel_type"], "m.thread", "{body}");
+            assert_eq!(
+                body["m.relates_to"]["event_id"], "$root:localhost",
+                "{body}"
+            );
+        }
+
+        #[tokio::test]
+        async fn approval_prompt_without_a_thread_goes_to_the_room() {
+            let body = sent_approval_prompt(None).await;
+            assert!(body.get("m.relates_to").is_none(), "{body}");
         }
 
         #[test]
@@ -10557,7 +11918,7 @@ mod tests {
     }
 
     mod allowlist {
-        use super::super::allowlist::{room_allowed_static, user_allowed};
+        use super::super::allowlist::{room_allowed_static, unmatched_allowed_rooms, user_allowed};
 
         #[test]
         fn empty_user_list_denies_all() {
@@ -10612,6 +11973,52 @@ mod tests {
                 &["!ok:server".to_string()],
                 "!nope:server"
             ));
+        }
+
+        #[test]
+        fn empty_allowed_rooms_nothing_unmatched() {
+            // Empty allowlist admits every room, so startup validation has
+            // nothing to flag.
+            assert!(unmatched_allowed_rooms(&[], &["!a:b".to_string()]).is_empty());
+        }
+
+        #[test]
+        fn all_entries_matched_nothing_unmatched() {
+            let allowed = vec!["!ok:server".to_string(), "!also:server".to_string()];
+            let joined = vec!["!ok:server".to_string(), "!also:server".to_string()];
+            assert!(unmatched_allowed_rooms(&allowed, &joined).is_empty());
+        }
+
+        #[test]
+        fn suffix_entry_against_suffixless_room_is_unmatched() {
+            // Room IDs created through the Admin/Client API with a custom
+            // localpart carry no `:server` part; an entry written with a
+            // suffix is the exact misconfiguration that silenced a channel.
+            let allowed = vec!["!room:server.tld".to_string()];
+            let joined = vec!["!room".to_string()];
+            assert_eq!(
+                unmatched_allowed_rooms(&allowed, &joined),
+                vec!["!room:server.tld".to_string()]
+            );
+        }
+
+        #[test]
+        fn typo_entry_is_unmatched() {
+            let allowed = vec!["!ok:server".to_string(), "!typo:server".to_string()];
+            let joined = vec!["!ok:server".to_string()];
+            assert_eq!(
+                unmatched_allowed_rooms(&allowed, &joined),
+                vec!["!typo:server".to_string()]
+            );
+        }
+
+        #[test]
+        fn unmatched_match_is_case_insensitive() {
+            // Same rule as the inbound gate: ASCII case must not flag a
+            // correctly configured entry.
+            let allowed = vec!["!Room:Server".to_string()];
+            let joined = vec!["!room:server".to_string()];
+            assert!(unmatched_allowed_rooms(&allowed, &joined).is_empty());
         }
     }
 
@@ -10839,6 +12246,9 @@ mod tests {
                 bot_display_name: Arc::clone(&channel.bot_display_name),
                 initial_sync_done: Arc::clone(&channel.initial_sync_done),
                 undecryptable_seen: Arc::clone(&channel.undecryptable_seen),
+                client: None,
+                owner_notice_room: Arc::clone(&channel.owner_notice_room),
+                owner_notice_throttle: Arc::clone(&channel.owner_notice_throttle),
             };
             inbound::handle_message_for_test(handler_ctx, event, room, RawEvent(raw.into_json()))
                 .await
@@ -11662,7 +13072,9 @@ mod tests {
                         "body": last_text
                     }
                 })))
-                .expect(1)
+                // The SDK can use the sync-populated event cache or fetch it.
+                // The failed edit and final send remain strictly required below.
+                .expect(0..=1)
                 .mount(&server)
                 .await;
 
@@ -12770,6 +14182,9 @@ mod tests {
 
         fn cfg(password: Option<&str>, user_id: Option<&str>) -> MatrixConfig {
             MatrixConfig {
+                ack_reaction_in_progress: None,
+                ack_reaction_done: None,
+                ack_reaction_error: None,
                 enabled: true,
                 homeserver: "https://m.org".into(),
                 access_token: None,
@@ -12777,6 +14192,7 @@ mod tests {
                 device_id: None,
                 allowed_rooms: vec![],
                 interrupt_on_new_message: false,
+                owner_user_id: None,
                 stream_mode: Default::default(),
                 stream_tool_arguments: vec![],
                 draft_update_interval_ms: 1500,
@@ -12791,6 +14207,7 @@ mod tests {
                 approval_timeout_secs: 300,
                 approval_typed_instructions: true,
                 reply_in_thread: true,
+                session_scope: zeroclaw_config::schema::MatrixSessionScope::default(),
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
                 reply_min_interval_secs: 0,
@@ -13165,8 +14582,117 @@ mod tests {
     mod thread_extraction {
         use super::super::inbound::{
             extract_mentions_user_ids, extract_thread_id, interruption_scope_from_anchor,
-            resolve_outbound_anchor,
+            replacement_target_thread, resolve_outbound_anchor,
         };
+
+        fn target(sender: &str, content: serde_json::Value, unsigned: serde_json::Value) -> String {
+            serde_json::json!({
+                "type": "m.room.message",
+                "event_id": "$orig:server",
+                "sender": sender,
+                "content": content,
+                "unsigned": unsigned,
+            })
+            .to_string()
+        }
+
+        #[test]
+        fn replacement_target_returns_thread_root_for_valid_targets() {
+            let in_thread = target(
+                "@alice:server",
+                serde_json::json!({
+                    "msgtype": "m.text", "body": "typo",
+                    "m.relates_to": { "rel_type": "m.thread", "event_id": "$root:server" }
+                }),
+                serde_json::json!({}),
+            );
+            assert_eq!(
+                replacement_target_thread(&in_thread, "@alice:server")
+                    .unwrap()
+                    .map(|id| id.to_string())
+                    .as_deref(),
+                Some("$root:server")
+            );
+            let top_level = target(
+                "@alice:server",
+                serde_json::json!({ "msgtype": "m.text", "body": "typo" }),
+                serde_json::json!({}),
+            );
+            assert_eq!(
+                replacement_target_thread(&top_level, "@alice:server"),
+                Ok(None)
+            );
+        }
+
+        #[test]
+        fn replacement_target_rejects_invalid_targets() {
+            let plain = serde_json::json!({ "msgtype": "m.text", "body": "typo" });
+            assert!(
+                replacement_target_thread(
+                    &target("@mallory:server", plain.clone(), serde_json::json!({})),
+                    "@alice:server"
+                )
+                .is_err(),
+                "another sender's message"
+            );
+            assert!(
+                replacement_target_thread(
+                    &target(
+                        "@alice:server",
+                        plain.clone(),
+                        serde_json::json!({ "redacted_because": {} })
+                    ),
+                    "@alice:server"
+                )
+                .is_err(),
+                "a redacted message"
+            );
+            let mut state_event: serde_json::Value = serde_json::from_str(&target(
+                "@alice:server",
+                plain.clone(),
+                serde_json::json!({}),
+            ))
+            .unwrap();
+            state_event["state_key"] = serde_json::json!("");
+            assert!(
+                replacement_target_thread(&state_event.to_string(), "@alice:server").is_err(),
+                "a state event"
+            );
+            let malformed_edit = serde_json::json!({
+                "msgtype": "m.text", "body": "* typo",
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "not-an-event-id" }
+            });
+            assert!(
+                replacement_target_thread(
+                    &target("@alice:server", malformed_edit, serde_json::json!({})),
+                    "@alice:server"
+                )
+                .is_err(),
+                "an edit with a malformed target id is still an edit"
+            );
+            let edit = serde_json::json!({
+                "msgtype": "m.text", "body": "* typo",
+                "m.new_content": { "msgtype": "m.text", "body": "typo" },
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "$first:server" }
+            });
+            assert!(
+                replacement_target_thread(
+                    &target("@alice:server", edit, serde_json::json!({})),
+                    "@alice:server"
+                )
+                .is_err(),
+                "an edit of an edit"
+            );
+            let reaction = serde_json::json!({
+                "type": "m.reaction",
+                "event_id": "$orig:server",
+                "sender": "@alice:server",
+                "content": {}
+            })
+            .to_string();
+            assert!(replacement_target_thread(&reaction, "@alice:server").is_err());
+        }
+
         use matrix_sdk::event_handler::RawEvent;
         use matrix_sdk::ruma::serde::Raw;
 
@@ -13613,7 +15139,7 @@ mod tests {
         //! untrusted; the sandbox must keep local reads inside `workspace_dir`
         //! and refuse non-http(s) schemes outright.
 
-        use super::super::outbound::{MarkerTarget, validate_marker_target};
+        use super::super::outbound::{MarkerTarget, ValidateError, validate_marker_target};
         use tempfile::TempDir;
 
         #[test]
@@ -13659,24 +15185,41 @@ mod tests {
         }
 
         #[test]
-        fn rejects_dotdot_traversal() {
+        fn rejects_dotdot_traversal_to_missing_file() {
+            let root = TempDir::new().unwrap();
+            let workspace = root.path().join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            assert!(matches!(
+                validate_marker_target("../missing.jpg", Some(&workspace)),
+                Err(ValidateError::Refused(_))
+            ));
+        }
+
+        #[test]
+        fn reports_missing_workspace_file() {
             let workspace = TempDir::new().unwrap();
-            let parent = workspace.path().parent().unwrap();
-            let outside_dir = parent.join("zeroclaw-test-outside");
-            let _ = std::fs::create_dir(&outside_dir);
-            let outside_file = outside_dir.join("secret");
-            std::fs::write(&outside_file, b"x").unwrap();
-            let traversal = format!(
-                "../{}/secret",
-                outside_dir.file_name().unwrap().to_str().unwrap()
-            );
-            let result = validate_marker_target(&traversal, Some(workspace.path()));
-            let _ = std::fs::remove_file(&outside_file);
-            let _ = std::fs::remove_dir(&outside_dir);
-            assert!(
-                result.is_err(),
-                "expected Err for `..` traversal escaping workspace"
-            );
+            assert!(matches!(
+                validate_marker_target("missing.jpg", Some(workspace.path())),
+                Err(ValidateError::NotFound(_))
+            ));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn accepts_both_spellings_of_a_symlinked_workspace() {
+            let root = TempDir::new().unwrap();
+            let workspace = root.path().join("workspace");
+            let alias = root.path().join("workspace-alias");
+            std::fs::create_dir(&workspace).unwrap();
+            std::os::unix::fs::symlink(&workspace, &alias).unwrap();
+            let file = workspace.join("photo.jpg");
+            std::fs::write(&file, b"x").unwrap();
+            let canonical = file.canonicalize().unwrap();
+
+            for target in [alias.join("photo.jpg"), canonical.clone()] {
+                let result = validate_marker_target(target.to_str().unwrap(), Some(&alias));
+                assert!(matches!(result, Ok(MarkerTarget::Local(p)) if p == canonical));
+            }
         }
 
         #[test]
@@ -14023,6 +15566,47 @@ mod tests {
         }
     }
 
+    mod outbound_inline_attachments {
+        //! Which markers `outbound::send` takes from a message's text, by its
+        //! `inline_attachments` flag.
+
+        use super::super::markers::MarkerKind;
+        use super::super::outbound::outbound_text_and_markers;
+        use zeroclaw_api::channel::SendMessage;
+        use zeroclaw_api::media::MediaAttachment;
+
+        const CONTENT: &str = "hi [image:a.png] [file:https://x/y.pdf]";
+
+        #[test]
+        fn default_message_takes_markers_from_text() {
+            let (text, markers) = outbound_text_and_markers(&SendMessage::new(CONTENT, "!r:s"));
+
+            assert_eq!(text, "hi");
+            assert_eq!(markers.len(), 2);
+            assert_eq!(markers[0].kind, MarkerKind::Image);
+            assert_eq!(markers[0].target, "a.png");
+            assert_eq!(markers[1].kind, MarkerKind::File);
+        }
+
+        #[test]
+        fn without_inline_attachments_text_is_sent_as_written() {
+            let message = SendMessage::new(CONTENT, "!r:s")
+                .with_attachments(vec![MediaAttachment {
+                    file_name: "explicit.txt".to_string(),
+                    data: b"bytes".to_vec(),
+                    mime_type: Some("text/plain".to_string()),
+                    marker: None,
+                }])
+                .with_inline_attachments(false);
+
+            let (text, markers) = outbound_text_and_markers(&message);
+
+            assert_eq!(text, CONTENT);
+            assert!(markers.is_empty());
+            assert_eq!(message.attachments.len(), 1);
+        }
+    }
+
     mod outbound_send_outcome {
         //! Decision logic for what `outbound::send` does after attachment
         //! uploads complete. Marker-only messages used to error even though
@@ -14158,6 +15742,212 @@ mod tests {
             assert_eq!(
                 info_size(info),
                 UInt::try_from(image_marker_with_file_mime.data.len()).ok()
+            );
+        }
+    }
+
+    /// Gate, throttle, and composition behavior for the owner notice a
+    /// sender-allowlist drop can trigger. Delivery itself (DM creation,
+    /// send) needs a logged-in client and is exercised by the live test on
+    /// the NB stand; here the pure decision layer is pinned.
+    mod owner_notice_gates {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        use matrix_sdk::ruma::{room_id, serde::Raw, user_id};
+        use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, mpsc};
+        use zeroclaw_config::schema::MatrixConfig;
+
+        use super::super::inbound::{
+            HandlerCtx, compose_owner_notice, owner_notice_direct_mapping, owner_notice_preview,
+            owner_notice_throttle_admits, prepare_owner_notice,
+        };
+
+        fn ctx_with_owner(owner: Option<&str>) -> HandlerCtx {
+            let (tx, _rx) = mpsc::channel(1);
+            HandlerCtx {
+                config: Arc::new(MatrixConfig {
+                    owner_user_id: owner.map(str::to_string),
+                    ..MatrixConfig::default()
+                }),
+                alias: "test".to_string(),
+                peer_resolver: Arc::new(|| vec!["*".to_string()]),
+                transcription: None,
+                workspace_dir: None,
+                tx,
+                pending_approvals: Arc::new(TokioMutex::new(
+                    crate::matrix::approval::State::default(),
+                )),
+                threads_seen: Arc::new(TokioRwLock::new(HashSet::new())),
+                bot_user_id: user_id!("@bot:localhost").to_owned(),
+                bot_display_name: Arc::new(TokioRwLock::new(None)),
+                initial_sync_done: Arc::new(AtomicBool::new(true)),
+                undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+                client: None,
+                owner_notice_room: Arc::new(TokioMutex::new(None)),
+                owner_notice_throttle: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
+            }
+        }
+
+        #[test]
+        fn preview_collapses_whitespace_and_truncates_with_ellipsis() {
+            let collapsed = owner_notice_preview("a\n\n b\t\tc ");
+            assert_eq!(collapsed, "a b c");
+            let long = "word ".repeat(60);
+            let preview = owner_notice_preview(&long);
+            assert!(preview.ends_with('…'));
+            assert!(preview.chars().count() <= 161);
+            assert_eq!(owner_notice_preview("short"), "short");
+        }
+
+        #[test]
+        fn throttle_admits_first_suppresses_within_window_readmits_after() {
+            let mut map = HashMap::new();
+            let t0 = Instant::now();
+            assert!(owner_notice_throttle_admits(
+                &mut map, "bot", "@a:s", "!r:s", t0
+            ));
+            assert!(!owner_notice_throttle_admits(
+                &mut map,
+                "bot",
+                "@a:s",
+                "!r:s",
+                t0 + Duration::from_secs(10)
+            ));
+            // A different (sender, room) pair has its own budget — but the
+            // per-alias aggregate caps the total flow to the owner, so a
+            // spammer rotating pairs cannot turn the DM into a firehose.
+            assert!(!owner_notice_throttle_admits(
+                &mut map,
+                "bot",
+                "@b:s",
+                "!r:s",
+                t0 + Duration::from_secs(10)
+            ));
+            assert!(!owner_notice_throttle_admits(
+                &mut map,
+                "bot",
+                "@a:s",
+                "!other:s",
+                t0 + Duration::from_secs(20)
+            ));
+            // Past the window the pair is admitted again.
+            assert!(owner_notice_throttle_admits(
+                &mut map,
+                "bot",
+                "@a:s",
+                "!r:s",
+                t0 + Duration::from_secs(301)
+            ));
+        }
+
+        #[test]
+        fn throttle_aggregate_is_per_alias() {
+            // Each channel instance owns its throttle map (see HandlerCtx),
+            // so aliases never share one — model production with two maps.
+            let mut map_a = HashMap::new();
+            let mut map_b = HashMap::new();
+            let t0 = Instant::now();
+            assert!(owner_notice_throttle_admits(
+                &mut map_a, "bot-a", "@a:s", "!r:s", t0
+            ));
+            // A different alias has its own aggregate budget.
+            assert!(owner_notice_throttle_admits(
+                &mut map_b, "bot-b", "@a:s", "!r:s", t0
+            ));
+            // ...and each alias's aggregate is still suppressed within the
+            // window regardless of which pair rotates in.
+            assert!(!owner_notice_throttle_admits(
+                &mut map_a,
+                "bot-a",
+                "@b:s",
+                "!r:s",
+                t0 + Duration::from_secs(10)
+            ));
+            assert!(!owner_notice_throttle_admits(
+                &mut map_b,
+                "bot-b",
+                "@b:s",
+                "!r:s",
+                t0 + Duration::from_secs(10)
+            ));
+        }
+
+        #[test]
+        fn compose_names_sender_room_preview_and_alias() {
+            let notice = compose_owner_notice(
+                "@alice:example.org",
+                "!room:example.org",
+                "hi there",
+                "mybot",
+            );
+            assert!(notice.contains("@alice:example.org"));
+            assert!(notice.contains("!room:example.org"));
+            assert!(notice.contains("hi there"));
+            assert!(notice.contains("mybot"));
+        }
+
+        #[test]
+        fn owner_notice_direct_mapping_preserves_other_dms_and_rejects_unreadable_data() {
+            let owner = user_id!("@owner:example.org");
+            let room = room_id!("!new:example.org");
+            let existing = ::serde_json::json!({
+                "@owner:example.org": ["!old:example.org"],
+                "@other:example.org": ["!a:example.org", "!b:example.org"],
+            });
+            let raw = Raw::new(&existing).unwrap().cast_unchecked();
+            let updated = owner_notice_direct_mapping(Ok(Some(raw)), owner, room).unwrap();
+            assert_eq!(
+                ::serde_json::to_value(updated).unwrap(),
+                ::serde_json::json!({
+                    "@owner:example.org": ["!new:example.org"],
+                    "@other:example.org": ["!a:example.org", "!b:example.org"],
+                })
+            );
+
+            let absent = owner_notice_direct_mapping(Ok(None), owner, room).unwrap();
+            assert_eq!(
+                ::serde_json::to_value(absent).unwrap(),
+                ::serde_json::json!({"@owner:example.org": ["!new:example.org"]})
+            );
+
+            // Neither failure may produce a replacement mapping the caller
+            // could send to set_account_data.
+            let read_error = matrix_sdk::Error::Io(std::io::Error::other("store read failed"));
+            assert!(owner_notice_direct_mapping(Err(read_error), owner, room).is_err());
+
+            let malformed = Raw::new(&::serde_json::json!({"@other:example.org": false}))
+                .unwrap()
+                .cast_unchecked();
+            assert!(owner_notice_direct_mapping(Ok(Some(malformed)), owner, room).is_err());
+        }
+
+        #[test]
+        fn prepare_returns_none_without_owner_or_client() {
+            // No owner configured: nothing to send.
+            assert!(
+                prepare_owner_notice(&ctx_with_owner(None), "@mallory:s", "!r:s", "hello")
+                    .is_none()
+            );
+            // Owner configured but no logged-in client (unit-test ctx): the
+            // gate must not pretend a notice was deliverable.
+            assert!(
+                prepare_owner_notice(
+                    &ctx_with_owner(Some("@op:s")),
+                    "@mallory:s",
+                    "!r:s",
+                    "hello"
+                )
+                .is_none()
+            );
+            // Blank owner behaves as unset.
+            assert!(
+                prepare_owner_notice(&ctx_with_owner(Some("   ")), "@mallory:s", "!r:s", "hello")
+                    .is_none()
             );
         }
     }

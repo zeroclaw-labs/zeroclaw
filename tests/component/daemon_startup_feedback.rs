@@ -233,6 +233,81 @@ allowed_numbers = ["1234567890"]
     }
 }
 
+/// Run the daemon with captured output, as a service launcher does, until its
+/// socket answers, and return everything it wrote to stderr.
+fn captured_daemon_stderr(config_dir: &Path, global_args: &[&str]) -> String {
+    let stderr_path = config_dir.join("captured.stderr");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zeroclaw"))
+        .args(global_args)
+        .arg("--config-dir")
+        .arg(config_dir)
+        .args(["daemon", "--port", "0", "--allow-degraded-security"])
+        .env("LC_ALL", "C")
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&stderr_path).unwrap())
+        .spawn()
+        .unwrap();
+    let socket = config_dir.join("data").join("daemon.sock");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut ready = false;
+    while !ready && Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(50));
+        ready = rpc_initialize_ok(&socket);
+    }
+    // The notice follows the socket startup result, so allow it to be written.
+    std::thread::sleep(Duration::from_millis(500));
+    let _ = child.kill();
+    let _ = child.wait();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap();
+    assert!(ready, "daemon did not become ready: {stderr}");
+    stderr
+}
+
+#[test]
+fn captured_daemon_stderr_names_where_log_events_are_recorded() {
+    let base = "schema_version = 4\nlocale = 'en'\n[gateway]\nrequire_pairing = false\n";
+    let notices = |stderr: &str| -> Vec<String> {
+        stderr
+            .lines()
+            .filter(|line| line.contains("Log events are not written to this stream"))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let config_dir = tempfile::tempdir().unwrap();
+    std::fs::write(config_dir.path().join("config.toml"), base).unwrap();
+    let stderr = captured_daemon_stderr(config_dir.path(), &[]);
+    let lines = notices(&stderr);
+    assert_eq!(lines.len(), 1, "{stderr}");
+    let (time, _) = lines[0].split_once(' ').unwrap();
+    chrono::DateTime::parse_from_rfc3339(time).unwrap();
+    let (_, log_path) = lines[0].split_once("recorded in ").unwrap();
+    assert!(
+        std::fs::read_to_string(log_path)
+            .unwrap()
+            .contains("ZeroClaw daemon started"),
+        "{log_path} must hold the current run's events"
+    );
+
+    let config_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        config_dir.path().join("config.toml"),
+        format!("{base}[observability]\nlog_persistence = 'none'\n"),
+    )
+    .unwrap();
+    let stderr = captured_daemon_stderr(config_dir.path(), &[]);
+    let lines = notices(&stderr);
+    assert_eq!(lines.len(), 1, "{stderr}");
+    assert!(lines[0].contains("log persistence is off"), "{stderr}");
+
+    // `--verbose` writes the events themselves, so no pointer is needed.
+    let config_dir = tempfile::tempdir().unwrap();
+    std::fs::write(config_dir.path().join("config.toml"), base).unwrap();
+    let stderr = captured_daemon_stderr(config_dir.path(), &["--verbose"]);
+    assert_eq!(notices(&stderr), Vec::<String>::new(), "{stderr}");
+    assert!(stderr.contains("ZeroClaw daemon started"), "{stderr}");
+}
+
 #[test]
 fn daemon_guidance_does_not_advertise_unhandled_sigusr1() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

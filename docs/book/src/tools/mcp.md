@@ -36,6 +36,168 @@ mcp_bundles = ["files"]   # connects to `filesystem`; an agent without this gets
 
 This is the *connection* boundary (which servers an agent talks to at all). The `allowed_tools` / `excluded_tools` controls below are the per-tool *capability* boundary applied on top of whatever a granted server exposes.
 
+## Local configuration control bridge
+
+The optional Unix/Python stdio server at
+`scripts/mcp/config_control.py` lets an explicitly granted agent manage this
+installation through the existing gateway configuration API. It adds no
+runtime configuration writer: the gateway remains responsible for validation,
+atomic commits, encrypted credential persistence, publication and reload status.
+The bridge's connection URL selects the gateway to administer; update that
+argument if the gateway's address or path prefix changes.
+
+The script uses Python's standard library and needs no pip packages. It is
+separate from the Cargo binary: copy it to a stable local application directory,
+or keep its checkout path available, before configuring the MCP command.
+Refresh a separately installed copy when updating the checkout; rebuilding the
+Cargo binary does not update that copy.
+
+It exposes `list`, `get`, `create_alias`, `set`, `patch` and `status`, namespaced
+by the MCP server name. Reads use the API's masked property metadata. Mutations
+return saved paths rather than submitted values. `patch` accepts the gateway's
+`add`, `replace`, `remove` and `test` operations, using dotted paths or JSON
+Pointers. A `test` operation can protect a read-modify-write change from a
+concurrent editor. Use `create_alias` to create a named MCP server or another
+entry that requires the gateway's explicit map-key operation before setting
+its fields. Set leaf properties such as `mcp.servers.filesystem.command` and
+`mcp.servers.filesystem.args`; a server alias path is not a writable whole-object
+property. Lost mutation responses are reported as uncertain and are
+never retried automatically; read the current value before deciding what to do.
+
+Do not use a gateway pairing token for this bridge. A pairing token resolves to
+the shared operator, so it would make every configuration path model-writable.
+Configure an `oidc.<alias>` provider and a non-administrator permission profile
+whose `config_write_paths` covers only the settings this agent may change.
+Authenticate the bridge with a token from that provider and name the provider
+explicitly; the gateway enforces the profile's current Config grants and path
+selectors on every request. See [Authentication & principals](../security/authentication.md)
+for the provider and IdP requirements.
+
+The following example uses an IdP service client and permits updates to one
+schema-backed runtime leaf. Replace the issuer, audience, client ID and leaf
+with the operator's own values; the exact path is part of the trust boundary.
+Do not grant a `runtime_profiles.assistant.*` prefix: the runtime profile also
+contains delegation limits, action budgets, tool elicitation, deduplication
+exemptions, and tool-filter groups.
+
+```toml
+[oidc.config_control]
+issuer = "https://idp.example.com"
+audience = "https://zeroclaw.example.com"
+service_clients = ["config-control-client"]
+service_profile_map = { "config-control-client" = "mcp_config_writer" }
+
+[permission_profiles.mcp_config_writer]
+admin = false
+grants = { config = ["read", "update"] }
+config_write_paths = ["runtime_profiles.assistant.max_context_tokens"]
+```
+
+Obtain an access token for that service client from the IdP and store it in an
+owner-only regular file outside the repository (mode `0600`). Do not paste it
+into chat, command arguments or the MCP server's configuration.
+
+The operator must arrange for an external token refresher to replace the file
+before the token expires, keeping the same owner and permissions. The bridge
+rereads the file for each request, including deferred writes. If the gateway
+returns HTTP 401, the job fails. Refresh the token and check the job status
+before submitting a new request.
+
+Configure the server and grant its bundle only to the intended agent.
+Merge the bundle into any existing grants.
+
+```toml
+[[mcp.servers]]
+name = "config_control"
+transport = "stdio"
+deny_delegate_inheritance = true
+command = "python3"
+args = [
+  "/path/to/zeroclaw/scripts/mcp/config_control.py",
+  "--gateway-url", "http://127.0.0.1:42617",
+  "--auth-provider", "oidc.config_control",
+  "--token-file", "/private/config-control.token",
+  "--state-dir", "/private/config-control-state",
+]
+tool_timeout_secs = 60
+
+[mcp_bundles.config_admin]
+servers = ["config_control"]
+
+[agents.assistant]
+mcp_bundles = ["config_admin"]
+```
+
+The endpoint must use an explicit loopback IP and port; proxy environment
+variables and HTTP redirects are disabled. The bridge accepts only an
+`oidc.<alias>` provider selection, sends it in
+`X-ZeroClaw-Auth-Provider`, and never falls back to native pairing. Token
+material is read from its private file on each API call, so rotating the file
+does not require a bridge restart. Expiry and revocation are enforced by the
+gateway's OIDC policy.
+
+The profile, not this script, is the authorization boundary. Keep
+`admin = false`; do not grant `config_write_paths = ["*"]`; and do not include
+authority-bearing paths such as `permission_profiles`, `users`, `oidc`,
+`security`, `gateway.paired_tokens`, `gateway`, `risk_profiles`, agent tool or
+channel configuration, or the bundle that grants this bridge. A broad or
+authority-bearing selector is equivalent to giving the model operator access.
+The side-effect-free `test` operation is supported, but `remove` and creation
+still require the profile to hold the matching `delete` or `create` grant.
+
+`deny_delegate_inheritance = true` is enforced by tool assembly. The direct
+agent still receives the bridge, while bounded, independent, and spawned
+subagents cannot receive its tools or the `tool_search` and aggregate MCP
+capability tools that could expose them. This is required for authority-bearing
+servers because tool allowlists and risk-profile exclusions are filters, not a
+substitute for withholding the server at the delegation boundary.
+
+Channel configuration writes can retire the channel generation that is serving
+the requesting turn. To avoid cancelling their own caller, `set`, `patch` and
+`create_alias` return `queued=true`, `saved=false` while a channel, Web or RPC
+turn is active, admission is in progress, or an earlier write is waiting. A
+detached worker waits for 15 seconds without that activity before calling the
+gateway. Finish the requesting reply; do not poll or wait for the queued write
+within that turn, since this prevents idle. Check `status` and read back in a
+later turn. Queued patches are validated when they run, so rejection can occur
+after the tool returns. Related edits should use one atomic patch, with `test`
+operations to guard against intervening edits.
+
+Saving and applying are separate. `status` reports the gateway's canonical
+application/reload status and recent write requests. The bridge deliberately
+does not expose the daemon reload operation: a narrow `config_write_paths`
+credential must not gain the broader authority to apply unrelated on-disk
+changes. Request a reload through the normal operator controls after reviewing
+the saved value.
+
+Idle detection reads the runtime admission coordinator across channel, Web and
+RPC callers, including admission in progress and RPC provider/tool execution.
+It uses `GET /api/config/activity`, whose scoped route requires `Config:Read`,
+so probing idle does not load or reduce conversation history. It is a
+point-in-time check rather than an admission lock, and does not prove that
+every outbound voice delivery has completed. Request records in `--state-dir`
+contain metadata only; queued
+values pass through an anonymous pipe and remain in worker memory. A `saved`
+record means the gateway acknowledged the write, not that every subsystem
+applied it. Completed request metadata is retained for at most seven days and
+100 records; active requests are never removed by retention. HTTP 408 or lost
+mutation responses have an unknown outcome: read back before resubmitting.
+Workers are not resumed automatically after a process or machine
+restart; inspect status and read back before resubmitting uncertain changes.
+
+After installing the bridge, reload the daemon and reconnect the affected
+session to initialize its MCP tools. Example requests are "show your current
+context settings" or "queue this runtime profile's context limit at 200."
+Verify queued changes in a subsequent turn. Agent aliases remain
+operator-defined; use `list` to discover the actual paths.
+
+To roll back, remove the bundle from the agent and reload, revoke only this
+bridge's OIDC service credential at the IdP, and remove its local token file.
+Remove the dedicated profile and provider when they have no other consumers.
+Changes already saved through the tool remain saved. Restore individual values
+through the usual config controls if needed. Test the bridge without external
+services using `python3 scripts/mcp/config_control_test.py`.
+
 ## Transports
 
 A server is reached over one of three transports (the `transport` field):
@@ -47,16 +209,23 @@ A server is reached over one of three transports (the `transport` field):
 | `sse` | A remote server speaking MCP over HTTP + Server-Sent Events | `url`, optional `headers` |
 
 `env` (stdio) and `headers` (http/sse) are stored as secrets; `headers` commonly carries the `Authorization: Bearer …` token for the upstream server.
+For stdio, ZeroClaw copies only daemon variables on the shell tool's built-in allowlist (including `PATH`, home, locale, and temporary-directory variables), then applies the server's `env` entries.
+Nothing else in the daemon's environment reaches the server. A server that relied on an inherited proxy or certificate setting (`HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`), on `DOCKER_HOST` or `XDG_RUNTIME_DIR`, or on a credential the daemon holds needs that variable listed in its `env`.
 
-For `sse`, advertised message endpoints and HTTP redirects must stay on the
-configured URL's origin: the same scheme, host and effective port. Relative
-endpoints and same-origin absolute endpoints are supported. Cross-origin
-endpoints, HTTPS downgrades and URLs containing credentials are refused before
-headers or request content reach that destination. Configure authentication in
+For `sse`, advertised message endpoints and redirects on the stream's GET
+request must stay on the configured URL's origin: the same scheme, host and
+effective port. Relative endpoints and same-origin absolute endpoints are
+supported. Cross-origin endpoints, HTTPS downgrades and URLs containing
+credentials are refused before headers or request content reach that
+destination. Configure authentication in
 `headers`, not URL userinfo. If a server uses a separate origin for messages,
 serve that endpoint through the configured origin instead. This check binds a
 destination to the configured origin; it does not restrict the operator's
 initial URL or pin DNS addresses.
+
+MCP POST requests for both `http` and `sse` return redirect responses without
+following them. Configure the server URL and advertised message endpoint to
+point directly to their final destinations.
 
 Add a server through the gateway, zerocode, or `zeroclaw config set` (for example `zeroclaw config set mcp.servers.filesystem.command npx`). A stdio server needs `command` plus optional `args`/`env`; an http/sse server needs `url` plus optional `headers`. The per-field commands are in the field table below.
 
@@ -147,6 +316,84 @@ agent context and may reach its model provider even with Sem's MCP cloud client
 and telemetry disabled. To disconnect, remove `"sem"` from the bundles granted
 to the agent and restart the session.
 
+### Example: public health & clinical lookup with Health Vietnam
+
+[Health Vietnam](https://github.com/healthvietnam/healthvietnam.com) hosts a
+zero-auth, read-only Streamable HTTP MCP server (`healthvn-medical-mcp`) exposing
+12 tools covering evidence-based medical guide search, WHO Asia-Pacific clinical
+calculators (`calculate_health_metric`), health hubs/knowledge graphs, medical
+directory lookup, and healthcare jobs across 15 languages. It uses ZeroClaw's
+`http` transport without API keys or headers:
+
+```toml
+[[mcp.servers]]
+name = "healthvietnam"
+transport = "http"
+url = "https://healthvietnam.com/mcp"
+
+[mcp_bundles.health]
+servers = ["healthvietnam"]
+
+[agents.assistant]
+mcp_bundles = ["health"]
+```
+
+Merge these entries into your existing `config.toml` and append `"health"` to
+the intended agent's `mcp_bundles` list, then restart the session.
+
+These tools are educational and non-diagnostic. Never send personally
+identifiable health information (PHI) or patient records over calls to a
+public MCP endpoint. Because the `mcp_bundles` grant exposes all 12 read-only
+tools on the server, review tool access with ZeroClaw's approval and
+[authorization controls](#authorization-allowed_tools--excluded_tools) if you
+want only specific `<server>__<tool>` calls auto-approved. To disconnect,
+remove `"health"` from the bundles granted to the agent and restart the
+session.
+
+### Example: video and image generation with Magic Hour
+
+[Magic Hour](https://magichour.ai/mcp) hosts a Streamable HTTP MCP server for
+creating and editing video, images, and audio. It needs a Magic Hour account and
+an [API key](https://magichour.ai/developer?tab=api-keys). Generations use that
+account's credits.
+
+```toml
+[[mcp.servers]]
+name = "magic_hour"
+transport = "http"
+url = "https://mcp.magichour.ai/?profile=core"
+tool_timeout_secs = 600
+
+[mcp_bundles.media]
+servers = ["magic_hour"]
+
+[agents.assistant]
+mcp_bundles = ["media"]
+```
+
+Merge these entries into your existing `config.toml` and append `"media"` to
+the intended agent's `mcp_bundles` list. Then store the key through the masked
+prompt as `Bearer YOUR_API_KEY`, and restart the session:
+
+```sh
+zeroclaw config set mcp.servers.magic_hour.headers.Authorization
+```
+
+`?profile=core` lists the main creation, upload, account, and wait tools. The
+[full list](https://docs.magichour.ai/integration/mcp-tools.md) at
+`https://mcp.magichour.ai/` is several times larger, so pair it with
+[deferred loading](#deferred-loading). The profile only shortens the list. It
+does not limit what the key can do.
+
+Start with `magic_hour__get_account_info`, which reads the credit balance.
+Tools that create media spend credits, so leave them out of
+`risk_profiles.<alias>.auto_approve` and list any that must always prompt under
+`always_ask`. Prompts and any files you supply are sent to Magic Hour. When a
+job runs longer than the timeout, call the matching `magic_hour__wait_for_*`
+tool with the returned project ID instead of creating the media again. To
+disconnect, remove `"magic_hour"` from the bundles granted to the agent and
+restart the session.
+
 ## Editing servers
 
 Three surfaces edit the same `[[mcp.servers]]` table:
@@ -192,13 +439,210 @@ The value is applied when the MCP session starts; restart the affected session
 after changing it. Remove the field and restart the session to return to the
 default trust store. Stdio servers ignore it.
 
+## Remote server sign-in: OAuth (`oauth = true`)
+
+Remote (`http`/`sse`) servers that require login can authenticate through OAuth
+instead of a hand-managed `Authorization` header (config validation rejects
+setting both). Set `oauth = true` on the
+server; the transport then runs the authorization-code flow with PKCE (S256,
+`state`-bound) against whatever the server itself advertises. Nothing is
+hardcoded per provider: the protected-resource URL comes from the server's
+RFC 9728 `WWW-Authenticate` / well-known metadata, the authorization server
+endpoints from RFC 8414 metadata, and scopes are requested verbatim from
+`oauth_scopes`. Setting `oauth` (or its sub-fields) on a stdio server is
+rejected by config validation. Discovery follows the MCP contract in order:
+the `resource_metadata` from a 401 challenge when present, then the RFC 9728
+well-known path form, then the root well-known form, and, if no document was
+found at all, one probe GET of the configured endpoint without an OAuth bearer to ask the
+server for its challenge, followed by one `initialize` POST when that endpoint answers
+405 (a streamable-HTTP endpoint may emit the challenge only over POST).
+
+Configured non-`Authorization` routing headers are sent only to that exact resource endpoint during both probes, with the MCP Accept set, JSON content type on initialize, and no inherited session ID or bearer. Those configured headers stay off protected-resource and authorization-server metadata, registration, and token requests.
+
+An advertised hint that fails the URL policy is reported, never fetched. Authorization-server documents are read from the
+RFC 8414 well-known form or the OpenID Connect `openid-configuration` forms,
+with issuer identity verified against the advertised identifier in every
+case. An endpoint such as a login service hosted on a different origin than
+the `issuer` its document declares is accepted (RFC 8414 permits it) after
+the same URL and pinned-destination checks, with a warning naming both
+origins. Only when the resource challenges but publishes no protected-resource
+document anywhere does ZeroClaw accept authorization-server metadata hosted
+by the resource's own origin, and only if that document declares exactly
+that origin as its `issuer` (logged with a warning). An error status that is
+not a challenge attests only that the origin spoke, so it does not unlock that
+fallback; the warning names both parties, and every candidate miss stays in the
+connect error when discovery ultimately fails. Each discovery pass
+runs under a 45-second budget with a bounded issuer candidate list, so a
+misconfigured metadata host cannot stall the rest of the connect queue.
+
+First sign-in: ZeroClaw registers itself as a public PKCE client through RFC
+7591 dynamic registration when `oauth_client_id` is unset; if the server has
+no registration endpoint, set `oauth_client_id` to a client id you registered
+there by hand as a **public** (no-secret, PKCE) client with token-endpoint
+auth `none` (ZeroClaw never manages client secrets; the id is then used as-is
+and dynamic registration is skipped). It prints the authorization URL and also
+tries to open your browser; a failed browser launch is advisory only, the
+printed URL is the fallback by design. The callback is awaited on an
+ephemeral loopback port (`http://127.0.0.1:<port>/callback`, never a
+non-loopback listener), waiting up to 5 minutes. The callback must carry
+`state`; when the authorization server advertises RFC 9207 support, the
+response must also carry a matching `iss`. The exchanged grant is bound to the
+canonical resource URL (RFC 8707 `resource` is sent on every token request),
+so a token minted for one MCP server is never replayed at another.
+
+Sign-in only runs from an **interactive** ZeroClaw. The entry point that
+owns the human must declare the posture: the foreground `zeroclaw` run does,
+while daemon workers, the gateway, the channel orchestrator, cron, eval, ACP,
+delegated children, and streamed dashboard/RPC sessions never do, even when
+their process owns a terminal. The declaration must also be true in fact:
+both stdin and stderr attached to a terminal. Any assembly that fails either
+test never prints a URL, never binds a callback port, and fails a first
+sign-in with an actionable "connect once from an interactive session" error
+instead. Note in particular that `zeroclaw daemon` started in the foreground
+of a terminal is not interactive by this rule: its turns answer channel and
+dashboard traffic, so a sign-in attempted from one of them fails fast
+instead of holding that turn up to the 5-minute wait. For the first sign-in or after a grant expires permanently, stop the daemon that owns the instance's configuration and data directory. Run `zeroclaw agent` interactively with the same configuration and an agent that uses the MCP server, complete sign-in, and exit the CLI before starting the daemon again. The daemon can use the stored grant when connecting; a foreground CLI cannot acquire the same data-directory ownership while the daemon is running.
+
+Token lifecycle: tokens are refreshed proactively before expiry and once per
+401; a 401 challenge that advertises a different metadata location triggers
+one metadata re-discovery per server and process (RFC 9728 §5.2), later ones
+are treated as token noise. On the `http` transport the request is then retried exactly once when
+the method is safe to replay (`initialize`, `tools/list`, resource/prompt
+reads); a `tools/call`, and every POST on the `sse` transport (the request is
+bound to stream bookkeeping there), is never replayed: the call fails as a
+plain HTTP 401 error while the refreshed grant applies to your next call, so
+a mutation cannot run twice. A refresh response that omits
+`refresh_token` keeps the stored one (RFC 6749 §6). A terminal `invalid_grant`
+clears the stored grant and asks for a new sign-in. If the authorization
+server behind a stored grant changes (discovered issuer no longer matches the
+issuer that minted it), ZeroClaw drops the grant rather than sending its
+tokens to the new server. A stored profile written by a different sign-in is preserved by that verdict. If the new server minted the stored grant, ZeroClaw adopts it and can connect without asking you to sign in again. ZeroClaw does not call the
+authorization server's revocation endpoint (RFC 7009) when it drops or replaces
+a grant, so server-side sessions live out their own expiry; revoking at the
+provider always wins on the next call, and client-initiated revocation is a
+tracked follow-up.
+
+Storage: grants (access token, optional ID token, refresh token, client id,
+issuer, returned scope) live in the encrypted auth-profile store beside your
+`config.toml`, keyed per MCP resource, and never appear in logs or errors. OAuth **refuses to run** without
+encrypted secret storage: with `secrets.encrypt = false` the manager fails
+closed with an actionable message instead of persisting plaintext refresh
+tokens. While that sign-in exists every OTHER write to the profile store keeps
+its tokens sealed even if `secrets.encrypt` is turned off afterwards: pasting a
+provider token or logging out a different sign-in re-saves the same file, and a
+signed-in MCP grant is written back encrypted rather than dropped into
+plaintext. The requested `oauth_scopes` are sent verbatim; the scope string the
+AS returns is stored but not subset-checked, so the AS is the authority on
+what the token can do. A rotation the running daemon performs after you signed
+the same resource in at a DIFFERENT authorization server or with a different
+client (the CLI, for example) does not overwrite that sign-in: the stored
+profile is left exactly as the newer one wrote it, and the daemon keeps its own
+rotated token in memory. A newer sign-in at the SAME authorization server under
+the same client id is a newer token set for the same party, and a rotation of
+the older grant still replaces it.
+
+Security posture (all enforced before any token leaves): MCP OAuth URLs must
+use `https` except on loopback; discovery and metadata documents are fetched
+with redirects disabled, and with `oauth = true` transport redirects must
+stay on the configured origin (a bearer never rides a redirect, including a
+same-host plaintext downgrade); DNS answers run through the crate-wide SSRF guard:
+every answer must be globally routable unless the target's host is the
+configured MCP host itself, cloud-metadata addresses (the whole IPv4
+link-local band, the documented provider endpoints, and anything embedded
+under the well-known `64:ff9b::/96` or a declared `security.nat64_prefixes`
+translator) are refused in every case; the validated answers are then
+pinned, closing the resolve-then-connect rebinding window; a private or
+loopback target is trusted only when its host equals the configured MCP
+host (the loopback spellings `localhost`, `127.0.0.1`, and `::1` count as
+one identity). The confined-destination rule in the transport notes above
+applies to OAuth servers too, and with `oauth = true` the configured SSE
+URL must itself be scheme-safe (https, or loopback plaintext), so a
+compromised server cannot move your session headers or bearer to another
+host and cannot downgrade an OAuth token in transit. The MCP bearer rides
+only to the configured origin; sign-in traffic itself goes to the
+discovered authorization server, which may legitimately be a different
+host. A runtime
+HTTP proxy that would capture MCP traffic fails the connection closed rather
+than routing it around the DNS pin. `oauth` is authentication only: it does
+not change
+`mcp_bundles`, tool risk profiles, `allowed_tools` / `excluded_tools`,
+`auto_approve`, or `always_ask`.
+
+### Example: Silpo (personal-account MCP server)
+
+```toml
+secrets.encrypt = true
+
+[[mcp.servers]]
+name = "silpo"
+transport = "http"
+url = "https://mcp.silpo.ua/mcp"
+oauth = true
+oauth_scopes = ["mcp:tools"]
+
+[mcp_bundles.groceries]
+servers = ["silpo"]
+
+[agents.assistant]
+mcp_bundles = ["groceries"]
+```
+
+**Warning:** this server fronts a personal grocery account. Its tools expose
+personal data (addresses, order history, bonuses) and can mutate real state
+(checkout, payment, cart). Those mutations remain fully subject to the normal
+MCP capability and approval policy above: OAuth authenticates the connection,
+it does not auto-approve anything. This exact shape was exercised against a
+live Silpo account during development (interactive sign-in, encrypted grant
+reuse on the next start, and tool reads through a headless daemon); CI still
+exercises the flow against local mock servers only, so your first connection
+is live on your machine through the interactive sign-in above.
+
+### Trying the flow without a real server
+
+Any local OAuth-capable MCP server works as a smoke test, e.g. one served at
+`http://127.0.0.1:8000/mcp` (loopback is the one place plain `http` is
+allowed):
+
+```toml
+[[mcp.servers]]
+name = "localmock"
+transport = "http"
+url = "http://127.0.0.1:8000/mcp"
+oauth = true
+```
+
+With the daemon stopped, run `zeroclaw agent` interactively: sign-in starts when the server's transport
+connects (the bearer is fetched before `initialize`), typically at session
+start; complete the browser step (or paste the printed URL) and confirm the
+tool list resolves. Expected failure shapes:
+no authorization URL printed and no browser opened → you are not in an
+interactive session (both stdin and stderr must be TTYs; piping stderr into
+a log disables sign-in); the callback
+never arrives → an AS configured with a different redirect URI, or a personal
+firewall blocking loopback listens (wait times out after 5 minutes);
+`invalid_client` → the AS rejects dynamic registration, register a public
+(no-secret) client by hand and set `oauth_client_id`; a later 401 loop or
+`invalid_grant` → the
+stored grant was revoked server-side; the grant is cleared and a fresh sign-in
+is requested automatically. Changing the AS URL behind a stored grant likewise
+signs the server out by design. To sign out manually, delete the server's
+`mcp:oauth@…` profile from `auth-profiles.json` in the config directory while
+ZeroClaw is stopped.
+
+Aliases of one URL share one grant: the stored grant is keyed by the
+canonical MCP resource URL, not by `name`, so running two `[[mcp.servers]]`
+entries with the same URL (different names, different bundles) does not
+create per-user isolation; the second sign-in replaces the first
+account's tokens. Use a separate ZeroClaw instance or config directory per
+person until explicit credential slots or per-principal credentials exist.
+
 ## Top-level fields
 
 {{#config-fields mcp}}
 
 ## Deferred loading
 
-`mcp.deferred_loading` is `false` by default, so configured MCP tools are included in the model context eagerly. Set it to `true` to place only MCP tool **names** in the system prompt; the LLM calls the built-in `tool_search` tool to fetch a tool's full schema before invoking it. This keeps the initial context window small when a server exposes many tools.
+`mcp.deferred_loading` is `false` by default, so configured MCP tools are included in the model context eagerly. Set it to `true` to place only MCP tool **names** in the system prompt; the LLM calls the built-in `tool_search` tool to fetch a tool's full schema before invoking it. This keeps the initial context window small when a server exposes many tools. Activated tools stay in that list, so activating a tool does not change the system prompt; the list changes only when the admitted tool catalog or access policy changes.
 
 ## Security and approval
 
@@ -291,12 +735,62 @@ base64 into the model context. Instead it materializes the bytes under the
 session workspace `uploads/` directory (same shared helper and 10 MB limit as
 ACP inbound `resource.blob`) and redacts the blob from the model-facing tool output, replacing it
 with a `materialized` reference: a `[Document: …]` marker for
-non-image mimes, or the plain saved path for image mimes, with the
-image declared as an attachment on the tool result rather than
+other document mimes, or the plain saved path for images and supported MP4
+videos, with the visual media declared as an attachment on the tool result rather than
 written into the text as a marker. This is
 gated by content shape, not by tool name. Materialization does not auto-deliver
 the file to ACP clients; the agent still calls `deliver_file` when outbound
 delivery is needed. See [ACP `session/prompt` blob intake](../channels/acp.md#sessionprompt).
+
+An embedded resource explicitly declaring `mimeType: "video/mp4"` is saved
+with an `.mp4` extension and declared as a video attachment after its MP4
+container header is checked. MIME matching is case-insensitive and ignores
+parameters. The resource URI remains provenance; ZeroClaw does not fetch it.
+Missing or misleading filename extensions cannot change the saved media type.
+Other video formats keep document behavior. A malformed MP4 or Base64 payload
+is redacted with an unavailable notice, leaving sibling content intact. Videos
+share the existing 10 MiB per-file and aggregate budgets and 64-item result cap.
+
+The [Qwen provider](../providers/catalog.md) sends current-turn
+video attachments as `video_url` with a Base64 MP4 Data URL. It enforces its
+smaller service byte budget at dispatch. Native tool videos are relocated into
+a following user message with an external-output label tied to the originating
+tool-result ordinal. The `tool_result_image_policy` setting only affects images.
+For a native result with both an image and a video, `relocate` moves the image
+with the video, `image_url` leaves the image in the tool message, and `omit`
+drops the image with a notice. A video-only result keeps the tool content
+as a string under all three settings.
+
+Prompt-mode carriers use only their declared attachments. Marker examples
+in tool text remain literal. Videos remain available during
+later tool rounds of the same user turn and are omitted after the next user
+turn. Unsupported Qwen models receive an unavailable notice instead of a video
+part. Other providers continue their existing document/text behavior.
+
+The isolated tests capture provider HTTP requests for video-only and mixed
+image/video results under all three settings. They exercise MCP HTTP intake,
+the real tool wrapper, native and XML agent turns, and next-turn omission.
+
+```sh
+cargo test -p zeroclaw-runtime --features test-util --test mcp_video \
+  --config 'profile.test.package.zeroclaw-runtime.opt-level=1'
+```
+
+The command optimizes the runtime test code to reduce unwind table size.
+The macOS linker can still warn about the 16 MiB compact unwind limit.
+
+The opt-in ignored test `mcp_video_agent_to_real_qwen` uses the explicit
+`ZEROCLAW_TEST_QWEN_API_KEY`, `ZEROCLAW_TEST_QWEN_ENDPOINT`, and
+`ZEROCLAW_TEST_QWEN_VIDEO` environment variables. It runs an isolated MCP fixture
+and makes paid Qwen requests. Run it through the live test entry point:
+
+```sh
+cargo test -p zeroclaw-runtime --features test-util --test live \
+  --config 'profile.test.package.zeroclaw-runtime.opt-level=1' \
+  mcp_video_agent_to_real_qwen -- --ignored --nocapture
+```
+
+Ordinary tests do not contact a real model.
 
 The two other binary MCP content shapes are mapped as follows. A `type: "image"`
 item (base64 `data` + `mimeType`) is materialized the same way and its content

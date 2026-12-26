@@ -64,7 +64,11 @@ enum Cmd {
     /// Show translation statistics per locale
     Stats,
     /// Validate .po file format for all locales
-    Check,
+    Check {
+        /// Also check copyable examples before cutting a translation tag.
+        #[arg(long)]
+        release_examples: bool,
+    },
     /// Print space-separated locale codes from locales.toml (for CI use)
     Locales,
     /// Extract shared chrome layer into _shared directory
@@ -151,7 +155,7 @@ fn main() -> anyhow::Result<()> {
             batch,
         ),
         Cmd::Stats => cmd::mdbook::stats::run(),
-        Cmd::Check => cmd::mdbook::check::run(),
+        Cmd::Check { release_examples } => cmd::mdbook::check::run(release_examples),
         Cmd::Locales => {
             cmd::mdbook::build::print_locales();
             Ok(())

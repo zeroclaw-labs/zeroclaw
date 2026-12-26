@@ -20,7 +20,7 @@ For the build order, tracked-output rules, and drift checks that turn the typed 
 | Generated reference | `cargo mdbook refs` / `markdown-schema` | `docs/book/src/reference/config.md` at build time | Documentation only |
 | Bootstrap location | `ZEROCLAW_CONFIG_DIR`, `ZEROCLAW_DATA_DIR`, deprecated `ZEROCLAW_WORKSPACE` | Environment only | Before `Config` exists |
 | Schema-mirror overrides | `ZEROCLAW_<lowercase_path>` with `__` for dots | In-memory only | Each `Config::load_or_init()` |
-| Disk-only CLI config writes | Config and alias writes outside daemon-routed agent-alias paths, including authorization sections | `save_dirty()` to `config.toml` | Next load/reload unless the current command uses the new in-memory value |
+| Disk-only CLI config writes | Config and alias writes outside daemon-routed agent-alias paths | `save_dirty()` to `config.toml` | Next load/reload unless the current command uses the new in-memory value. A running daemon may commit authorization edits at save time; see [Saved vs applied](#saved-vs-applied) |
 | Daemon-routed CLI agent mutations | With `agent-runtime`, agent-targeting `config set` / `config init` and agent-alias create, rename, and delete | Daemon RPC (`config/*` and `agents/delete*`) while running; guarded disk writes when offline | The daemon coordinates the mutation; agent-targeting `config patch` refuses while the daemon owns config |
 | RPC and TUI config writes | `config/*` RPC methods used by zerocode | Admitted config commit: `save_dirty()` then publish | Published config pair and accepted authorization policy update before success; daemon-owned subsystems that need rebuilding still need reload |
 | Quickstart apply | Shared web, CLI, and zerocode apply path | Staged apply completed as a config commit (supervised surfaces) | Web and RPC can signal daemon reload; standalone CLI applies on next load/reload |
@@ -128,7 +128,15 @@ The daemon owns the long-lived subsystem graph: gateway, channel listeners,
 scheduler, MQTT listener, session wiring, memory backend, provider factories,
 and cost wiring. `POST /admin/reload` signals the daemon loop, which re-reads
 `config.toml` and re-instantiates those subsystems in the same process. The PID
-stays the same, but listeners briefly rebind.
+stays the same, but listeners briefly rebind. Before signalling, the HTTP
+endpoint strictly prepares and validates the on-disk config, including
+per-agent settings. A rejected request returns HTTP 400 without stopping the
+listeners, clearing the pending-reload flag, or rewriting the file. Fix the
+reported setting and retry. If preflight outlasts `gateway.request_timeout_secs`
+(for example, waiting for a secret resolver), the gateway returns HTTP 408
+without scheduling a reload. Once the resolver is responsive, retry. The supervisor still reads the file again after
+drain: do not edit it between an accepted request and the new gateway becoming
+ready. This preflight does not change cold-start recovery or other reload triggers.
 
 Gateway config writes call `persist_and_swap()`: validate the staged authorization
 policy, save to disk inside an admitted, serialized config commit, publish that
@@ -143,11 +151,18 @@ for connection revalidation and the separate pairing-token revocation boundary.
 The reload banner still tells the operator that channels, providers, scheduler,
 or other daemon-owned components may be running from the previous subsystem
 instance. Direct file edits, and CLI writes outside daemon-routed agent-alias
-paths (including authorization sections), do not use that in-process publication
+paths, do not use that in-process publication
 path: they take effect at the next load, reload, or restart. These disk-only CLI
 writes do not trigger a daemon reload after saving. With `agent-runtime`, supported
 agent-alias mutations use the running daemon's RPC; agent-targeting
 `config patch` refuses while the daemon owns config.
+
+Authorization sections (`[users]`, `[permission_profiles]`, `[oidc]`,
+`security.trust_daemon_uid`) are the exception: this configuration's running
+daemon commits a `zeroclaw config set` or `config patch` edit to them and
+publishes it at save time; when it does not, the CLI saves the file and
+reports the edit pending reload, or fails without saving. See
+[When authorization edits take effect](../security/authentication.md#when-authorization-edits-take-effect).
 
 Standalone `zeroclaw gateway start` has no daemon supervisor. Its reload
 endpoint returns a restart-required response because there is no outer daemon
@@ -178,12 +193,39 @@ The HTTP view contains daemon records only. RPC session records additionally req
 
 The ledger keeps the latest observed change or attempt for each path and target, not a durable event history or an inventory of every subsystem. Retention is bounded by `record_limit`; `truncated` reports eviction. A missing record is not application evidence. An unrelated edit does not relabel earlier acknowledgements with the latest revision. A new authority after full reload starts a new epoch with no recorded live-change acknowledgements. Clearing `pending_reload` or returning a healthy response cannot change application outcomes. This slice adds no watcher delivery or watcher-health claim.
 
+### Changing one agent's default model
+
+With the supervised daemon running, select a configured V4 provider profile
+for one agent. For example, if the installation already has an agent named
+`research` and a profile named `custom.local`, run the following command.
+
+```sh
+zeroclaw config set agents.research.model_provider custom.local
+```
+
+The CLI sends a single `config/set` request. An idle session that inherits
+the default can use the new profile immediately. A running session finishes
+on its admitted profile and adopts the latest saved choice between turns.
+An explicit session selection takes precedence. If a request is cancelled,
+the next prompt can finish the handoff before using the model.
+
+Check the session's record in RPC `config/status`. A successful save can
+leave a session `pending` until it installs the change and reports
+`applied_live`. A retry that saves the same value can advance the published
+revision while the record still identifies the original change.
+
+Each profile owns its endpoint and model ID. Two profiles can point to the
+same endpoint and serve different models. Editing the shared profile itself,
+changing routes or sending a batch can still return `SESSION_BUSY`. Direct
+file edits and dashboard writes follow their existing reload rules.
+
 ## Reload access
 
 Local reload is allowed from loopback. Remote reload requires both:
 
 1. `gateway.allow_remote_admin = true`
-2. pairing enabled and a valid paired bearer token
+2. pairing enabled and a valid unbound (shared-operator) paired bearer
+   token; a token bound to a roster user is refused
 
 Opting into remote admin while pairing is disabled is rejected rather than
 treated as anonymous remote reload access.
