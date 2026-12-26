@@ -590,6 +590,7 @@ async fn turn_prompt_skill_callable_names_follow_assembled_registry() {
     };
     let assembled =
         crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: "test",
             security: &security,

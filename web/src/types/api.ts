@@ -145,6 +145,8 @@ export interface CostSummary {
   monthly_cost_usd: number;
   total_tokens: number;
   request_count: number;
+  /** Ledger lines the gateway could not read; non-zero means totals may be low. */
+  rejected_records?: number;
   by_model: Record<string, ModelStats>;
   /** Per-agent rollup. Empty when `[cost].track_per_agent = false` or
    * when no records carry an agent_alias. */
@@ -158,7 +160,34 @@ export interface ModelStats {
   input_tokens: number;
   output_tokens: number;
   cached_input_tokens: number;
+  unpriced_tokens?: number;
   request_count: number;
+}
+
+export interface ModelSpend {
+  model: string;
+  cost_usd: number;
+}
+
+/** `period_models` on `GET /api/cost`: paid spend per model for the current UTC
+ * day and month, across all activity. Absent from the `?agent=` view. */
+export interface PeriodModelCosts {
+  daily: ModelSpend[];
+  monthly: ModelSpend[];
+}
+
+/** `conversation` on `GET /api/cost?conversation=<session_id>`: that chat's
+ * ledger totals, over all time. */
+export interface ConversationCostStats {
+  cost_usd: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  cache_creation_input_tokens: number;
+  total_tokens: number;
+  unpriced_tokens: number;
+  request_count: number;
+  by_model: Record<string, ModelStats>;
 }
 
 export interface AgentCostStats {
@@ -246,6 +275,8 @@ export interface SSEEvent {
 export interface WsMessage {
   type:
     | "message"
+    | "session_message"
+    | "turn_reset"
     | "chunk"
     | "chunk_reset"
     | "thinking"
@@ -260,9 +291,12 @@ export interface WsMessage {
     | "history_trimmed"
     | "safeguard_fallback"
     | "session_title"
+    | "codex_usage_status"
     | "aborted";
   content?: string;
   full_response?: string;
+  /** Refresh saved history after a persisted ACP replay or a failed reattached turn. */
+  replayed_completion?: boolean;
   name?: string;
   args?: any;
   output?: string;
@@ -293,6 +327,7 @@ export interface WsMessage {
   tool?: string;
   arguments_summary?: string;
   timeout_secs?: number;
+  approval_options?: ApprovalOption[];
   /** Daemon-owned permission to offer the persistent approval action. */
   allow_always?: boolean;
   dropped_messages?: number;
@@ -319,15 +354,52 @@ export interface WsMessage {
   /** Display-only retained-context estimate after a real trim; never measured usage. */
   context_input_tokens?: number;
   context_input_tokens_source?: string;
+  /** Whether this operator socket's active chat route supports Codex usage checks. */
+  codex_usage_available?: boolean;
+  /** Primary route of an operator socket's chat; absent from older daemons. */
+  active_route?: ActiveRouteMeta;
+  // Turn identity and usage (present on "done" frames; the `last_serving_*`
+  // pair also on an operator's "aborted" frame). `provider` is the turn-start
+  // ref; `provider_ref` and `model` name what served.
+  provider?: string;
+  provider_ref?: string;
+  model?: string;
+  last_serving_provider_ref?: string | null;
+  last_serving_model?: string | null;
+  tokens_used?: number | null;
+  cost_usd?: number | null;
+  usage_by_provider?: ProviderUsageEntry[];
 }
 
-export type ApprovalDecision = "approve" | "deny" | "always";
+export interface ActiveRouteMeta {
+  primary_provider_ref: string | null;
+  primary_model: string | null;
+  prompt_routed: boolean;
+}
+
+export interface ProviderUsageEntry {
+  provider_ref: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  cost_usd: number;
+}
+
+export type ApprovalDecision = "approve" | "deny" | "always" | `choice:${string}`;
+
+export interface ApprovalOption {
+  optionId: string;
+  name?: string;
+  kind?: string;
+}
 
 export interface PendingApproval {
   requestId: string;
   toolName: string;
   argumentsSummary: string;
   timeoutSecs: number;
+  options?: ApprovalOption[];
   /** False for required one-time session-prompt confirmations. */
   allowAlways: boolean;
   /** Wall-clock millis when the request arrived; used to compute remaining time. */

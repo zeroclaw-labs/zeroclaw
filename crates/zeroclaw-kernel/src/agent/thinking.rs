@@ -687,6 +687,16 @@ display = "updates"
     }
 
     #[test]
+    fn thinking_config_accepts_titles_display() {
+        let config: ThinkingConfig = toml::from_str(r#"display = "titles""#).unwrap();
+        assert_eq!(config.display, ThinkingDisplayMode::Titles);
+        assert_eq!(
+            config.display.to_display(),
+            Some(zeroclaw_api::model_provider::ThinkingDisplay::Titles)
+        );
+    }
+
+    #[test]
     fn thinking_config_default_level_deserializes() {
         let toml_str = "";
         let config: ThinkingConfig = toml::from_str(toml_str).unwrap();

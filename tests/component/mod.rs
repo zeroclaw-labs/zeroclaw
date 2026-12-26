@@ -28,6 +28,8 @@ mod cost_status_cli;
 #[cfg(feature = "agent-runtime")]
 mod cron_delivery_cli;
 mod cron_help_examples;
+#[cfg(all(feature = "agent-runtime", feature = "gateway", target_os = "linux"))]
+mod daemon_reload_address;
 mod daemon_startup_feedback;
 mod degraded_config_remediation;
 #[cfg(all(feature = "agent-runtime", feature = "gateway", target_os = "linux"))]
@@ -53,6 +55,8 @@ mod otel_dependency_feature_regression;
 mod plugin_feature_graph;
 mod provider_resolution;
 mod provider_schema;
+#[cfg(all(feature = "agent-runtime", unix))]
+mod quickstart_editor_cli;
 #[cfg(feature = "agent-runtime")]
 mod relay_claim_cli;
 mod reply_target_field_regression;

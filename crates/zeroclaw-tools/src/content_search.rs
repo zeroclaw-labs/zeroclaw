@@ -228,7 +228,7 @@ impl Tool for ContentSearchTool {
         // A de-verbatimized Windows path is safe to hand to legacy grep only
         // when it still identifies the exact path that passed authorization.
         // Otherwise use the internal backend, which opens the canonical path.
-        let backend = effective_search_backend(self.backend, &resolved_canon);
+        let backend = effective_search_backend(self.backend, &resolved_canon, &self.security);
 
         // --- Multiline check for non-ripgrep fallbacks ---
         if multiline && backend != SearchBackend::Ripgrep {
@@ -357,6 +357,11 @@ impl ContentSearchTool {
         context_after: usize,
         multiline: bool,
     ) -> Result<String, ToolResult> {
+        // Under a nested read denial ripgrep still recurses into denied
+        // subtrees, so its output is filtered per file by the policy before
+        // it is returned (see `effective_search_backend`).
+        let null_paths = backend == SearchBackend::Ripgrep
+            && self.security.has_nested_read_denial(resolved_canon);
         let mut cmd = match backend {
             SearchBackend::Ripgrep => build_rg_command(
                 pattern,
@@ -367,6 +372,7 @@ impl ContentSearchTool {
                 context_before,
                 context_after,
                 multiline,
+                null_paths,
             ),
             SearchBackend::Grep => build_grep_command(
                 pattern,
@@ -433,7 +439,16 @@ impl ContentSearchTool {
             });
         }
 
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        if null_paths {
+            Ok(filter_rg_output_by_policy(
+                &output.stdout,
+                output_mode,
+                resolved_canon,
+                &self.security,
+            ))
+        } else {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
     }
 }
 
@@ -518,11 +533,11 @@ fn visit_internal_search_path(
     let Ok(resolved) = std::fs::canonicalize(path) else {
         return Ok(());
     };
-    if !security.is_resolved_path_readable(&resolved) {
-        return Ok(());
-    }
 
     if resolved.is_file() {
+        if !security.is_resolved_path_readable(&resolved) {
+            return Ok(());
+        }
         if internal_include_matches(&resolved, workspace_canon, include) {
             search_internal_file(
                 &resolved,
@@ -543,6 +558,12 @@ fn visit_internal_search_path(
         return Ok(());
     }
 
+    // A directory the policy denies for reads is NOT pruned from the
+    // traversal: a MORE SPECIFIC allow root can re-permit a subtree beneath
+    // it (RFC 6996 read specificity), and direct file admission already
+    // works there. Descend and admit each entry by its own effective
+    // permission — the denied directory's own entries are still filtered by
+    // their per-entry checks below, so nothing denied is ever read.
     let Ok(entries) = std::fs::read_dir(&resolved) else {
         return Ok(());
     };
@@ -748,6 +769,7 @@ fn build_rg_command(
     context_before: usize,
     context_after: usize,
     multiline: bool,
+    null_paths: bool,
 ) -> std::process::Command {
     let mut cmd = std::process::Command::new("rg");
 
@@ -755,6 +777,11 @@ fn build_rg_command(
     cmd.arg("--no-heading");
     cmd.arg("--line-number");
     cmd.arg("--with-filename");
+    if null_paths {
+        // Terminate each file path with NUL so the policy filter reads the
+        // exact path; a `:` in a filename cannot shift the split.
+        cmd.arg("--null");
+    }
 
     match output_mode {
         "files_with_matches" => {
@@ -842,6 +869,88 @@ fn build_grep_command(
     cmd.arg(strip_verbatim_prefix(search_path).as_ref());
 
     cmd
+}
+
+/// Keep only the ripgrep output that belongs to files the canonical read
+/// policy admits. `raw` is the exact stdout of `rg --null`: every record
+/// starts with a pathname terminated by NUL (pathnames cannot contain NUL but
+/// can contain newlines), so records are parsed as bytes from the NUL, never
+/// by splitting lines first. A record is kept only when its pathname is valid
+/// UTF-8, lies under `search_root`, names an existing file and is readable
+/// under the policy; anything else is dropped, so the filter fails closed.
+/// Kept records are rewritten to the ordinary `path:N:text` /
+/// `path-N-text` / `path:count` form for `format_rg_output`.
+fn filter_rg_output_by_policy(
+    raw: &[u8],
+    output_mode: &str,
+    search_root: &Path,
+    security: &SecurityPolicy,
+) -> String {
+    let mut admitted: std::collections::HashMap<Vec<u8>, Option<String>> =
+        std::collections::HashMap::new();
+    let mut admit = |path: &[u8]| -> Option<String> {
+        admitted
+            .entry(path.to_vec())
+            .or_insert_with(|| {
+                let text = std::str::from_utf8(path).ok()?;
+                let candidate = Path::new(text);
+                let is_file = std::fs::symlink_metadata(candidate)
+                    .map(|meta| meta.is_file())
+                    .unwrap_or(false);
+                (candidate.is_absolute()
+                    && candidate.starts_with(search_root)
+                    && is_file
+                    && security.is_resolved_path_readable(candidate))
+                .then(|| text.to_string())
+            })
+            .clone()
+    };
+
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if output_mode != "files_with_matches" && rest.starts_with(b"--\n") {
+            // Context group separator. Pathnames are absolute, so a record
+            // never starts with `--`.
+            if out.last().is_some_and(|last| last != "--") {
+                out.push("--".to_string());
+            }
+            rest = &rest[3..];
+            continue;
+        }
+        let Some(nul) = rest.iter().position(|b| *b == 0) else {
+            break;
+        };
+        let path = &rest[..nul];
+        rest = &rest[nul + 1..];
+        if output_mode == "files_with_matches" {
+            if let Some(path) = admit(path) {
+                out.push(path);
+            }
+            continue;
+        }
+        let end = rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+        let tail = String::from_utf8_lossy(&rest[..end]).into_owned();
+        rest = rest.get(end + 1..).unwrap_or_default();
+        let Some(path) = admit(path) else {
+            continue;
+        };
+        if output_mode == "count" {
+            out.push(format!("{path}:{tail}"));
+            continue;
+        }
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        let separator = match tail.as_bytes().get(digits) {
+            Some(b':') => ':',
+            Some(b'-') => '-',
+            _ => continue,
+        };
+        out.push(format!("{path}{separator}{tail}"));
+    }
+    if out.last().is_some_and(|last| last == "--") {
+        out.pop();
+    }
+    out.join("\n")
 }
 
 fn format_rg_output(
@@ -1025,7 +1134,21 @@ fn strip_verbatim_prefix(path: &Path) -> std::borrow::Cow<'_, Path> {
     }
 }
 
-fn effective_search_backend(configured: SearchBackend, authorized_path: &Path) -> SearchBackend {
+fn effective_search_backend(
+    configured: SearchBackend,
+    authorized_path: &Path,
+    security: &SecurityPolicy,
+) -> SearchBackend {
+    // External backends authorize only `authorized_path` itself and then
+    // recurse without re-checking each returned file against the canonical
+    // read policy. Under a nested `deny_read`/forbidden entry, ripgrep stays
+    // in use with NUL-delimited paths and every output line is filtered by
+    // the policy (see `filter_rg_output_by_policy`), which keeps multiline
+    // search available. grep cannot delimit paths exactly, so it falls back
+    // to the internal backend, which checks every visited file individually.
+    if configured == SearchBackend::Grep && security.has_nested_read_denial(authorized_path) {
+        return SearchBackend::Internal;
+    }
     if configured == SearchBackend::Grep && !grep_plain_path_preserves_identity(authorized_path) {
         SearchBackend::Internal
     } else {
@@ -1376,6 +1499,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn content_search_descends_denied_dir_to_more_specific_allowed_subtree() {
+        // Read specificity in traversal: the denied `secret/` directory
+        // contains a subtree a MORE SPECIFIC allow root re-permits. The
+        // walk used to prune the whole denied directory, so the allowed
+        // subtree was unreachable even though direct file admission works.
+        // Descent must continue; each entry is still admitted by its own
+        // effective permission.
+        let workspace = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let secret = root.path().join("secret");
+        let public = secret.join("public");
+        std::fs::create_dir_all(&public).unwrap();
+        std::fs::write(public.join("found.rs"), "fn needle() {}\n").unwrap();
+        std::fs::write(secret.join("hidden.rs"), "fn needle() {}\n").unwrap();
+
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: workspace.path().to_path_buf(),
+            allowed_roots: vec![root.path().to_path_buf(), public.clone()],
+            forbidden_paths: vec![secret.to_string_lossy().into_owned()],
+            ..SecurityPolicy::default()
+        });
+        let tool = ContentSearchTool::new(security);
+
+        let result = tool
+            .execute(json!({
+                "pattern": "fn needle",
+                "path": root.path().to_string_lossy().to_string(),
+            }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        assert!(
+            result.output.contains("found.rs"),
+            "the more-specific allowed subtree under the denied directory must be reachable: {}",
+            result.output
+        );
+        assert!(
+            !result.output.contains("hidden.rs"),
+            "the denied directory's own files stay filtered: {}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
     async fn content_search_rejects_path_traversal() {
         let tool = ContentSearchTool::new(test_security(std::env::temp_dir()));
         let result = tool
@@ -1417,6 +1586,44 @@ mod tests {
         assert!(result.output.contains("legit.txt"));
         // The search runs in workspace, rg/grep may or may not follow symlinks,
         // but results are relativized — we mainly verify no crash
+    }
+
+    #[tokio::test]
+    async fn content_search_external_backend_hides_nested_denied_file() {
+        // Regression: the external (rg/grep) backend authorized only the
+        // requested root directory and then recursed without re-checking
+        // each returned file, so a nested `deny_read`/forbidden entry (here
+        // `secret/`) leaked matching content through a standard read tool.
+        // `effective_search_backend` now falls back to the internal backend
+        // whenever a nested denial exists under the search root, so this
+        // must find the public match but never surface the denied one even
+        // though the tool is configured to use `grep`.
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("public.txt"), "needle in public\n").unwrap();
+        std::fs::create_dir(dir.path().join("secret")).unwrap();
+        std::fs::write(dir.path().join("secret/token.txt"), "needle in secret\n").unwrap();
+
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: dir.path().to_path_buf(),
+            forbidden_paths: vec!["secret".to_string()],
+            ..SecurityPolicy::default()
+        });
+
+        let tool = ContentSearchTool::new_with_backend(security, SearchBackend::Grep);
+        let result = tool.execute(json!({"pattern": "needle"})).await.unwrap();
+
+        assert!(result.success, "expected success, got {result:?}");
+        assert!(
+            result.output.contains("public.txt"),
+            "public match must still be found: {}",
+            result.output
+        );
+        assert!(
+            !result.output.contains("token.txt") && !result.output.contains("in secret"),
+            "denied nested file must never appear in results: {}",
+            result.output
+        );
     }
 
     #[tokio::test]
@@ -1655,12 +1862,182 @@ mod tests {
     }
 
     #[test]
+    fn rg_policy_filter_drops_denied_files_in_every_output_mode() {
+        let dir = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join("private")).unwrap();
+        std::fs::write(root.join("private/s.txt"), "needle").unwrap();
+        std::fs::write(root.join("x.txt"), "b\nneedle").unwrap();
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: root.clone(),
+            forbidden_paths: vec![root.join("private").display().to_string()],
+            ..SecurityPolicy::default()
+        });
+        let denied = root.join("private/s.txt").display().to_string();
+        let allowed = root.join("x.txt").display().to_string();
+
+        let content =
+            format!("{denied}\x001:needle\n--\n{allowed}\x001-b\n{allowed}\x002:needle\n");
+        assert_eq!(
+            filter_rg_output_by_policy(content.as_bytes(), "content", &root, &security),
+            format!("{allowed}-1-b\n{allowed}:2:needle")
+        );
+
+        let files = format!("{denied}\x00{allowed}\x00");
+        assert_eq!(
+            filter_rg_output_by_policy(files.as_bytes(), "files_with_matches", &root, &security),
+            allowed
+        );
+
+        let count = format!("{denied}\x001\n{allowed}\x001\n");
+        assert_eq!(
+            filter_rg_output_by_policy(count.as_bytes(), "count", &root, &security),
+            format!("{allowed}:1")
+        );
+
+        // A line without the NUL path terminator is dropped, not guessed.
+        assert_eq!(
+            filter_rg_output_by_policy(
+                format!("{denied}:1:needle\n").as_bytes(),
+                "content",
+                &root,
+                &security
+            ),
+            ""
+        );
+
+        // A denied pathname containing a newline followed by an allowed-looking
+        // suffix is judged as the whole pathname, not the suffix.
+        let crafted = format!("{}/private/a\n{allowed}\x001:needle\n", root.display());
+        assert_eq!(
+            filter_rg_output_by_policy(crafted.as_bytes(), "content", &root, &security),
+            ""
+        );
+
+        // A pathname that is not valid UTF-8 is dropped rather than repaired.
+        let mut invalid = root.join("x").display().to_string().into_bytes();
+        invalid.extend_from_slice(b"\xff\x001:needle\n");
+        assert_eq!(
+            filter_rg_output_by_policy(&invalid, "content", &root, &security),
+            ""
+        );
+    }
+
+    #[tokio::test]
+    async fn search_does_not_return_files_under_a_nested_write_only_root() {
+        if which::which("rg").is_err() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let workspace = root.join("ws");
+        let data = root.join("data");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(data.join("drop")).unwrap();
+        std::fs::write(data.join("drop/s.txt"), "needle secret").unwrap();
+        std::fs::write(data.join("x.txt"), "needle public").unwrap();
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: workspace,
+            workspace_only: false,
+            forbidden_paths: vec![],
+            allowed_roots_write_only: vec![data.join("drop")],
+            ..SecurityPolicy::default()
+        });
+        assert!(!security.is_resolved_path_readable(&data.join("drop/s.txt")));
+        assert!(security.is_resolved_path_readable(&data.join("x.txt")));
+        let tool = ContentSearchTool::new(security);
+
+        let result = tool
+            .execute(json!({"pattern": "needle", "path": data.display().to_string()}))
+            .await
+            .unwrap();
+
+        let output = format!("{result:?}");
+        assert!(
+            !output.contains("secret"),
+            "write-only content leaked: {output}"
+        );
+        assert!(output.contains("x.txt"), "readable match missing: {output}");
+    }
+
+    #[tokio::test]
+    async fn relative_search_under_a_deeper_allow_passes_the_registered_wrapper() {
+        let dir = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("private/public")).unwrap();
+        std::fs::write(root.join("private/public/x.txt"), "needle public").unwrap();
+        std::fs::write(root.join("private/s.txt"), "needle secret").unwrap();
+        let mut profile = zeroclaw_config::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.allow_read = Some(vec![".".into(), "private/public".into()]);
+        profile.sandbox_policy.deny_read = Some(vec!["private".into()]);
+        let security = Arc::new(SecurityPolicy::from_risk_profile(&profile, &root));
+        let tool = crate::wrappers::PathGuardedTool::new(
+            ContentSearchTool::new(security.clone()),
+            security,
+            crate::wrappers::PathAccessMode::Legacy,
+        );
+
+        let result = tool
+            .execute(json!({"pattern": "needle", "path": "private/public"}))
+            .await
+            .unwrap();
+
+        assert!(result.success, "search refused: {:?}", result.error);
+        let output = format!("{result:?}");
+        assert!(output.contains("x.txt"), "allowed match missing: {output}");
+        assert!(
+            !output.contains("secret"),
+            "denied content leaked: {output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn multiline_search_stays_available_under_a_nested_read_denial() {
+        if which::which("rg").is_err() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join("private")).unwrap();
+        std::fs::write(root.join("private/s.txt"), "alpha\nbeta secret").unwrap();
+        std::fs::write(root.join("x.txt"), "alpha\nbeta public").unwrap();
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: root.clone(),
+            forbidden_paths: vec![root.join("private").display().to_string()],
+            ..SecurityPolicy::default()
+        });
+        let tool = ContentSearchTool::new(security);
+
+        let result = tool
+            .execute(json!({"pattern": "alpha\\nbeta", "multiline": true}))
+            .await
+            .unwrap();
+
+        assert!(
+            result.success,
+            "multiline search failed: {:?}",
+            result.error
+        );
+        let output = format!("{result:?}");
+        assert!(output.contains("x.txt"), "allowed match missing: {output}");
+        assert!(
+            !output.contains("secret"),
+            "denied content leaked: {output}"
+        );
+        assert!(!output.contains("s.txt"), "denied file listed: {output}");
+    }
+
+    #[test]
     fn grep_backend_accepts_plain_canonical_path() {
         let dir = TempDir::new().unwrap();
         let authorized = std::fs::canonicalize(dir.path()).unwrap();
+        let security = test_security(authorized.clone());
 
         assert_eq!(
-            effective_search_backend(SearchBackend::Grep, &authorized),
+            effective_search_backend(SearchBackend::Grep, &authorized, &security),
             SearchBackend::Grep
         );
     }
@@ -1673,8 +2050,9 @@ mod tests {
         let tricky = root.join(".. ");
         std::fs::create_dir(&tricky).unwrap();
         let authorized = std::fs::canonicalize(&tricky).unwrap();
+        let security = test_security(root.clone());
 
-        let backend = effective_search_backend(SearchBackend::Grep, &authorized);
+        let backend = effective_search_backend(SearchBackend::Grep, &authorized, &security);
         std::fs::remove_dir(&tricky).unwrap();
 
         assert_eq!(backend, SearchBackend::Internal);
@@ -1698,8 +2076,9 @@ mod tests {
             std::fs::create_dir(&long_path).unwrap();
         }
         let authorized = std::fs::canonicalize(&long_path).unwrap();
+        let security = test_security(root.clone());
 
-        let backend = effective_search_backend(SearchBackend::Grep, &authorized);
+        let backend = effective_search_backend(SearchBackend::Grep, &authorized, &security);
         std::fs::remove_dir_all(&root).unwrap();
 
         assert_eq!(backend, SearchBackend::Internal);
