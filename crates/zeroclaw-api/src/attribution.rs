@@ -116,6 +116,7 @@ pub enum ChannelKind {
     Notion,
     Qq,
     Reddit,
+    Sendblue,
     Signal,
     Slack,
     Telegram,
@@ -385,6 +386,7 @@ pub enum MemoryKind {
     AgentScoped,
     Qdrant,
     Postgres,
+    Mariadb,
     None,
     Plugin,
 }

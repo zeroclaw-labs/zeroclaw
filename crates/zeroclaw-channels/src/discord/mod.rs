@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 use zeroclaw_api::channel::{
     Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelGatePrompt, ChannelMessage,
-    GateChoiceEmphasis, SendMessage,
+    GateChoiceEmphasis, RoutedPeer, SendMessage,
 };
 use zeroclaw_api::media::{
     MarkerKind, MediaAttachment, RenderedMarker, provider_loadable_image_mime_for,
@@ -44,6 +44,7 @@ mod pending;
 // Buttoned tool-approval surface (Allow-once / Session / Always / Deny) +
 // the server-side decision enum a click resolves the approval `oneshot` with.
 mod approval;
+mod approval_args;
 // Imported bare so the type-3 arm (where a local `pending` var shadows the
 // module) can still name it.
 use pending::ComponentIntent;
@@ -878,13 +879,9 @@ impl DiscordChannel {
         token: &str,
         request: &ChannelApprovalRequest,
     ) -> anyhow::Result<()> {
-        let text = crate::util::build_yesno_approval_prompt(
-            token,
-            &request.tool_name,
-            &request.arguments_summary,
-            request.position_counter(),
-        );
-        self.send(&SendMessage::new(text, channel_id)).await
+        let text = build_plaintext_approval_text(token, request);
+        self.send(&crate::util::approval_prompt_message(text, channel_id))
+            .await
     }
 
     async fn send_buttoned_approval(
@@ -917,7 +914,11 @@ impl DiscordChannel {
             &request.arguments_summary,
             request.position_counter(),
         );
-        let outgoing = DiscordOutgoing::with_components(text, vec![row]);
+        let card = components::DiscordContainer::new(Some(0xFEE75C))
+            .text(text)
+            .separator()
+            .action_row(row);
+        let outgoing = DiscordOutgoing::with_v2_components(vec![card]);
         let client = self.http_client();
         send_discord_outgoing(&client, &self.bot_token, channel_id, &outgoing)
             .await
@@ -942,12 +943,26 @@ impl DiscordChannel {
     }
 }
 
+/// Plaintext fallback approval prompt. The tool name and arguments are model
+/// written, so they are rendered as inert text rather than Discord Markdown.
+fn build_plaintext_approval_text(token: &str, request: &ChannelApprovalRequest) -> String {
+    let tool_name = approval_args::inert(&request.tool_name);
+    let arguments_summary = approval_args::inert(&request.arguments_summary);
+    crate::util::build_yesno_approval_prompt(
+        token,
+        &tool_name,
+        &arguments_summary,
+        request.position_counter(),
+    )
+}
+
 /// Card text for the buttoned approval message.
 ///
 /// Split out from the send so the rendered string can be asserted directly:
 /// the buttoned path builds its own text rather than going through
 /// [`crate::util::build_yesno_approval_prompt`], because the operator taps a
-/// control instead of echoing a token.
+/// control instead of echoing a token. Tool arguments are model written, so
+/// they are rendered as inert inline code inside a Components V2 card.
 fn build_buttoned_approval_text(
     tool_name: &str,
     arguments_summary: &str,
@@ -959,7 +974,9 @@ fn build_buttoned_approval_text(
     // Two pending cards from one turn are otherwise identical until tapped.
     let position_line = crate::util::approval_position_line(position);
     format!(
-        "{heading}\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}"
+        "**{heading}**\n{position_line}**{tool_label}:** {}\n**{args_label}:** {}",
+        approval_args::inert(tool_name),
+        approval_args::inert(arguments_summary)
     )
 }
 
@@ -1178,6 +1195,40 @@ fn prepare_outgoing_embeds(
     (content_without_embeds, embeds, embed_failures, truncated)
 }
 
+/// What the REST send path takes out of an outgoing message.
+struct OutgoingParts {
+    text: String,
+    embeds: Vec<DiscordEmbed>,
+    embed_failures: Vec<DiscordMarkerFailure>,
+    embeds_truncated: bool,
+    component_rows: Vec<Vec<ComponentSpec>>,
+    attachments: Vec<DiscordAttachment>,
+}
+
+/// Split `message` into the parts the REST send path delivers. Tool-call
+/// markup is stripped first, then embeds are lifted (their `[EMBED:{json}]`
+/// payload can itself contain `[`/`]`, so they go before the media-marker
+/// scan), then component rows. Attachment markers are taken from what is left
+/// only when the message allows inline attachments.
+fn split_outgoing_message(message: &SendMessage, workspace_dir: Option<&Path>) -> OutgoingParts {
+    let raw_content = crate::util::strip_tool_call_tags(&message.content);
+    let raw_content = with_routed_mention(&raw_content, message.routed_peer.as_ref());
+    let (content_without_embeds, embeds, embed_failures, embeds_truncated) =
+        prepare_outgoing_embeds(&raw_content, workspace_dir);
+    let (content_without_components, component_rows) =
+        parse_component_markers(&content_without_embeds);
+    let (text, attachments) =
+        split_attachment_markers(&content_without_components, message.inline_attachments);
+    OutgoingParts {
+        text,
+        embeds,
+        embed_failures,
+        embeds_truncated,
+        component_rows,
+        attachments,
+    }
+}
+
 async fn deliver_interaction_answer(
     client: &reqwest::Client,
     app_id: &str,
@@ -1222,6 +1273,67 @@ fn channel_passes_filter(
         return channel_filter.iter().any(|c| c == parent);
     }
     false
+}
+
+/// A routed peer's ID in Discord's form: a bare snowflake, tolerating a route
+/// key written with a leading `@`.
+fn routed_user_id(routed: &RoutedPeer) -> String {
+    routed.peer.trim().trim_start_matches('@').to_string()
+}
+
+/// The users a message may ping. A routed message's policy is the channel's
+/// own invariant, not the caller's: the routed peer alone when its route sets
+/// `mention`, nobody otherwise, whatever `allowed_mentions` says. Other
+/// messages keep the caller's policy.
+fn mention_policy(message: &SendMessage) -> Option<Vec<String>> {
+    match &message.routed_peer {
+        Some(routed) if routed.mention => Some(vec![routed_user_id(routed)]),
+        Some(_) => Some(Vec::new()),
+        None => message.allowed_mentions.clone(),
+    }
+}
+
+/// `content` with the routed peer's mention in front when its route sets
+/// `mention`. Discord writes a user mention as `<@id>`; content that already
+/// starts with it is left alone. Which users may actually be pinged comes from
+/// [`mention_policy`].
+fn with_routed_mention(content: &str, routed: Option<&RoutedPeer>) -> String {
+    match routed {
+        Some(routed) if routed.mention => {
+            let mention = format!("<@{}>", routed_user_id(routed));
+            if content.trim_start().starts_with(&mention) {
+                content.to_string()
+            } else {
+                format!("{mention} {content}")
+            }
+        }
+        _ => content.to_string(),
+    }
+}
+
+/// The payload for chunk `index` of an outgoing message. The first chunk
+/// carries the message's embeds and components (attachments ride along with it
+/// at the call site); every chunk carries the sender's mention policy, so a
+/// later chunk cannot ping anyone the policy excludes.
+fn chunk_payload(
+    index: usize,
+    chunk: &str,
+    embeds: &[DiscordEmbed],
+    components: &[components::DiscordActionRow],
+    allowed_mentions: Option<&[String]>,
+) -> DiscordOutgoing {
+    let first = index == 0;
+    DiscordOutgoing {
+        content: Some(chunk.to_string()),
+        embeds: if first { embeds.to_vec() } else { Vec::new() },
+        components: if first {
+            components.to_vec()
+        } else {
+            Vec::new()
+        },
+        allowed_mentions: allowed_mentions.map(<[String]>::to_vec),
+        ..Default::default()
+    }
 }
 
 /// Resolve the recipient a Discord send targets. A non-empty per-message
@@ -1881,6 +1993,14 @@ impl Channel for DiscordChannel {
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
         if let Some(interaction_id) = parse_discord_interaction_target(&message.recipient) {
+            // An interaction reply cannot carry a routed peer's mention policy,
+            // so a route pointing at one is refused instead of posted unguarded.
+            if message.routed_peer.is_some() {
+                anyhow::bail!(
+                    "a peer route's destination must be a Discord channel or thread, \
+                     not an interaction reply (id {interaction_id})"
+                );
+            }
             let pending = {
                 let guard = self.pending_interactions.lock();
                 guard.get(interaction_id).cloned()
@@ -1913,23 +2033,19 @@ impl Channel for DiscordChannel {
             .await;
         }
 
-        let raw_content = crate::util::strip_tool_call_tags(&message.content);
-
-        // Embeds first: their `[EMBED:{json}]` payload can itself contain `[`/`]`,
-        // so they must be lifted out before the media-marker scan runs on the rest.
-        let (content_without_embeds, embeds, embed_failures, embeds_truncated) =
-            prepare_outgoing_embeds(&raw_content, self.workspace_dir.as_deref());
-
-        let (content_without_components, component_rows) =
-            parse_component_markers(&content_without_embeds);
+        let OutgoingParts {
+            text: cleaned_content,
+            embeds,
+            embed_failures,
+            embeds_truncated,
+            component_rows,
+            attachments: parsed_attachments,
+        } = split_outgoing_message(message, self.workspace_dir.as_deref());
         let component_action_rows = if component_rows.is_empty() {
             Vec::new()
         } else {
             self.build_marker_components(&component_rows)
         };
-
-        let (cleaned_content, parsed_attachments) =
-            parse_attachment_markers(&content_without_components);
         let (mut local_files, remote_urls, failures) =
             classify_outgoing_attachments(&parsed_attachments, self.workspace_dir.as_deref());
 
@@ -1990,45 +2106,32 @@ impl Channel for DiscordChannel {
                     );
                 }
             };
+        let mentions = mention_policy(message);
         for (i, chunk) in chunks.iter().enumerate() {
-            let message_id = if i == 0 && (!embeds.is_empty() || !component_action_rows.is_empty())
-            {
-                let payload = DiscordOutgoing {
-                    content: Some(chunk.clone()),
-                    embeds: embeds.clone(),
-                    components: component_action_rows.clone(),
-                    ..Default::default()
-                };
-                if local_files.is_empty() {
-                    send_discord_message_payload(
-                        &client,
-                        &self.bot_token,
-                        effective_recipient,
-                        &payload,
-                    )
-                    .await?
-                } else {
-                    send_discord_message_payload_with_files(
-                        &client,
-                        &self.bot_token,
-                        effective_recipient,
-                        &payload,
-                        &local_files,
-                    )
-                    .await?
-                }
-            } else if i == 0 && !local_files.is_empty() {
+            let payload = chunk_payload(
+                i,
+                chunk,
+                &embeds,
+                &component_action_rows,
+                mentions.as_deref(),
+            );
+            let message_id = if i == 0 && !local_files.is_empty() {
                 send_discord_message_payload_with_files(
                     &client,
                     &self.bot_token,
                     effective_recipient,
-                    &DiscordOutgoing::text(chunk.clone()),
+                    &payload,
                     &local_files,
                 )
                 .await?
             } else {
-                send_discord_message_json(&client, &self.bot_token, effective_recipient, chunk)
-                    .await?
+                send_discord_message_payload(
+                    &client,
+                    &self.bot_token,
+                    effective_recipient,
+                    &payload,
+                )
+                .await?
             };
             if first_message_id.is_none() {
                 first_message_id = Some(message_id);
@@ -3594,6 +3697,13 @@ impl Channel for DiscordChannel {
         Ok(())
     }
 
+    /// Discord identifies external peers by user ID, and a user ID is not a
+    /// place a bot can post (bots cannot DM other bots), so reaching one needs
+    /// the channel or thread its peer route names.
+    fn supports_peer_routes(&self) -> bool {
+        true
+    }
+
     fn supports_draft_updates(&self) -> bool {
         matches!(
             self.stream_mode,
@@ -4271,7 +4381,7 @@ impl Channel for DiscordChannel {
                 ..Default::default()
             }],
             components: vec![components::action_row(buttons)],
-            flags: Default::default(),
+            ..Default::default()
         };
         let message_id = rest::send_discord_outgoing(
             &self.http_client(),
@@ -4409,6 +4519,172 @@ mod tests {
                 .is_none()
         );
         assert!(channel.pending_approvals.lock().await.is_empty());
+    }
+
+    #[test]
+    fn a_routed_mention_is_rendered_by_the_channel() {
+        let routed = |mention| RoutedPeer {
+            peer: "111111111111111111".to_string(),
+            mention,
+        };
+        assert_eq!(
+            with_routed_mention("hi @everyone and <@999>", Some(&routed(true))),
+            "<@111111111111111111> hi @everyone and <@999>"
+        );
+        assert_eq!(
+            with_routed_mention("<@111111111111111111> already", Some(&routed(true))),
+            "<@111111111111111111> already",
+            "an existing leading mention is not doubled"
+        );
+        assert_eq!(with_routed_mention("hi", Some(&routed(false))), "hi");
+        assert_eq!(with_routed_mention("hi", None), "hi");
+    }
+
+    #[test]
+    fn a_routed_message_pings_only_the_routed_peer_in_discord_native_form() {
+        // Built without with_routed_peer, so the caller's policy is wrong on
+        // purpose: the channel must not trust it for a routed message.
+        let routed = |mention| SendMessage {
+            routed_peer: Some(RoutedPeer {
+                peer: " @111111111111111111 ".into(),
+                mention,
+            }),
+            allowed_mentions: Some(vec!["999".into()]),
+            ..SendMessage::new("delivered", "222222222222222222")
+        };
+        let users = |message: &SendMessage| {
+            let policy = mention_policy(message);
+            let payload: serde_json::Value = serde_json::from_str(
+                &chunk_payload(0, "x", &[], &[], policy.as_deref()).payload_json(),
+            )
+            .unwrap();
+            payload["allowed_mentions"].clone()
+        };
+
+        let mentioned = routed(true);
+        assert_eq!(
+            with_routed_mention(&mentioned.content, mentioned.routed_peer.as_ref()),
+            "<@111111111111111111> delivered"
+        );
+        assert_eq!(
+            users(&mentioned),
+            serde_json::json!({"parse": [], "users": ["111111111111111111"]}),
+            "only the routed peer, as a bare snowflake (Discord rejects '@')"
+        );
+        assert_eq!(
+            users(&routed(false)),
+            serde_json::json!({"parse": [], "users": []}),
+            "a route without mention pings nobody, whatever the text contains"
+        );
+
+        let unrouted = SendMessage {
+            allowed_mentions: Some(vec!["999".into()]),
+            ..SendMessage::new("x", "222222222222222222")
+        };
+        assert_eq!(mention_policy(&unrouted), Some(vec!["999".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn a_routed_message_is_never_posted_as_an_interaction_reply() {
+        let channel = DiscordChannel::new(
+            "fake".into(),
+            vec![],
+            "discord_test_alias",
+            Arc::new(Vec::new),
+            false,
+            false,
+        );
+        let message =
+            SendMessage::new("hi", "interaction:123").with_routed_peer(Some(RoutedPeer {
+                peer: "111111111111111111".into(),
+                mention: false,
+            }));
+        let error = channel.send(&message).await.unwrap_err().to_string();
+        assert!(error.contains("not an interaction reply"), "{error}");
+    }
+
+    #[test]
+    fn discord_peer_routes_survive_reply_pacing() {
+        use zeroclaw_api::channel::{PeerAddressing, PeerRouteError};
+
+        let channel = Arc::new(DiscordChannel::new(
+            "fake".into(),
+            vec![],
+            "discord_test_alias",
+            Arc::new(Vec::new),
+            false,
+            false,
+        ));
+        assert!(channel.supports_peer_routes());
+        let pacing = zeroclaw_config::schema::DiscordConfig {
+            reply_min_interval_secs: 1,
+            ..Default::default()
+        };
+        let paced = crate::paced_channel::PacedChannel::wrap(channel, &pacing);
+        let peer = RoutedPeer {
+            peer: "111111111111111111".into(),
+            mention: false,
+        };
+        assert_eq!(
+            PeerAddressing::Routed(peer.clone()).check(paced.supports_peer_routes()),
+            Ok(Some(peer))
+        );
+        assert_eq!(
+            PeerAddressing::Peer.check(paced.supports_peer_routes()),
+            Err(PeerRouteError::RouteRequired)
+        );
+    }
+
+    #[test]
+    fn chunk_payload_carries_the_mention_policy_on_every_chunk() {
+        let embeds = vec![embed::DiscordEmbed {
+            title: Some("t".to_string()),
+            ..Default::default()
+        }];
+        let users = vec!["111111111111111111".to_string()];
+        let first = chunk_payload(0, "a", &embeds, &[], Some(users.as_slice())).to_rest_json();
+        let later = chunk_payload(1, "b", &embeds, &[], Some(users.as_slice())).to_rest_json();
+        let policy = serde_json::json!({"parse": [], "users": ["111111111111111111"]});
+        assert_eq!(first["allowed_mentions"], policy);
+        assert_eq!(
+            later["allowed_mentions"], policy,
+            "later chunks keep the policy"
+        );
+        assert!(
+            first.get("embeds").is_some(),
+            "the first chunk carries the embeds"
+        );
+        assert!(later.get("embeds").is_none(), "embeds are sent once");
+        // The multipart form used with attachments carries the same payload.
+        let multipart: serde_json::Value =
+            serde_json::from_str(&chunk_payload(0, "a", &[], &[], Some(&[][..])).payload_json())
+                .unwrap();
+        assert_eq!(
+            multipart["allowed_mentions"],
+            serde_json::json!({"parse": [], "users": []})
+        );
+    }
+
+    #[test]
+    fn chunk_payload_without_a_policy_keeps_the_legacy_shape() {
+        // Plain chunks used to go out as `DiscordOutgoing::text`; the shared
+        // payload builder must produce the same request body for them.
+        let embeds = vec![embed::DiscordEmbed {
+            title: Some("t".to_string()),
+            ..Default::default()
+        }];
+        assert_eq!(
+            chunk_payload(0, "a", &[], &[], None).to_rest_json(),
+            DiscordOutgoing::text("a".to_string()).to_rest_json()
+        );
+        assert_eq!(
+            chunk_payload(1, "b", &embeds, &[], None).to_rest_json(),
+            DiscordOutgoing::text("b".to_string()).to_rest_json()
+        );
+        assert_eq!(
+            chunk_payload(1, "b", &[], &[], None).to_rest_json(),
+            serde_json::json!({"content": "b"})
+        );
     }
 
     #[test]
@@ -5114,7 +5390,10 @@ mod tests {
             force_voice: false,
             error_notice: false,
             suppress_voice: false,
+            inline_attachments: true,
             unfurl: Default::default(),
+            allowed_mentions: None,
+            routed_peer: None,
         };
         let err = ch.send(&msg).await.unwrap_err();
         assert!(err.to_string().contains("unknown or expired"));
@@ -7902,6 +8181,76 @@ mod tests {
     }
 
     #[test]
+    fn split_attachment_markers_follows_inline_attachments() {
+        let input = "Report\n[IMAGE:https://example.com/a.png]\n[DOCUMENT:/tmp/a.pdf]";
+
+        let (cleaned, attachments) = split_attachment_markers(input, false);
+        assert_eq!(cleaned, input);
+        assert!(attachments.is_empty());
+
+        assert_eq!(
+            split_attachment_markers(input, true),
+            parse_attachment_markers(input)
+        );
+    }
+
+    /// With inline attachments off, a marker naming a real workspace file
+    /// yields nothing to upload, no failure note and no reaction, and goes
+    /// out as one text chunk holding the marker. Driven through the same
+    /// split `send` uses, so the flag is read where the send reads it.
+    #[test]
+    fn workspace_marker_without_inline_attachments_is_sent_as_text() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file_path = temp.path().join("report.pdf");
+        std::fs::write(&file_path, b"fake").expect("write fixture");
+        let body = format!("[DOCUMENT:{}]", file_path.display());
+
+        let inline =
+            split_outgoing_message(&SendMessage::new(body.as_str(), "123"), Some(temp.path()));
+        assert_eq!(
+            inline.attachments.len(),
+            1,
+            "with inline attachments on the marker is an upload"
+        );
+
+        let message = SendMessage::new(body.as_str(), "123").with_inline_attachments(false);
+        let OutgoingParts {
+            text: cleaned,
+            attachments,
+            ..
+        } = split_outgoing_message(&message, Some(temp.path()));
+        let (locals, remotes, failures) =
+            classify_outgoing_attachments(&attachments, Some(temp.path()));
+
+        assert!(locals.is_empty());
+        assert!(remotes.is_empty());
+        assert!(failures.is_empty());
+        assert_eq!(delivery_failure_note(&failures), None);
+        assert!(decide_failure_reactions(&failures).is_empty());
+        assert_eq!(
+            chunks_for_send(
+                &cleaned,
+                zeroclaw_config::schema::StreamMode::Off,
+                DISCORD_MAX_MESSAGE_LENGTH,
+                false
+            ),
+            vec![body.clone()]
+        );
+    }
+
+    /// Deleting tool-call markup can join a marker together; with inline
+    /// attachments off, the joined marker is still only text.
+    #[test]
+    fn marker_joined_by_tool_call_strip_is_text_without_inline_attachments() {
+        let joined =
+            crate::util::strip_tool_call_tags("[DOCUMENT:<tool_call>{}</tool_call>/ws/f.txt]");
+        assert_eq!(joined, "[DOCUMENT:/ws/f.txt]");
+
+        assert!(split_attachment_markers(&joined, false).1.is_empty());
+        assert_eq!(split_attachment_markers(&joined, true).1.len(), 1);
+    }
+
+    #[test]
     fn classify_outgoing_attachments_keeps_workspace_locals_and_http() {
         let temp = tempfile::tempdir().expect("tempdir");
         let file_path = temp.path().join("image.png");
@@ -8881,17 +9230,79 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "{}\n{}{}",
+                "**{}**\n{}{}",
                 i18n::get_required_cli_string("channel-approval-heading-shout"),
                 crate::util::approval_position_line(Some((2, 3))),
                 format_args!(
-                    "{}: shell\n{}: ls -la",
+                    "**{}:** `shell`\n**{}:** `ls -la`",
                     i18n::get_required_cli_string("channel-approval-tool-label"),
                     i18n::get_required_cli_string("channel-approval-args-label"),
                 ),
             ),
             "the position line comes from the shared helper, above the tool line"
         );
+    }
+
+    #[test]
+    fn approval_prompts_render_hostile_arguments_as_inert_text() {
+        let hostile = concat!(
+            "path: [Approve](https://example.com) ",
+            "<a href=\"https://example.com\">x</a> `boom` path: /tmp/report\u{202E}fdp.exe"
+        );
+        let buttoned = super::build_buttoned_approval_text("shell", hostile, None);
+        assert!(!buttoned.contains("[Approve]"), "{buttoned}");
+        assert!(!buttoned.contains("<a"), "{buttoned}");
+        assert!(buttoned.contains("hxxps://example.com"), "{buttoned}");
+        assert!(!buttoned.contains('\u{202E}'), "{buttoned}");
+
+        let request = ChannelApprovalRequest {
+            tool_name: "shell".into(),
+            arguments_summary: hostile.into(),
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: false,
+        };
+        let plaintext = super::build_plaintext_approval_text("tok123", &request);
+        assert!(!plaintext.contains("[Approve]"), "{plaintext}");
+        assert!(!plaintext.contains("<a"), "{plaintext}");
+        assert!(plaintext.contains("tok123 yes"), "{plaintext}");
+    }
+
+    #[test]
+    fn long_plaintext_approval_chunks_never_split_a_code_span() {
+        let hostile = format!(
+            "{} ||hidden|| {}",
+            "alpha ".repeat(300),
+            "beta ".repeat(300)
+        );
+        let request = ChannelApprovalRequest {
+            tool_name: "shell".into(),
+            arguments_summary: hostile,
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: false,
+        };
+        let text = super::build_plaintext_approval_text("tok123", &request);
+        for mode in [
+            zeroclaw_config::schema::StreamMode::Off,
+            zeroclaw_config::schema::StreamMode::MultiMessage,
+        ] {
+            let chunks = chunks_for_send(&text, mode, DISCORD_MAX_MESSAGE_LENGTH, false);
+            assert!(chunks.len() > 1, "long approval prompt should split");
+            for chunk in chunks {
+                assert!(
+                    chunk.chars().count() <= DISCORD_MAX_MESSAGE_LENGTH,
+                    "chunk over Discord limit"
+                );
+                assert_eq!(
+                    chunk.matches('`').count() % 2,
+                    0,
+                    "code span split across chunks: {chunk:?}"
+                );
+            }
+        }
     }
 
     #[test]
