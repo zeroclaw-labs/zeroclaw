@@ -2105,6 +2105,8 @@ rpc-auth-pairing-revoked = Pairing token revoked: re-pair and re-initialize
 cron-agent-job-failed = The scheduled task could not be completed. Please try again or ask an administrator to check the logs.
 
 # Principal-owned delegation
+delegate-session-prompt-background-forbidden = A turn started by sessions_prompt cannot delegate work in the background.
+delegate-session-prompt-budget-unavailable = Cannot delegate because the originating session’s execution budget is unavailable.
 delegate-owned-background-unavailable = Background delegation and task management are unavailable in principal-owned sessions until task results enforce principal ownership. Use synchronous delegation instead.
 
 # Atomic RPC configuration batches

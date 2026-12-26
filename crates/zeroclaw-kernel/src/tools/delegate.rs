@@ -3249,12 +3249,14 @@ impl Tool for DelegateTool {
 
         if zeroclaw_tools::sessions_prompt::current_injected_from_session().is_some() {
             if args.get("background").and_then(serde_json::Value::as_bool) == Some(true) {
-                return Ok(ToolResult::err(
-                    "sessions_prompt_background_delegation_forbidden",
-                ));
+                return Ok(ToolResult::err(crate::i18n::get_required_cli_string(
+                    "delegate-session-prompt-background-forbidden",
+                )));
             }
             if ExecutionTreeBudget::current().is_none() {
-                return Ok(ToolResult::err("sessions_prompt_origin_budget_unavailable"));
+                return Ok(ToolResult::err(crate::i18n::get_required_cli_string(
+                    "delegate-session-prompt-budget-unavailable",
+                )));
             }
         }
 
@@ -3735,7 +3737,9 @@ impl DelegateTool {
         // A child reservation protects both the origin's and target's final slots.
         if zeroclaw_tools::sessions_prompt::current_injected_from_session().is_some() {
             let Some(budget) = ExecutionTreeBudget::current() else {
-                return Ok(ToolResult::err("sessions_prompt_origin_budget_unavailable"));
+                return Ok(ToolResult::err(crate::i18n::get_required_cli_string(
+                    "delegate-session-prompt-budget-unavailable",
+                )));
             };
             if let Err(error) = budget.child().reserve() {
                 return Ok(ToolResult::err(error.to_string()));
@@ -25436,6 +25440,18 @@ command = "rm independent-delegate-marker"
             .collect();
         let origin = ExecutionTreeBudget::root(4);
         let prompt = json!({"agent": "target", "prompt": "report status"});
+        let unbudgeted = scope_injected_from_session(
+            Some("origin".into()),
+            fixture.tool.execute(prompt.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            unbudgeted.error,
+            Some(crate::i18n::get_required_cli_string(
+                "delegate-session-prompt-budget-unavailable",
+            ))
+        );
         scope_injected_from_session(
             Some("origin".into()),
             scope_delegate_session_context(
@@ -25450,8 +25466,10 @@ command = "rm independent-delegate-marker"
                         .await
                         .unwrap();
                     assert_eq!(
-                        detached.error.as_deref(),
-                        Some("sessions_prompt_background_delegation_forbidden")
+                        detached.error,
+                        Some(crate::i18n::get_required_cli_string(
+                            "delegate-session-prompt-background-forbidden",
+                        ))
                     );
                     let direct = fixture.tool.execute(prompt.clone()).await.unwrap();
                     assert!(direct.success, "{direct:?}");

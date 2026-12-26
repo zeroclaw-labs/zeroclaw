@@ -1622,13 +1622,16 @@ mod tests {
             .with_agent_alias("origin-agent")
             .with_conversation_id("origin-session");
         let usage = Arc::clone(&target.turn_usage);
+        // Keep the large Config-bearing future out of the nested task-local
+        // frames on the test worker's stack.
+        let child = Box::pin(spawn_routed(config));
         let result = zeroclaw_tools::sessions_prompt::scope_injected_from_session(
             Some("origin-session".into()),
             zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(
                 Some("target-session".into()),
                 TOOL_LOOP_TURN_USAGE.scope(
                     Some(Arc::clone(&usage)),
-                    TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(target), spawn_routed(config)),
+                    TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(target), child),
                 ),
             ),
         )
