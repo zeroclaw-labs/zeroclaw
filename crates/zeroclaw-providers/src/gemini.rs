@@ -4898,24 +4898,73 @@ pub(crate) mod tests {
                 "properties": {
                     "id": { "type": "string", "minLength": 1 }
                 },
-                "required": ["id"]
+                "required": ["id"],
+                "allOf": [
+                    {
+                        "if": { "properties": { "id": { "const": "a" } } },
+                        "then": { "required": ["id"] }
+                    },
+                    {
+                        "if": { "properties": { "id": { "const": "b" } } },
+                        "then": { "required": ["id"] }
+                    }
+                ],
+                "if": {
+                    "required": ["id"],
+                    "properties": { "id": { "enum": ["a"] } }
+                },
+                "then": { "required": ["id"] },
+                "else": { "required": [] }
             })),
             output: None,
             param_domains: std::collections::BTreeMap::new(),
         };
-        match provider.convert_tools(&[tool]) {
+        let tools = [tool];
+        match provider.convert_tools(&tools) {
             ToolsPayload::Gemini {
                 function_declarations,
             } => {
                 assert_eq!(function_declarations.len(), 1);
                 let params = &function_declarations[0]["parameters"];
-                assert!(params.get("$schema").is_none());
-                assert!(params.get("additionalProperties").is_none());
+                for unsupported in [
+                    "$schema",
+                    "additionalProperties",
+                    "if",
+                    "then",
+                    "else",
+                    "allOf",
+                ] {
+                    assert!(
+                        params.get(unsupported).is_none(),
+                        "unexpected {unsupported}"
+                    );
+                }
                 assert!(params["properties"]["id"].get("minLength").is_none());
                 assert_eq!(params["properties"]["id"]["type"], "string");
             }
             other => panic!("expected ToolsPayload::Gemini, got {other:?}"),
         }
+        let native_tools = provider
+            .build_native_gemini_tools(Some(&tools))
+            .expect("native tools must be built");
+        assert_eq!(native_tools.len(), 1);
+        assert_eq!(native_tools[0].function_declarations.len(), 1);
+        let native_params = &native_tools[0].function_declarations[0]["parameters"];
+        for unsupported in [
+            "$schema",
+            "additionalProperties",
+            "if",
+            "then",
+            "else",
+            "allOf",
+        ] {
+            assert!(
+                native_params.get(unsupported).is_none(),
+                "unexpected native {unsupported}"
+            );
+        }
+        assert!(native_params["properties"]["id"].get("minLength").is_none());
+        assert_eq!(native_params["properties"]["id"]["type"], "string");
     }
 
     #[test]

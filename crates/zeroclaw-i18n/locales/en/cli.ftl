@@ -195,7 +195,8 @@ cli-memory-list-long-about = Filter memory entries by category or session. Use -
 cli-memory-get-about = Get a specific memory entry by key
 cli-memory-stats-about = Show memory backend statistics and health
 cli-memory-clear-about = Clear memories by category, by key, or clear all
-cli-memory-clear-long-about = Clear memories by category, by key, or clear all. On SQLite, a batch clear includes matching entries on every page.
+cli-memory-clear-long-about = Clear all memories or choose one filter. --key and --category cannot be combined. On SQLite, a batch clear includes matching entries on every page.
+cli-memory-clear-conflicting-filters = --key and --category cannot be combined. Use only one filter.
 cli-memory-clear-unsupported-backend = memory clear is unsupported for append-only backend '{$backend}'; switch to a deletable backend (sqlite or postgres)
 
 cli-estop-status-about = Not enforced: refuses to run
@@ -1048,6 +1049,12 @@ cli-pairing-retry-or-rotate = Try again shortly, or revoke existing pairings and
 cli-pairing-rotate-no-code = The rotate request completed without returning a replacement code.
 cli-pairing-check-enabled = Check whether pairing is enabled, then request a new device code:
 cli-pairing-inspect = To inspect the running gateway:
+cli-pairing-bound-user = {"  "}This code pairs as { $principal }: the device that redeems it gets that roster user's permissions, not the operator's.
+cli-pairing-shared-operator = {"  "}This code pairs as the shared operator, with the operator's full access.
+cli-pairing-bound-no-code = No code was minted for user { $user }. Check that pairing is enabled and that [users.{ $user }] exists in the running gateway's config, then run:
+cli-pairing-rotate-device-no-code = No replacement code was issued. To re-pair the device as a roster user, run:
+cli-pairing-rotate-device-unbound = Mint an unbound code only for a device that should have the operator's full access:
+cli-pairing-bound-unconfirmed = The gateway minted a pairing code but did not confirm it is bound to user { $user }, so the code is not shown. The gateway is probably older than this CLI: update it and run the command again. The unshown code stays pending, unbound, until it expires or another code is minted.
 cli-gateway-running-q = {"   "}Is the gateway running? Start it with:
 cli-status-title = 🦀 ZeroClaw Status
 cli-security-status-title = ZeroClaw Security Status
@@ -2113,6 +2120,22 @@ delegate-owned-background-unavailable = Background delegation and task managemen
 rpc-config-set-many-empty = config/set-many requires at least one entry in `sets`
 rpc-config-set-many-limit = config/set-many accepts at most { $limit } entries in `sets`; got { $count }
 rpc-config-set-many-entry-rejected = config/set-many entry { $index } (`{ $prop }`) rejected; nothing was saved: { $reason }
+
+# Supervised agent model-edit refusals
+rpc-model-edit-environment-owned = cannot change a model selection owned by the environment
+rpc-model-edit-verify-disk = cannot verify current model settings on disk
+rpc-model-edit-parse-disk = cannot parse model settings on disk
+rpc-model-edit-agent-selection-drift = agent selection changed on disk, reload before editing
+rpc-model-edit-restore-settings = cannot restore original model settings
+rpc-model-edit-missing-config-dir = missing config directory
+rpc-model-edit-route-credentials = cannot verify model route credentials on disk
+rpc-model-edit-routes-drift = model routes changed on disk, reload before editing
+rpc-model-edit-provider-reference-drift = provider reference changed on disk, reload before editing
+rpc-model-edit-missing-provider-profile = missing provider profile
+rpc-model-edit-provider-credentials = cannot verify provider credentials on disk
+rpc-model-edit-provider-settings-drift = provider settings changed on disk, reload before editing
+rpc-model-edit-check-inputs = checking model edit inputs
+rpc-model-edit-compare-settings = cannot compare model settings
 rpc-cron-agent-principal-required = Agent cron jobs do not carry principal restrictions; only administrators may modify or trigger them.
 cron-rpc-requested-agent-forbidden = The principal is not entitled to the requested agent.
 
