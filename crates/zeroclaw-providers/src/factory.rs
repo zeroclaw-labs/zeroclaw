@@ -322,6 +322,9 @@ pub fn apply_compat_options(
     if let Some(ref effort) = opts.reasoning_effort {
         b = b.reasoning_effort(Some(effort.clone()));
     }
+    if let Some(ref k) = opts.reasoning_key {
+        b = b.reasoning_key(Some(k.clone()));
+    }
     if opts.reasoning_effort_passthrough {
         b = b.with_reasoning_effort_passthrough();
     }
@@ -599,35 +602,37 @@ pub(crate) fn fallback_auth_ready_for_alias(
 }
 
 use zeroclaw_config::schema::{
-    Ai21ModelProviderConfig, AihubmixModelProviderConfig, AnthropicModelProviderConfig,
-    AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig, ArceeModelProviderConfig,
-    AstraiModelProviderConfig, AtlasCloudModelProviderConfig, AtmorouterModelProviderConfig,
-    AtomicChatModelProviderConfig, AuthMode, AvianModelProviderConfig, AzureModelProviderConfig,
-    BaichuanModelProviderConfig, BasetenModelProviderConfig, BedrockModelProviderConfig,
-    Bf16ModelProviderConfig, CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
+    Ai21ModelProviderConfig, AigrowModelProviderConfig, AihubmixModelProviderConfig,
+    AnthropicModelProviderConfig, AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig,
+    ArceeModelProviderConfig, AstraiModelProviderConfig, AtlasCloudModelProviderConfig,
+    AtmorouterModelProviderConfig, AtomicChatModelProviderConfig, AuthMode,
+    AvianModelProviderConfig, AzureModelProviderConfig, BaichuanModelProviderConfig,
+    BasetenModelProviderConfig, BedrockModelProviderConfig, Bf16ModelProviderConfig,
+    CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
     CloudflareModelProviderConfig, CohereModelProviderConfig, CopilotModelProviderConfig,
     CrusoeModelProviderConfig, CustomModelProviderConfig, DeepinfraModelProviderConfig,
     DeepmystModelProviderConfig, DeepseekModelProviderConfig, DoubaoModelProviderConfig,
     FeatherlessModelProviderConfig, FireworksModelProviderConfig, FriendliModelProviderConfig,
     GeminiCliModelProviderConfig, GeminiModelProviderConfig, GithubModelsModelProviderConfig,
-    GlmModelProviderConfig, GrokCliModelProviderConfig, GroqModelProviderConfig,
-    HAILO_OLLAMA_DEFAULT_URI, HailoOllamaEndpoint, HailoOllamaModelProviderConfig,
-    HopscotchModelProviderConfig, HuggingfaceModelProviderConfig, HunyuanModelProviderConfig,
-    HyperbolicModelProviderConfig, InceptionModelProviderConfig, InferenceNetModelProviderConfig,
-    KiloCliModelProviderConfig, KiloModelProviderConfig, LambdaAiModelProviderConfig,
-    LeptonModelProviderConfig, LitellmModelProviderConfig, LlamacppModelProviderConfig,
-    LlmtrModelProviderConfig, LmstudioModelProviderConfig, LowRefusalModelProviderConfig,
-    ManifestModelProviderConfig, MartllmModelProviderConfig, MinimaxModelProviderConfig,
-    MistralModelProviderConfig, MoonshotEndpoint, MoonshotModelProviderConfig,
-    MorphModelProviderConfig, NearaiModelProviderConfig, NebiusModelProviderConfig,
-    NovitaModelProviderConfig, NscaleModelProviderConfig, NvidiaModelProviderConfig,
-    ObscurifyModelProviderConfig, OllamaModelProviderConfig, OpenAIModelProviderConfig,
-    OpenRouterModelProviderConfig, OpencodeModelProviderConfig, OpperModelProviderConfig,
-    OsaurusModelProviderConfig, OvhModelProviderConfig, PerplexityModelProviderConfig,
-    QianfanModelProviderConfig, QwenModelProviderConfig, RekaModelProviderConfig,
-    SambanovaModelProviderConfig, SglangModelProviderConfig, SiliconflowModelProviderConfig,
-    StandardComputeModelProviderConfig, StepfunModelProviderConfig, SyntheticModelProviderConfig,
-    TelnyxModelProviderConfig, TogetherModelProviderConfig, UpstageModelProviderConfig,
+    GlmModelProviderConfig, GmiCloudModelProviderConfig, GrokCliModelProviderConfig,
+    GroqModelProviderConfig, HAILO_OLLAMA_DEFAULT_URI, HailoOllamaEndpoint,
+    HailoOllamaModelProviderConfig, HopscotchModelProviderConfig, HuggingfaceModelProviderConfig,
+    HunyuanModelProviderConfig, HyperbolicModelProviderConfig, InceptionModelProviderConfig,
+    InferenceNetModelProviderConfig, KiloCliModelProviderConfig, KiloModelProviderConfig,
+    LambdaAiModelProviderConfig, LeptonModelProviderConfig, LitellmModelProviderConfig,
+    LlamacppModelProviderConfig, LlmtrModelProviderConfig, LmstudioModelProviderConfig,
+    LowRefusalModelProviderConfig, ManifestModelProviderConfig, MartllmModelProviderConfig,
+    MinimaxModelProviderConfig, MistralModelProviderConfig, MoonshotEndpoint,
+    MoonshotModelProviderConfig, MorphModelProviderConfig, NearaiModelProviderConfig,
+    NebiusModelProviderConfig, NovitaModelProviderConfig, NscaleModelProviderConfig,
+    NvidiaModelProviderConfig, ObscurifyModelProviderConfig, OllamaModelProviderConfig,
+    OpenAIModelProviderConfig, OpenRouterModelProviderConfig, OpencodeModelProviderConfig,
+    OpperModelProviderConfig, OsaurusModelProviderConfig, OvhModelProviderConfig,
+    PerplexityModelProviderConfig, QianfanModelProviderConfig, QwenModelProviderConfig,
+    RekaModelProviderConfig, SambanovaModelProviderConfig, SglangModelProviderConfig,
+    SiliconflowModelProviderConfig, StandardComputeModelProviderConfig, StepfunModelProviderConfig,
+    Synap402ModelProviderConfig, SyntheticModelProviderConfig, TelnyxModelProviderConfig,
+    TogetherModelProviderConfig, TrustedRouterModelProviderConfig, UpstageModelProviderConfig,
     VeniceModelProviderConfig, VercelModelProviderConfig, VllmModelProviderConfig,
     XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
     ZerorouterModelProviderConfig,
@@ -726,6 +731,12 @@ impl CompatFamilySpec for CheaperInferenceModelProviderConfig {
         zeroclaw_config::schema::CheaperInferenceEndpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
 }
+impl CompatFamilySpec for TrustedRouterModelProviderConfig {
+    const DISPLAY: &'static str = "TrustedRouter";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::TrustedRouterEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
 impl CompatFamilySpec for Bf16ModelProviderConfig {
     const DISPLAY: &'static str = "bf16.ai";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::Bf16Endpoint::DEFAULT_URI;
@@ -770,6 +781,25 @@ impl CompatFamilySpec for AtmorouterModelProviderConfig {
     const AUTH: AuthStyle = AuthStyle::Bearer;
     // `GET /v1/models` is served without a key.
     const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for AigrowModelProviderConfig {
+    const DISPLAY: &'static str = "AIGROW";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::AigrowEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for Synap402ModelProviderConfig {
+    const DISPLAY: &'static str = "Synap";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::Synap402Endpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for GmiCloudModelProviderConfig {
+    const DISPLAY: &'static str = "GMI Cloud";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::GmiCloudEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
 }
 impl CompatFamilySpec for ZerorouterModelProviderConfig {
     const DISPLAY: &'static str = "ZeroRouter";
@@ -3114,6 +3144,138 @@ mod tests {
     }
 
     #[test]
+    fn synap402_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{ModelEndpoint, Synap402Endpoint};
+        assert_eq!(
+            <Synap402ModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            Synap402Endpoint::default().uri(),
+            "schema Synap402Endpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(Synap402Endpoint::default().uri(), "https://synap402.com/v1");
+    }
+
+    #[test]
+    fn gmicloud_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{GmiCloudEndpoint, ModelEndpoint};
+        assert_eq!(
+            <GmiCloudModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            GmiCloudEndpoint::default().uri(),
+            "schema GmiCloudEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            GmiCloudEndpoint::default().uri(),
+            "https://api.gmi-serving.com/v1"
+        );
+    }
+
+    #[tokio::test]
+    async fn gmicloud_factory_sends_bearer_to_chat_and_models_endpoints() {
+        use axum::http::{HeaderMap, Uri};
+        use axum::routing::{get, post};
+        use axum::{Json, Router, extract::State};
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+
+        type Capture = Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>>;
+
+        fn record(capture: &Capture, uri: &Uri, headers: &HeaderMap, model: Option<String>) {
+            let auth = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            capture.lock().expect("capture lock poisoned").push((
+                uri.path().to_string(),
+                auth,
+                model,
+            ));
+        }
+
+        async fn capture_chat(
+            State(capture): State<Capture>,
+            uri: Uri,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            record(
+                &capture,
+                &uri,
+                &headers,
+                body["model"].as_str().map(str::to_string),
+            );
+            Json(json!({
+                "choices": [{"message": {"content": "ok"}}]
+            }))
+        }
+
+        async fn capture_models(
+            State(capture): State<Capture>,
+            uri: Uri,
+            headers: HeaderMap,
+        ) -> Json<Value> {
+            record(&capture, &uri, &headers, None);
+            Json(json!({
+                "data": [
+                    {"id": "zai-org/GLM-5.2-FP8"},
+                    {"id": "deepseek-ai/DeepSeek-V4-Flash"}
+                ]
+            }))
+        }
+
+        let capture: Capture = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        let app = Router::new()
+            .route("/v1/chat/completions", post(capture_chat))
+            .route("/v1/models", get(capture_models))
+            .with_state(capture.clone());
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.expect("serve test server");
+        });
+
+        let provider = GmiCloudModelProviderConfig::default()
+            .create_provider(
+                "default",
+                Some("gmicloud-test-key"),
+                Some(&format!("http://{addr}/v1")),
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .expect("gmicloud provider should build");
+
+        // GMI model IDs carry an org prefix that must reach the wire unchanged.
+        assert_eq!(
+            provider
+                .chat_with_system(None, "hello", "deepseek-ai/DeepSeek-V4-Flash", Some(0.7))
+                .await
+                .expect("gmicloud chat should reach the compat endpoint"),
+            "ok"
+        );
+        assert_eq!(
+            provider.list_models().await.expect("list gmicloud models"),
+            vec![
+                "deepseek-ai/DeepSeek-V4-Flash".to_string(),
+                "zai-org/GLM-5.2-FP8".to_string(),
+            ]
+        );
+
+        let expected_auth = Some("Bearer gmicloud-test-key".to_string());
+        let seen = capture.lock().expect("capture lock poisoned").clone();
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    "/v1/chat/completions".to_string(),
+                    expected_auth.clone(),
+                    Some("deepseek-ai/DeepSeek-V4-Flash".to_string()),
+                ),
+                ("/v1/models".to_string(), expected_auth, None),
+            ]
+        );
+        server.abort();
+    }
+
+    #[test]
     fn atmorouter_default_url_matches_schema_endpoint() {
         use zeroclaw_config::schema::{AtmorouterEndpoint, ModelEndpoint};
         assert_eq!(
@@ -3125,6 +3287,17 @@ mod tests {
             AtmorouterEndpoint::default().uri(),
             "https://atmorouter.dev/v1"
         );
+    }
+
+    #[test]
+    fn aigrow_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{AigrowEndpoint, ModelEndpoint};
+        assert_eq!(
+            <AigrowModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            AigrowEndpoint::default().uri(),
+            "schema AigrowEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(AigrowEndpoint::default().uri(), "https://aigrow.gg/v1");
     }
 
     #[test]
@@ -3149,6 +3322,159 @@ mod tests {
             CheaperInferenceEndpoint::default().uri(),
             "schema CheaperInferenceEndpoint and factory DEFAULT_URL disagree"
         );
+    }
+
+    #[test]
+    fn trustedrouter_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{ModelEndpoint, TrustedRouterEndpoint};
+        assert_eq!(
+            <TrustedRouterModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            TrustedRouterEndpoint::default().uri(),
+            "schema TrustedRouterEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert!(
+            !TrustedRouterModelProviderConfig::default()
+                .fallback_auth_ready(None, &ModelProviderRuntimeOptions::default()),
+            "keyless inference must not be viable for TrustedRouter"
+        );
+    }
+
+    #[tokio::test]
+    async fn trustedrouter_public_catalog_needs_no_credential() {
+        use axum::http::HeaderMap;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let authorized = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&requests);
+        let with_header = Arc::clone(&authorized);
+        let app = Router::new().route(
+            "/v1/models",
+            get(move |headers: HeaderMap| {
+                let seen = Arc::clone(&seen);
+                let with_header = Arc::clone(&with_header);
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+                        with_header.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Json(serde_json::json!({
+                        "data": [
+                            {
+                                "id": "trustedrouter/auto",
+                                "pricing": {
+                                    "prompt": "0.000000026375",
+                                    "completion": "0.00000007385",
+                                    "prompt_max": "0.000003165",
+                                    "completion_max": "0.000015825"
+                                }
+                            },
+                            {
+                                "id": "trustedrouter/zdr",
+                                "pricing": {
+                                    "prompt": "0.00000003165",
+                                    "completion": "0.0000001266"
+                                }
+                            },
+                            {
+                                "id": "trustedrouter/e2e",
+                                "pricing": {
+                                    "prompt": "0.00000001055",
+                                    "completion": "0.00000007385"
+                                }
+                            },
+                            {
+                                "id": "trustedrouter/fast",
+                                "pricing": {
+                                    "prompt": "0.00000036925",
+                                    "completion": "0.00000079125"
+                                }
+                            },
+                            {
+                                "id": "trustedrouter/cheap",
+                                "pricing": {
+                                    "prompt": "0.00000001",
+                                    "completion": "0.00000001"
+                                }
+                            },
+                            {
+                                "id": "trustedrouter/free",
+                                "pricing": {
+                                    "prompt": "0",
+                                    "completion": "0"
+                                }
+                            },
+                            {
+                                "id": "anthropic/claude-sonnet-4.6",
+                                "pricing": {
+                                    "prompt": "0.000003",
+                                    "completion": "0.000015"
+                                }
+                            }
+                        ]
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind public catalog fixture");
+        let addr = listener.local_addr().expect("read fixture address");
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve public catalog fixture");
+        });
+
+        let provider = TrustedRouterModelProviderConfig::default()
+            .create_provider(
+                "public",
+                None,
+                Some(&format!("http://{addr}/v1")),
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .expect("construct a keyless TrustedRouter catalog client");
+
+        let models = provider.list_models().await.expect("list public models");
+        assert_eq!(
+            models,
+            vec![
+                "anthropic/claude-sonnet-4.6".to_string(),
+                "trustedrouter/auto".to_string(),
+                "trustedrouter/cheap".to_string(),
+                "trustedrouter/e2e".to_string(),
+                "trustedrouter/fast".to_string(),
+                "trustedrouter/free".to_string(),
+                "trustedrouter/zdr".to_string(),
+            ]
+        );
+        let priced = provider
+            .list_models_with_pricing()
+            .await
+            .expect("list public model pricing");
+        assert_eq!(priced.len(), 7);
+        let auto_model = priced
+            .iter()
+            .find(|m| m.id == "trustedrouter/auto")
+            .expect("trustedrouter/auto present in priced listing");
+        let pricing = auto_model
+            .pricing
+            .as_ref()
+            .expect("public catalog pricing must be preserved");
+        assert_eq!(pricing.prompt.as_deref(), Some("0.000000026375"));
+        assert_eq!(pricing.completion.as_deref(), Some("0.00000007385"));
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            authorized.load(Ordering::SeqCst),
+            0,
+            "public TrustedRouter catalog requests must omit Authorization"
+        );
+
+        server.abort();
     }
 
     #[test]
