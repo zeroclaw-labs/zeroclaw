@@ -146,11 +146,13 @@ mod tests {
     };
 
     fn config() -> Config {
-        let mut config = Config::default();
-        config.providers = serde_json::from_value(serde_json::json!({
-            "connections": {"primary": {"kind":"openai"}},
-            "models": {"openai.configured": {"capability":"chat", "provider":"primary", "model":"fixture-model"}}
-        })).unwrap();
+        let mut config = Config {
+            providers: serde_json::from_value(serde_json::json!({
+                "connections": {"primary": {"kind":"openai"}},
+                "models": {"openai.configured": {"capability":"chat", "provider":"primary", "model":"fixture-model"}}
+            })).unwrap(),
+            ..Default::default()
+        };
         config.agents.insert(
             "web".into(),
             AliasedAgentConfig {

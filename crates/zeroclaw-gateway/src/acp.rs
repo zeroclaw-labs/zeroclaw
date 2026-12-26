@@ -1672,6 +1672,7 @@ mod tests {
                 },
             );
             cfg.agents.get_mut("test-agent").unwrap().model_provider = "custom.cutover-test".into();
+            cfg = zeroclaw_config::migration::try_admit_test_input(&cfg).unwrap();
             cfg.memory.backend = "none".into();
             cfg.memory.auto_save = false;
             use zeroclaw_api::model_provider::ChatMessage;

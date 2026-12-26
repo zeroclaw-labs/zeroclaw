@@ -88,54 +88,55 @@ pub async fn stage_persisted(config: &mut Config, edit: RegistryEdit) -> Result<
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).context("cannot inspect persisted provider registry"),
     };
-    if let Some(raw) = raw {
-        // The daemon compares the admitted, current-schema view.  Re-run the
-        // same versioned migration chain for the disk copy so a V3/V4 file is
-        // compared after its legacy provider/profile fields have been
-        // projected into the canonical registry.
-        let disk = crate::migration::migrate_to_current(&raw)
-            .context("config changed on disk; reload before saving the provider registry")?;
-        let mut saved = config.clone();
-        crate::env_overrides::mask_env_overrides_for_save(
-            &mut saved,
-            &config.pre_override_snapshots,
-        )?;
-        crate::schema::restore_onepassword_references_for_save(
-            &mut saved,
-            &config.onepassword_reference_snapshots,
-            &Default::default(),
-        )?;
-        let mut disk_registry = disk.provider_registry()?;
-        let root = config
-            .config_path
-            .parent()
-            .context("config path has no parent")?;
-        let store = crate::secrets::SecretStore::new(root, disk.secrets.encrypt);
-        for connection in disk_registry.connections.values_mut() {
-            connection.with_secret_json_for_editor(|secret| {
-                if !crate::secrets::SecretStore::is_onepassword_ref(secret) {
-                    *secret = store.decrypt(secret)?;
-                }
-                Ok(())
-            })?;
-        }
-        ensure!(
-            serde_json::to_value(disk_registry)?
-                == serde_json::to_value(saved.provider_registry()?)?,
-            "provider registry changed on disk; reload before saving"
-        );
-    }
-    // Stage owns external secret resolution, which may invoke the 1Password
-    // CLI. Keep subprocess waits off the async request worker and publish
-    // the caller's candidate only after the complete stage succeeds.
+    // Keep full-config deserialization, secret decryption and external secret
+    // resolution off the async request stack. Publish only after both the
+    // persisted baseline check and staging succeed under the caller's lock.
     let mut candidate = config.clone();
     let candidate = tokio::task::spawn_blocking(move || {
+        if let Some(raw) = raw {
+            check_persisted_registry(&candidate, &raw)?;
+        }
         stage(&mut candidate, edit)?;
         Ok::<_, anyhow::Error>(candidate)
     })
     .await
     .context("provider registry staging worker failed")??;
     *config = candidate;
+    Ok(())
+}
+
+fn check_persisted_registry(config: &Config, raw: &str) -> Result<()> {
+    // The daemon compares the admitted, current-schema view.  Re-run the
+    // same versioned migration chain for the disk copy so a V3/V4 file is
+    // compared after its legacy provider/profile fields have been
+    // projected into the canonical registry.
+    let disk = crate::migration::migrate_to_current(raw)
+        .context("config changed on disk; reload before saving the provider registry")?;
+    let mut saved = config.clone();
+    crate::env_overrides::mask_env_overrides_for_save(&mut saved, &config.pre_override_snapshots)?;
+    crate::schema::restore_onepassword_references_for_save(
+        &mut saved,
+        &config.onepassword_reference_snapshots,
+        &Default::default(),
+    )?;
+    let mut disk_registry = disk.provider_registry()?;
+    let root = config
+        .config_path
+        .parent()
+        .context("config path has no parent")?;
+    let store = crate::secrets::SecretStore::new(root, disk.secrets.encrypt);
+    for connection in disk_registry.connections.values_mut() {
+        connection.with_secret_json_for_editor(|secret| {
+            if !crate::secrets::SecretStore::is_onepassword_ref(secret) {
+                *secret = store.decrypt(secret)?;
+            }
+            Ok(())
+        })?;
+    }
+    ensure!(
+        serde_json::to_value(disk_registry)? == serde_json::to_value(saved.provider_registry()?)?,
+        "provider registry changed on disk; reload before saving"
+    );
     Ok(())
 }
 

@@ -88,9 +88,7 @@ mod tests {
             Err(error) => error,
         };
         assert!(
-            error
-                .to_string()
-                .contains("does not resolve to a configured"),
+            error.to_string() == "agents.missing-application-recipe-agent is not configured",
             "application recipe did not serve the adapter: {error}"
         );
     }

@@ -1631,6 +1631,13 @@ impl ConfigCommit {
         self.live.snapshot()
     }
 
+    /// Check a generic write against the published credential map without
+    /// cloning the full configuration or retaining a read guard across I/O.
+    pub fn scoped_credentials_match(&self, candidate: &Config) -> bool {
+        self.live.handle().read().http_request.scoped_credentials
+            == candidate.http_request.scoped_credentials
+    }
+
     /// The revision currently published.
     pub fn published_revision(&self) -> zeroclaw_config::live::ConfigRevision {
         self.live.published_revision()

@@ -597,6 +597,11 @@ ci-all = [
 incremental = true
 opt-level = 0
 
+# Keep generated Config deserialization and provider-map clones within the
+# default test thread stack, including when nested in runtime RPC handlers.
+[profile.test.package.zeroclaw-config]
+opt-level = 1
+
 [profile.release]
 opt-level = "z"      # Optimize for size
 lto = "fat"          # Maximum cross-crate optimization for smaller binaries

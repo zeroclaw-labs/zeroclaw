@@ -1539,7 +1539,7 @@ mod tests {
         };
         let full_config = zeroclaw_config::schema::Config {
             session_prompt_approval: zeroclaw_config::schema::SessionPromptApproval::Disabled,
-            ..Default::default()
+            ..crate::composition::text_tool_test_config("session-prompt-test", "test-model")
         };
         let agent = Agent::builder()
             .model_provider(Box::new(provider))

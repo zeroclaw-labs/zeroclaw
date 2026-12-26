@@ -3931,6 +3931,7 @@ mod tests {
         if let Some(entry) = config.providers.models.openrouter.get_mut(TEST_AGENT) {
             entry.base.model = Some("test-model".into());
         }
+        let config = zeroclaw_config::migration::try_admit_test_input(&config).unwrap();
         let mut job = test_job("");
         job.job_type = JobType::Agent;
         job.prompt = Some("Say hello".into());
@@ -5906,6 +5907,7 @@ mod tests {
             },
         );
         config.agents.get_mut(alias).unwrap().model_provider = "ollama.binding".into();
+        let config = zeroclaw_config::migration::try_admit_test_input(&config).unwrap();
         let security = SecurityPolicy::for_agent(&config, alias).unwrap();
 
         let mut job = add_main_job(&config, alias, Some(&channel_binding(BOUND_KEY)));

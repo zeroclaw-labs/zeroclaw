@@ -952,9 +952,7 @@ async fn save_and_publish_config_detached(
     // Generic RPC config writes must not bypass the operator credential
     // API, its explicit grants or mutation audit. Compare canonical maps
     // under the admitted writer guard, covering batches and map mutations.
-    if snapshot.http_request.scoped_credentials
-        != commit.current_config().http_request.scoped_credentials
-    {
+    if !commit.scoped_credentials_match(&snapshot) {
         return Err(rpc_err(
             FORBIDDEN,
             crate::i18n::get_required_cli_string("rpc-scoped-credentials-managed"),
@@ -3662,9 +3660,7 @@ impl RpcDispatcher {
         // Generic RPC config writes must not bypass the operator credential
         // API, its explicit grants or mutation audit. Compare canonical maps
         // under the admitted writer guard, covering batches and map mutations.
-        if snapshot.http_request.scoped_credentials
-            != commit.current_config().http_request.scoped_credentials
-        {
+        if !commit.scoped_credentials_match(&snapshot) {
             return Err(rpc_err(
                 FORBIDDEN,
                 crate::i18n::get_required_cli_string("rpc-scoped-credentials-managed"),
@@ -52255,12 +52251,12 @@ model = "before"
         );
 
         dispatcher
-            .handle_config_set(&json!({
-                "prop": "model_routes.reasoning.model_ref",
-                "value": ""
+            .handle_config_map_key_delete(&json!({
+                "path": "model_routes",
+                "key": "reasoning"
             }))
             .await
-            .expect("clearing a staged route reference must rebuild its old consumers");
+            .expect("deleting a route must rebuild its old consumers");
 
         let route = agent.lock().await.resolved_route_for_test("hint:reasoning");
         assert_eq!(route.provider_name, "openai.test-provider");
@@ -57470,7 +57466,7 @@ options = { temperature = 0.2 }
         };
         let agent_config = zeroclaw_config::schema::Config {
             session_prompt_approval: zeroclaw_config::schema::SessionPromptApproval::Disabled,
-            ..Default::default()
+            ..crate::composition::text_tool_test_config("session-prompt-test", "test-model")
         };
         let agent = crate::agent::agent::Agent::builder()
             .model_provider(Box::new(provider))
@@ -57483,6 +57479,8 @@ options = { temperature = 0.2 }
             .observer(Arc::new(crate::observability::noop::NoopObserver))
             .tool_dispatcher(Box::new(crate::agent::dispatcher::XmlToolDispatcher))
             .workspace_dir(tmp.path().to_path_buf())
+            .model_name("test-model".into())
+            .model_provider_name("session-prompt-test".into())
             .agent_alias("test-agent".to_string())
             .exclude_memory(exclude_memory)
             .provider_switch_config(crate::agent::agent::ProviderSwitchConfig {

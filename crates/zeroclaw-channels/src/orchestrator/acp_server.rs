@@ -562,7 +562,7 @@ impl AcpServer {
         } else {
             None
         };
-        let capabilities = RuntimeCapabilities::config_backed(config);
+        let capabilities = RuntimeCapabilities::config_backed_unobserved();
         let memory = capabilities
             .memory
             .memory(&MemoryRequest {
@@ -583,21 +583,28 @@ impl AcpServer {
                 self.agent_lifecycle.clone(),
             )
         });
-        let mut agent = Agent::from_acp_session_with_capabilities(
+        // The built-in ACP adapter prepares shared session memory, but the
+        // installed model still comes from the native configuration recipe.
+        let mut agent = Agent::from_config_with_context(
             config,
             agent_alias,
-            workspace_dir,
-            memory,
-            self.principal_id.is_none() && policy.resolved_enable_mcp(config, agent_alias),
-            policy.exclude_memory,
-            &capabilities,
-            posture.as_ref().and_then(|p| p.tool_ceiling.clone()),
-            self.sop_engine.clone().map(Into::into),
-            self.sop_audit.clone().map(Into::into),
-            self.canvas_store.clone(),
-            self.store.clone(),
-            live,
-            execution,
+            zeroclaw_runtime::agent::AgentBuildContext {
+                session_cwd: Some(workspace_dir),
+                session_memory: Some(memory),
+                initialize_mcp: self.principal_id.is_none()
+                    && policy.resolved_enable_mcp(config, agent_alias),
+                approval_backchannel: true,
+                acp_delivery: true,
+                exclude_memory: policy.exclude_memory,
+                principal_allowed_tools: posture.as_ref().and_then(|p| p.tool_ceiling.clone()),
+                sop_engine: self.sop_engine.clone().map(Into::into),
+                sop_audit: self.sop_audit.clone().map(Into::into),
+                canvas_store: self.canvas_store.clone(),
+                acp_session_store: self.store.clone(),
+                live_config: live,
+                execution_capability: execution,
+                ..Default::default()
+            },
         )
         .await?;
         let consolidation_memory = if let Some(owner) = &self.principal_id {

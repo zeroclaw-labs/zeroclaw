@@ -291,7 +291,15 @@ impl RpcSession {
             id: id.to_owned(),
             generation: self.generation,
         };
-        if explicit || self.overrides.model_provider.is_some() || (next.during_turn && switched) {
+        // Bare and URL overrides inherit the agent's model. The dispatcher
+        // builds their update for the override itself, so discard it only if
+        // the session has since selected a different provider.
+        let different_provider = self
+            .overrides
+            .model_provider
+            .as_deref()
+            .is_some_and(|reference| reference != next.update.provider_name());
+        if explicit || different_provider || (next.during_turn && switched) {
             next.authority
                 .withdraw_pending_application(next.revision, &target, &next.paths);
             return;

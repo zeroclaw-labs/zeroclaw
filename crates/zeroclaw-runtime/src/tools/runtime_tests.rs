@@ -782,7 +782,7 @@ fn maximal_config(tmp: &TempDir) -> Config {
     cfg.composio.enabled = true;
     cfg.composio.api_key = Some("inventory-placeholder".into());
     cfg.sop.sops_dir = Some(tmp.path().join("sops").display().to_string());
-    cfg
+    zeroclaw_config::migration::try_admit_test_input(&cfg).unwrap()
 }
 
 /// Names in the scoped registry assembled from [`maximal_config`], with the

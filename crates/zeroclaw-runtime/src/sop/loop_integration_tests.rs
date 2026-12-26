@@ -559,7 +559,7 @@ async fn run_tool_call_loop_enforces_sop_step_tool_scope() {
                 .collect(),
         );
         let workspace = tempdir().unwrap();
-        let mut config = zeroclaw_config::schema::Config::default();
+        let mut config = crate::composition::text_tool_test_config("mock-provider", "mock-model");
         config.runtime_profiles.insert(
             "scoped".to_string(),
             zeroclaw_config::schema::RuntimeProfileConfig {

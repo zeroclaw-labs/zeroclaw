@@ -161,7 +161,7 @@ fn two_provider_config(tmp: &tempfile::TempDir) -> Config {
             ..Default::default()
         },
     );
-    config
+    zeroclaw_config::migration::try_admit_test_input(&config).unwrap()
 }
 
 fn audit_test_sop(mode: crate::sop::types::SopExecutionMode) -> crate::sop::types::Sop {

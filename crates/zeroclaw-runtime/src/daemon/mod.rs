@@ -5118,7 +5118,7 @@ mod tests {
         config.loaded_from = Some(path.clone());
         std::fs::write(
             &path,
-            "schema_version = 4\n[pacing]\nstep_timeout_secs = 45\n",
+            "schema_version = 5\n[pacing]\nstep_timeout_secs = 45\n",
         )
         .unwrap();
         // Some umasks create a group-writable path, which the observer refuses.
@@ -5152,7 +5152,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let updated = "schema_version = 4\n[pacing]\nstep_timeout_secs = 90\n# preserve\n";
+        let updated = "schema_version = 5\n[pacing]\nstep_timeout_secs = 90\n# preserve\n";
         let temp = tmp.path().join("replacement");
         std::fs::write(&temp, updated).unwrap();
         private(&temp, 0o600);

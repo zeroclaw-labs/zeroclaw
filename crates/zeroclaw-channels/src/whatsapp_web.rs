@@ -10745,24 +10745,26 @@ mod tests {
             .mount(&server)
             .await;
 
-        // Reproduce the MediaPipeline typed-only fallback where the pipeline's
-        // TranscriptionManager starts from `empty()` with no global byte limit,
-        // and the provider itself accepts larger files.
-        let mut typed = zeroclaw_config::providers::TranscriptionProviders::default();
-        typed.local_whisper.insert(
-            "default".to_string(),
-            zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig {
-                uri: format!("{}/v1/audio/transcriptions", server.uri()),
-                bearer_token: None,
-                model: None,
-                max_audio_bytes: 100 * 1024 * 1024,
-                timeout_secs: 30,
-                ..Default::default()
-            },
-        );
-        let pipeline_manager = zeroclaw_providers::transcription::TranscriptionManager::empty()
-            .with_typed_providers(&typed)
-            .with_agent_transcription_provider("local_whisper.default");
+        // The pipeline has no global limit and its provider accepts larger files.
+        let pipeline_settings = zeroclaw_config::schema::Config {
+            providers: serde_json::from_value(serde_json::json!({
+                "connections": {"whisper": {
+                    "kind": "local_whisper", "uri": format!("{}/v1/audio/transcriptions", server.uri()),
+                    "api": {"asr": {"max_audio_bytes": 100 * 1024 * 1024}}
+                }},
+                "models": {"asr.default": {
+                    "capability": "asr", "provider": "whisper", "model": "base"
+                }}
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
+        let pipeline_manager =
+            zeroclaw_providers::transcription::TranscriptionManager::from_config_with_provider(
+                &pipeline_settings,
+                "asr.default".into(),
+            )
+            .unwrap();
         let pipeline_config = zeroclaw_config::schema::MediaPipelineConfig {
             enabled: true,
             transcribe_audio: true,

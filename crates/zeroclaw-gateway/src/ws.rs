@@ -9998,6 +9998,8 @@ data: {\"type\":\"message_stop\"}\n\n",
         fn generation(endpoint: String, label: &str) -> Config {
             let mut config = Config::default();
             config.reliability.provider_retries = 0;
+            // Typed memory also requests the extended facts prompt. Isolate the generation switch.
+            config.memory.types.enabled = false;
             config.memory.consolidation_extract_facts = label == "second";
             let profile = config.providers.models.ensure("custom", "ws").unwrap();
             profile.uri = Some(endpoint);
@@ -10114,11 +10116,16 @@ data: {\"type\":\"message_stop\"}\n\n",
 
         let requests = first.received_requests().await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        // The appended extraction tool schema always mentions facts. Check the
+        // memory policy's response instructions independently of that schema.
+        let response_format = body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("Respond ONLY with valid JSON:"))
+            .expect("consolidation response instructions");
         assert!(
-            !body["messages"][0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("\"facts\""),
+            !response_format.contains("\"facts\""),
             "consolidation must use the completed agent's memory policy"
         );
         assert!(second.received_requests().await.unwrap().is_empty());

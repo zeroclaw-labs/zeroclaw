@@ -18116,7 +18116,7 @@ async fn handle_models_set_with<F, Fut>(
     fetch_context_window: F,
 ) -> Result<()>
 where
-    F: FnOnce(Config, String) -> Fut,
+    F: FnOnce(Box<Config>, String) -> Fut,
     Fut: std::future::Future<Output = Option<usize>>,
 {
     let model = model.trim();
@@ -18142,7 +18142,7 @@ where
     use zeroclaw_config::provider_registry::{ModelDefinition, ModelRef};
     let key = ModelRef::from(provider_ref.as_str());
     let window_path = format!("providers.models.{provider_ref}.metadata.context_window");
-    let mut candidate = config.clone();
+    let mut candidate = Box::new(config.clone());
     let Some(ModelDefinition::Chat(selected)) =
         candidate.providers.models.canonical_model_mut(&key)
     else {

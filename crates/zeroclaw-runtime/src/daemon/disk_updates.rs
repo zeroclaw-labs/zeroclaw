@@ -390,7 +390,7 @@ fn warn(reason: &'static str) {
 mod tests {
     use super::*;
 
-    const CONFIG: &str = "schema_version = 4\n[pacing]\nstep_timeout_secs = 45\n[scheduler]\nmax_tasks = 64\nmax_concurrent = 4\n";
+    const CONFIG: &str = "schema_version = 5\n[pacing]\nstep_timeout_secs = 45\n[scheduler]\nmax_tasks = 64\nmax_concurrent = 4\n";
 
     /// The observer refuses a group-writable path, which some umasks create.
     fn private(path: &Path, mode: u32) {
@@ -420,8 +420,8 @@ mod tests {
         let (_tmp, authority, mut watcher) = fixture();
         let first = authority.published_revision();
         for invalid in [
-            "schema_version = 4\n[pacing".to_string(),
-            CONFIG.replace("version = 4", "version = 3"),
+            "schema_version = 5\n[pacing".to_string(),
+            CONFIG.replace("version = 5", "version = 4"),
             CONFIG.replace("45", "-1"),
             CONFIG.replace("45", "0"),
             CONFIG.replace("45", "false"),
@@ -822,7 +822,7 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let (tmp, _authority, watcher) = fixture();
         let path = &watcher.path;
-        assert!(Sample::parse(&CONFIG.replace("version = 4", "version = 3")).is_err());
+        assert!(Sample::parse(&CONFIG.replace("version = 5", "version = 4")).is_err());
         let mut other_owner = watcher.root;
         other_owner.2 = other_owner.2.wrapping_add(1);
         assert!(stamp(&std::fs::metadata(path).unwrap(), other_owner).is_err());

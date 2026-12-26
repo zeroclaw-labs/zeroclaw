@@ -2692,7 +2692,10 @@ mod tests {
         profile.api_key = Some("sk-cp-redacted-test-key".to_string());
         profile.uri = Some("https://anthropic-compatible.example.test/anthropic".to_string());
 
-        if let Err(error) = create_doctor_model_provider(&config, "anthropic.minimax") {
+        if let Err(error) = create_doctor_model_provider(
+            &zeroclaw_config::migration::try_admit_test_input(&config).unwrap(),
+            "anthropic.minimax",
+        ) {
             panic!("doctor model probe should honor the alias uri: {error}");
         }
     }

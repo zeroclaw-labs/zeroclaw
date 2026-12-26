@@ -29256,7 +29256,7 @@ api_key = "second-key"
             autonomy: AutonomyLevel::Full,
             ..SecurityPolicy::default()
         });
-        let mut config = (*base.prompt_config).clone();
+        let mut config = text_tool_test_config();
         config.channels.session_prompts_enabled = true;
         config.session_prompt_approval = zeroclaw_config::schema::SessionPromptApproval::Disabled;
         let profile = zeroclaw_config::schema::RiskProfileConfig {
@@ -29287,6 +29287,7 @@ api_key = "second-key"
                 mock_channel("webhook"),
             )])),
             model_provider: provider.clone(),
+            model_provider_ref: Arc::new("test-provider".into()),
             security: security.clone(),
             autonomy_level: AutonomyLevel::Full,
             agent_cfg: Arc::new(agent),
@@ -29989,7 +29990,7 @@ api_key = "second-key"
             let config = zeroclaw_config::schema::Config {
                 config_path: temporary.path().join("fixture-config.toml"),
                 data_dir: temporary.path().to_path_buf(),
-                ..Default::default()
+                ..text_tool_test_config()
             };
             let mut ctx = test_runtime_ctx_with_observer_and_tools(
                 channel.clone(),
@@ -33308,15 +33309,14 @@ runtime_profile = "hinted"
         let mut runtime_ctx = test_runtime_ctx_with_observer_and_tools(
             channel,
             Arc::new(ToolCallingModelProvider),
-            zeroclaw_config::schema::Config::default(),
+            text_tool_test_config(),
             zeroclaw_config::schema::AliasedAgentConfig::default(),
             "test-provider",
             None,
             Arc::new(NoopObserver),
             vec![Box::new(MockPriceTool)],
         );
-        let live_config =
-            zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default());
+        let live_config = zeroclaw_config::live::LiveConfig::new(text_tool_test_config());
         Arc::make_mut(&mut runtime_ctx).live_config = live_config.handle();
 
         for (index, mode) in [
@@ -37547,10 +37547,7 @@ BTC is currently around $65,000 based on latest tool output."#
     fn reminder_scheduled_from_a_channel_conversation_is_visible_to_its_next_turn() {
         run_channel_dispatch_test(|| async {
             use axum::{Json, Router, routing::post};
-            use zeroclaw_config::schema::{
-                Config, ModelProviderConfig, OllamaModelProviderConfig, RiskProfileConfig,
-                RuntimeProfileConfig,
-            };
+            use zeroclaw_config::schema::{Config, RiskProfileConfig, RuntimeProfileConfig};
             use zeroclaw_infra::session_backend::SessionBackend;
             use zeroclaw_infra::session_store::SessionStore;
             use zeroclaw_runtime::cron;
@@ -37597,18 +37594,15 @@ BTC is currently around $65,000 based on latest tool output."#
             config
                 .runtime_profiles
                 .insert(AGENT.to_string(), RuntimeProfileConfig::default());
-            config.providers.models.ollama.insert(
-                "reminder".to_string(),
-                OllamaModelProviderConfig {
-                    base: ModelProviderConfig {
-                        model: Some("reminder-test-model".to_string()),
-                        timeout_secs: Some(5),
-                        uri: Some(format!("http://{address}")),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            );
+            config.providers = serde_json::from_value(serde_json::json!({
+                "connections": {"reminder": {"kind": "ollama", "uri": format!("http://{address}")}},
+                "models": {"ollama.reminder": {
+                    "capability": "chat", "provider": "reminder", "model": "reminder-test-model",
+                    "api": {"request_timeout_secs": 5},
+                    "options": {"extract_text_tool_calls": true}
+                }}
+            }))
+            .unwrap();
             config.agents.insert(
                 AGENT.to_string(),
                 zeroclaw_config::schema::AliasedAgentConfig {
@@ -37641,6 +37635,10 @@ BTC is currently around $65,000 based on latest tool output."#
             {
                 let ctx = Arc::get_mut(&mut runtime_ctx).expect("context not yet shared");
                 ctx.agent_alias = Arc::new(AGENT.to_string());
+                ctx.model_provider_ref = Arc::new("ollama.reminder".into());
+                ctx.prompt_config = Arc::clone(&config);
+                ctx.live_config =
+                    zeroclaw_config::live::LiveConfig::new((*config).clone()).handle();
                 ctx.tools_registry = Arc::new(
                     zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
                         Box::new(zeroclaw_runtime::tools::CronAddTool::new_with_runtime(
@@ -38088,6 +38086,7 @@ options = {{ native_tools = true, temperature = 0.1 }}
         process_channel_message(
             context,
             zeroclaw_api::channel::ChannelMessage {
+                explicitly_addressed: true,
                 id: "model-tools-generation".into(),
                 sender: "test-sender".into(),
                 reply_target: "test-recipient".into(),
@@ -40766,11 +40765,8 @@ options = {{ native_tools = true, temperature = 0.1 }}
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
             scope_overrides: Arc::new(Mutex::new(HashMap::new())),
             workspace_dir: Arc::new(std::env::temp_dir()),
-            prompt_config: Arc::new(zeroclaw_config::schema::Config::default()),
-            live_config: zeroclaw_config::live::LiveConfig::new(
-                zeroclaw_config::schema::Config::default(),
-            )
-            .handle(),
+            prompt_config: Arc::new(text_tool_test_config()),
+            live_config: zeroclaw_config::live::LiveConfig::new(text_tool_test_config()).handle(),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
                 telegram: false,
@@ -41953,22 +41949,24 @@ options = {{ native_tools = true, temperature = 0.1 }}
                 .await;
 
             let base_uri = server.uri();
-            let mut config = Config::default();
-            config.providers = serde_json::from_value(serde_json::json!({
-                "connections": {
-                    "caller": {"kind":"custom", "uri":format!("{base_uri}/caller/v1"), "auth":{"mode":"api_key","api_key":"caller-key"}},
-                    "other": {"kind":"custom", "uri":format!("{base_uri}/other/v1"), "auth":{"mode":"api_key","api_key":"other-key"}},
-                    "keyed": {"kind":"custom", "uri":format!("{base_uri}/other/v1"), "auth":{"mode":"api_key","api_key":"route-key"}}
-                },
-                "models": {
-                    "custom.caller":{"capability":"chat","provider":"caller","model":"caller-model"},
-                    "custom.other":{"capability":"chat","provider":"other","model":"other-model"},
-                    "literal-model":{"capability":"chat","provider":"other","model":"literal-model"},
-                    "route.fast":{"capability":"chat","provider":"keyed","model":"fast-model"},
-                    "route.Fast":{"capability":"chat","provider":"keyed","model":"Fast-Model"}
-                }
-            })).unwrap();
-            config.model_routes = model_routes.clone();
+            let config = Config {
+                providers: serde_json::from_value(serde_json::json!({
+                    "connections": {
+                        "caller": {"kind":"custom", "uri":format!("{base_uri}/caller/v1"), "auth":{"mode":"api_key","api_key":"caller-key"}},
+                        "other": {"kind":"custom", "uri":format!("{base_uri}/other/v1"), "auth":{"mode":"api_key","api_key":"other-key"}},
+                        "keyed": {"kind":"custom", "uri":format!("{base_uri}/other/v1"), "auth":{"mode":"api_key","api_key":"route-key"}}
+                    },
+                    "models": {
+                        "custom.caller":{"capability":"chat","provider":"caller","model":"caller-model"},
+                        "custom.other":{"capability":"chat","provider":"other","model":"other-model"},
+                        "literal-model":{"capability":"chat","provider":"other","model":"literal-model"},
+                        "route.fast":{"capability":"chat","provider":"keyed","model":"fast-model"},
+                        "route.Fast":{"capability":"chat","provider":"keyed","model":"Fast-Model"}
+                    }
+                })).unwrap(),
+                model_routes: model_routes.clone(),
+                ..Default::default()
+            };
 
             // Built and cached the way channel startup builds and caches the
             // agent's provider.
@@ -42842,17 +42840,17 @@ options = {{ native_tools = true, temperature = 0.1 }}
             } else {
                 0
             };
-            let mut config = zeroclaw_config::schema::Config::default();
+            let mut config = zeroclaw_config::schema::Config {
+                providers: serde_json::from_value(serde_json::json!({
+                    "connections": {"classifier": {"kind":"openai"}},
+                    "models": {"openai.intent": {
+                        "capability": "chat", "provider": "classifier", "model": "intent-model"
+                    }}
+                }))
+                .unwrap(),
+                ..Default::default()
+            };
             config.channels.session_prompts_enabled = true;
-            config.providers.models.openai.insert(
-                "intent".into(),
-                zeroclaw_config::schema::OpenAIModelProviderConfig {
-                    base: zeroclaw_config::schema::ModelProviderConfig {
-                        model: Some("intent-model".into()),
-                        ..Default::default()
-                    },
-                },
-            );
             config.runtime_profiles.insert(
                 "prompt-boundary".into(),
                 zeroclaw_config::schema::RuntimeProfileConfig {
@@ -42885,11 +42883,10 @@ options = {{ native_tools = true, temperature = 0.1 }}
                     Box::new(MockPriceTool),
                 ]),
             );
-            inner
-                .provider_cache
-                .lock()
-                .unwrap()
-                .insert("openai.intent".into(), classifier.clone());
+            inner.provider_cache.lock().unwrap().insert(
+                provider_cache_key("openai.intent", "intent-model", 0),
+                classifier.clone(),
+            );
             let msg = ChannelMessage {
                 id: "classifier-boundary".into(),
                 sender: "test-sender".into(),
@@ -43304,16 +43301,17 @@ options = { temperature = 0.0 }
         let channel: Arc<dyn Channel> = channel_impl.clone();
         let main_provider_impl = Arc::new(PrecheckProbeModelProvider::default());
         let main_provider: Arc<dyn ModelProvider> = main_provider_impl.clone();
-        let mut prompt_config = zeroclaw_config::schema::Config::default();
-        prompt_config.providers.models.openai.insert(
-            "my-classifier".to_string(),
-            zeroclaw_config::schema::OpenAIModelProviderConfig {
-                base: zeroclaw_config::schema::ModelProviderConfig {
-                    model: Some("fast-intent".to_string()),
-                    ..Default::default()
-                },
-            },
-        );
+        let prompt_config = zeroclaw_config::schema::Config {
+            providers: serde_json::from_value(serde_json::json!({
+                "connections": {"classifier": {"kind":"openai"}},
+                "models": {"openai.my-classifier": {
+                    "capability": "chat", "provider": "classifier", "model": "fast-intent",
+                    "metadata": {"pricing": {"input_per_mtok": 1.0, "output_per_mtok": 2.0}}
+                }}
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
         let agent_cfg = zeroclaw_config::schema::AliasedAgentConfig {
             classifier_provider: zeroclaw_config::providers::ModelProviderRef::from(
                 "openai.my-classifier",
@@ -43333,15 +43331,13 @@ options = { temperature = 0.0 }
             .provider_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert("openai.my-classifier".to_string(), classifier);
+            .insert(
+                provider_cache_key("openai.my-classifier", "fast-intent", 0),
+                classifier,
+            );
         let mut runtime_ctx = (*base_ctx).clone();
-        let pricing = HashMap::from([(
-            "openai".to_string(),
-            HashMap::from([
-                ("fast-intent.input".to_string(), 1.0),
-                ("fast-intent.output".to_string(), 2.0),
-            ]),
-        )]);
+        let pricing =
+            zeroclaw_runtime::agent::cost::build_model_provider_pricing(&runtime_ctx.prompt_config);
         runtime_ctx.cost_tracking = Some(ChannelCostTrackingState {
             tracker,
             model_provider_pricing: Arc::new(pricing),
@@ -73398,7 +73394,7 @@ Done."#;
         let mut ctx = test_runtime_ctx_with_observer_and_tools(
             channel.clone(),
             Arc::new(RecoveryRepeatingProvider),
-            Default::default(),
+            text_tool_test_config(),
             Default::default(),
             "test-provider",
             None,
@@ -73672,14 +73668,25 @@ Done."#;
             requests: Mutex::new(Vec::new()),
         });
         let executions = Arc::new(AtomicUsize::new(0));
-        let mut config = Config::default();
-        config
-            .providers
-            .models
-            .ensure("openrouter", "default")
-            .unwrap()
-            .model = Some("switched-model".into());
-        zeroclaw_config::migration::normalize_test_input(&mut config);
+        let config = Config {
+            // Keep the scripted switch independent of the operator's on-disk config.
+            config_path: PathBuf::new(),
+            providers: serde_json::from_value(serde_json::json!({
+                "connections": {"router": {"kind": "openrouter"}},
+                "models": {
+                    "test-provider": {
+                        "capability": "chat", "provider": "router", "model": "test-model",
+                        "options": {"extract_text_tool_calls": !native}
+                    },
+                    "openrouter.default": {
+                        "capability": "chat", "provider": "router", "model": "switched-model",
+                        "options": {"extract_text_tool_calls": !native}
+                    }
+                }
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
         let switch_tool = zeroclaw_runtime::tools::ModelSwitchTool::new(
             Arc::new(SecurityPolicy::default()),
             Arc::new(config.clone()),
@@ -73915,7 +73922,11 @@ Done."#;
         let mut ctx = test_runtime_ctx_with_observer_and_tools(
             channel.clone(),
             provider.clone(),
-            Default::default(),
+            if native {
+                Config::default()
+            } else {
+                text_tool_test_config()
+            },
             Default::default(),
             "test-provider",
             None,
@@ -74081,7 +74092,11 @@ Done."#;
                 let mut ctx = test_runtime_ctx_with_observer_and_tools(
                     channel.clone(),
                     provider,
-                    Default::default(),
+                    if native {
+                        Config::default()
+                    } else {
+                        text_tool_test_config()
+                    },
                     Default::default(),
                     "test-provider",
                     None,

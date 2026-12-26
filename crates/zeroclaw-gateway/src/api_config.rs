@@ -2976,6 +2976,13 @@ pub async fn handle_delete_plan(
     Query(q): Query<MapKeyQuery>,
 ) -> Response {
     let config = state.config.read().clone();
+    if let Err(error) = zeroclaw_config::schema::reject_retired_provider_edit_path(&config, &q.path)
+    {
+        return error_response(
+            ConfigApiError::new(ConfigApiCode::ValidationFailed, error.to_string())
+                .with_path(&q.path),
+        );
+    }
     let to_dto = |s: &zeroclaw_config::alias_refs::RefSite| RefSiteDto {
         path: s.path.clone(),
         raw_value: s.raw_value.clone(),
@@ -3439,7 +3446,7 @@ async fn rename_agent_cascade(
     let reload_controls = state.reload_tx.clone();
     let cleanup_from = from.clone();
     let cleanup_to = to.clone();
-    let cleanup = zeroclaw_runtime::live_config_authority::spawn_agent_lifecycle_job(async move {
+    let cleanup = Box::pin(async move {
         // Save the prepared config and install the matching live
         // snapshot; a true pre-commit save error rolls back disk state
         // and ends this task with both reservations uncommitted and
@@ -3483,6 +3490,7 @@ async fn rename_agent_cascade(
         // Both committed leases release only when this future completes.
         Ok((workspace_moved, warnings, owned))
     });
+    let cleanup = zeroclaw_runtime::live_config_authority::spawn_agent_lifecycle_job(cleanup);
     let (workspace_moved, warnings, owned) = match cleanup.await {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => return error,
@@ -3677,6 +3685,16 @@ pub async fn handle_patch(
 
     for (idx, op) in ops.iter().enumerate() {
         let path = json_pointer_to_dotted(&op.path);
+        if op.op != "test"
+            && let Err(error) =
+                zeroclaw_config::schema::reject_retired_provider_edit_path(&working, &path)
+        {
+            return error_response(
+                ConfigApiError::new(ConfigApiCode::ValidationFailed, error.to_string())
+                    .with_path(&path)
+                    .with_op_index(idx),
+            );
+        }
         if matches!(op.op.as_str(), "add" | "replace") && working.ensure_map_key_for_path(&path) {
             // Refused to vivify the reserved `default` agent: surface the same
             // reserved error the explicit create surfaces do, not a generic 404.
@@ -6289,7 +6307,7 @@ model = "before"
         let (status, json) = goal_test_patch(
             &state,
             serde_json::json!([
-                {"op": "replace", "path": "/providers/models/openai/default/model", "value": "test-model"},
+                {"op": "replace", "path": "/gateway/websocket_ping_interval_secs", "value": 45},
                 {"op": "replace", "path": "/gemini_cli/enabled", "value": true}
             ]),
         )
@@ -6321,11 +6339,7 @@ model = "before"
         goal_add_retired_gemini_alias(&mut config);
         config.save().await.unwrap();
         assert!(
-            goal_read_saved_config(&config.config_path)
-                .providers
-                .models
-                .gemini_cli
-                .contains_key("home")
+            goal_read_saved_config(&config.config_path).is_configured_model_ref("gemini_cli.home")
         );
         let state = test_state(config);
         let before = goal_config_write_snapshot(&state);
@@ -6346,12 +6360,14 @@ model = "before"
 
         assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
         assert_eq!(json["code"], "validation_failed", "{json}");
-        assert_eq!(json["path"], "providers.models.gemini_cli.home", "{json}");
+        assert_eq!(
+            json["path"], "providers.models.gemini_cli.home.model",
+            "{json}"
+        );
         assert!(
             json["message"]
                 .as_str()
-                .is_some_and(|message| message
-                    .contains(zeroclaw_config::schema::GEMINI_CLI_PROVIDER_RETIRED)),
+                .is_some_and(|message| message.contains("retired provider profile path")),
             "{json}"
         );
         assert_eq!(goal_config_write_snapshot(&state), before);
@@ -6423,9 +6439,9 @@ model = "before"
                 "openai.default"
             );
             assert_eq!(
-                config.providers.models.gemini_cli["home"]
-                    .base
-                    .model
+                zeroclaw_config::migration::try_admit_test_input(config)
+                    .unwrap()
+                    .resolve_model_id("gemini_cli.home")
                     .as_deref(),
                 Some("legacy-model")
             );
@@ -6469,13 +6485,10 @@ model = "before"
         let tmp = tempfile::tempdir().unwrap();
         let mut config = temp_config(&tmp);
         config.goal.verifier.model_provider = "custom.fixture".into();
-        let mut verifier = zeroclaw_config::schema::CustomModelProviderConfig::default();
-        verifier.base.model = Some("fixture-model".into());
-        config
-            .providers
-            .models
-            .custom
-            .insert("fixture".into(), verifier);
+        config.providers = serde_json::from_value(serde_json::json!({
+            "connections": {"verifier": {"kind": "custom"}},
+            "models": {"custom.fixture": {"capability": "chat", "provider": "verifier", "model": "fixture-model"}}
+        })).unwrap();
         config
             .validate()
             .expect("a disabled draft can omit the URI");
@@ -6498,33 +6511,72 @@ model = "before"
         assert_eq!(goal_config_write_snapshot(&state), before);
 
         let (status, json) = goal_test_patch(&state, serde_json::json!([enable, set_uri])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["path"], "providers.models.custom.fixture.uri");
+        assert_eq!(goal_config_write_snapshot(&state), before);
+
+        async fn set_verifier_uri(
+            state: &AppState,
+            uri: Option<&str>,
+        ) -> (StatusCode, serde_json::Value) {
+            let expected =
+                zeroclaw_config::provider_registry::editor::snapshot(&state.config.read()).unwrap();
+            let mut registry = expected.clone();
+            let connection = registry["connections"]["verifier"].as_object_mut().unwrap();
+            if let Some(uri) = uri {
+                connection.insert("uri".into(), serde_json::json!(uri));
+            } else {
+                connection.remove("uri");
+            }
+            response_json(
+                handle_registry_put(
+                    State(state.clone()),
+                    None,
+                    axum::Json(zeroclaw_config::provider_registry::editor::RegistryEdit {
+                        expected,
+                        registry,
+                    }),
+                )
+                .await,
+            )
+            .await
+        }
+        let (status, json) = Box::pin(set_verifier_uri(
+            &state,
+            Some("https://verifier.invalid/v1"),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let (status, json) = goal_test_patch(&state, serde_json::json!([enable])).await;
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(json["saved"], true, "{json}");
         let saved = goal_read_saved_config(&path);
         for config in [&*state.config.read(), &saved] {
             assert!(config.goal.enabled);
             assert_eq!(
-                config.providers.models.custom["fixture"]
-                    .base
-                    .uri
-                    .as_deref(),
+                config
+                    .provider_registry()
+                    .unwrap()
+                    .resolve_chat(&"custom.fixture".into())
+                    .unwrap()
+                    .selection
+                    .connection
+                    .uri(),
                 Some("https://verifier.invalid/v1")
             );
             config.validate().expect("the repaired verifier is valid");
         }
         let before = goal_config_write_snapshot(&state);
-        for operation in [
-            serde_json::json!({
-                "op": "remove", "path": "/providers/models/custom/fixture/uri"
-            }),
-            serde_json::json!({
-                "op": "replace", "path": "/providers/models/custom/fixture/uri", "value": " "
-            }),
-        ] {
-            let (status, json) = goal_test_patch(&state, serde_json::json!([operation])).await;
+        for uri in [None, Some(" ")] {
+            let (status, json) = Box::pin(set_verifier_uri(&state, uri)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
-            assert_eq!(json["code"], "required_field_empty", "{json}");
-            assert_eq!(json["path"], "goal.verifier.model_provider", "{json}");
+            assert!(
+                json["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("goal.verifier.model_provider"),
+                "{json}"
+            );
             assert_eq!(goal_config_write_snapshot(&state), before);
         }
     }
@@ -6615,7 +6667,11 @@ model = "before"
                 config.goal.verifier.model_provider.as_str(),
                 "openai.missing"
             );
-            assert!(config.providers.models.gemini_cli.contains_key("home"));
+            assert!(
+                zeroclaw_config::migration::try_admit_test_input(config)
+                    .unwrap()
+                    .is_configured_model_ref("gemini_cli.home")
+            );
         }
     }
 
@@ -6763,7 +6819,7 @@ model = "before"
     }
 
     #[tokio::test]
-    async fn goal_patch_referenced_provider_edit_rejects_existing_goal_error() {
+    async fn goal_patch_verifier_edit_rejects_existing_goal_error() {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = temp_config(&tmp);
         goal_configure_test_verifier(&mut config);
@@ -6782,8 +6838,8 @@ model = "before"
                 HeaderMap::new(),
                 axum::Json(serde_json::json!([{
                     "op": "replace",
-                    "path": "/providers/models/openai/default/model",
-                    "value": "test-model"
+                    "path": "/goal/verifier/model_provider",
+                    "value": "openai.default"
                 }])),
             )
             .await,
@@ -7202,15 +7258,15 @@ model = "before"
     }
 
     #[tokio::test]
-    async fn goal_patch_unrelated_provider_edit_keeps_existing_goal_warning() {
+    async fn goal_patch_retired_provider_edit_is_rejected_without_writing() {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = temp_config(&tmp);
         goal_configure_test_verifier(&mut config);
         config.goal.enabled = true;
         config.goal.verifier.model_provider = "openai.missing".into();
         config.save().await.unwrap();
-        let config_path = config.config_path.clone();
         let state = test_state(config);
+        let before = goal_config_write_snapshot(&state);
 
         let (status, json) = response_json(
             handle_patch(
@@ -7227,36 +7283,11 @@ model = "before"
         )
         .await;
 
-        assert_eq!(status, StatusCode::OK, "{json}");
-        assert_eq!(json["saved"], true, "{json}");
-        let warnings: Vec<_> = json["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|warning| warning["path"] == "goal.verifier.model_provider")
-            .collect();
-        assert_eq!(warnings.len(), 1, "{json}");
-        assert_eq!(warnings[0]["code"], "pre_existing_validation_error");
-        assert_eq!(
-            state.config.read().providers.models.openai["default"]
-                .base
-                .model
-                .as_deref(),
-            Some("test-model")
-        );
-        let disk = std::fs::read_to_string(config_path).unwrap();
-        let reloaded: zeroclaw_config::schema::Config = toml::from_str(&disk).unwrap();
-        assert_eq!(
-            reloaded.providers.models.openai["default"]
-                .base
-                .model
-                .as_deref(),
-            Some("test-model")
-        );
-        assert_eq!(
-            reloaded.goal.verifier.model_provider.as_str(),
-            "openai.missing"
-        );
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["code"], "validation_failed");
+        assert_eq!(json["path"], "providers.models.openai.default.model");
+        assert_eq!(json["op_index"], 0);
+        assert_eq!(goal_config_write_snapshot(&state), before);
     }
 
     #[tokio::test]
@@ -7951,32 +7982,51 @@ model = "effective-before"
         let path = "providers.tts.openai";
         config.create_map_key(path, "default").unwrap();
         config.create_map_key(path, "selected").unwrap();
+        let chat = config.providers.models.ensure("openai", "chat").unwrap();
+        chat.model = Some("test-model".into());
+        config
+            .risk_profiles
+            .insert("test".into(), Default::default());
         config.agents.insert(
             "voice".to_string(),
             zeroclaw_config::schema::AliasedAgentConfig {
+                model_provider: "openai.chat".into(),
+                risk_profile: "test".into(),
                 tts_provider: "openai.selected".into(),
                 ..Default::default()
             },
         );
+        let config = zeroclaw_config::migration::try_admit_test_input(&config).unwrap();
         config.save().await.unwrap();
         let state = test_state(config);
-        let query = || {
-            Query(MapKeyQuery {
-                path: path.into(),
-                key: "default".into(),
-            })
-        };
-        let (status, plan) =
-            response_json(handle_delete_plan(State(state.clone()), query()).await).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(plan["allowed"], true);
-        assert_eq!(plan["scrubs"], serde_json::json!([]));
-        let (status, _) =
-            response_json(handle_delete_map_key(State(state.clone()), None, query()).await).await;
-        assert_eq!(status, StatusCode::OK);
-        let cfg = state.config.read();
-        assert_eq!(cfg.get_map_keys(path).unwrap(), ["selected"]);
-        assert_eq!(cfg.agents["voice"].tts_provider.as_str(), "openai.selected");
+        let expected =
+            zeroclaw_config::provider_registry::editor::snapshot(&state.config.read()).unwrap();
+        let mut registry = expected.clone();
+        registry["models"]
+            .as_object_mut()
+            .unwrap()
+            .remove("openai.default")
+            .unwrap();
+        let (status, json) = response_json(
+            handle_registry_put(
+                State(state.clone()),
+                None,
+                axum::Json(zeroclaw_config::provider_registry::editor::RegistryEdit {
+                    expected,
+                    registry,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let saved = goal_read_saved_config(&tmp.path().join("config.toml"));
+        for cfg in [&*state.config.read(), &saved] {
+            let registry = cfg.provider_registry().unwrap();
+            assert!(!registry.models.contains_key("openai.default"));
+            assert!(registry.models.contains_key("openai.selected"));
+            assert_eq!(cfg.agents["voice"].tts_provider.as_str(), "openai.selected");
+        }
     }
 
     #[tokio::test]
@@ -8018,50 +8068,30 @@ model = "effective-before"
     }
 
     #[tokio::test]
-    async fn delete_speech_provider_preview_matches_persisted_cascade() {
-        for (category, field, other) in [
-            ("tts", "tts_provider", "transcription_provider"),
-            ("transcription", "transcription_provider", "tts_provider"),
-        ] {
+    async fn retired_speech_delete_preview_matches_rejected_write() {
+        for path in ["providers.tts.openai", "providers.transcription.openai"] {
             let tmp = tempfile::tempdir().unwrap();
             let mut config = temp_config(&tmp);
-            for path in ["providers.tts.openai", "providers.transcription.openai"] {
-                config.create_map_key(path, "default").unwrap();
-            }
-            config.agents.insert(
-                "voice".to_string(),
-                zeroclaw_config::schema::AliasedAgentConfig {
-                    tts_provider: "openai.default".into(),
-                    transcription_provider: "openai.default".into(),
-                    ..Default::default()
-                },
-            );
+            config.create_map_key(path, "default").unwrap();
+            let config = zeroclaw_config::migration::try_admit_test_input(&config).unwrap();
             config.save().await.unwrap();
             let state = test_state(config);
-            let path = format!("providers.{category}.openai");
+            let before = goal_config_write_snapshot(&state);
             let query = || {
                 Query(MapKeyQuery {
-                    path: path.clone(),
+                    path: path.into(),
                     key: "default".into(),
                 })
             };
-            let (status, plan) =
+            let preview =
                 response_json(handle_delete_plan(State(state.clone()), query()).await).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(plan["allowed"], true);
-            assert_eq!(plan["scrubs"].as_array().unwrap().len(), 1);
-            assert_eq!(plan["scrubs"][0]["path"], format!("agents.voice.{field}"));
-            let (status, _) =
+            let write =
                 response_json(handle_delete_map_key(State(state.clone()), None, query()).await)
                     .await;
-            assert_eq!(status, StatusCode::OK);
-            assert!(state.config.read().get_map_keys(&path).unwrap().is_empty());
-            let written = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
-            let saved: zeroclaw_config::schema::Config = toml::from_str(&written).unwrap();
-            assert!(saved.get_map_keys(&path).unwrap().is_empty());
-            let agent = serde_json::to_value(&saved.agents["voice"]).unwrap();
-            assert_eq!(agent[other], "openai.default");
-            assert!(agent[field].as_str().unwrap_or_default().is_empty());
+            assert_eq!(preview.0, StatusCode::BAD_REQUEST);
+            assert_eq!(preview.1["code"], "validation_failed");
+            assert_eq!(preview, write);
+            assert_eq!(goal_config_write_snapshot(&state), before);
         }
     }
 

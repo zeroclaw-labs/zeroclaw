@@ -10,9 +10,7 @@ use zeroclaw_api::ingress::TurnOrigin;
 use zeroclaw_api::model_provider::{
     ChatMessage, ChatRequest, ChatResponse, ModelProvider, ProviderCapabilities, ToolCall,
 };
-use zeroclaw_config::schema::{
-    AliasedAgentConfig, Config, ModelProviderConfig, OpenAIModelProviderConfig, RiskProfileConfig,
-};
+use zeroclaw_config::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
 
 struct ScriptedModelProvider {
     responses: Arc<Mutex<VecDeque<ChatResponse>>>,
@@ -708,7 +706,7 @@ async fn run_skill_hook_turn(native: bool, native_calls: bool) -> (usize, usize,
     let mut config = Config {
         data_dir: tmp.path().join("data"),
         config_path: tmp.path().join("config.toml"),
-        ..Default::default()
+        ..crate::composition::text_tool_test_config("openai.fast", "gpt-4o-mini")
     };
     config.memory.backend = "none".to_string();
     config.memory.auto_save = false;
@@ -726,17 +724,6 @@ async fn run_skill_hook_turn(native: bool, native_calls: bool) -> (usize, usize,
             allowed_tools: vec!["skill_probe".into()],
             auto_approve: vec!["skill_probe".into()],
             ..Default::default()
-        },
-    );
-    config.providers.models.openai.insert(
-        "fast".to_string(),
-        OpenAIModelProviderConfig {
-            base: ModelProviderConfig {
-                model: Some("gpt-4o-mini".to_string()),
-                // Unroutable: only the supplied provider can answer.
-                uri: Some("http://127.0.0.1:9".to_string()),
-                ..Default::default()
-            },
         },
     );
     config.agents.insert(
