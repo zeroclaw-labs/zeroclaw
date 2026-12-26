@@ -2014,9 +2014,9 @@ impl<'a> TurnState<'a> {
     }
 }
 
-/// Emit `TurnEvent::Usage` for each billable attempt in `attempts` as a
+/// Emit `TurnEvent::Usage` for each usage-bearing attempt in `attempts` as a
 /// rejected (`accepted: false`) event, so the gateway's `usage_by_provider`
-/// breakdown includes all billable attempts (accepted + rejected). Callers
+/// breakdown includes usage-bearing attempts (accepted + rejected). Callers
 /// pass the attempts settled for an iteration that will not reach an
 /// accepted response: each iteration's `attempts` vec is fresh from its own
 /// `call_provider`, so projecting here cannot double-emit.
@@ -2026,11 +2026,8 @@ async fn emit_rejected_attempt_usage(
 ) {
     if let Some(tx) = event_tx {
         for billable in crate::agent::cost::billable_provider_attempts(attempts) {
-            let cost_usd = crate::agent::cost::compute_cost_usd(
-                billable.attempt.provider_ref(),
-                billable.attempt.model(),
-                billable.usage,
-            );
+            let cost_usd =
+                crate::agent::cost::compute_attempt_cost_usd(billable.attempt, billable.usage);
             let _ = tx
                 .send(TurnEvent::Usage {
                     input_tokens: billable.usage.input_tokens,
@@ -2042,7 +2039,7 @@ async fn emit_rejected_attempt_usage(
                     provider_ref: billable.attempt.provider_ref().to_string(),
                     model: billable.attempt.model().to_string(),
                     accepted: false,
-                    // Rejected billing telemetry never feeds the context
+                    // Rejected attempt telemetry never feeds the context
                     // meter, so it carries no display estimate.
                     estimated_input_tokens: None,
                 })
@@ -2068,6 +2065,7 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
     reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
     bridge_profile_effort: bool,
+    goal_tool_batch_started: &'a std::sync::atomic::AtomicBool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
     Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
         Box::pin(zeroclaw_tools::task_ssh::scope(Box::pin(
@@ -2077,6 +2075,7 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
                 reported_usage,
                 repetition_guard,
                 bridge_profile_effort,
+                Some(goal_tool_batch_started),
             ),
         ))),
     ))
@@ -2085,35 +2084,56 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
 pub(crate) fn run_tool_call_loop_with_guard<'a>(
     p: ToolLoop<'a>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
+    goal_tool_batch_started: Option<&'a std::sync::atomic::AtomicBool>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
     Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
         Box::pin(zeroclaw_tools::task_ssh::scope(Box::pin(
-            run_tool_call_loop_impl(p, None, None, repetition_guard, false),
+            run_tool_call_loop_impl(
+                p,
+                None,
+                None,
+                repetition_guard,
+                false,
+                goal_tool_batch_started,
+            ),
         ))),
     ))
 }
 
+/// Run one tool loop with fresh recovery state.
+///
+/// Goal hosts that re-enter the loop during one logical turn must instead use
+/// [`run_tool_call_loop_with_recovery`] with the same [`ToolLoopRecovery`], so
+/// earlier tool work remains visible to the refusal checkpoint.
 pub fn run_tool_call_loop(
     p: ToolLoop<'_>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>> {
     Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
         Box::pin(zeroclaw_tools::task_ssh::scope(Box::pin(
-            run_tool_call_loop_impl(p, None, None, None, false),
+            run_tool_call_loop_impl(p, None, None, None, false, None),
         ))),
     ))
 }
 
 /// Recovery evidence owned by one logical turn, including model switches.
-/// Contains only hashed completed-dispatch evidence, never tool arguments.
+/// Contains only hashed completed-dispatch evidence and whether a tool batch
+/// started; it never retains tool arguments.
 #[derive(Default)]
-pub struct ToolLoopRecovery(std::sync::Mutex<repetition::RepetitionGuard>);
+pub struct ToolLoopRecovery {
+    repetition: std::sync::Mutex<repetition::RepetitionGuard>,
+    goal_tool_batch_started: std::sync::atomic::AtomicBool,
+}
 
 /// Run a channel turn with the same result-aware recovery used by Agent APIs.
 pub fn run_tool_call_loop_with_recovery<'a>(
     p: ToolLoop<'a>,
     recovery: &'a ToolLoopRecovery,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
-    run_tool_call_loop_with_guard(p, Some(&recovery.0))
+    run_tool_call_loop_with_guard(
+        p,
+        Some(&recovery.repetition),
+        Some(&recovery.goal_tool_batch_started),
+    )
 }
 
 /// The link provenance store to scope over a turn, or `None` when its config
@@ -2143,6 +2163,7 @@ async fn run_tool_call_loop_impl<'a>(
     seed_reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
     bridge_profile_effort: bool,
+    goal_tool_batch_started: Option<&'a std::sync::atomic::AtomicBool>,
 ) -> Result<String> {
     let policy = p.exec.security.cloned().map(Arc::new);
     let store = link_provenance_for_turn(p.exec.config, None);
@@ -2157,6 +2178,7 @@ async fn run_tool_call_loop_impl<'a>(
                     seed_reported_usage,
                     repetition_guard,
                     bridge_profile_effort,
+                    goal_tool_batch_started,
                 )),
             ),
         )
@@ -2169,7 +2191,10 @@ async fn run_tool_call_loop_scoped<'a>(
     seed_reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
     bridge_profile_effort: bool,
+    goal_tool_batch_started: Option<&'a std::sync::atomic::AtomicBool>,
 ) -> Result<String> {
+    let local_tool_batch_started = std::sync::atomic::AtomicBool::new(false);
+    let goal_tool_batch_started = goal_tool_batch_started.unwrap_or(&local_tool_batch_started);
     let model_switch_state = p
         .exec
         .model_switch_callback
@@ -2706,7 +2731,9 @@ async fn run_tool_call_loop_scoped<'a>(
                     )
                     .await;
                     *history_has_trim_breadcrumb = turn_state.crumb_present;
-                    return summary_result;
+                    return summary_result.map_err(|error| {
+                        retain_summary_tool_phase(error, goal_tool_batch_started)
+                    });
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -3399,7 +3426,16 @@ async fn run_tool_call_loop_scoped<'a>(
         // called. The warning goes first so a turn that is about to be
         // stopped by the hard limit is never the first sign of trouble.
         announce_budget_warning(event_tx.as_ref(), &mut budget_warning_sent);
-        enforce_tool_loop_budget()?;
+        if let Err(error) = enforce_tool_loop_budget() {
+            if crate::agent::cost::goal_operation_accounting_is_scoped() {
+                return Err(zeroclaw_goal::accounting::GoalOrdinarySpendRefusal::new(
+                    error,
+                    !goal_tool_batch_started.load(std::sync::atomic::Ordering::Relaxed),
+                )
+                .into());
+            }
+            return Err(error);
+        }
 
         if single_tool_rounds_requested
             && !tool_specs.is_empty()
@@ -3438,6 +3474,18 @@ async fn run_tool_call_loop_scoped<'a>(
         } else {
             None
         };
+        // Refused Goal work must not emit a request announcement.
+        let _goal_admission = crate::agent::cost::admit_goal_operation_if_scoped(
+            ctx.provider_name,
+            provider_request_model,
+        )
+        .await
+        .map_err(|error| {
+            crate::agent::cost::mark_goal_budget_refusal(
+                error,
+                !goal_tool_batch_started.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        })?;
         let llm_started_at = announce_llm_request(
             &ctx,
             &provider_request_messages,
@@ -3482,6 +3530,52 @@ async fn run_tool_call_loop_scoped<'a>(
             );
         }
 
+        let dispatch_start = if crate::agent::cost::goal_operation_accounting_is_scoped() {
+            let cancelled = || {
+                ctx.cancellation_token
+                    .is_some_and(|token| token.is_cancelled())
+            };
+            let gated = if cancelled() {
+                Err(anyhow::Error::new(ToolLoopCancelled))
+            } else {
+                match crate::agent::cost::begin_goal_dispatch_if_scoped().await {
+                    Ok(start) if cancelled() => {
+                        drop(start);
+                        Err(anyhow::Error::new(ToolLoopCancelled))
+                    }
+                    other => other,
+                }
+            };
+            match gated {
+                Ok(start) => start,
+                Err(error) => {
+                    let error = crate::agent::cost::mark_goal_budget_refusal(
+                        error,
+                        !goal_tool_batch_started.load(std::sync::atomic::Ordering::Relaxed),
+                    );
+                    let release =
+                        crate::agent::cost::release_unstarted_goal_operation_if_scoped().await;
+                    record_llm_failure(
+                        &ctx,
+                        provider_request_model,
+                        llm_started_at,
+                        iteration,
+                        &error,
+                    );
+                    return Err(match release {
+                        Ok(()) => error,
+                        Err(release_error) => crate::agent::cost::with_goal_budget_release_failure(
+                            error,
+                            release_error,
+                        ),
+                    });
+                }
+            }
+        } else {
+            None
+        };
+        // The provider call retains the guard through dispatch entry, even if
+        // an outer cancellation select yields before polling its provider arm.
         let provider_call = call_provider(
             &ctx,
             active_model_provider,
@@ -3503,6 +3597,7 @@ async fn run_tool_call_loop_scoped<'a>(
             iteration,
             use_native_tools.then_some(iteration_tool_specs.tool_specs.as_slice()),
             &iteration_tool_specs.known_tool_names,
+            dispatch_start,
         );
         let ProviderCallOutcome {
             chat_result,
@@ -3651,27 +3746,34 @@ async fn run_tool_call_loop_scoped<'a>(
                 )
             }
             Err(e) => {
-                crate::agent::cost::settle_provider_attempts(&attempts, None);
+                let settlement_error =
+                    crate::agent::cost::settle_interrupted_provider_attempts(&attempts)
+                        .await
+                        .err();
                 // This iteration's attempts never reach an accepted response
                 // (recovery continues with a fresh attempt vec, otherwise the
                 // turn fails) — project them now so the gateway ledger stays
                 // complete.
                 emit_rejected_attempt_usage(ctx.event_tx, &attempts).await;
                 record_llm_failure(&ctx, provider_request_model, llm_started_at, iteration, &e);
-                let recovered = try_recover_context_overflow(
-                    injected_memory_preamble,
-                    turn_state.history,
-                    &e,
-                    iteration,
-                    event_tx.as_ref(),
-                    on_delta.as_ref(),
-                    observer,
-                    ctx.context_limits,
-                    agent_alias,
-                    turn_id,
-                    &mut turn_state.crumb_present,
-                )
-                .await;
+                let recovered = if settlement_error.is_none() {
+                    try_recover_context_overflow(
+                        injected_memory_preamble,
+                        turn_state.history,
+                        &e,
+                        iteration,
+                        event_tx.as_ref(),
+                        on_delta.as_ref(),
+                        observer,
+                        ctx.context_limits,
+                        agent_alias,
+                        turn_id,
+                        &mut turn_state.crumb_present,
+                    )
+                    .await
+                } else {
+                    ContextRecovery::NotOverflow
+                };
                 if recovered.recovered() {
                     continue;
                 }
@@ -3706,6 +3808,12 @@ async fn run_tool_call_loop_scoped<'a>(
                         crate::i18n::get_required_cli_string("turn-interrupted-by-user")
                     ));
                     turn_state.push_dual(msg);
+                }
+                if let Some(settlement_error) = settlement_error {
+                    return Err(crate::agent::cost::with_settlement_failure(
+                        e,
+                        settlement_error,
+                    ));
                 }
                 return Err(if recovered == ContextRecovery::Unrecoverable {
                     zeroclaw_api::turn_stop::tag(
@@ -3748,7 +3856,7 @@ async fn run_tool_call_loop_scoped<'a>(
         // Any parser or stream-protocol guard finding rejects the transport
         // candidate, including a response that also carries native tool calls.
         if parse_issue_detected {
-            crate::agent::cost::settle_provider_attempts(&attempts, None);
+            let settlement = crate::agent::cost::settle_provider_attempts(&attempts, None).await;
             // Same contract as the error branch: this iteration's attempts
             // are settled but never accepted — project them before retrying
             // with a fresh vec or returning the fallback.
@@ -3766,6 +3874,12 @@ async fn run_tool_call_loop_scoped<'a>(
                     let _ = tx.send(StreamDelta::Text("\n".to_string())).await;
                 }
             }
+            settlement.map_err(|error| {
+                crate::agent::cost::with_visible_context(
+                    error,
+                    "provider response had malformed tool protocol",
+                )
+            })?;
             malformed_tool_protocol_retries += 1;
             ::zeroclaw_log::record!(
                 WARN,
@@ -3853,19 +3967,29 @@ async fn run_tool_call_loop_scoped<'a>(
             return Err(outcome::MalformedToolProtocolExhausted.into());
         }
 
+        // Both paths settle before response handling. A Goal operation gives
+        // the complete immutable report to its accounting owner; ordinary
+        // sessions retain the split settlement writer. Their non-ledger usage
+        // projections stay identical.
+        let settlement = if crate::agent::cost::goal_operation_accounting_is_scoped() {
+            crate::agent::cost::settle_provider_attempts(
+                &attempts,
+                Some(attempts.len().saturating_sub(1)),
+            )
+            .await
+        } else {
+            crate::agent::cost::settle_provider_attempts(
+                &attempts[..attempts.len().saturating_sub(1)],
+                None,
+            )
+            .await
+        };
         // Earlier physical leaves are rejected routing/retry work. The final
-        // accepted response remains settled by `record_accepted_chat_response`
-        // so only it updates context-window telemetry.
-        crate::agent::cost::settle_provider_attempts(
-            &attempts[..attempts.len().saturating_sub(1)],
-            None,
-        );
-        // Emit TurnEvent::Usage for each billable rejected attempt so the
-        // gateway's usage_by_provider breakdown includes all billable attempts
-        // (accepted + rejected). This makes the breakdown the single source of
-        // truth that the done-frame cost_usd can be derived from.
+        // accepted response is projected by `record_accepted_chat_response`,
+        // so only it carries accepted context-window fields.
         emit_rejected_attempt_usage(ctx.event_tx, &attempts[..attempts.len().saturating_sub(1)])
             .await;
+        let accepted_attempt = accepted_route.as_ref().and_then(|_| attempts.last());
         record_accepted_chat_response(
             &ctx,
             &served_provider,
@@ -3878,8 +4002,10 @@ async fn run_tool_call_loop_scoped<'a>(
             llm_started_at,
             iteration,
             accepted_route.as_ref(),
+            accepted_attempt,
         )
         .await;
+        settlement?;
 
         // Backfill the final served route only after protocol classification
         // accepts the response.
@@ -3901,6 +4027,19 @@ async fn run_tool_call_loop_scoped<'a>(
             // attribution name.
             served.model = served_model_key.to_string();
             served.context_limits = served_context_limits;
+        }
+        if let Some(attempt) = accepted_attempt
+            .filter(|attempt| attempt.is_model_attributed() && attempt.model() != served_model)
+            && let Some(sink) = served_route_sink.as_ref()
+            && let Some(served) = sink
+                .lock()
+                .map_err(|_| anyhow::Error::msg("served-route sink lock poisoned"))?
+                .as_mut()
+        {
+            // Provider-side fallback changes accounting identity, not the
+            // configured route's context limits. Compare with the raw route so
+            // a chainless `hint:` dispatch cannot replace the resolved name.
+            served.model = attempt.model().to_string();
         }
 
         // A provider transport success is only a candidate. Commit (or clear)
@@ -4266,6 +4405,11 @@ async fn run_tool_call_loop_scoped<'a>(
             refused: false,
         };
         let live_sop_queue = crate::ports::sop::new_live_action_queue();
+        // Even a refused or skipped call has a tool-result transcript that
+        // must be preserved before a later budget pause can be resumed.
+        if !tool_calls.is_empty() {
+            goal_tool_batch_started.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let execution = crate::ports::sop::scope_live_action_queue(live_sop_queue.clone(), async {
             if allow_parallel_execution && executable_calls.len() > 1 {
                 let meta = ctx.meta();
@@ -4732,7 +4876,90 @@ async fn run_tool_call_loop_scoped<'a>(
     )
     .await;
     *history_has_trim_breadcrumb = turn_state.crumb_present;
-    summary_result
+    summary_result.map_err(|error| retain_summary_tool_phase(error, goal_tool_batch_started))
+}
+
+// A one-shot summary does not know whether this parent turn already ran tools.
+// Preserve that fact so Goal recovery checkpoints tool history before pausing.
+fn retain_summary_tool_phase(
+    error: anyhow::Error,
+    tool_batch_started: &std::sync::atomic::AtomicBool,
+) -> anyhow::Error {
+    if tool_batch_started.load(std::sync::atomic::Ordering::Relaxed)
+        && error
+            .chain()
+            .any(|cause| cause.is::<zeroclaw_goal::accounting::GoalOrdinarySpendRefusal>())
+        && matches!(
+            zeroclaw_api::turn_stop::turn_stop(&error),
+            Some(stop) if stop.code == zeroclaw_api::turn_stop::TurnStopCode::BudgetExhausted
+        )
+    {
+        zeroclaw_goal::accounting::GoalOrdinarySpendRefusal::new(error, false).into()
+    } else {
+        error
+    }
+}
+
+#[cfg(test)]
+mod summary_tool_phase_tests {
+    use super::retain_summary_tool_phase;
+    use std::sync::atomic::AtomicBool;
+    use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode, tag, turn_stop};
+    use zeroclaw_goal::accounting::GoalOrdinarySpendRefusal;
+
+    fn budget_refusal() -> anyhow::Error {
+        GoalOrdinarySpendRefusal::new(
+            anyhow::Error::new(TurnStop::fatal(TurnStopCode::BudgetExhausted, "spent")),
+            true,
+        )
+        .into()
+    }
+
+    #[test]
+    fn summary_budget_refusal_retains_tool_phase_without_changing_other_stops() {
+        let error = retain_summary_tool_phase(budget_refusal(), &AtomicBool::new(true));
+        assert_eq!(
+            turn_stop(&error).unwrap().code,
+            TurnStopCode::BudgetExhausted
+        );
+        let markers: Vec<_> = error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<GoalOrdinarySpendRefusal>())
+            .map(GoalOrdinarySpendRefusal::clean_tool_phase)
+            .collect();
+        assert_eq!(markers, [false, true]);
+
+        let clean = retain_summary_tool_phase(budget_refusal(), &AtomicBool::new(false));
+        assert!(
+            clean
+                .downcast_ref::<GoalOrdinarySpendRefusal>()
+                .unwrap()
+                .clean_tool_phase()
+        );
+        let capped = tag(
+            budget_refusal(),
+            TurnStop::close_out(TurnStopCode::MaxIterations, "iteration limit"),
+        );
+        let capped = retain_summary_tool_phase(capped, &AtomicBool::new(true));
+        assert_eq!(
+            turn_stop(&capped).unwrap().code,
+            TurnStopCode::MaxIterations
+        );
+        assert_eq!(
+            capped
+                .chain()
+                .filter(|cause| cause.is::<GoalOrdinarySpendRefusal>())
+                .count(),
+            1
+        );
+        let ordinary = anyhow::Error::new(TurnStop::fatal(TurnStopCode::BudgetExhausted, "spent"));
+        let ordinary = retain_summary_tool_phase(ordinary, &AtomicBool::new(true));
+        assert!(
+            !ordinary
+                .chain()
+                .any(|cause| cause.is::<GoalOrdinarySpendRefusal>())
+        );
+    }
 }
 
 #[doc(hidden)]
@@ -7799,6 +8026,28 @@ mod trim_budget_tests {
 }
 
 #[cfg(test)]
+pub(crate) fn run_anthropic_test_in_fresh_process(test_name: &str, child_env: &str) -> bool {
+    // The real provider uses a process-wide HTTP-client cache. Keep these
+    // fixtures separate from connections spawned by other tests' runtimes.
+    if std::env::var_os(child_env).is_some() {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--test-threads=1", "--nocapture"])
+        .env(child_env, "1")
+        .output()
+        .expect("run isolated Anthropic test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "isolated test failed: {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
+#[cfg(test)]
 mod active_route_context_tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
@@ -7995,6 +8244,7 @@ mod active_route_context_tests {
             &history,
             Instant::now(),
             0,
+            None,
             None,
         )
         .await;
@@ -8385,6 +8635,563 @@ vision_model_provider = "custom.vision"
             calls.load(Ordering::SeqCst) >= 1,
             "the text primary must have been called at least once"
         );
+    }
+    #[tokio::test]
+    async fn unknown_fallback_chargeability_emits_usage_without_cost() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use zeroclaw_api::model_provider::ChatRequest;
+        use zeroclaw_providers::anthropic::AnthropicModelProvider;
+        use zeroclaw_providers::dispatch::{AccountedChatScope, ProviderDispatch};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "model-b", "stop_reason": "end_turn",
+                "content": [{"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}}, {"type": "text", "text": "done"}],
+                "usage": {"input_tokens": 20, "output_tokens": 2, "iterations": [
+                    {"type": "message", "model": "model-a", "input_tokens": 10, "output_tokens": 0},
+                    {"type": "fallback_message", "model": "model-b", "input_tokens": 20, "output_tokens": 2}
+                ]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .base_url(&server.uri())
+            .server_fallback_models(vec!["model-b".into()])
+            .build();
+        let messages = [ChatMessage::user("hello")];
+        let scope = AccountedChatScope::new();
+        let result = scope
+            .scope(ProviderDispatch::from_ref(&provider).chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                "model-a",
+                None,
+            ))
+            .await;
+        result.expect("fallback succeeds");
+        scope.mark_logical_success();
+        let report = scope.take();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        super::emit_rejected_attempt_usage(Some(&tx), &report.attempts()[..1]).await;
+        match rx.recv().await.expect("usage event") {
+            TurnEvent::Usage {
+                input_tokens,
+                output_tokens,
+                cost_usd,
+                accepted,
+                ..
+            } => {
+                assert_eq!(
+                    (input_tokens, output_tokens, cost_usd, accepted),
+                    (Some(10), Some(0), None, false)
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_fallback_turn_events_keep_route_limits_and_attempt_identity() {
+        if super::run_anthropic_test_in_fresh_process(
+            "agent::turn::active_route_context_tests::anthropic_fallback_turn_events_keep_route_limits_and_attempt_identity",
+            "ZEROCLAW_ANTHROPIC_FALLBACK_TURN_TEST_CHILD",
+        ) {
+            return;
+        }
+
+        use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use zeroclaw_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
+        use zeroclaw_api::model_provider::{ChatRequest, ModelProvider};
+        use zeroclaw_providers::anthropic::AnthropicModelProvider;
+
+        struct NonStreamingAnthropic(AnthropicModelProvider, bool);
+        impl Attributable for NonStreamingAnthropic {
+            fn role(&self) -> Role {
+                Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+            }
+            fn alias(&self) -> &str {
+                "anthropic.test"
+            }
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for NonStreamingAnthropic {
+            async fn chat_with_system(
+                &self,
+                system: Option<&str>,
+                message: &str,
+                model: &str,
+                temperature: Option<f64>,
+            ) -> Result<String> {
+                self.0
+                    .chat_with_system(system, message, model, temperature)
+                    .await
+            }
+            async fn chat(
+                &self,
+                request: ChatRequest<'_>,
+                model: &str,
+                temperature: Option<f64>,
+            ) -> Result<ChatResponse> {
+                self.0.chat(request, model, temperature).await
+            }
+
+            fn supports_streaming(&self) -> bool {
+                self.1
+            }
+
+            fn stream_chat(
+                &self,
+                _request: ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+                _options: zeroclaw_providers::traits::StreamOptions,
+            ) -> futures_util::stream::BoxStream<
+                'static,
+                zeroclaw_providers::traits::StreamResult<zeroclaw_api::model_provider::StreamEvent>,
+            > {
+                use zeroclaw_api::model_provider::{StreamError, StreamEvent};
+                Box::pin(futures_util::stream::iter(vec![
+                    Ok(StreamEvent::Usage(zeroclaw_providers::traits::TokenUsage {
+                        input_tokens: Some(8),
+                        output_tokens: Some(1),
+                        ..Default::default()
+                    })),
+                    Err(StreamError::Http("fixture stream interrupted".into())),
+                ]))
+            }
+        }
+
+        #[derive(Debug)]
+        struct Case {
+            requested: &'static str,
+            terminal_model: Option<&'static str>,
+            top_model: Option<&'static str>,
+            prior: bool,
+            handoff: bool,
+            poison_sink: bool,
+            expected_model: &'static str,
+            expected_route: &'static str,
+            expected_cost: f64,
+        }
+        let cases = [
+            Case {
+                requested: "model-a",
+                terminal_model: Some("model-b"),
+                top_model: Some("model-b"),
+                prior: true,
+                handoff: false,
+                poison_sink: false,
+                expected_model: "model-b",
+                expected_route: "model-b",
+                expected_cost: 170.0 / 1_000_000.0,
+            },
+            Case {
+                requested: "model-a",
+                terminal_model: None,
+                top_model: Some("model-b"),
+                prior: true,
+                handoff: false,
+                poison_sink: false,
+                expected_model: "model-b",
+                expected_route: "model-b",
+                expected_cost: 170.0 / 1_000_000.0,
+            },
+            Case {
+                requested: "model-a",
+                terminal_model: None,
+                top_model: None,
+                prior: true,
+                handoff: false,
+                poison_sink: false,
+                expected_model: "(unattributed)",
+                expected_route: "model-a",
+                expected_cost: 0.0,
+            },
+            Case {
+                requested: "model-a",
+                terminal_model: None,
+                top_model: Some("model-b"),
+                prior: false,
+                handoff: true,
+                poison_sink: false,
+                expected_model: "model-b",
+                expected_route: "model-b",
+                expected_cost: 170.0 / 1_000_000.0,
+            },
+            Case {
+                requested: "model-a",
+                terminal_model: None,
+                top_model: None,
+                prior: false,
+                handoff: true,
+                poison_sink: false,
+                expected_model: "(unattributed)",
+                expected_route: "model-a",
+                expected_cost: 0.0,
+            },
+            Case {
+                requested: "(unattributed)",
+                terminal_model: None,
+                top_model: None,
+                prior: false,
+                handoff: false,
+                poison_sink: false,
+                expected_model: "(unattributed)",
+                expected_route: "(unattributed)",
+                expected_cost: 5_445.0 / 1_000_000.0,
+            },
+            Case {
+                requested: "model-a",
+                terminal_model: Some("model-b"),
+                top_model: Some("model-b"),
+                prior: true,
+                handoff: false,
+                poison_sink: true,
+                expected_model: "model-b",
+                expected_route: "model-b",
+                expected_cost: 170.0 / 1_000_000.0,
+            },
+        ];
+        let semantic_empty_case = Case {
+            requested: "model-a",
+            terminal_model: Some("model-b"),
+            top_model: Some("model-b"),
+            prior: true,
+            handoff: false,
+            poison_sink: false,
+            expected_model: "model-b",
+            expected_route: "model-b",
+            expected_cost: 170.0 / 1_000_000.0,
+        };
+        let stream_recovery_case = Case {
+            requested: "model-a",
+            terminal_model: Some("model-b"),
+            top_model: Some("model-b"),
+            prior: true,
+            handoff: false,
+            poison_sink: false,
+            expected_model: "model-b",
+            expected_route: "model-b",
+            expected_cost: 170.0 / 1_000_000.0,
+        };
+        for (case, semantic_empty, stream_recovery) in cases
+            .into_iter()
+            .map(|case| (case, false, false))
+            .chain(std::iter::once((semantic_empty_case, true, false)))
+            .chain(std::iter::once((stream_recovery_case, false, true)))
+        {
+            let server = MockServer::start().await;
+            let route = Arc::new(Mutex::new(None));
+            let mut body = serde_json::json!({
+                "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn",
+                "usage": {"input_tokens": 50, "output_tokens": 5}
+            });
+            if semantic_empty {
+                body["content"] = serde_json::json!([]);
+            }
+            if case.prior {
+                let mut terminal = serde_json::json!({"type": "fallback_message", "input_tokens": 50, "output_tokens": 5});
+                if let Some(model) = case.terminal_model {
+                    terminal["model"] = serde_json::json!(model);
+                }
+                body["usage"]["iterations"] = serde_json::json!([
+                    {"type": "message", "model": "model-a", "input_tokens": 100, "output_tokens": 10}, terminal
+                ]);
+            }
+            if case.handoff {
+                body["content"] =
+                    serde_json::json!([{"type": "fallback"}, {"type": "text", "text": "done"}]);
+            }
+            if let Some(model) = case.top_model {
+                body["model"] = serde_json::json!(model);
+            }
+            let response_route = Arc::clone(&route);
+            let poison_sink = case.poison_sink;
+            Mock::given(method("POST"))
+                .and(path("/v1/messages"))
+                .respond_with(move |_: &wiremock::Request| {
+                    if poison_sink {
+                        let _ = std::panic::catch_unwind(|| {
+                            let _guard = response_route.lock().unwrap();
+                            panic!("poison the served-route sink after dispatch");
+                        });
+                    }
+                    ResponseTemplate::new(200).set_body_json(body.clone())
+                })
+                .expect(1)
+                .mount(&server)
+                .await;
+            let provider = NonStreamingAnthropic(
+                AnthropicModelProvider::builder("test")
+                    .credential(Some("test-key"))
+                    .base_url(&server.uri())
+                    .server_fallback_models(vec!["model-b".to_string()])
+                    .build(),
+                stream_recovery,
+            );
+            let workspace = tempfile::TempDir::new().unwrap();
+            let tracker = Arc::new(
+                crate::cost::CostTracker::new(
+                    zeroclaw_config::schema::CostConfig::default(),
+                    workspace.path(),
+                )
+                .unwrap(),
+            );
+            let cost_context = ToolLoopCostTrackingContext::new(
+                tracker,
+                Arc::new(HashMap::from([(
+                    "anthropic.test".to_string(),
+                    HashMap::from([
+                        ("model-a.input".to_string(), 1.0),
+                        ("model-a.output".to_string(), 2.0),
+                        ("model-b.input".to_string(), 3.0),
+                        ("model-b.output".to_string(), 4.0),
+                        ("(unattributed).input".to_string(), 99.0),
+                        ("(unattributed).output".to_string(), 99.0),
+                    ]),
+                )])),
+            );
+            let observer = RouteObserver::default();
+            let tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]);
+            let pacing = zeroclaw_config::schema::PacingConfig::default();
+            let multimodal = zeroclaw_config::schema::MultimodalConfig::default();
+            let knobs = LoopKnobs::default();
+            let limits = zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(100_000);
+            let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(32);
+            let mut history = vec![ChatMessage::user("hello")];
+            let result = TOOL_LOOP_COST_TRACKING_CONTEXT
+                .scope(
+                    Some(cost_context),
+                    run_tool_call_loop(ToolLoop {
+                        parent_agent_alias: None,
+                        served_route_sink: Some(Arc::clone(&route)),
+                        sop_reassembly: None,
+                        capability_binding: None,
+                        exec: ResolvedAgentExecution::resolve(
+                            ResolvedModelAccess {
+                                model_provider: &provider,
+                                provider_name: "anthropic.test",
+                                model: case.requested,
+                                dispatch_model: case.requested,
+                                temperature: None,
+                            },
+                            ResolvedIo {
+                                live_sop_interactive: false,
+                                tools_registry: &tools,
+                                observer: &observer,
+                                silent: true,
+                                approval: None,
+                                multimodal_config: &multimodal,
+                                config: None,
+                                hooks: None,
+                                activated_tools: None,
+                                model_switch_callback: None,
+                                receipt_generator: None,
+                                security: None,
+                            },
+                            ResolvedRuntimeKnobs {
+                                max_tool_iterations: 2,
+                                excluded_tools: &[],
+                                dedup_exempt_tools: &[],
+                                pacing: &pacing,
+                                strict_tool_parsing: false,
+                                parallel_tools: false,
+                                max_tool_result_chars: 30_000,
+                                keep_tool_context_turns: 2,
+                                context_limits: limits,
+                                context_limits_resolver: None,
+                                knobs: &knobs,
+                            },
+                        ),
+                        history: &mut history,
+                        history_has_trim_breadcrumb: &mut false,
+                        injected_memory_preamble: &mut None,
+                        channel_name: "test",
+                        channel_reply_target: None,
+                        cancellation_token: None,
+                        on_delta: None,
+                        shared_budget: None,
+                        channel: None,
+                        collected_receipts: None,
+                        event_tx: Some(event_tx),
+                        steering: None,
+                        new_messages_out: None,
+                        image_cache: None,
+                        memory: None,
+                        ingress: zeroclaw_api::ingress::IngressContext::agent_direct(),
+                        agent_alias: None,
+                        turn_id: "fallback-test",
+                    }),
+                )
+                .await;
+            if semantic_empty {
+                assert!(result.is_err(), "empty fallback response must be rejected");
+                let usage: Vec<_> = std::iter::from_fn(|| event_rx.try_recv().ok())
+                    .filter_map(|event| match event {
+                        TurnEvent::Usage {
+                            model,
+                            accepted,
+                            cost_usd,
+                            ..
+                        } => Some((model, accepted, cost_usd)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(usage.len(), 2);
+                assert_eq!((&*usage[0].0, usage[0].1), ("model-a", false));
+                assert_eq!((&*usage[1].0, usage[1].1), ("model-b", false));
+                assert!((usage[0].2.unwrap() - 120.0 / 1_000_000.0).abs() < 1e-12);
+                assert!((usage[1].2.unwrap() - 170.0 / 1_000_000.0).abs() < 1e-12);
+                let ledger =
+                    std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
+                        .unwrap();
+                let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0].usage.model, "model-a");
+                assert_eq!(rows[1].usage.model, "model-b");
+                continue;
+            } else if case.poison_sink {
+                let error = result.expect_err("poisoned route sink must fail the turn");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("served-route sink lock poisoned"),
+                    "unexpected error: {error:#}"
+                );
+            } else {
+                assert!(result.expect("turn succeeds").contains("done"));
+            }
+            let usage: Vec<_> = std::iter::from_fn(|| event_rx.try_recv().ok())
+                .filter_map(|event| match event {
+                    TurnEvent::Usage {
+                        model,
+                        input_tokens,
+                        output_tokens,
+                        cost_usd,
+                        accepted,
+                        provider_ref,
+                        context_token_budget,
+                        model_context_window,
+                        ..
+                    } => Some((
+                        model,
+                        input_tokens,
+                        output_tokens,
+                        cost_usd,
+                        accepted,
+                        context_token_budget,
+                        model_context_window,
+                        provider_ref,
+                    )),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                usage.len(),
+                usize::from(case.prior) + 1 + usize::from(stream_recovery),
+                "case: {case:?}"
+            );
+            let prior_index = usize::from(stream_recovery);
+            if stream_recovery {
+                assert_eq!(
+                    (&*usage[0].0, usage[0].1, usage[0].2, usage[0].4),
+                    ("model-a", Some(8), Some(1), false)
+                );
+                assert!(
+                    (usage[0].3.unwrap() - 10.0 / 1_000_000.0).abs() < 1e-12,
+                    "stream usage: {:?}",
+                    usage[0]
+                );
+            }
+            if case.prior {
+                assert_eq!(
+                    (
+                        &*usage[prior_index].0,
+                        usage[prior_index].1,
+                        usage[prior_index].2,
+                        usage[prior_index].4
+                    ),
+                    ("model-a", Some(100), Some(10), false)
+                );
+                assert!((usage[prior_index].3.unwrap() - 120.0 / 1_000_000.0).abs() < 1e-12);
+            }
+            let accepted = usage.last().unwrap();
+            assert_eq!(
+                (&*accepted.0, accepted.1, accepted.2, accepted.4),
+                (case.expected_model, Some(50), Some(5), true)
+            );
+            assert_eq!(accepted.5, Some(limits.context_token_budget as u64));
+            assert_eq!(
+                accepted.6,
+                limits
+                    .configured_model_context_window()
+                    .map(|value| value as u64)
+            );
+            assert!(
+                (accepted.3.unwrap() - case.expected_cost).abs() < 1e-12,
+                "case: {case:?}"
+            );
+            assert_eq!(
+                observer.responses.lock().unwrap().last().unwrap().1,
+                case.expected_model
+            );
+            if !case.poison_sink {
+                let route = route.lock().unwrap();
+                let route = route.as_ref().unwrap();
+                assert_eq!(route.model, case.expected_route);
+                assert_eq!(
+                    route.context_limits.context_token_budget,
+                    limits.context_token_budget
+                );
+            }
+            assert_eq!(history[0].content, "hello");
+            let ledger =
+                std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
+                    .unwrap();
+            for line in ledger.lines() {
+                let json: serde_json::Value = serde_json::from_str(line).unwrap();
+                let usage = json["usage"].as_object().expect("ledger usage object");
+                for field in [
+                    "reasoning_tokens",
+                    "provider_total_tokens",
+                    "provider_cost_usd",
+                ] {
+                    assert!(
+                        !usage.contains_key(field),
+                        "Anthropic does not report {field}: {case:?}"
+                    );
+                }
+            }
+            let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                rows.len(),
+                usize::from(case.prior) + 1 + usize::from(stream_recovery),
+                "case: {case:?}"
+            );
+            let row = &rows.last().unwrap().usage;
+            assert_eq!(row.model, case.expected_model);
+            assert_eq!(row.total_tokens, 55);
+            assert_eq!(row.pricing_available, case.expected_cost > 0.0);
+            assert_eq!(
+                row.unpriced_tokens,
+                if case.expected_cost > 0.0 { 0 } else { 55 }
+            );
+        }
     }
 }
 
@@ -11016,9 +11823,82 @@ mod tool_lifecycle_abandonment_tests {
         context_token_budget: usize,
         image_cache: Option<ToolLoopImageState<'_>>,
     ) -> anyhow::Result<String> {
+        run_scripted_loop_with_events(
+            provider,
+            tools_registry,
+            observer,
+            hooks,
+            pacing,
+            turn_id,
+            parallel_tools,
+            cancellation_token,
+            history,
+            context_token_budget,
+            image_cache,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_scripted_loop_with_events(
+        provider: &dyn ModelProvider,
+        tools_registry: &crate::tools::scoped::ScopedToolRegistry,
+        observer: &dyn crate::observability::Observer,
+        hooks: Option<&crate::hooks::HookRunner>,
+        pacing: &zeroclaw_config::schema::PacingConfig,
+        turn_id: &str,
+        parallel_tools: bool,
+        cancellation_token: Option<CancellationToken>,
+        history: &mut Vec<ChatMessage>,
+        context_token_budget: usize,
+        image_cache: Option<ToolLoopImageState<'_>>,
+        event_tx: Option<tokio::sync::mpsc::Sender<TurnEvent>>,
+    ) -> anyhow::Result<String> {
+        run_scripted_loop_with_events_and_delta(
+            provider,
+            tools_registry,
+            observer,
+            hooks,
+            pacing,
+            turn_id,
+            parallel_tools,
+            cancellation_token,
+            history,
+            context_token_budget,
+            image_cache,
+            event_tx,
+            None,
+            None,
+        )
+        .await
+    }
+
+    enum FixtureLoopTracking<'a> {
+        Agent(&'a std::sync::atomic::AtomicBool),
+        Channel(&'a ToolLoopRecovery),
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_scripted_loop_with_events_and_delta(
+        provider: &dyn ModelProvider,
+        tools_registry: &crate::tools::scoped::ScopedToolRegistry,
+        observer: &dyn crate::observability::Observer,
+        hooks: Option<&crate::hooks::HookRunner>,
+        pacing: &zeroclaw_config::schema::PacingConfig,
+        turn_id: &str,
+        parallel_tools: bool,
+        cancellation_token: Option<CancellationToken>,
+        history: &mut Vec<ChatMessage>,
+        context_token_budget: usize,
+        image_cache: Option<ToolLoopImageState<'_>>,
+        event_tx: Option<tokio::sync::mpsc::Sender<TurnEvent>>,
+        on_delta: Option<tokio::sync::mpsc::Sender<StreamDelta>>,
+        tracking: Option<FixtureLoopTracking<'_>>,
+    ) -> anyhow::Result<String> {
         let mut crumb_present = false;
         let mut injected_preamble = None;
-        run_tool_call_loop(ToolLoop {
+        let turn = ToolLoop {
             parent_agent_alias: None,
             sop_reassembly: None,
             capability_binding: None,
@@ -11063,11 +11943,11 @@ mod tool_lifecycle_abandonment_tests {
             channel_name: "cli",
             channel_reply_target: None,
             cancellation_token,
-            on_delta: None,
+            on_delta,
             shared_budget: None,
             channel: None,
             collected_receipts: None,
-            event_tx: None,
+            event_tx,
             steering: None,
             new_messages_out: None,
             image_cache,
@@ -11076,8 +11956,24 @@ mod tool_lifecycle_abandonment_tests {
             agent_alias: None,
             turn_id,
             served_route_sink: None,
-        })
-        .await
+        };
+        match tracking {
+            Some(FixtureLoopTracking::Agent(state)) => {
+                run_tool_call_loop_with_initial_ingress(
+                    turn,
+                    InitialIngressSubject::AlreadyAdmitted,
+                    None,
+                    None,
+                    false,
+                    state,
+                )
+                .await
+            }
+            Some(FixtureLoopTracking::Channel(state)) => {
+                run_tool_call_loop_with_recovery(turn, state).await
+            }
+            None => run_tool_call_loop(turn).await,
+        }
     }
 
     async fn run_loop_review_scenario(
@@ -11289,6 +12185,3042 @@ mod tool_lifecycle_abandonment_tests {
         tools: Vec<Box<dyn crate::tools::Tool>>,
     ) -> crate::tools::scoped::ScopedToolRegistry {
         crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(tools)
+    }
+
+    #[derive(Default)]
+    struct GateObserver(Mutex<Vec<crate::observability::ObserverEvent>>);
+
+    impl crate::observability::Observer for GateObserver {
+        fn record_event(&self, event: &crate::observability::ObserverEvent) {
+            self.0.lock().unwrap().push(event.clone());
+        }
+        fn record_metric(&self, _: &zeroclaw_api::observability_traits::ObserverMetric) {}
+        fn name(&self) -> &str {
+            "goal-gate-test"
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[derive(Default)]
+    struct GateAccounting {
+        sequence: Arc<Mutex<Vec<&'static str>>>,
+        refusal: Option<bool>,
+        fail_begin: bool,
+        budget_begin: bool,
+        fail_release: bool,
+        cancel_on_begin: Option<CancellationToken>,
+        releases: std::sync::atomic::AtomicUsize,
+        settlements: Mutex<Vec<zeroclaw_goal::accounting::GoalOperationSettlement>>,
+    }
+
+    #[async_trait::async_trait]
+    impl zeroclaw_goal::accounting::GoalOperationAccounting for GateAccounting {
+        fn admission_guard(&self) -> anyhow::Result<zeroclaw_goal::accounting::GoalOperationGuard> {
+            Ok(zeroclaw_goal::accounting::GoalOperationGuard::new(()))
+        }
+        async fn admit(
+            &self,
+            _: zeroclaw_goal::accounting::GoalOperationRequest,
+        ) -> anyhow::Result<()> {
+            self.sequence.lock().unwrap().push("admit");
+            match self.refusal {
+                Some(true) => Err(anyhow::Error::new(
+                    zeroclaw_goal::accounting::GoalBudgetExhausted::default(),
+                )),
+                Some(false) => Err(anyhow::Error::new(
+                    zeroclaw_goal::accounting::GoalAccountingFailure::incomplete(
+                        zeroclaw_goal::GoalAccountingState::Missing,
+                        false,
+                    ),
+                )),
+                None => Ok(()),
+            }
+        }
+
+        async fn begin_dispatch(&self) -> anyhow::Result<zeroclaw_goal::task::GoalDispatchStart> {
+            self.sequence.lock().unwrap().push("begin");
+            if self.fail_begin {
+                anyhow::bail!("fixture dispatch read failed");
+            }
+            if self.budget_begin {
+                return Err(anyhow::Error::new(
+                    zeroclaw_goal::accounting::GoalBudgetExhausted::default(),
+                ));
+            }
+            if let Some(token) = &self.cancel_on_begin {
+                token.cancel();
+            }
+            Ok(zeroclaw_goal::task::GoalDispatchStart::new(
+                Arc::new(tokio::sync::Mutex::new(())).lock_owned().await,
+            ))
+        }
+
+        async fn settle(
+            &self,
+            settlement: zeroclaw_goal::accounting::GoalOperationSettlement,
+        ) -> anyhow::Result<()> {
+            self.settlements.lock().unwrap().push(settlement);
+            Ok(())
+        }
+
+        async fn release_unstarted(&self) -> anyhow::Result<()> {
+            self.releases
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_release {
+                anyhow::bail!("fixture release failed");
+            }
+            Ok(())
+        }
+
+        async fn pricing_complete(&self) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    struct GateProvider(Arc<Mutex<Vec<&'static str>>>);
+
+    impl zeroclaw_api::attribution::Attributable for GateProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "goal-gate-provider"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for GateProvider {
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            unreachable!("the fixture uses structured chat")
+        }
+
+        async fn chat(
+            &self,
+            _: zeroclaw_api::model_provider::ChatRequest<'_>,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.0.lock().unwrap().push("provider");
+            Ok(ChatResponse {
+                text: Some("done".into()),
+                tool_calls: Vec::new(),
+                usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                    input_tokens: Some(2),
+                    output_tokens: Some(1),
+                    cached_input_tokens: Some(0),
+                    cache_creation_input_tokens: Some(0),
+                    ..Default::default()
+                }),
+                reasoning_content: None,
+            })
+        }
+    }
+
+    struct FallbackAccountingProvider {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        first: bool,
+        report_failed_usage: bool,
+        retry_once: bool,
+    }
+
+    struct CountedGoalAccounting {
+        inner: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting>,
+        admissions: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl zeroclaw_goal::accounting::GoalOperationAccounting for CountedGoalAccounting {
+        async fn admit(
+            &self,
+            request: zeroclaw_goal::accounting::GoalOperationRequest,
+        ) -> anyhow::Result<()> {
+            self.admissions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.admit(request).await
+        }
+
+        fn admission_guard(&self) -> anyhow::Result<zeroclaw_goal::accounting::GoalOperationGuard> {
+            self.inner.admission_guard()
+        }
+
+        fn mark_dispatch_entered(&self) {
+            self.inner.mark_dispatch_entered();
+        }
+
+        fn set_abandonment_settlement(
+            &self,
+            source: zeroclaw_goal::accounting::GoalAbandonmentSettlement,
+        ) {
+            self.inner.set_abandonment_settlement(source);
+        }
+
+        async fn quiesce(&self) {
+            self.inner.quiesce().await;
+        }
+
+        fn unsettled_failure(&self) -> Option<zeroclaw_goal::accounting::GoalAccountingFailure> {
+            self.inner.unsettled_failure()
+        }
+
+        async fn begin_dispatch(&self) -> anyhow::Result<zeroclaw_goal::task::GoalDispatchStart> {
+            self.inner.begin_dispatch().await
+        }
+
+        async fn settle(
+            &self,
+            settlement: zeroclaw_goal::accounting::GoalOperationSettlement,
+        ) -> anyhow::Result<()> {
+            self.inner.settle(settlement).await
+        }
+
+        async fn release_unstarted(&self) -> anyhow::Result<()> {
+            self.inner.release_unstarted().await
+        }
+
+        async fn pricing_complete(&self) -> anyhow::Result<bool> {
+            self.inner.pricing_complete().await
+        }
+    }
+
+    impl zeroclaw_api::attribution::Attributable for FallbackAccountingProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            if self.first {
+                "first-leaf"
+            } else {
+                "second-leaf"
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for FallbackAccountingProvider {
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            unreachable!("the fixture uses structured chat")
+        }
+
+        async fn chat(
+            &self,
+            _: zeroclaw_api::model_provider::ChatRequest<'_>,
+            model: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            let prior_calls = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let usage = |input, output| zeroclaw_api::model_provider::TokenUsage {
+                input_tokens: Some(input),
+                output_tokens: Some(output),
+                cached_input_tokens: Some(0),
+                cache_creation_input_tokens: Some(0),
+                ..Default::default()
+            };
+            if self.first && self.retry_once && prior_calls == 0 {
+                anyhow::bail!("HTTP 503 temporarily unavailable");
+            }
+            if self.first && !self.retry_once {
+                return Err(anyhow::Error::new(
+                    zeroclaw_api::model_provider::ModelRefusalError {
+                        requested_model: model.into(),
+                        category: None,
+                        usage: self.report_failed_usage.then(|| Box::new(usage(10, 2))),
+                        attempted_candidate: None,
+                        attempted_candidate_index: None,
+                    },
+                ));
+            }
+            Ok(ChatResponse {
+                text: Some("fallback answer".into()),
+                tool_calls: Vec::new(),
+                usage: Some(usage(15, 3)),
+                reasoning_content: None,
+            })
+        }
+    }
+
+    async fn assert_fallback_usage_fences_next_goal_call(
+        report_failed_usage: bool,
+        retry_once: bool,
+    ) {
+        use zeroclaw_goal::accounting::{GoalOperationAccountingFactory, GoalOperationRequest};
+        use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry};
+
+        let (store, _, tracker, scope, directory) = crate::goal_accounting::tests::fixture().await;
+        let rates = std::collections::HashMap::from([
+            ("scripted-model.input".to_owned(), 1.0),
+            ("scripted-model.output".to_owned(), 2.0),
+        ]);
+        let pricing = Arc::new(std::collections::HashMap::from([
+            ("primary".to_owned(), rates.clone()),
+            ("fallback".to_owned(), rates),
+        ]));
+        let pricer = Arc::new(crate::goal_accounting::ModelProviderGoalUsagePricer::new(
+            Arc::clone(&pricing),
+        ));
+        let factory = crate::goal_accounting::RuntimeGoalOperationAccountingFactory::new(
+            store.clone(),
+            Arc::clone(&tracker),
+            "main",
+            pricer,
+        )
+        .unwrap();
+        let accountant = factory.for_scope(scope.clone());
+        let admissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_accountant: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+            Arc::new(CountedGoalAccounting {
+                inner: Arc::clone(&accountant),
+                admissions: Arc::clone(&admissions),
+            });
+        let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let second_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = zeroclaw_providers::reliable::ReliableModelProvider::new(
+            "reliable",
+            vec![
+                (
+                    "primary".into(),
+                    Box::new(FallbackAccountingProvider {
+                        calls: Arc::clone(&first_calls),
+                        first: true,
+                        report_failed_usage,
+                        retry_once,
+                    }),
+                ),
+                (
+                    "fallback".into(),
+                    Box::new(FallbackAccountingProvider {
+                        calls: Arc::clone(&second_calls),
+                        first: false,
+                        report_failed_usage,
+                        retry_once,
+                    }),
+                ),
+            ],
+            u32::from(retry_once),
+            1,
+        );
+        let context =
+            crate::agent::cost::ToolLoopCostTrackingContext::new(Arc::clone(&tracker), pricing);
+        let observer = GateObserver::default();
+        let registry = registry_with(Vec::new());
+        let mut history = vec![ChatMessage::user("hi")];
+        let result = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(observed_accountant),
+                crate::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                    Some(context),
+                    run_scripted_loop_with_events(
+                        &provider,
+                        &registry,
+                        &observer,
+                        None,
+                        &zeroclaw_config::schema::PacingConfig::default(),
+                        "fallback-accounting",
+                        false,
+                        None,
+                        &mut history,
+                        100_000,
+                        None,
+                        None,
+                    ),
+                ),
+            )
+            .await;
+        assert_eq!(result.unwrap(), "fallback answer");
+        assert_eq!(admissions.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            first_calls.load(std::sync::atomic::Ordering::SeqCst),
+            if retry_once { 2 } else { 1 }
+        );
+        assert_eq!(
+            second_calls.load(std::sync::atomic::Ordering::SeqCst),
+            usize::from(!retry_once)
+        );
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert_eq!(goal.accounting_state, GoalAccountingState::OutcomeUnknown);
+        assert!(goal.pending_call_id.is_none());
+        assert!(goal.pending_call_epoch.is_none());
+        let error = accountant
+            .admit(GoalOperationRequest::new("fallback", "scripted-model"))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalAccountingFailure>()
+                .is_some()
+        );
+        assert_eq!(
+            first_calls.load(std::sync::atomic::Ordering::SeqCst),
+            if retry_once { 2 } else { 1 }
+        );
+        assert_eq!(
+            second_calls.load(std::sync::atomic::Ordering::SeqCst),
+            usize::from(!retry_once)
+        );
+        let expected_total = if report_failed_usage { 30 } else { 18 };
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                .unwrap()
+                .0,
+            expected_total
+        );
+        let records = std::fs::read_to_string(directory.path().join("state/costs.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<zeroclaw_config::cost::types::CostRecord>(line).unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), if report_failed_usage { 2 } else { 1 });
+        assert!(
+            records
+                .iter()
+                .all(|record| record.task_id.as_deref() == Some(scope.task_id()))
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.usage.model == "scripted-model")
+        );
+        assert_eq!(
+            records.last().unwrap().provider_ref.as_deref(),
+            Some(if retry_once { "primary" } else { "fallback" })
+        );
+        if report_failed_usage {
+            assert_eq!(records[0].provider_ref.as_deref(), Some("primary"));
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_after_unproven_refusal_usage_fences_the_next_goal_call() {
+        // This fixture has no producer proof that the reported usage is complete.
+        assert_fallback_usage_fences_next_goal_call(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn goal_anthropic_complete_nonstreaming_refusal_settles_before_fallback_or_failure() {
+        if super::run_anthropic_test_in_fresh_process(
+            "agent::turn::tool_lifecycle_abandonment_tests::goal_anthropic_complete_nonstreaming_refusal_settles_before_fallback_or_failure",
+            "ZEROCLAW_GOAL_ANTHROPIC_REFUSAL_TEST_CHILD",
+        ) {
+            return;
+        }
+
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use zeroclaw_goal::accounting::{GoalOperationAccountingFactory, GoalOperationRequest};
+        use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry};
+        use zeroclaw_providers::anthropic::AnthropicModelProvider;
+
+        for with_fallback in [true, false] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/messages"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "content": [{"type": "text", "text": "declined"}],
+                    "stop_reason": "refusal",
+                    "usage": {"input_tokens": 10, "output_tokens": 2}
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let primary = AnthropicModelProvider::builder("test")
+                .credential(Some("test-key"))
+                .base_url(&server.uri())
+                .build();
+            let fallback_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut candidates: Vec<(String, Box<dyn ModelProvider>)> =
+                vec![("primary".into(), Box::new(primary))];
+            if with_fallback {
+                candidates.push((
+                    "fallback".into(),
+                    Box::new(FallbackAccountingProvider {
+                        calls: Arc::clone(&fallback_calls),
+                        first: false,
+                        report_failed_usage: false,
+                        retry_once: false,
+                    }),
+                ));
+            }
+            let provider = zeroclaw_providers::reliable::ReliableModelProvider::new(
+                "reliable", candidates, 0, 1,
+            );
+            let (store, _, tracker, scope, directory) =
+                crate::goal_accounting::tests::fixture().await;
+            let rates = std::collections::HashMap::from([
+                ("scripted-model.input".to_owned(), 1.0),
+                ("scripted-model.output".to_owned(), 2.0),
+            ]);
+            let pricing = Arc::new(std::collections::HashMap::from([
+                ("primary".to_owned(), rates.clone()),
+                ("fallback".to_owned(), rates),
+            ]));
+            let factory = crate::goal_accounting::RuntimeGoalOperationAccountingFactory::new(
+                store.clone(),
+                Arc::clone(&tracker),
+                "main",
+                Arc::new(crate::goal_accounting::ModelProviderGoalUsagePricer::new(
+                    Arc::clone(&pricing),
+                )),
+            )
+            .unwrap();
+            let accountant = factory.for_scope(scope.clone());
+            let context =
+                crate::agent::cost::ToolLoopCostTrackingContext::new(Arc::clone(&tracker), pricing);
+            let observer = GateObserver::default();
+            let registry = registry_with(Vec::new());
+            let mut history = vec![ChatMessage::user("hi")];
+            let result = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                .scope(
+                    Some(Arc::clone(&accountant)),
+                    crate::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                        Some(context),
+                        run_scripted_loop_with_events(
+                            &provider,
+                            &registry,
+                            &observer,
+                            None,
+                            &zeroclaw_config::schema::PacingConfig::default(),
+                            "fallback-accounting",
+                            false,
+                            None,
+                            &mut history,
+                            100_000,
+                            None,
+                            None,
+                        ),
+                    ),
+                )
+                .await;
+            if with_fallback {
+                assert_eq!(result.unwrap(), "fallback answer");
+            } else {
+                assert!(result.is_err(), "a terminal refusal must remain an error");
+            }
+            let requests = server.received_requests().await.unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+            assert_ne!(request.get("stream"), Some(&serde_json::json!(true)));
+            assert_eq!(
+                fallback_calls.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(with_fallback)
+            );
+            let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+            assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+            assert!(goal.pending_call_id.is_none());
+            let ledger =
+                std::fs::read_to_string(directory.path().join("state/costs.jsonl")).unwrap();
+            let records: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(records.len(), if with_fallback { 2 } else { 1 });
+            assert_eq!(records[0].usage.total_tokens, 12);
+            assert!(
+                records
+                    .iter()
+                    .all(|record| record.task_id.as_deref() == Some(scope.task_id()))
+            );
+            if with_fallback {
+                assert_eq!(records[1].usage.total_tokens, 18);
+                accountant
+                    .admit(GoalOperationRequest::new("fallback", "scripted-model"))
+                    .await
+                    .unwrap();
+                accountant.release_unstarted().await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_anthropic_fallback_with_missing_uncached_input_fences_successor() {
+        if super::run_anthropic_test_in_fresh_process(
+            "agent::turn::tool_lifecycle_abandonment_tests::goal_anthropic_fallback_with_missing_uncached_input_fences_successor",
+            "ZEROCLAW_GOAL_ANTHROPIC_MISSING_INPUT_TEST_CHILD",
+        ) {
+            return;
+        }
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use zeroclaw_goal::accounting::{GoalOperationAccountingFactory, GoalOperationRequest};
+        use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry};
+        use zeroclaw_providers::anthropic::AnthropicModelProvider;
+
+        for fallback in [true, false] {
+            let server = MockServer::start().await;
+            let body = if fallback {
+                serde_json::json!({
+                    "model": "model-b", "stop_reason": "end_turn",
+                    "content": [
+                        {"type": "fallback", "from": {"model": "scripted-model"},
+                         "to": {"model": "model-b"}, "trigger": {"type":"refusal", "category":"cyber"}},
+                        {"type": "text", "text": "done"}
+                    ],
+                    "usage": {"input_tokens": 50, "output_tokens": 5, "iterations": [
+                        {"type": "message", "model": "scripted-model",
+                         "cache_read_input_tokens": 4, "output_tokens": 2},
+                        {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
+                    ]}
+                })
+            } else {
+                serde_json::json!({
+                    "model": "scripted-model", "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "done"}],
+                    "usage": {"cache_read_input_tokens": 4, "output_tokens": 2}
+                })
+            };
+            Mock::given(method("POST"))
+                .and(path("/v1/messages"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let provider = AnthropicModelProvider::builder("scripted")
+                .credential(Some("test-key"))
+                .base_url(&server.uri())
+                .server_fallback_models(vec!["model-b".into()])
+                .build();
+            let (store, _, tracker, scope, directory) =
+                crate::goal_accounting::tests::fixture().await;
+            let rates = std::collections::HashMap::from([
+                ("scripted-model.input".to_owned(), 1.0),
+                ("scripted-model.output".to_owned(), 2.0),
+                ("model-b.input".to_owned(), 1.0),
+                ("model-b.output".to_owned(), 2.0),
+            ]);
+            let pricing = Arc::new(std::collections::HashMap::from([(
+                "scripted".to_owned(),
+                rates,
+            )]));
+            let factory = crate::goal_accounting::RuntimeGoalOperationAccountingFactory::new(
+                store.clone(),
+                Arc::clone(&tracker),
+                "main",
+                Arc::new(crate::goal_accounting::ModelProviderGoalUsagePricer::new(
+                    Arc::clone(&pricing),
+                )),
+            )
+            .unwrap();
+            let accountant = factory.for_scope(scope.clone());
+            let context =
+                crate::agent::cost::ToolLoopCostTrackingContext::new(Arc::clone(&tracker), pricing);
+            let observer = GateObserver::default();
+            let registry = registry_with(Vec::new());
+            let mut history = vec![ChatMessage::user("hi")];
+            let _result = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                .scope(
+                    Some(Arc::clone(&accountant)),
+                    crate::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                        Some(context),
+                        run_scripted_loop_with_events(
+                            &provider,
+                            &registry,
+                            &observer,
+                            None,
+                            &zeroclaw_config::schema::PacingConfig::default(),
+                            "fallback-missing-input",
+                            false,
+                            None,
+                            &mut history,
+                            100_000,
+                            None,
+                            None,
+                        ),
+                    ),
+                )
+                .await;
+            let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+            assert_eq!(goal.accounting_state, GoalAccountingState::OutcomeUnknown);
+            assert!(goal.pending_call_id.is_none());
+            assert!(
+                accountant
+                    .admit(GoalOperationRequest::new("scripted", "scripted-model"))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            let rows = std::fs::read_to_string(directory.path().join("state/costs.jsonl")).unwrap();
+            let records: Vec<zeroclaw_config::cost::types::CostRecord> = rows
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(records.len(), if fallback { 2 } else { 1 });
+            assert_eq!(
+                records
+                    .iter()
+                    .map(|record| record.usage.total_tokens)
+                    .sum::<u64>(),
+                if fallback { 61 } else { 6 }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_without_failed_usage_fences_the_next_goal_call() {
+        assert_fallback_usage_fences_next_goal_call(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn retry_without_failed_usage_fences_the_next_goal_call() {
+        assert_fallback_usage_fences_next_goal_call(false, true).await;
+    }
+
+    struct GateHook {
+        sequence: Arc<Mutex<Vec<&'static str>>>,
+        cancel: Option<CancellationToken>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::hooks::HookHandler for GateHook {
+        fn name(&self) -> &str {
+            "goal-gate-test"
+        }
+        async fn on_llm_input(&self, _: &[ChatMessage], _: &str) {
+            self.sequence.lock().unwrap().push("hook");
+            if let Some(token) = &self.cancel {
+                token.cancel();
+            }
+        }
+    }
+
+    async fn run_goal_gate_fixture(
+        accounting: Option<Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting>>,
+        sequence: Arc<Mutex<Vec<&'static str>>>,
+        token: Option<CancellationToken>,
+        cancel_in_hook: bool,
+        observer: &GateObserver,
+    ) -> (anyhow::Result<String>, Vec<TurnEvent>) {
+        let provider = GateProvider(Arc::clone(&sequence));
+        let mut hooks = crate::hooks::HookRunner::new();
+        hooks.register(Box::new(GateHook {
+            sequence,
+            cancel: if cancel_in_hook { token.clone() } else { None },
+        }));
+        let registry = registry_with(Vec::new());
+        let pacing = zeroclaw_config::schema::PacingConfig::default();
+        let mut history = vec![ChatMessage::user("hi")];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(128);
+        let result = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                accounting,
+                run_scripted_loop_with_events(
+                    &provider,
+                    &registry,
+                    observer,
+                    Some(&hooks),
+                    &pacing,
+                    "goal-gate-test",
+                    false,
+                    token,
+                    &mut history,
+                    100_000,
+                    None,
+                    Some(tx),
+                ),
+            )
+            .await;
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        (result, events)
+    }
+
+    #[tokio::test]
+    async fn goal_turn_refusal_precedes_all_request_announcement() {
+        for budget in [true, false] {
+            let accounting = Arc::new(GateAccounting {
+                refusal: Some(budget),
+                ..Default::default()
+            });
+            let observer = GateObserver::default();
+            let (result, events) = run_goal_gate_fixture(
+                Some(accounting.clone()),
+                Arc::clone(&accounting.sequence),
+                None,
+                false,
+                &observer,
+            )
+            .await;
+            let error = result.unwrap_err();
+            if budget {
+                assert!(
+                    error
+                        .downcast_ref::<zeroclaw_goal::accounting::GoalOrdinarySpendRefusal>()
+                        .is_some_and(|refusal| refusal.clean_tool_phase())
+                );
+            } else {
+                assert!(
+                    error
+                        .downcast_ref::<zeroclaw_goal::accounting::GoalAccountingFailure>()
+                        .is_some()
+                );
+            }
+            assert_eq!(*accounting.sequence.lock().unwrap(), ["admit"]);
+            assert_eq!(
+                accounting
+                    .releases
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+            assert!(accounting.settlements.lock().unwrap().is_empty());
+            assert!(!observer.0.lock().unwrap().iter().any(|event| matches!(
+                event,
+                crate::observability::ObserverEvent::LlmRequest { .. }
+                    | crate::observability::ObserverEvent::LlmResponse { .. }
+            )));
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, TurnEvent::Usage { .. }))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_budget_refusal_precedes_goal_admission_and_announcement() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let tracker = Arc::new(
+            crate::cost::CostTracker::new(
+                zeroclaw_config::schema::CostConfig {
+                    enabled: true,
+                    daily_limit_usd: -1.0,
+                    ..Default::default()
+                },
+                directory.path(),
+            )
+            .unwrap(),
+        );
+        let context = crate::agent::cost::ToolLoopCostTrackingContext::new(
+            Arc::clone(&tracker),
+            Arc::new(std::collections::HashMap::new()),
+        );
+        let accounting = Arc::new(GateAccounting::default());
+        let observer = GateObserver::default();
+        let (result, events) = crate::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(
+                Some(context),
+                run_goal_gate_fixture(
+                    Some(accounting.clone()),
+                    Arc::clone(&accounting.sequence),
+                    None,
+                    false,
+                    &observer,
+                ),
+            )
+            .await;
+        let error = result.unwrap_err();
+        assert_eq!(
+            zeroclaw_api::turn_stop::turn_stop(&error).unwrap().code,
+            zeroclaw_api::turn_stop::TurnStopCode::BudgetExhausted
+        );
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalOrdinarySpendRefusal>()
+                .unwrap()
+                .clean_tool_phase()
+        );
+        assert!(accounting.sequence.lock().unwrap().is_empty());
+        assert!(accounting.settlements.lock().unwrap().is_empty());
+        assert!(!observer.0.lock().unwrap().iter().any(|event| matches!(
+            event,
+            crate::observability::ObserverEvent::LlmRequest { .. }
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::Usage { .. }))
+        );
+        assert_eq!(
+            tracker
+                .get_summary_in_bounds(None, None)
+                .unwrap()
+                .request_count,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn warn_mode_leaves_goal_budget_authoritative_in_turn_loop() {
+        use zeroclaw_goal::accounting::{GoalBudgetExhausted, GoalOrdinarySpendRefusal};
+
+        for goal_budget_exhausted in [false, true] {
+            let directory = tempfile::TempDir::new().unwrap();
+            let tracker = Arc::new(
+                crate::cost::CostTracker::new(
+                    zeroclaw_config::schema::CostConfig {
+                        enabled: true,
+                        daily_limit_usd: -1.0,
+                        ..Default::default()
+                    },
+                    directory.path(),
+                )
+                .unwrap(),
+            );
+            let mut config = tracker.config();
+            config.enforcement.mode = "warn".into();
+            tracker.update_config(config);
+            let context = crate::agent::cost::ToolLoopCostTrackingContext::new(
+                Arc::clone(&tracker),
+                Arc::new(std::collections::HashMap::new()),
+            );
+            let accounting = Arc::new(GateAccounting {
+                refusal: goal_budget_exhausted.then_some(true),
+                ..Default::default()
+            });
+            let observer = GateObserver::default();
+            let (result, _) = crate::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT
+                .scope(
+                    Some(context),
+                    run_goal_gate_fixture(
+                        Some(accounting.clone()),
+                        Arc::clone(&accounting.sequence),
+                        None,
+                        false,
+                        &observer,
+                    ),
+                )
+                .await;
+            let sequence = accounting.sequence.lock().unwrap();
+            let settlements = accounting.settlements.lock().unwrap();
+            if goal_budget_exhausted {
+                let error = result.expect_err("the Goal's own budget must still refuse");
+                assert_eq!(
+                    zeroclaw_api::turn_stop::turn_stop(&error).unwrap().code,
+                    zeroclaw_api::turn_stop::TurnStopCode::BudgetExhausted
+                );
+                assert!(
+                    error
+                        .downcast_ref::<GoalOrdinarySpendRefusal>()
+                        .is_some_and(|refusal| refusal.clean_tool_phase())
+                );
+                assert!(error.chain().any(|cause| cause.is::<GoalBudgetExhausted>()));
+                assert_eq!(*sequence, ["admit"]);
+                assert!(settlements.is_empty());
+                assert!(!observer.0.lock().unwrap().iter().any(|event| matches!(
+                    event,
+                    crate::observability::ObserverEvent::LlmRequest { .. }
+                )));
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(*sequence, ["admit", "hook", "begin", "provider"]);
+                assert_eq!(settlements.len(), 1);
+                assert_eq!(
+                    settlements[0].accounting_state,
+                    zeroclaw_goal::GoalAccountingState::Complete
+                );
+            }
+            assert_eq!(
+                tracker
+                    .get_summary_in_bounds(None, None)
+                    .unwrap()
+                    .request_count,
+                0,
+                "Goal accounting must be the only writer"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_own_budget_refusal_marks_prior_tool_phase_unclean() {
+        let provider = GateProvider(Arc::new(Mutex::new(Vec::new())));
+        let tools = registry_with(Vec::new());
+        let observer = GateObserver::default();
+        let pacing = zeroclaw_config::schema::PacingConfig::default();
+        let mut history = vec![ChatMessage::user("hi")];
+        let started = std::sync::atomic::AtomicBool::new(true);
+        let accounting: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+            Arc::new(GateAccounting {
+                refusal: Some(true),
+                ..Default::default()
+            });
+        let error = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accounting),
+                run_scripted_loop_with_events_and_delta(
+                    &provider,
+                    &tools,
+                    &observer,
+                    None,
+                    &pacing,
+                    "own-budget-reentry",
+                    false,
+                    None,
+                    &mut history,
+                    100_000,
+                    None,
+                    None,
+                    None,
+                    Some(FixtureLoopTracking::Agent(&started)),
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            !error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalOrdinarySpendRefusal>()
+                .expect("own-budget refusal must retain tool-phase evidence")
+                .clean_tool_phase()
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_budget_refusal_remembers_tools_across_loop_reentry() {
+        for (channel, tool_name) in [
+            (false, "echo"),
+            (true, "echo"),
+            (false, "not-a-registered-tool"),
+            (true, "not-a-registered-tool"),
+        ] {
+            let provider = ScriptedProvider {
+                responses: Mutex::new(vec![
+                    ChatResponse {
+                        text: None,
+                        tool_calls: vec![tool_call("call-1", tool_name, serde_json::json!({}))],
+                        usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                            input_tokens: Some(2),
+                            output_tokens: Some(1),
+                            ..Default::default()
+                        }),
+                        reasoning_content: None,
+                    },
+                    ChatResponse {
+                        usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                            input_tokens: Some(2),
+                            output_tokens: Some(1),
+                            ..Default::default()
+                        }),
+                        ..text_response()
+                    },
+                ]),
+                calls: Mutex::new(0),
+            };
+            let tools = registry_with(vec![Box::new(EchoTool {
+                name: "echo".into(),
+            })]);
+            let observer = GateObserver::default();
+            let pacing = zeroclaw_config::schema::PacingConfig::default();
+            let mut history = vec![ChatMessage::user("hi")];
+            let agent_state = std::sync::atomic::AtomicBool::new(false);
+            let channel_state = ToolLoopRecovery::default();
+            let tracking = || {
+                if channel {
+                    FixtureLoopTracking::Channel(&channel_state)
+                } else {
+                    FixtureLoopTracking::Agent(&agent_state)
+                }
+            };
+            let accounting: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+                Arc::new(GateAccounting::default());
+            zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                .scope(
+                    Some(accounting.clone()),
+                    run_scripted_loop_with_events_and_delta(
+                        &provider,
+                        &tools,
+                        &observer,
+                        None,
+                        &pacing,
+                        "reentry",
+                        false,
+                        None,
+                        &mut history,
+                        100_000,
+                        None,
+                        None,
+                        None,
+                        Some(tracking()),
+                    ),
+                )
+                .await
+                .unwrap();
+            let calls_before = *provider.calls.lock().unwrap();
+            let directory = tempfile::TempDir::new().unwrap();
+            let tracker = Arc::new(
+                crate::cost::CostTracker::new(
+                    zeroclaw_config::schema::CostConfig {
+                        enabled: true,
+                        daily_limit_usd: -1.0,
+                        ..Default::default()
+                    },
+                    directory.path(),
+                )
+                .unwrap(),
+            );
+            let cost = crate::agent::cost::ToolLoopCostTrackingContext::new(
+                tracker,
+                Arc::new(std::collections::HashMap::new()),
+            );
+            let error = crate::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT
+                .scope(
+                    Some(cost),
+                    zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING.scope(
+                        Some(accounting),
+                        run_scripted_loop_with_events_and_delta(
+                            &provider,
+                            &tools,
+                            &observer,
+                            None,
+                            &pacing,
+                            "reentry",
+                            false,
+                            None,
+                            &mut history,
+                            100_000,
+                            None,
+                            None,
+                            None,
+                            Some(tracking()),
+                        ),
+                    ),
+                )
+                .await
+                .unwrap_err();
+            let marker = error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalOrdinarySpendRefusal>()
+                .unwrap();
+            assert!(
+                !marker.clean_tool_phase(),
+                "channel={channel}, tool={tool_name}"
+            );
+            assert_eq!(*provider.calls.lock().unwrap(), calls_before);
+        }
+    }
+
+    struct ReentryBudgetTool {
+        tracker: Arc<crate::cost::CostTracker>,
+        switch_model: bool,
+        steering: tokio::sync::mpsc::Sender<crate::agent::SteeringInput>,
+        executions: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    zeroclaw_api::mock_tool_attribution!(ReentryBudgetTool);
+
+    #[async_trait::async_trait]
+    impl crate::tools::Tool for ReentryBudgetTool {
+        fn name(&self) -> &str {
+            "reentry_budget"
+        }
+        fn description(&self) -> &str {
+            "Changes a fixture budget after a tool call"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn execute(&self, _: serde_json::Value) -> anyhow::Result<crate::tools::ToolResult> {
+            self.executions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut config = self.tracker.config();
+            config.daily_limit_usd = -1.0;
+            self.tracker.update_config(config);
+            if self.switch_model {
+                let switch = current_model_switch_state()?;
+                *switch.lock().unwrap() = Some(("ollama".into(), "llama3".into()));
+            } else {
+                self.steering.send("continue".into()).await?;
+            }
+            Ok(crate::tools::ToolResult {
+                success: true,
+                output: "done".into(),
+                error: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_budget_refusal_after_agent_steering_or_switch_retains_tool_history() {
+        use zeroclaw_api::model_provider::ConversationMessage;
+        use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalOperationAccounting};
+
+        for switch_model in [false, true] {
+            let directory = tempfile::TempDir::new().unwrap();
+            let tracker = Arc::new(
+                crate::cost::CostTracker::new(
+                    zeroclaw_config::schema::CostConfig {
+                        enabled: true,
+                        daily_limit_usd: 100.0,
+                        ..Default::default()
+                    },
+                    directory.path(),
+                )
+                .unwrap(),
+            );
+            let cost = crate::agent::cost::ToolLoopCostTrackingContext::new(
+                Arc::clone(&tracker),
+                Arc::new(std::collections::HashMap::new()),
+            );
+            let provider = Arc::new(ScriptedProvider {
+                responses: Mutex::new(vec![ChatResponse {
+                    text: None,
+                    tool_calls: vec![tool_call("call-1", "reentry_budget", serde_json::json!({}))],
+                    usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                        input_tokens: Some(2),
+                        output_tokens: Some(1),
+                        ..Default::default()
+                    }),
+                    reasoning_content: None,
+                }]),
+                calls: Mutex::new(0),
+            });
+            let (steering_tx, mut steering_rx) = tokio::sync::mpsc::channel(4);
+            let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let tools = registry_with(vec![Box::new(ReentryBudgetTool {
+                tracker,
+                switch_model,
+                steering: steering_tx,
+                executions: Arc::clone(&executions),
+            })]);
+            let memory_cfg = zeroclaw_config::schema::MemoryConfig {
+                backend: "none".into(),
+                ..Default::default()
+            };
+            let memory = Arc::from(
+                zeroclaw_memory::create_memory(&memory_cfg, directory.path(), None).unwrap(),
+            );
+            let switch_config = crate::agent::agent::ProviderSwitchConfig {
+                config: Some(Arc::new(zeroclaw_config::schema::Config::default())),
+                live_config: None,
+                live: None,
+            };
+            let mut agent = crate::agent::Agent::builder()
+                .model_provider(Box::new(Arc::clone(&provider)))
+                .tools(tools)
+                .memory(memory)
+                .observer(Arc::new(GateObserver::default()))
+                .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
+                .workspace_dir(directory.path().to_path_buf())
+                .model_provider_name("openai".into())
+                .model_name("gpt-4o-mini".into())
+                .provider_switch_config(switch_config)
+                .build()
+                .unwrap();
+            let accounting: Arc<dyn GoalOperationAccounting> = Arc::new(GateAccounting::default());
+            let (event_tx, _event_rx) = tokio::sync::mpsc::channel(128);
+            let result = crate::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT
+                .scope(
+                    Some(cost),
+                    GOAL_OPERATION_ACCOUNTING.scope(
+                        Some(accounting),
+                        agent.turn_streamed_with_steering_state(
+                            "work",
+                            event_tx,
+                            None,
+                            Some(&mut steering_rx),
+                        ),
+                    ),
+                )
+                .await
+                .expect_err("the second provider call must be refused");
+            let marker = result
+                .error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalOrdinarySpendRefusal>()
+                .unwrap();
+            assert!(!marker.clean_tool_phase(), "switch_model={switch_model}");
+            assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(*provider.calls.lock().unwrap(), 1);
+            assert!(
+                result.new_messages.iter().any(|message| matches!(
+                    message,
+                    ConversationMessage::AssistantToolCalls { .. }
+                ))
+            );
+            assert!(
+                result
+                    .new_messages
+                    .iter()
+                    .any(|message| matches!(message, ConversationMessage::ToolResults(_)))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_turn_admitted_request_announces_before_dispatch() {
+        let accounting = Arc::new(GateAccounting::default());
+        let observer = GateObserver::default();
+        let (result, _) = run_goal_gate_fixture(
+            Some(accounting.clone()),
+            Arc::clone(&accounting.sequence),
+            None,
+            false,
+            &observer,
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            *accounting.sequence.lock().unwrap(),
+            ["admit", "hook", "begin", "provider"]
+        );
+        let events = observer.0.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    crate::observability::ObserverEvent::LlmRequest { .. }
+                ))
+                .count(),
+            1
+        );
+        let settlements = accounting.settlements.lock().unwrap();
+        assert_eq!(settlements.len(), 1);
+        assert_eq!(
+            settlements[0].accounting_state,
+            zeroclaw_goal::GoalAccountingState::Complete
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_budget_dispatch_refusal_is_marked_and_released_once() {
+        use std::sync::atomic::Ordering;
+
+        let accounting = Arc::new(GateAccounting {
+            budget_begin: true,
+            ..Default::default()
+        });
+        let observer = GateObserver::default();
+        let (result, _) = run_goal_gate_fixture(
+            Some(accounting.clone()),
+            Arc::clone(&accounting.sequence),
+            None,
+            false,
+            &observer,
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(!accounting.sequence.lock().unwrap().contains(&"provider"));
+        assert_eq!(accounting.releases.load(Ordering::SeqCst), 1);
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalOrdinarySpendRefusal>()
+                .is_some_and(|marker| marker.clean_tool_phase())
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_budget_dispatch_refusal_preserves_release_failure() {
+        use std::sync::atomic::Ordering;
+
+        let accounting = Arc::new(GateAccounting {
+            budget_begin: true,
+            fail_release: true,
+            ..Default::default()
+        });
+        let observer = GateObserver::default();
+        let (result, _) = run_goal_gate_fixture(
+            Some(accounting.clone()),
+            Arc::clone(&accounting.sequence),
+            None,
+            false,
+            &observer,
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(!accounting.sequence.lock().unwrap().contains(&"provider"));
+        assert_eq!(accounting.releases.load(Ordering::SeqCst), 1);
+        assert!(error.to_string().contains("fixture release failed"));
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalAccountingFailure>()
+                .is_some(),
+            "an uncertain release must not be classified as a resumable budget refusal"
+        );
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<zeroclaw_goal::accounting::GoalBudgetExhausted>())
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_turn_pre_dispatch_stops_release_and_pair_announcement() {
+        use std::sync::atomic::Ordering;
+
+        for (cancel_in_hook, cancel_on_begin, fail_begin, fail_release) in [
+            (true, false, false, false),
+            (true, false, false, true),
+            (false, true, false, false),
+            (false, false, true, false),
+        ] {
+            let token = CancellationToken::new();
+            let accounting = Arc::new(GateAccounting {
+                fail_begin,
+                fail_release,
+                cancel_on_begin: cancel_on_begin.then(|| token.clone()),
+                ..Default::default()
+            });
+            let observer = GateObserver::default();
+            let (result, _) = run_goal_gate_fixture(
+                Some(accounting.clone()),
+                Arc::clone(&accounting.sequence),
+                Some(token),
+                cancel_in_hook,
+                &observer,
+            )
+            .await;
+            let error = result.unwrap_err();
+            assert!(!accounting.sequence.lock().unwrap().contains(&"provider"));
+            assert_eq!(accounting.releases.load(Ordering::SeqCst), 1);
+            assert!(accounting.settlements.lock().unwrap().is_empty());
+            let events = observer.0.lock().unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(
+                        event,
+                        crate::observability::ObserverEvent::LlmRequest { .. }
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(
+                        event,
+                        crate::observability::ObserverEvent::LlmResponse { success: false, .. }
+                    ))
+                    .count(),
+                1
+            );
+            if fail_begin {
+                assert!(error.to_string().contains("fixture dispatch read failed"));
+            } else if fail_release {
+                assert!(!is_tool_loop_cancelled(&error));
+                assert!(error.chain().any(|cause| cause.is::<ToolLoopCancelled>()));
+                assert!(error.to_string().contains("fixture release failed"));
+            } else {
+                assert!(is_tool_loop_cancelled(&error));
+            }
+            assert_eq!(
+                accounting.sequence.lock().unwrap().contains(&"begin"),
+                !cancel_in_hook
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_turn_does_not_enter_the_goal_dispatch_gate() {
+        let accounting = Arc::new(GateAccounting::default());
+        let observer = GateObserver::default();
+        let token = CancellationToken::new();
+        let (_result, _) = run_goal_gate_fixture(
+            None,
+            Arc::clone(&accounting.sequence),
+            Some(token),
+            true,
+            &observer,
+        )
+        .await;
+        assert_eq!(*accounting.sequence.lock().unwrap(), ["hook", "provider"]);
+    }
+
+    struct GoalFenceHook {
+        store: Arc<crate::control_plane::SqliteTaskStore>,
+        scope: zeroclaw_goal::GoalExecutionScope,
+        cancel: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::hooks::HookHandler for GoalFenceHook {
+        fn name(&self) -> &str {
+            "goal-fence-hook"
+        }
+        async fn on_llm_input(&self, _: &[ChatMessage], _: &str) {
+            use zeroclaw_goal::{
+                GoalPauseReason, GoalPauseState, GoalTaskRegistry, GoalTransitionResult,
+            };
+            let result = if self.cancel {
+                self.store
+                    .finish_session_goal(
+                        self.scope.task_id(),
+                        self.scope.session_id(),
+                        self.scope.execution_epoch(),
+                        zeroclaw_api::task::TaskStatus::Cancelled,
+                        None,
+                    )
+                    .await
+            } else {
+                self.store
+                    .pause_session_goal(
+                        self.scope.task_id(),
+                        self.scope.session_id(),
+                        self.scope.execution_epoch(),
+                        GoalPauseState {
+                            reason: GoalPauseReason::OperatorPaused,
+                            description: None,
+                            blockers: Vec::new(),
+                        },
+                    )
+                    .await
+            }
+            .unwrap();
+            assert_eq!(result, GoalTransitionResult::Applied);
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_turn_fence_during_announcement_prevents_dispatch() {
+        use zeroclaw_goal::accounting::GoalOperationAccountingFactory;
+        use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry};
+
+        for cancel in [false, true] {
+            let (store, factory, _tracker, scope, directory) =
+                crate::goal_accounting::tests::fixture().await;
+            let accountant = factory.for_scope(scope.clone());
+            let sequence = Arc::new(Mutex::new(Vec::new()));
+            let provider = GateProvider(Arc::clone(&sequence));
+            let observer = GateObserver::default();
+            let mut hooks = crate::hooks::HookRunner::new();
+            hooks.register(Box::new(GoalFenceHook {
+                store: Arc::clone(&store),
+                scope: scope.clone(),
+                cancel,
+            }));
+            let registry = registry_with(Vec::new());
+            let pacing = zeroclaw_config::schema::PacingConfig::default();
+            let mut history = vec![ChatMessage::user("hi")];
+            let error = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                .scope(
+                    Some(accountant),
+                    run_scripted_loop_with_events(
+                        &provider,
+                        &registry,
+                        &observer,
+                        Some(&hooks),
+                        &pacing,
+                        "fence-hook",
+                        false,
+                        None,
+                        &mut history,
+                        100_000,
+                        None,
+                        None,
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .downcast_ref::<zeroclaw_goal::accounting::GoalOperationFenced>()
+                    .is_some()
+            );
+            assert!(sequence.lock().unwrap().is_empty());
+            let task = store
+                .current_goal_for_session(scope.session_id())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                task.status,
+                if cancel {
+                    zeroclaw_api::task::TaskStatus::Cancelled
+                } else {
+                    zeroclaw_api::task::TaskStatus::Paused
+                }
+            );
+            let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+            assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+            assert!(goal.pending_call_id.is_none());
+            assert!(!directory.path().join("state/costs.jsonl").exists());
+            let events = observer.0.lock().unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(
+                        event,
+                        crate::observability::ObserverEvent::LlmRequest { .. }
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(
+                        event,
+                        crate::observability::ObserverEvent::LlmResponse { success: false, .. }
+                    ))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_turn_fence_while_progress_send_is_blocked_prevents_dispatch() {
+        use crate::goal_accounting::tests::{DispatchProbe, DispatchProbeMode};
+        use zeroclaw_goal::accounting::GoalOperationAccountingFactory;
+        use zeroclaw_goal::{
+            GoalAccountingState, GoalPauseReason, GoalPauseState, GoalTaskRegistry,
+            GoalTransitionResult,
+        };
+
+        let (store, factory, _tracker, scope, _directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let probe = Arc::new(DispatchProbe::new(
+            factory.for_scope(scope.clone()),
+            Arc::clone(&store),
+            scope.clone(),
+            DispatchProbeMode::ObserveOnly,
+        ));
+        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel(1);
+        delta_tx
+            .send(StreamDelta::Text("occupied".into()))
+            .await
+            .unwrap();
+        let admitted = Arc::clone(&probe.admitted);
+        let fence_store = Arc::clone(&store);
+        let fence_scope = scope.clone();
+        let fencer = ::zeroclaw_spawn::spawn!(async move {
+            admitted.notified().await;
+            let result = fence_store
+                .pause_session_goal(
+                    fence_scope.task_id(),
+                    fence_scope.session_id(),
+                    fence_scope.execution_epoch(),
+                    GoalPauseState {
+                        reason: GoalPauseReason::OperatorPaused,
+                        description: None,
+                        blockers: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(result, GoalTransitionResult::Applied);
+            delta_rx.recv().await;
+        });
+        let sequence = Arc::new(Mutex::new(Vec::new()));
+        let provider = GateProvider(Arc::clone(&sequence));
+        let observer = GateObserver::default();
+        let registry = registry_with(Vec::new());
+        let pacing = zeroclaw_config::schema::PacingConfig::default();
+        let mut history = vec![ChatMessage::user("hi")];
+        let error = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(probe.clone()),
+                run_scripted_loop_with_events_and_delta(
+                    &provider,
+                    &registry,
+                    &observer,
+                    None,
+                    &pacing,
+                    "blocked-progress",
+                    false,
+                    None,
+                    &mut history,
+                    100_000,
+                    None,
+                    None,
+                    Some(delta_tx),
+                    None,
+                ),
+            )
+            .await
+            .unwrap_err();
+        fencer.await.unwrap();
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalOperationFenced>()
+                .is_some()
+        );
+        assert!(sequence.lock().unwrap().is_empty());
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+        assert!(goal.pending_call_id.is_none());
+        let events = observer.0.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    crate::observability::ObserverEvent::LlmRequest { .. }
+                ))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    crate::observability::ObserverEvent::LlmResponse { success: false, .. }
+                ))
+                .count(),
+            1
+        );
+    }
+
+    struct FenceEntryProvider {
+        store: Arc<crate::control_plane::SqliteTaskStore>,
+        scope: zeroclaw_goal::GoalExecutionScope,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl zeroclaw_api::attribution::Attributable for FenceEntryProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "fence-entry-provider"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for FenceEntryProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            unreachable!("the fixture uses structured chat")
+        }
+        async fn chat(
+            &self,
+            _: zeroclaw_api::model_provider::ChatRequest<'_>,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            use zeroclaw_goal::GoalTaskRegistry;
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let task = self
+                .store
+                .current_goal_for_session(self.scope.session_id())
+                .await?
+                .unwrap();
+            assert_eq!(task.status, zeroclaw_api::task::TaskStatus::Running);
+            tokio::task::yield_now().await;
+            Ok(ChatResponse {
+                text: None,
+                tool_calls: vec![tool_call("fixture-call", "echo", serde_json::json!({}))],
+                usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                    input_tokens: Some(2),
+                    output_tokens: Some(1),
+                    cached_input_tokens: Some(0),
+                    cache_creation_input_tokens: Some(0),
+                    ..Default::default()
+                }),
+                reasoning_content: None,
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn goal_turn_dispatch_entry_precedes_a_queued_fence() {
+        use crate::goal_accounting::tests::{DispatchProbe, DispatchProbeMode};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zeroclaw_goal::accounting::GoalOperationAccountingFactory;
+        use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry, GoalTransitionResult};
+
+        let (store, factory, _tracker, scope, _directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let probe = Arc::new(DispatchProbe::new(
+            factory.for_scope(scope.clone()),
+            Arc::clone(&store),
+            scope.clone(),
+            DispatchProbeMode::QueueFenceAfterStart,
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = FenceEntryProvider {
+            store: Arc::clone(&store),
+            scope: scope.clone(),
+            calls: Arc::clone(&calls),
+        };
+        let registry = registry_with(vec![Box::new(EchoTool {
+            name: "echo".into(),
+        })]);
+        let observer = NoopObserver;
+        let pacing = zeroclaw_config::schema::PacingConfig::default();
+        let mut history = vec![ChatMessage::user("hi")];
+        let error = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(probe.clone()),
+                run_scripted_loop_with_events(
+                    &provider,
+                    &registry,
+                    &observer,
+                    None,
+                    &pacing,
+                    "queued-fence",
+                    false,
+                    None,
+                    &mut history,
+                    100_000,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalOperationFenced>()
+                .is_some()
+        );
+        assert_eq!(
+            probe.wait_for_fence().await.unwrap(),
+            GoalTransitionResult::Applied
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.admissions.load(Ordering::SeqCst), 2);
+        assert_eq!(probe.settlements.load(Ordering::SeqCst), 1);
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+        assert!(goal.pending_call_id.is_none());
+        assert_eq!(
+            store
+                .current_goal_for_session(scope.session_id())
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            zeroclaw_api::task::TaskStatus::Paused
+        );
+    }
+
+    struct StreamingFenceProvider {
+        database: std::path::PathBuf,
+        task_id: String,
+        token: CancellationToken,
+        constructed: Arc<std::sync::atomic::AtomicBool>,
+        polled: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl zeroclaw_api::attribution::Attributable for StreamingFenceProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "streaming-fence-provider"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for StreamingFenceProvider {
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+        fn supports_streaming_tool_events(&self) -> bool {
+            true
+        }
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            unreachable!("the fixture streams")
+        }
+        fn stream_chat(
+            &self,
+            _: zeroclaw_api::model_provider::ChatRequest<'_>,
+            _: &str,
+            _: Option<f64>,
+            _: zeroclaw_api::model_provider::StreamOptions,
+        ) -> futures_util::stream::BoxStream<
+            'static,
+            zeroclaw_api::model_provider::StreamResult<zeroclaw_api::model_provider::StreamEvent>,
+        > {
+            let connection = rusqlite::Connection::open(&self.database).unwrap();
+            let status: String = connection
+                .query_row(
+                    "SELECT status FROM tasks WHERE id = ?1",
+                    [&self.task_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "running");
+            self.constructed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.token.cancel();
+            let polled = Arc::clone(&self.polled);
+            Box::pin(futures_util::stream::poll_fn(move |_| {
+                polled.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::task::Poll::Pending
+            }))
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn goal_turn_stream_constructor_precedes_a_queued_fence() {
+        use crate::goal_accounting::tests::{DispatchProbe, DispatchProbeMode};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use zeroclaw_goal::accounting::GoalOperationAccountingFactory;
+        use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry, GoalTransitionResult};
+
+        for _ in 0..128 {
+            let directory = tempfile::TempDir::new().unwrap();
+            let database = directory.path().join("control_plane.db");
+            let store =
+                Arc::new(crate::control_plane::SqliteTaskStore::new(directory.path()).unwrap());
+            let (store, factory, _tracker, scope, _directory) =
+                crate::goal_accounting::tests::fixture_with_store(store, directory).await;
+            let probe = Arc::new(DispatchProbe::new(
+                factory.for_scope(scope.clone()),
+                Arc::clone(&store),
+                scope.clone(),
+                DispatchProbeMode::QueueFenceAfterStart,
+            ));
+            let token = CancellationToken::new();
+            let constructed = Arc::new(AtomicBool::new(false));
+            let polled = Arc::new(AtomicBool::new(false));
+            let provider = StreamingFenceProvider {
+                database,
+                task_id: scope.task_id().to_owned(),
+                token: token.clone(),
+                constructed: Arc::clone(&constructed),
+                polled: Arc::clone(&polled),
+            };
+            let registry = registry_with(Vec::new());
+            let observer = NoopObserver;
+            let pacing = zeroclaw_config::schema::PacingConfig::default();
+            let mut history = vec![ChatMessage::user("hi")];
+            let (tx, _rx) = tokio::sync::mpsc::channel(128);
+            let error = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                .scope(
+                    Some(probe.clone()),
+                    run_scripted_loop_with_events(
+                        &provider,
+                        &registry,
+                        &observer,
+                        None,
+                        &pacing,
+                        "stream-fence",
+                        false,
+                        Some(token),
+                        &mut history,
+                        100_000,
+                        None,
+                        Some(tx),
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert!(is_tool_loop_cancelled(&error), "{error:#}");
+            assert_eq!(
+                probe.wait_for_fence().await.unwrap(),
+                GoalTransitionResult::Applied
+            );
+            assert!(constructed.load(Ordering::SeqCst));
+            if !polled.load(Ordering::SeqCst) {
+                assert_eq!(probe.releases.load(Ordering::SeqCst), 0);
+                assert_eq!(probe.settlements.load(Ordering::SeqCst), 1);
+                let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+                assert_eq!(goal.accounting_state, GoalAccountingState::OutcomeUnknown);
+                assert!(goal.pending_call_id.is_none());
+                return;
+            }
+        }
+        panic!("no cancellation won before the stream's first poll");
+    }
+
+    #[derive(Default)]
+    struct ObservedTurnSettlement {
+        settlements: Mutex<Vec<zeroclaw_goal::accounting::GoalOperationSettlement>>,
+        releases: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl zeroclaw_goal::accounting::GoalOperationAccounting for ObservedTurnSettlement {
+        fn admission_guard(&self) -> anyhow::Result<zeroclaw_goal::accounting::GoalOperationGuard> {
+            Ok(zeroclaw_goal::accounting::GoalOperationGuard::new(()))
+        }
+        async fn begin_dispatch(&self) -> anyhow::Result<zeroclaw_goal::task::GoalDispatchStart> {
+            Ok(zeroclaw_goal::task::GoalDispatchStart::new(
+                std::sync::Arc::new(tokio::sync::Mutex::new(()))
+                    .lock_owned()
+                    .await,
+            ))
+        }
+        async fn admit(
+            &self,
+            _: zeroclaw_goal::accounting::GoalOperationRequest,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn settle(
+            &self,
+            settlement: zeroclaw_goal::accounting::GoalOperationSettlement,
+        ) -> anyhow::Result<()> {
+            self.settlements.lock().unwrap().push(settlement);
+            Ok(())
+        }
+
+        async fn release_unstarted(&self) -> anyhow::Result<()> {
+            self.releases
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn pricing_complete(&self) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    struct CancelDuringDispatchProvider {
+        token: CancellationToken,
+        streaming: bool,
+        constructed: Arc<std::sync::atomic::AtomicBool>,
+        polled: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl zeroclaw_api::attribution::Attributable for CancelDuringDispatchProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "cancel-during-dispatch"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for CancelDuringDispatchProvider {
+        fn supports_streaming(&self) -> bool {
+            self.streaming
+        }
+
+        fn supports_streaming_tool_events(&self) -> bool {
+            self.streaming
+        }
+
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            unreachable!("the fixture uses structured chat")
+        }
+
+        async fn chat(
+            &self,
+            _: zeroclaw_api::model_provider::ChatRequest<'_>,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.constructed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.token.cancel();
+            std::future::pending().await
+        }
+
+        fn stream_chat(
+            &self,
+            _: zeroclaw_api::model_provider::ChatRequest<'_>,
+            _: &str,
+            _: Option<f64>,
+            _: zeroclaw_api::model_provider::StreamOptions,
+        ) -> futures_util::stream::BoxStream<
+            'static,
+            zeroclaw_api::model_provider::StreamResult<zeroclaw_api::model_provider::StreamEvent>,
+        > {
+            self.constructed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.token.cancel();
+            let polled = Arc::clone(&self.polled);
+            Box::pin(futures_util::stream::poll_fn(move |_| {
+                polled.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::task::Poll::Pending
+            }))
+        }
+    }
+
+    async fn run_cancelled_goal_turn(streaming: bool) -> (bool, bool, Arc<ObservedTurnSettlement>) {
+        use std::sync::atomic::Ordering;
+
+        let token = CancellationToken::new();
+        let constructed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider = CancelDuringDispatchProvider {
+            token: token.clone(),
+            streaming,
+            constructed: Arc::clone(&constructed),
+            polled: Arc::clone(&polled),
+        };
+        let accounting = Arc::new(ObservedTurnSettlement::default());
+        let registry = registry_with(Vec::new());
+        let observer = NoopObserver;
+        let pacing = zeroclaw_config::schema::PacingConfig::default();
+        let mut history = vec![ChatMessage::user("hi")];
+        let (tx, _rx) = tokio::sync::mpsc::channel(128);
+        let error = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accounting.clone()),
+                run_scripted_loop_with_events(
+                    &provider,
+                    &registry,
+                    &observer,
+                    None,
+                    &pacing,
+                    "interrupted-dispatch",
+                    false,
+                    Some(token),
+                    &mut history,
+                    100_000,
+                    None,
+                    streaming.then_some(tx),
+                ),
+            )
+            .await
+            .expect_err("the provider cancels the turn");
+        assert!(is_tool_loop_cancelled(&error), "{error:#}");
+        (
+            constructed.load(Ordering::SeqCst),
+            polled.load(Ordering::SeqCst),
+            accounting,
+        )
+    }
+
+    fn assert_unknown_settlement(accounting: &ObservedTurnSettlement) {
+        use std::sync::atomic::Ordering;
+
+        let settlements = accounting.settlements.lock().unwrap();
+        assert_eq!(settlements.len(), 1);
+        assert_eq!(
+            settlements[0].accounting_state,
+            crate::control_plane::GoalAccountingState::OutcomeUnknown
+        );
+        assert!(settlements[0].events.is_empty());
+        assert_eq!(accounting.releases.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn goal_turn_unpolled_stream_constructor_settles_unknown() {
+        // A stream constructor can start provider work before its first poll.
+        for _ in 0..128 {
+            let (constructed, polled, accounting) = run_cancelled_goal_turn(true).await;
+            assert!(constructed, "the stream constructor must run");
+            if !polled {
+                assert_unknown_settlement(&accounting);
+                return;
+            }
+        }
+        panic!("no cancellation won before the stream's first poll");
+    }
+
+    #[tokio::test]
+    async fn goal_turn_interrupted_non_streaming_dispatch_settles_unknown() {
+        let (constructed, _, accounting) = run_cancelled_goal_turn(false).await;
+        assert!(constructed, "the non-streaming provider must be entered");
+        assert_unknown_settlement(&accounting);
+    }
+
+    struct PendingGoalProvider {
+        started: tokio::sync::Notify,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl zeroclaw_api::attribution::Attributable for PendingGoalProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "pending-goal-provider"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for PendingGoalProvider {
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            unreachable!("the fixture uses structured chat")
+        }
+
+        async fn chat(
+            &self,
+            _: zeroclaw_api::model_provider::ChatRequest<'_>,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_goal_turn_wakes_next_admission_without_dispatching_again() {
+        use zeroclaw_goal::{
+            GoalAccountingState, GoalTaskRegistry,
+            accounting::{
+                GoalAccountingFailure, GoalOperationAccountingFactory, GoalOperationRequest,
+            },
+        };
+
+        let (store, factory, _tracker, scope, _directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        let provider = PendingGoalProvider {
+            started: tokio::sync::Notify::new(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let registry = registry_with(Vec::new());
+        let observer = NoopObserver;
+        let pacing = zeroclaw_config::schema::PacingConfig::default();
+        let mut history = vec![ChatMessage::user("hi")];
+        let mut child = Box::pin(zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING.scope(
+            Some(Arc::clone(&accountant)),
+            run_scripted_loop_with_events(
+                &provider,
+                &registry,
+                &observer,
+                None,
+                &pacing,
+                "dropped-goal-turn",
+                false,
+                None,
+                &mut history,
+                100_000,
+                None,
+                None,
+            ),
+        ));
+        tokio::select! {
+            result = &mut child => panic!("provider unexpectedly completed: {result:?}"),
+            () = provider.started.notified() => {}
+        }
+        drop(child);
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            accountant.admit(GoalOperationRequest::new("fallback", "model")),
+        )
+        .await
+        .expect("the abandoned turn must not deadlock admission")
+        .expect_err("uncertain usage must prevent another Goal operation");
+        assert!(error.downcast_ref::<GoalAccountingFailure>().is_some());
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert!(goal.pending_call_id.is_none());
+        assert_eq!(goal.accounting_state, GoalAccountingState::OutcomeUnknown);
+    }
+
+    struct StreamingUsagePendingProvider {
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    impl zeroclaw_api::attribution::Attributable for StreamingUsagePendingProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "streaming-usage-pending"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for StreamingUsagePendingProvider {
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn supports_streaming_tool_events(&self) -> bool {
+            true
+        }
+
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            unreachable!("the fixture uses streaming chat")
+        }
+
+        fn stream_chat(
+            &self,
+            _: zeroclaw_api::model_provider::ChatRequest<'_>,
+            _: &str,
+            _: Option<f64>,
+            _: zeroclaw_api::model_provider::StreamOptions,
+        ) -> futures_util::stream::BoxStream<
+            'static,
+            zeroclaw_api::model_provider::StreamResult<zeroclaw_api::model_provider::StreamEvent>,
+        > {
+            use futures_util::StreamExt;
+            use zeroclaw_api::model_provider::{StreamEvent, TokenUsage};
+
+            let started = Arc::clone(&self.started);
+            let usage = futures_util::stream::once(async {
+                Ok(StreamEvent::Usage(TokenUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(5),
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
+                    ..Default::default()
+                }))
+            });
+            let pending = futures_util::stream::poll_fn(move |_| {
+                started.notify_one();
+                std::task::Poll::Pending
+            });
+            Box::pin(usage.chain(pending))
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_goal_stream_settles_observed_usage_as_unknown() {
+        use zeroclaw_goal::{
+            GoalAccountingState, GoalTaskRegistry,
+            accounting::{
+                GoalAccountingFailure, GoalOperationAccountingFactory, GoalOperationRequest,
+            },
+        };
+
+        let (store, factory, tracker, scope, directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let provider = StreamingUsagePendingProvider {
+            started: Arc::clone(&started),
+        };
+        let registry = registry_with(Vec::new());
+        let observer = NoopObserver;
+        let pacing = zeroclaw_config::schema::PacingConfig::default();
+        let mut history = vec![ChatMessage::user("hi")];
+        let (tx, _rx) = tokio::sync::mpsc::channel(128);
+        let mut child = Box::pin(zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING.scope(
+            Some(Arc::clone(&accountant)),
+            run_scripted_loop_with_events(
+                &provider,
+                &registry,
+                &observer,
+                None,
+                &pacing,
+                "dropped-goal-stream",
+                false,
+                None,
+                &mut history,
+                100_000,
+                None,
+                Some(tx),
+            ),
+        ));
+        tokio::select! {
+            result = &mut child => panic!("stream unexpectedly completed: {result:?}"),
+            () = started.notified() => {}
+        }
+        drop(child);
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            accountant.admit(GoalOperationRequest::new("fallback", "model")),
+        )
+        .await
+        .expect("abandoned stream must not deadlock admission")
+        .expect_err("unknown stream outcome must block a successor");
+        assert!(error.downcast_ref::<GoalAccountingFailure>().is_some());
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                .unwrap()
+                .0,
+            15,
+        );
+        let ledger = std::fs::read_to_string(directory.path().join("state/costs.jsonl")).unwrap();
+        assert_eq!(ledger.lines().count(), 1);
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert_eq!(goal.accounting_state, GoalAccountingState::OutcomeUnknown);
+        assert!(goal.pending_call_id.is_none());
+    }
+
+    struct FailingTurnSettlement;
+
+    #[async_trait::async_trait]
+    impl zeroclaw_goal::accounting::GoalOperationAccounting for FailingTurnSettlement {
+        fn admission_guard(&self) -> anyhow::Result<zeroclaw_goal::accounting::GoalOperationGuard> {
+            Ok(zeroclaw_goal::accounting::GoalOperationGuard::new(()))
+        }
+        async fn begin_dispatch(&self) -> anyhow::Result<zeroclaw_goal::task::GoalDispatchStart> {
+            Ok(zeroclaw_goal::task::GoalDispatchStart::new(
+                std::sync::Arc::new(tokio::sync::Mutex::new(()))
+                    .lock_owned()
+                    .await,
+            ))
+        }
+        async fn admit(
+            &self,
+            _: zeroclaw_goal::accounting::GoalOperationRequest,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn settle(
+            &self,
+            _: zeroclaw_goal::accounting::GoalOperationSettlement,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("fixture turn settlement failed")
+        }
+        async fn release_unstarted(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn pricing_complete(&self) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    async fn run_with_failed_settlement(
+        provider: &dyn ModelProvider,
+    ) -> (anyhow::Error, Vec<TurnEvent>) {
+        let accounting: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+            Arc::new(FailingTurnSettlement);
+        let registry = registry_with(Vec::new());
+        let observer = NoopObserver;
+        let pacing = zeroclaw_config::schema::PacingConfig::default();
+        let mut history = vec![ChatMessage::user("hi")];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(128);
+        let error = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accounting),
+                run_scripted_loop_with_events(
+                    provider,
+                    &registry,
+                    &observer,
+                    None,
+                    &pacing,
+                    "settlement-test",
+                    false,
+                    None,
+                    &mut history,
+                    100_000,
+                    None,
+                    Some(tx),
+                ),
+            )
+            .await
+            .expect_err("settlement failure must fail the turn");
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        (error, events)
+    }
+
+    struct MalformedStreamProvider {
+        text: String,
+        retry_answer: Option<String>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl zeroclaw_api::attribution::Attributable for MalformedStreamProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "malformed-stream-settlement"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for MalformedStreamProvider {
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn supports_streaming_tool_events(&self) -> bool {
+            true
+        }
+
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            unreachable!("the fixture streams")
+        }
+
+        fn stream_chat(
+            &self,
+            _: zeroclaw_api::model_provider::ChatRequest<'_>,
+            _: &str,
+            _: Option<f64>,
+            _: zeroclaw_api::model_provider::StreamOptions,
+        ) -> futures_util::stream::BoxStream<
+            'static,
+            zeroclaw_api::model_provider::StreamResult<zeroclaw_api::model_provider::StreamEvent>,
+        > {
+            use zeroclaw_api::model_provider::{StreamChunk, StreamEvent, TokenUsage};
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let text = if call > 0 {
+                self.retry_answer.as_deref().unwrap_or(&self.text)
+            } else {
+                &self.text
+            };
+            Box::pin(futures_util::stream::iter(vec![
+                Ok(StreamEvent::TextDelta(StreamChunk::delta(text))),
+                Ok(StreamEvent::Usage(TokenUsage {
+                    input_tokens: Some(80),
+                    output_tokens: Some(5),
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
+                    ..Default::default()
+                })),
+                Ok(StreamEvent::Final),
+            ]))
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_stream_restores_newline_before_failed_settlement_without_retry() {
+        for (prefix, expected) in [
+            ("visible\n", "visible\n"),
+            ("visible\r", "visible\n"),
+            ("visible ", "visible "),
+            ("", ""),
+        ] {
+            let provider = MalformedStreamProvider {
+                text: format!(
+                    "{prefix}<tool_call>{{\"name\":\"shell\",\"arguments\":{{\"command\":\"pwd\"}}</tool_call>"
+                ),
+                retry_answer: None,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let accounting: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+                Arc::new(FailingTurnSettlement);
+            let registry = registry_with(Vec::new());
+            let observer = NoopObserver;
+            let pacing = zeroclaw_config::schema::PacingConfig::default();
+            let mut history = vec![ChatMessage::user("hi")];
+            let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(128);
+            let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel(128);
+            let error = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                .scope(
+                    Some(accounting),
+                    run_scripted_loop_with_events_and_delta(
+                        &provider,
+                        &registry,
+                        &observer,
+                        None,
+                        &pacing,
+                        "malformed-stream",
+                        false,
+                        None,
+                        &mut history,
+                        100_000,
+                        None,
+                        Some(event_tx),
+                        Some(delta_tx),
+                        None,
+                    ),
+                )
+                .await
+                .expect_err("a failed settlement must prevent a retry");
+            assert!(error.to_string().contains("malformed tool protocol"));
+            assert!(error.to_string().contains("fixture turn settlement failed"));
+            assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let mut visible = String::new();
+            let mut rejected_usage = 0;
+            while let Ok(event) = event_rx.try_recv() {
+                match event {
+                    TurnEvent::Chunk { delta } => visible.push_str(&delta),
+                    TurnEvent::Usage {
+                        input_tokens: Some(80),
+                        output_tokens: Some(5),
+                        accepted: false,
+                        ..
+                    } => {
+                        rejected_usage += 1;
+                    }
+                    _ => {}
+                }
+            }
+            let mut draft = String::new();
+            while let Ok(delta) = delta_rx.try_recv() {
+                if let StreamDelta::Text(text) = delta {
+                    draft.push_str(&text);
+                }
+            }
+            assert_eq!(visible, expected, "event sink, prefix {prefix:?}");
+            assert_eq!(draft, expected, "draft sink, prefix {prefix:?}");
+            assert_eq!(rejected_usage, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_stream_retries_only_after_successful_settlement() {
+        let provider = MalformedStreamProvider {
+            text: "visible\n<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}</tool_call>".into(),
+            retry_answer: Some("answer".into()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let accounting = Arc::new(ObservedTurnSettlement::default());
+        let registry = registry_with(Vec::new());
+        let observer = NoopObserver;
+        let pacing = zeroclaw_config::schema::PacingConfig::default();
+        let mut history = vec![ChatMessage::user("hi")];
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(128);
+        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel(128);
+        let output = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accounting.clone()),
+                run_scripted_loop_with_events_and_delta(
+                    &provider,
+                    &registry,
+                    &observer,
+                    None,
+                    &pacing,
+                    "malformed-retry",
+                    false,
+                    None,
+                    &mut history,
+                    100_000,
+                    None,
+                    Some(event_tx),
+                    Some(delta_tx),
+                    None,
+                ),
+            )
+            .await
+            .expect("settled malformed output may be retried");
+        assert_eq!(output, "answer");
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(accounting.settlements.lock().unwrap().len(), 2);
+        let mut visible = String::new();
+        let mut rejected_usage = 0;
+        while let Ok(event) = event_rx.try_recv() {
+            match event {
+                TurnEvent::Chunk { delta } => visible.push_str(&delta),
+                TurnEvent::Usage {
+                    input_tokens: Some(80),
+                    output_tokens: Some(5),
+                    accepted: false,
+                    ..
+                } => {
+                    rejected_usage += 1;
+                }
+                _ => {}
+            }
+        }
+        let mut draft = String::new();
+        while let Ok(delta) = delta_rx.try_recv() {
+            if let StreamDelta::Text(text) = delta {
+                draft.push_str(&text);
+            }
+        }
+        assert_eq!(visible, "visible\nanswer");
+        assert_eq!(draft, "visible\nanswer");
+        assert_eq!(rejected_usage, 1);
+    }
+
+    struct EnvelopeCountingTool(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl zeroclaw_api::attribution::Attributable for EnvelopeCountingTool {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Tool(zeroclaw_api::attribution::ToolKind::Plugin)
+        }
+
+        fn alias(&self) -> &str {
+            "echo"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tools::Tool for EnvelopeCountingTool {
+        fn name(&self) -> &str {
+            "echo"
+        }
+
+        fn description(&self) -> &str {
+            "Counts executions in the envelope regression"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        async fn execute(&self, _: serde_json::Value) -> anyhow::Result<crate::tools::ToolResult> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::tools::ToolResult {
+                success: true,
+                output: "executed".into(),
+                error: None,
+            })
+        }
+    }
+
+    struct EnvelopeObservation {
+        output: String,
+        event_text: String,
+        draft_text: String,
+        accepted_usage: usize,
+        rejected_usage: usize,
+        accounting: Arc<ObservedTurnSettlement>,
+        tool_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn observe_envelope_turn(
+        provider: &dyn ModelProvider,
+        goal: bool,
+    ) -> EnvelopeObservation {
+        let tool_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registry = registry_with(vec![Box::new(EnvelopeCountingTool(tool_calls.clone()))]);
+        let observer = NoopObserver;
+        let pacing = zeroclaw_config::schema::PacingConfig::default();
+        let mut history = vec![ChatMessage::user("hi")];
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(128);
+        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel(128);
+        let accounting = Arc::new(ObservedTurnSettlement::default());
+        let goal_accounting = goal.then(|| {
+            accounting.clone() as Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting>
+        });
+        let output = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                goal_accounting,
+                run_scripted_loop_with_events_and_delta(
+                    provider,
+                    &registry,
+                    &observer,
+                    None,
+                    &pacing,
+                    "envelope-integration",
+                    false,
+                    None,
+                    &mut history,
+                    100_000,
+                    None,
+                    Some(event_tx),
+                    Some(delta_tx),
+                    None,
+                ),
+            )
+            .await
+            .expect("the scripted turn should complete");
+        let mut event_text = String::new();
+        let mut accepted_usage = 0;
+        let mut rejected_usage = 0;
+        while let Ok(event) = event_rx.try_recv() {
+            match event {
+                TurnEvent::Chunk { delta } => event_text.push_str(&delta),
+                TurnEvent::Usage {
+                    input_tokens: Some(80),
+                    output_tokens: Some(5),
+                    accepted,
+                    ..
+                } => {
+                    if accepted {
+                        accepted_usage += 1;
+                    } else {
+                        rejected_usage += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut draft_text = String::new();
+        while let Ok(delta) = delta_rx.try_recv() {
+            if let StreamDelta::Text(text) = delta {
+                draft_text.push_str(&text);
+            }
+        }
+        EnvelopeObservation {
+            output,
+            event_text,
+            draft_text,
+            accepted_usage,
+            rejected_usage,
+            accounting,
+            tool_calls,
+        }
+    }
+
+    fn assert_envelope_accounting(observed: &EnvelopeObservation, goal: bool, count: usize) {
+        use std::sync::atomic::Ordering;
+
+        assert_eq!(observed.tool_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(observed.accounting.releases.load(Ordering::SeqCst), 0);
+        let settlements = observed.accounting.settlements.lock().unwrap();
+        assert_eq!(settlements.len(), if goal { count } else { 0 });
+        for settlement in settlements.iter() {
+            assert_eq!(settlement.events.len(), 1);
+            assert_eq!(settlement.events[0].usage.input_tokens, Some(80));
+            assert_eq!(settlement.events[0].usage.output_tokens, Some(5));
+        }
+    }
+
+    fn envelope_response(text: &str) -> ChatResponse {
+        ChatResponse {
+            text: Some(text.into()),
+            tool_calls: Vec::new(),
+            usage: Some(zeroclaw_providers::traits::TokenUsage {
+                input_tokens: Some(80),
+                output_tokens: Some(5),
+                ..Default::default()
+            }),
+            reasoning_content: None,
+        }
+    }
+
+    const LEAKED_ECHO_ENVELOPE: &str = "visible\n{\"content\":\"One moment.\",\"tool_code\":\"print(echo(\\\"ls\\\"))\",\"tool_name\":\"echo\"}";
+
+    #[tokio::test]
+    async fn known_tool_envelope_is_withheld_and_accounted_before_retry() {
+        use std::sync::atomic::Ordering;
+
+        for goal in [false, true] {
+            let stream = MalformedStreamProvider {
+                text: LEAKED_ECHO_ENVELOPE.into(),
+                retry_answer: Some("answer".into()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let observed = observe_envelope_turn(&stream, goal).await;
+            assert_eq!(stream.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(observed.output, "answer");
+            assert_eq!(observed.event_text, "visible\nanswer");
+            assert_eq!(observed.draft_text, "visible\nanswer");
+            assert_eq!((observed.rejected_usage, observed.accepted_usage), (1, 1));
+            assert_envelope_accounting(&observed, goal, 2);
+
+            let nonstream = ScriptedProvider {
+                calls: Mutex::new(0),
+                responses: Mutex::new(vec![
+                    envelope_response(LEAKED_ECHO_ENVELOPE),
+                    envelope_response("answer"),
+                ]),
+            };
+            let observed = observe_envelope_turn(&nonstream, goal).await;
+            assert_eq!(*nonstream.calls.lock().unwrap(), 2);
+            assert_eq!(observed.output, "answer");
+            assert!(!observed.event_text.contains("tool_code"));
+            assert!(!observed.draft_text.contains("tool_code"));
+            assert_eq!((observed.rejected_usage, observed.accepted_usage), (1, 1));
+            assert_envelope_accounting(&observed, goal, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn benign_json_remains_visible_and_is_accounted_once() {
+        use std::sync::atomic::Ordering;
+
+        let provider = MalformedStreamProvider {
+            text: "visible\n{\"retries\":3,\"timeout_ms\":1000}".into(),
+            retry_answer: None,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let observed = observe_envelope_turn(&provider, true).await;
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(observed.output, provider.text);
+        assert_eq!(observed.event_text, provider.text);
+        assert_eq!(observed.draft_text, provider.text);
+        assert_eq!((observed.rejected_usage, observed.accepted_usage), (0, 1));
+        assert_envelope_accounting(&observed, true, 1);
+    }
+
+    #[tokio::test]
+    async fn repeated_envelope_returns_notice_after_both_attempts_settle() {
+        use std::sync::atomic::Ordering;
+
+        let provider = MalformedStreamProvider {
+            text: LEAKED_ECHO_ENVELOPE.into(),
+            retry_answer: None,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let observed = observe_envelope_turn(&provider, true).await;
+        let notice =
+            crate::i18n::get_required_cli_string("cli-agent-error-protocol-guard-withheld");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(observed.output, notice);
+        assert_eq!(observed.event_text, format!("visible\nvisible\n{notice}"));
+        assert_eq!(observed.draft_text, format!("visible\nvisible\n{notice}"));
+        assert_eq!((observed.rejected_usage, observed.accepted_usage), (2, 0));
+        assert_envelope_accounting(&observed, true, 2);
+    }
+
+    #[tokio::test]
+    async fn turn_projects_accepted_usage_when_goal_settlement_fails() {
+        let provider = ScriptedProvider {
+            calls: Mutex::new(0),
+            responses: Mutex::new(vec![ChatResponse {
+                text: Some("answer".into()),
+                tool_calls: Vec::new(),
+                usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    input_tokens: Some(100),
+                    output_tokens: Some(20),
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
+                    ..Default::default()
+                }),
+                reasoning_content: None,
+            }]),
+        };
+        let (error, events) = run_with_failed_settlement(&provider).await;
+        assert!(format!("{error:#}").contains("fixture turn settlement failed"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    TurnEvent::Usage {
+                        input_tokens: Some(100),
+                        output_tokens: Some(20),
+                        accepted: true,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_preserves_malformed_response_usage_and_settlement_diagnostic() {
+        let provider = ScriptedProvider {
+            calls: Mutex::new(0),
+            responses: Mutex::new(vec![ChatResponse {
+                text: Some(
+                    "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}</tool_call>"
+                        .into(),
+                ),
+                tool_calls: Vec::new(),
+                usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    input_tokens: Some(80),
+                    output_tokens: Some(5),
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
+                    ..Default::default()
+                }),
+                reasoning_content: None,
+            }]),
+        };
+        let (error, events) = run_with_failed_settlement(&provider).await;
+        let diagnostic = error.to_string();
+        assert!(diagnostic.contains("malformed tool protocol"));
+        assert!(diagnostic.contains("fixture turn settlement failed"));
+        assert_eq!(
+            diagnostic.matches("fixture turn settlement failed").count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    TurnEvent::Usage {
+                        input_tokens: Some(80),
+                        output_tokens: Some(5),
+                        accepted: false,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_preserves_rejected_usage_and_provider_error_when_goal_settlement_fails() {
+        let provider = zeroclaw_providers::reliable::ReliableModelProvider::new(
+            "reliable",
+            vec![(
+                "primary".into(),
+                Box::new(ScriptedProvider {
+                    calls: Mutex::new(0),
+                    responses: Mutex::new(vec![ChatResponse {
+                        text: None,
+                        tool_calls: Vec::new(),
+                        usage: Some(zeroclaw_providers::traits::TokenUsage {
+                            input_tokens: Some(80),
+                            output_tokens: Some(5),
+                            cached_input_tokens: None,
+                            cache_creation_input_tokens: None,
+                            ..Default::default()
+                        }),
+                        reasoning_content: None,
+                    }]),
+                }) as Box<dyn ModelProvider>,
+            )],
+            0,
+            1,
+        );
+        let (error, events) = run_with_failed_settlement(&provider).await;
+        assert!(format!("{error:#}").contains("fixture turn settlement failed"));
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<zeroclaw_providers::ReliableRejectedCompletionUsage>())
+        );
+        let provider_error = error
+            .chain()
+            .find(|cause| cause.is::<zeroclaw_providers::ReliableRejectedCompletionUsage>())
+            .unwrap()
+            .to_string();
+        assert!(error.to_string().contains(&provider_error));
+        assert!(error.to_string().contains("fixture turn settlement failed"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    TurnEvent::Usage {
+                        input_tokens: Some(80),
+                        output_tokens: Some(5),
+                        accepted: false,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
     }
 
     /// Build a registry of `count` tools whose serialized schemas total

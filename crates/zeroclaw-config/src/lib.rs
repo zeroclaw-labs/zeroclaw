@@ -10,6 +10,7 @@ pub mod comment_writer;
 pub mod cost;
 pub mod cron_delivery;
 pub mod domain_matcher;
+mod edit_validation;
 pub mod env_overrides;
 pub mod field_visibility;
 pub mod goal;

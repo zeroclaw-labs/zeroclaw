@@ -8,7 +8,7 @@ pricing rules live in config so operators can edit them without a rebuild.
 
 This page describes the schema, the lookup pipeline, and the operator
 surfaces. The code lives in `crates/zeroclaw-config/src/cost/` and
-`crates/zeroclaw-runtime/src/agent/cost.rs`.
+`crates/zeroclaw-kernel/src/agent/cost.rs`.
 
 ## Config schema
 
@@ -69,12 +69,10 @@ The pipeline from `[cost.rates.*]` to a recorded `cost_usd` value is:
    (See `crates/zeroclaw-channels/src/orchestrator/mod.rs`,
    the closure under `cost_tracking: CostTracker::get_or_init_global(...).map(|tracker| ...)`.)
 
-2. **Recording inside the agent loop.** Every successful LLM response
-   reaches `record_tool_loop_cost_usage(provider_name, model, usage)`
-   in `crates/zeroclaw-runtime/src/agent/cost.rs`. The function pulls
-   the pricing map slot for `provider_name`, calls `resolve_rates(map,
-   model)`, multiplies by token counts, and stores a `CostRecord` via
-   the global `CostTracker`.
+2. **Recording inside the agent loop.** The provider's reported attempts
+   are settled in `crates/zeroclaw-kernel/src/agent/cost.rs`. Known usage
+   is retained per attempt, including failed or declined attempts with
+   usable measurements, and recorded through `CostTracker`.
 
 3. **Per-dimension resolution and validation.** `resolve_rates_opt` tries the model id first, then the path-suffix
    form for `provider/model` strings (so `anthropic/claude-opus-4-7`
@@ -151,9 +149,36 @@ is populated; there's no retroactive repricing of past records.
 ## Persistence
 
 `CostTracker::record_usage_with_agent` appends one `CostRecord` per
-token-bearing response to `<workspace>/state/costs.jsonl`, one JSON object
-per line. The ledger is read on startup so the dashboard's current-month
-per-agent rollup survives restarts.
+recorded token-bearing attempt to `<workspace>/state/costs.jsonl`, one JSON
+object per line. One response can report several attempts. The ledger is read
+on startup so the dashboard's current-month per-agent rollup survives restarts.
+
+When actual provider-route attribution is available, a `CostRecord` can also
+carry `provider_ref`. Older rows may omit it and deserialize without it; the
+field does not change the ledger's existing ownership or pricing rules.
+
+Goal rows also carry the admitted session's public `conversation_id`, distinct
+from the daemon tracker `session_id` and the Goal task ID. Older rows may omit
+it. Goal accounting writes these rows even when ordinary cost tracking is
+disabled, so the conversation ID can appear in the local ledger in that case.
+
+Goal accounting requires every non-empty ledger line to be readable. It
+accepts blank lines and complete JSON records concatenated on one line, but an
+unreadable fragment anywhere in the shared ledger makes Goal usage uncertain,
+even when it cannot be attributed to the current Goal. The Goal fails closed
+instead of admitting another model call with an unreliable budget.
+
+Before settling a model call, Goal accounting syncs the ledger file and the
+directories that name it. If a sync fails after append, the usage stays in the
+running totals, the operation stays unsettled, and the Goal stops instead of
+admitting another call. Durability depends on the operating system and
+filesystem honoring directory syncs; Windows provides no equivalent guarantee.
+
+Before repairing a damaged ledger, stop its writers and preserve an unchanged
+copy for investigation. Restore or reconcile the missing records only from
+evidence that establishes their completeness. Removing an unreadable fragment
+or restoring an older, incomplete backup does not make the missing usage zero
+or prove that a subsequent Goal's accounting is complete.
 
 Each `TokenUsage` record carries two pricing-provenance fields:
 
@@ -163,6 +188,23 @@ Each `TokenUsage` record carries two pricing-provenance fields:
   whose `0.0` cached-input rate fell back to the standard input rate.
 - `pricing_available`: compatibility summary of that provenance. New records
   set it to `false` when `unpriced_tokens > 0`.
+
+An `(unattributed)` lower-bound row stays unpriced even if a rate is configured
+under that name, unless it identifies an actual model with that literal name.
+Goal Mode retains such a lower bound and stops before another Goal-owned model
+call when the operation's accounting is incomplete.
+
+An attributed Anthropic server-side fallback refusal known not to be billed
+retains its reported tokens with known zero cost. If its chargeability cannot
+be determined, its tokens are retained as unpriced and its recorded cost is a
+lower bound. An unattributed attempt remains unpriced even when provider
+evidence establishes that it was not billed.
+
+Goal Mode counts known-unbilled attempts toward token limits at zero cost.
+An undetermined charge remains unpriced and prevents further execution when
+the Goal has a cost limit. When a known billable attempt reports only some
+usage counters, Goal Mode prices the known counts as a lower bound but still
+stops because its accounting is incomplete.
 
 Ledger rows written before these fields existed deserialize with
 `pricing_available = true` and `unpriced_tokens = 0`. Zero spend on a legacy
@@ -222,6 +264,85 @@ even if you never chose it. The line had no effect while the mode was ignored,
 and an exceeded limit still stopped the request. It now lets requests through
 past `daily_limit_usd` and `monthly_limit_usd`. To keep the stop, delete the
 line or set `mode = "block"`.
+
+Goal execution uses the same ordinary daily and monthly limits and the same
+`[cost.enforcement] mode`, and it also has its own budget. By default, an
+exceeded shared limit refuses the Goal's next model call. Under `warn`, the
+shared limits do not stop Goal work, but the Goal budget is still checked
+before every call and refuses further calls once it is reached. A clean,
+fully accounted refusal by either a shared limit or the Goal budget pauses
+the Goal; after the limit is raised or resets, an operator can resume it.
+A lower Goal budget applies before dispatch; an already-dispatched call may
+finish and exceed it, with its usage settled. If a parent turn has requested
+tools, its host must verify their pairing and durably checkpoint its partial
+session history before that pause. Incomplete usage and an unverified tool
+phase still follow their own failure policies. A host that re-enters the tool
+loop during one logical turn must retain the same `ToolLoopRecovery` across
+entries, so a later refusal cannot forget earlier tool work.
+If a failed provider attempt has an unknown usage outcome, a successful retry
+does not make that attempt's usage known; the Goal cannot safely continue.
+If a pause overlaps an operation whose usage is missing, invalid, or unknown,
+the Goal fails rather than remaining paused and falsely appearing resumable.
+
+Until their Goal accounting is wired and verified, `llm_task`, model-routing
+probes, single-call delegation, and Codex web search are refused inside a
+Goal before they send a model request. These refusals do not apply to ordinary
+turns. Each tool can be restored once its actual attempts are admitted and
+their reported usage is settled exactly once. External services and CLI agents
+may incur costs that are not represented by the Goal token budget.
+Scheduled jobs execute separately; their later spending is not automatically
+charged to the originating Goal. A manual `cron_run` can execute an agent job
+inline; receiving hosts must enforce the Goal recursive-child policy for it.
+Parallel or background delegation, agent-peer turns, and plugin wake dispatch
+are also unavailable to Goals: they run in spawned tasks without the parent
+accounting scope. They may be enabled only if Goal policy permits the execution
+form and its child admission and settlement are verified. External-peer
+messaging is unchanged.
+Parallel pipelines are likewise unavailable during Goal execution; sequential
+pipelines retain their normal behavior. SOP steps that invoke a model still
+need Goal accounting or a pre-dispatch refusal in the receiving host before
+that host can enable Goal execution. Post-turn memory consolidation runs in
+a separate task outside the tool-local guard; receiving hosts must likewise
+account for its model calls or prevent them during Goal execution.
+
+Before enabling a Goal host, also resolve Bedrock prompt-cache accounting:
+the current adapter does not include cache-read and cache-write counters in
+its usage report, so Goal totals can undercount cached requests. The host must
+not admit those requests until their usage is accounted for or safely refused.
+External reranking and embedding requests can also bypass the Goal accounting
+path. Their inclusion, accounting, or refusal needs a decision and verified
+implementation before enabling them for Goal work.
+An agentic delegate timeout can currently drop a retry during backoff and
+classify its usage as unknown even if every completed attempt reported usage.
+Before enabling a Goal host, preserve those reports through that timeout or
+prevent the affected delegation. A host must also let the Goal engine finish
+its accounting and lifecycle transition after interruption, or provide an
+equivalent owner for recovery; dropping the engine can strand a Goal until
+restart or cancellation.
+
+Goal accounting records a synchronous delegated child's usage under the
+Goal's agent. With `cost.track_per_agent` enabled, that usage does not count
+toward the child's per-hop ceiling. Before enabling a Goal host, count that
+usage toward the child's ceiling or refuse the affected delegation.
+
+Receiving hosts must also reject recursive Goal-owned child work and durably
+cancel affected nonterminal Goals when Goal permission is revoked, so that
+re-enabling it cannot silently revive a revoked Goal.
+
+The execution contracts described here do not by themselves enable a Goal
+host. The low-level pause transition does not wait for the active turn. A
+receiving host must defer `/goal pause` until the current parent turn settles.
+`/goal pause now` and its `/stop` shortcut may fence new Goal work immediately
+while already-admitted operations settle.
+
+Before enabling a Goal host, ensure that a committed Start or
+Resume cannot leave a running epoch without an executor if the command is
+cancelled or its status projection fails. It must also durably fence a tool
+phase until its validated history is saved. Otherwise a crash after a tool
+runs but before its history is saved could leave a resumable Goal without that
+history. Private
+session-prompt exchanges must be omitted as complete inseparable blocks from
+replayed Goal context; separable results and stored history must be preserved.
 
 ## Per-agent attribution
 

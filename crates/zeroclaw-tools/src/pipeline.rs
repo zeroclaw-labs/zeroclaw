@@ -370,6 +370,18 @@ impl Tool for PipelineTool {
             });
         }
 
+        // Spawned steps cannot inherit the Goal accounting scope, and RFC V1
+        // does not permit parallel Goal work. Keep sequential pipelines usable.
+        if request.parallel && zeroclaw_providers::dispatch::goal_tool_usage_required() {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_tool_string(
+                    "tool-pipeline-goal-parallel-unavailable",
+                )),
+            });
+        }
+
         let results = if request.parallel {
             self.execute_parallel(&request.steps).await
         } else {
@@ -1153,6 +1165,47 @@ mod tests {
                 error: None,
             })
         }
+    }
+
+    #[tokio::test]
+    async fn goal_parallel_pipeline_refuses_before_any_step_starts() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(RecordingTool {
+            name: "llm_task".to_string(),
+            seen: Arc::clone(&seen),
+        })];
+        let config = PipelineConfig {
+            enabled: true,
+            max_steps: 20,
+            allowed_tools: vec!["llm_task".to_string()],
+        };
+        let pipeline = PipelineTool::new(config, tools);
+        let args = serde_json::json!({
+            "parallel": true,
+            "steps": [{"tool": "llm_task", "args": {}}],
+        });
+
+        let goal_result =
+            zeroclaw_providers::dispatch::scope_goal_tool_usage(pipeline.execute(args.clone()))
+                .await
+                .unwrap();
+        assert!(!goal_result.success);
+        assert!(seen.lock().unwrap().is_empty());
+
+        let ordinary_result = pipeline.execute(args).await.unwrap();
+        assert!(ordinary_result.success);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let sequential = serde_json::json!({
+            "parallel": false,
+            "steps": [{"tool": "llm_task", "args": {}}],
+        });
+        let sequential_result =
+            zeroclaw_providers::dispatch::scope_goal_tool_usage(pipeline.execute(sequential))
+                .await
+                .unwrap();
+        assert!(sequential_result.success);
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     /// A step is a call the pipeline makes itself, which the runtime never

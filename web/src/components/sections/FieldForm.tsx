@@ -70,6 +70,7 @@ import {
   type ListResponseEntry,
   type ObjectArrayPropMeta,
   type PatchOp,
+  type ValidationWarning,
 } from "../../lib/api";
 import {
   invalidNumberDraftMessage,
@@ -86,6 +87,9 @@ import {
 import { isOptionTypeHint, parseNumberDraft } from "./numberInput.logic";
 import { isLocalModelProviderName, primeModelProviderCatalog } from "../../lib/modelProviders";
 import EntityEnabledToggle from "../EntityEnabledToggle";
+import ConfigSaveWarnings from "../ConfigSaveWarnings";
+import { useConfigWarningTarget } from "../../hooks/useConfigWarningTarget";
+import { subscribeConfigWarningAuthority, subscribeConfigWarnings } from "../../lib/configWarningEvents";
 import AgentAvatarField from "./AgentAvatarField";
 
 function entryValue(entry: ListResponseEntry): unknown {
@@ -876,6 +880,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     const { discardGeneration, reconcileSavedInputs, subscribeToSave } = configDraft;
     const [entries, setEntries] = useState<ListResponseEntry[]>([]);
     const loadVersion = useRef(0);
+    const pendingSectionReadbacks = useRef(new Map<number, Set<string>>());
     const [saveFailure, setSaveFailure] = useState<{
       message: string;
       field?: ConfigApiError;
@@ -886,6 +891,14 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     const topError = saveFailure?.message ?? refreshError;
     const [loadError, setLoadError] = useState<string | null>(null);
     const [savedAt, setSavedAt] = useState<string | null>(null);
+    const [saveWarnings, setSaveWarnings] = useState<ValidationWarning[]>([]);
+    const warningTarget = useConfigWarningTarget(setSaveWarnings, prefix);
+    useEffect(() => {
+      const clear = () => setSaveWarnings([]);
+      const unsubscribeAuthority = subscribeConfigWarningAuthority(clear);
+      const unsubscribeWarnings = subscribeConfigWarnings(clear);
+      return () => { unsubscribeAuthority(); unsubscribeWarnings(); };
+    }, []);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
     const [schema, setSchema] = useState<Record<string, unknown> | undefined>(
@@ -982,6 +995,11 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
           baselineCurrent.current = true;
           if (save) {
             // Both outcomes are ordered by their PATCH submissions, not their responses.
+            for (const [submittedAt, refreshedPaths] of pendingSectionReadbacks.current) {
+              if (submittedAt < save.submittedAt) {
+                for (const path of save.paths) refreshedPaths.add(path);
+              }
+            }
             setSaveFailure((failure) =>
               failure && failure.submittedAt < save.submittedAt &&
                 failure.paths.every((path) => save.paths.has(path))
@@ -1061,6 +1079,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       if (loading || loadError || invalidPath !== undefined) return false;
       setSaving(true);
       setSavedAt(null);
+      setSaveWarnings([]);
       setRefreshError(null);
       setSaveFailure(null);
 
@@ -1124,31 +1143,38 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       }
 
       const submittedAt = configDraft.nextSaveSequence();
+      const refreshedPaths = new Set<string>();
+      pendingSectionReadbacks.current.set(submittedAt, refreshedPaths);
       try {
-        const resp = await configDraft.saveOps(ops, submittedAt);
+        const resp = await configDraft.saveOps(ops, warningTarget, submittedAt);
         if (!resp.saved) return false;
         setSavedAt(`${t("fieldform.saved_prefix")}${resp.results.length}${t("fieldform.saved_suffix")}`);
         onSaved?.();
         return true;
       } catch (e) {
+        const rejectedPath = e instanceof ApiError ? e.envelope.path : undefined;
+        const paths = rejectedPath ? [rejectedPath] : ops.map(({ path }) => path);
+        // A newer applied readback may have won before this rejection arrived.
+        if (paths.every((path) => refreshedPaths.has(path))) return false;
         if (e instanceof ApiError) {
           const env = e.envelope;
           const detail = env.path ? ` (${t("fieldform.field_label")}: ${env.path})` : "";
           setSaveFailure({
             message: `${t("fieldform.save_failed_prefix")}[${env.code}] ${env.message}${detail}`,
             field: env.path ? env : undefined,
-            paths: env.path ? [env.path] : ops.map(({ path }) => path),
+            paths,
             submittedAt,
           });
         } else {
           setSaveFailure({
             message: `${t("fieldform.save_failed_prefix")}${e instanceof Error ? e.message : String(e)}`,
-            paths: ops.map(({ path }) => path),
+            paths,
             submittedAt,
           });
         }
         return false;
       } finally {
+        pendingSectionReadbacks.current.delete(submittedAt);
         setSaving(false);
       }
     };
@@ -1274,8 +1300,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
 
     // Add one entry to a secret map. Committed immediately (not staged in the
     // save bar): the new `<container>.<KEY>` path has no row to hold a draft
-    // until it exists. `reload` re-seeds drafts from the shared draft store,
-    // so other unsaved edits in this form survive.
+    // until it exists. Refresh the saved list; other edits stay in the draft store.
     const addSecretMapEntry = async (
       containerPath: string,
       key: string,
@@ -1394,9 +1419,12 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     // present an older value as saved or allow another edit against it.
     if (loadError) {
       return (
-        <div className="surface-panel p-4 flex items-center gap-3">
-          <p role="alert" className="text-sm text-status-error">{loadError}</p>
-          <Button size="sm" onClick={() => void reload()}>{t("common.retry")}</Button>
+        <div className="surface-panel p-4 space-y-2">
+          <div className="flex items-center gap-3">
+            <p role="alert" className="text-sm text-status-error">{loadError}</p>
+            <Button size="sm" onClick={() => void reload(false)}>{t("common.retry")}</Button>
+          </div>
+          <ConfigSaveWarnings warnings={saveWarnings} />
         </div>
       );
     }
@@ -1649,15 +1677,16 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
           >
             <div className="flex items-center justify-between gap-3">
               <div className="flex-1 min-w-0 text-sm">
-                {invalidPath !== undefined ? (
-                  <span className="text-status-error">
+                {invalidPath !== undefined && (
+                  <div className="text-status-error">
                     {invalidNumberDraftMessage(invalidPath)}
-                  </span>
-                ) : topError ? (
+                  </div>
+                )}
+                {topError ? (
                   <span style={{ color: "var(--color-status-error)" }}>
                     ⚠ {topError}
                   </span>
-                ) : savedAt && unsavedCount === 0 ? (
+                ) : invalidPath !== undefined ? null : savedAt && unsavedCount === 0 ? (
                   <span style={{ color: "var(--color-status-success)" }}>
                     ✓ {savedAt}
                   </span>
@@ -1689,6 +1718,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
                 {saving ? t("fieldform.saving") : t("common.save")}
               </Button>
             </div>
+            <ConfigSaveWarnings warnings={saveWarnings} />
           </div>
         )}
       </div>
