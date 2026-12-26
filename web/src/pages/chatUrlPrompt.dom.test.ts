@@ -549,6 +549,80 @@ async function mountChatRoute(path: string, options: Partial<Pick<RouteGateway, 
   };
 }
 
+test('a fresh link reuses the mounted pane and puts q in the fresh draft once it switches', async () => {
+  const chat = await mountChatRoute('/agent/ops');
+  try {
+    const pane = chat.activePane();
+    const previousSocket = chat.socket();
+    assert.match(pane.textContent ?? '', /Earlier answer/);
+    await act(async () => { previousSocket.emit({ type: 'chunk', content: 'Still running' }); });
+    assert.equal(chat.box().disabled, true);
+
+    let finishHydration!: () => void;
+    const hydration = new Promise<void>((resolve) => { finishHydration = resolve; });
+    chat.deferMessages((id) => id === previousOps ? undefined : hydration);
+    const historyLength = dom.history.length;
+    await chat.go('/agent/ops/new?keep=one&q=hello&keep=two#notes');
+    chat.assertAddress('/agent/ops?keep=one&keep=two#notes');
+    assert.equal(dom.history.length, historyLength + 1, 'cleanup replaces the link entry');
+    assert.equal(chat.activePane(), pane);
+    assert.deepEqual(chat.tabs().map((tab) => tab.id), ['chat-tab-ops-pane']);
+    const fresh = chat.socket();
+    assert.notEqual(fresh.session, previousOps);
+    assert.equal(chat.drafts.get(`agent-chat.ops.${previousOps}`), 'Earlier draft');
+    assert.equal(chat.drafts.get(`agent-chat.ops.${fresh.session}`), 'hello');
+    assert.equal(chat.box().value, 'hello');
+    assert.equal(chat.box().disabled, true);
+    assert.deepEqual(chat.writes, [], 'the old turn is not aborted and no history is mutated');
+    assert.deepEqual(chat.sockets.flatMap((socket) => socket.sent), []);
+
+    finishHydration();
+    await settle();
+    assert.equal(chat.box().disabled, false);
+    assert.equal(document.activeElement, chat.box());
+    assert.equal(chat.box().selectionStart, 'hello'.length);
+    assert.doesNotMatch(pane.textContent ?? '', /Earlier answer/);
+    const picker = pane.querySelector<HTMLButtonElement>(`button[title="${t('agent.sessions')}"]`);
+    assert.ok(picker);
+    await act(async () => { picker.click(); });
+    await settle();
+    assert.match(pane.querySelector('[role="group"]')?.textContent ?? '', /Earlier conversation/);
+
+    await chat.reload();
+    chat.assertAddress('/agent/ops?keep=one&keep=two#notes');
+    assert.equal(chat.socket().session, fresh.session, 'reload resumes the fresh conversation');
+    assert.equal(chat.box().value, '', 'reload does not reapply the in-memory URL draft');
+  } finally { await chat.unmount(); }
+});
+
+test('a direct fresh link waits for storage capability and holds q through dictation until Enter', async (context) => {
+  let answerCapability!: () => void;
+  const capability = new Promise<void>((resolve) => { answerCapability = resolve; });
+  const chat = await mountChatRoute('/agent/ops/new?q=hello', {
+    loadMessages: (id) => id === previousOps ? capability : undefined,
+  });
+  try {
+    chat.assertAddress('/agent/ops/new?q=hello');
+    assert.equal(chat.socket().session, previousOps);
+    assert.equal(chat.box().value, 'Earlier draft');
+    answerCapability();
+    await settle();
+
+    const socket = chat.socket();
+    assert.notEqual(socket.session, previousOps);
+    assert.equal(chat.sockets.filter((entry) => entry.session === socket.session).length, 1);
+    assert.equal(new Set(chat.sockets.map((entry) => entry.session)).size, 2);
+    chat.assertAddress('/agent/ops');
+    assert.equal(chat.box().value, 'hello');
+    assert.deepEqual(socket.sent, []);
+    await dictateThenPause(context, chat.activePane(), 'and my words');
+    assert.equal(chat.box().value, 'hello and my words');
+    assert.deepEqual(socket.sent, []);
+    await pressEnter(chat.box());
+    assert.deepEqual(socket.sent, [{ type: 'message', content: 'hello and my words' }]);
+  } finally { await chat.unmount(); }
+});
+
 test('jump to latest resumes a paused transcript without sending the draft', async () => {
   const chat = await mountChatRoute('/agent/ops');
   try {
@@ -621,80 +695,6 @@ test('jump to latest resumes a paused transcript without sending the draft', asy
     assert.ok(clear);
     await act(async () => { clear.click(); });
     assert.equal(jump(), null, 'an empty transcript has no jump button');
-  } finally { await chat.unmount(); }
-});
-
-test('a fresh link reuses the mounted pane and puts q in the fresh draft once it switches', async () => {
-  const chat = await mountChatRoute('/agent/ops');
-  try {
-    const pane = chat.activePane();
-    const previousSocket = chat.socket();
-    assert.match(pane.textContent ?? '', /Earlier answer/);
-    await act(async () => { previousSocket.emit({ type: 'chunk', content: 'Still running' }); });
-    assert.equal(chat.box().disabled, true);
-
-    let finishHydration!: () => void;
-    const hydration = new Promise<void>((resolve) => { finishHydration = resolve; });
-    chat.deferMessages((id) => id === previousOps ? undefined : hydration);
-    const historyLength = dom.history.length;
-    await chat.go('/agent/ops/new?keep=one&q=hello&keep=two#notes');
-    chat.assertAddress('/agent/ops?keep=one&keep=two#notes');
-    assert.equal(dom.history.length, historyLength + 1, 'cleanup replaces the link entry');
-    assert.equal(chat.activePane(), pane);
-    assert.deepEqual(chat.tabs().map((tab) => tab.id), ['chat-tab-ops-pane']);
-    const fresh = chat.socket();
-    assert.notEqual(fresh.session, previousOps);
-    assert.equal(chat.drafts.get(`agent-chat.ops.${previousOps}`), 'Earlier draft');
-    assert.equal(chat.drafts.get(`agent-chat.ops.${fresh.session}`), 'hello');
-    assert.equal(chat.box().value, 'hello');
-    assert.equal(chat.box().disabled, true);
-    assert.deepEqual(chat.writes, [], 'the old turn is not aborted and no history is mutated');
-    assert.deepEqual(chat.sockets.flatMap((socket) => socket.sent), []);
-
-    finishHydration();
-    await settle();
-    assert.equal(chat.box().disabled, false);
-    assert.equal(document.activeElement, chat.box());
-    assert.equal(chat.box().selectionStart, 'hello'.length);
-    assert.doesNotMatch(pane.textContent ?? '', /Earlier answer/);
-    const picker = pane.querySelector<HTMLButtonElement>(`button[title="${t('agent.sessions')}"]`);
-    assert.ok(picker);
-    await act(async () => { picker.click(); });
-    await settle();
-    assert.match(pane.querySelector('[role="group"]')?.textContent ?? '', /Earlier conversation/);
-
-    await chat.reload();
-    chat.assertAddress('/agent/ops?keep=one&keep=two#notes');
-    assert.equal(chat.socket().session, fresh.session, 'reload resumes the fresh conversation');
-    assert.equal(chat.box().value, '', 'reload does not reapply the in-memory URL draft');
-  } finally { await chat.unmount(); }
-});
-
-test('a direct fresh link waits for storage capability and holds q through dictation until Enter', async (context) => {
-  let answerCapability!: () => void;
-  const capability = new Promise<void>((resolve) => { answerCapability = resolve; });
-  const chat = await mountChatRoute('/agent/ops/new?q=hello', {
-    loadMessages: (id) => id === previousOps ? capability : undefined,
-  });
-  try {
-    chat.assertAddress('/agent/ops/new?q=hello');
-    assert.equal(chat.socket().session, previousOps);
-    assert.equal(chat.box().value, 'Earlier draft');
-    answerCapability();
-    await settle();
-
-    const socket = chat.socket();
-    assert.notEqual(socket.session, previousOps);
-    assert.equal(chat.sockets.filter((entry) => entry.session === socket.session).length, 1);
-    assert.equal(new Set(chat.sockets.map((entry) => entry.session)).size, 2);
-    chat.assertAddress('/agent/ops');
-    assert.equal(chat.box().value, 'hello');
-    assert.deepEqual(socket.sent, []);
-    await dictateThenPause(context, chat.activePane(), 'and my words');
-    assert.equal(chat.box().value, 'hello and my words');
-    assert.deepEqual(socket.sent, []);
-    await pressEnter(chat.box());
-    assert.deepEqual(socket.sent, [{ type: 'message', content: 'hello and my words' }]);
   } finally { await chat.unmount(); }
 });
 
