@@ -811,6 +811,63 @@ mod tests {
         assert!(matches!(bound.admit(&owner), Err(Refusal::BindingChanged)));
     }
 
+    /// A session in a directory of its own keeps what `sandbox_policy` gave
+    /// and denied it in the agent workspace, next to the same entries here.
+    #[test]
+    fn registered_dispatch_follows_a_session_under_a_sandbox_policy() {
+        let (tmp, live, _) = fixture();
+        let handle = live.handle();
+        let mut config = handle.snapshot();
+        let profile = config.risk_profiles.get_mut("bounded").unwrap();
+        profile.forbidden_paths = RiskProfileConfig::default().forbidden_paths;
+        profile.sandbox_policy.deny_read = Some(vec!["private".into()]);
+        profile.sandbox_policy.allow_read = Some(vec!["private/open".into()]);
+        profile.sandbox_policy.deny_write = Some(vec!["locked".into()]);
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        let chosen = tmp.path().join("chosen");
+        std::fs::create_dir_all(&chosen).unwrap();
+        let mut session = SecurityPolicy::for_agent(&config, "worker").unwrap();
+        let workspace = session.workspace_dir.clone();
+        session.rebase_to_session_cwd(chosen.clone());
+        let owner = Arc::new(session);
+        let source = super::NativeToolPolicy::new(handle, "worker", &config, owner.clone());
+        assert!(Arc::ptr_eq(&source.admit(&owner).unwrap(), &owner));
+
+        let mut denied = config.clone();
+        let profile = denied.risk_profiles.get_mut("bounded").unwrap();
+        profile.sandbox_policy.deny_read = Some(vec!["private".into(), "second".into()]);
+        live.publish(live.next_revision().unwrap(), denied).unwrap();
+        let view = source.admit(&owner).unwrap();
+        for root in [&workspace, &chosen] {
+            assert!(owner.is_resolved_path_readable(&root.join("second/a.txt")));
+            assert!(!view.is_resolved_path_readable(&root.join("second/a.txt")));
+            assert!(!view.is_resolved_path_readable(&root.join("private/a.txt")));
+            assert!(view.is_resolved_path_readable(&root.join("private/open/a.txt")));
+        }
+
+        for list in ["deny_write", "allow_write"] {
+            let mut tighter = config.clone();
+            let sandbox = &mut tighter
+                .risk_profiles
+                .get_mut("bounded")
+                .unwrap()
+                .sandbox_policy;
+            match list {
+                "deny_write" => sandbox.deny_write = Some(vec!["locked".into(), "more".into()]),
+                _ => sandbox.allow_write = Some(Vec::new()),
+            }
+            live.publish(live.next_revision().unwrap(), tighter)
+                .unwrap();
+            assert!(
+                matches!(source.admit(&owner), Err(Refusal::BindingChanged)),
+                "{list}"
+            );
+        }
+        live.publish(live.next_revision().unwrap(), config).unwrap();
+        assert!(Arc::ptr_eq(&source.admit(&owner).unwrap(), &owner));
+    }
+
     #[test]
     fn registered_dispatch_keeps_installed_ceiling_on_equivalent_or_wider_commands() {
         let (_tmp, live, installed) = fixture();
