@@ -241,8 +241,16 @@ fn seed_agent_repair_dependencies(config_dir: &std::path::Path) {
             r#"
 schema_version = {}
 
-[providers.models.openai.primary]
+[providers.connections.primary]
+kind = "openai"
+
+[providers.connections.primary.auth]
+mode = "api_key"
 api_key = "test-key"
+
+[providers.models."openai.primary"]
+capability = "chat"
+provider = "primary"
 model = "gpt-test"
 
 [risk_profiles.standard]
@@ -350,11 +358,14 @@ fn config_set_and_patch_persist_a2a_peers() {
     let config_path = dir.path().join("config.toml");
     std::fs::write(
         &config_path,
-        r#"schema_version = 4
+        format!(
+            r#"schema_version = {}
 [[a2a.client.peers]]
 name = "existing"
 base_url = "http://localhost:9000"
 "#,
+            zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+        ),
     )
     .unwrap();
 
@@ -673,8 +684,9 @@ fn config_dir_with_unwritable_trace_log() -> tempfile::TempDir {
     std::fs::write(
         config_dir.path().join("config.toml"),
         format!(
-            "schema_version = 4\n\n[observability]\nlog_persistence = \"rolling\"\n\
-             log_persistence_path = {log_path}\n\n[verifiable_intent]\nenabled = true\n"
+            "schema_version = {}\n\n[observability]\nlog_persistence = \"rolling\"\n\
+             log_persistence_path = {log_path}\n\n[verifiable_intent]\nenabled = true\n",
+            zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
         ),
     )
     .expect("write config.toml");

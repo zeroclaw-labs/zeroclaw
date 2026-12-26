@@ -4153,7 +4153,7 @@ impl RpcDispatcher {
             Method::ConfigMapKeys => self.handle_config_map_keys(params),
             Method::ConfigResolveAliasSource => self.handle_config_resolve_alias_source(params),
             Method::ConfigMapKeyCreate => Box::pin(self.handle_config_map_key_create(params)).await,
-            Method::ConfigMapKeyDelete => Box::pin(self.handle_config_map_key_delete(params)).await,
+            Method::ConfigMapKeyDelete => self.handle_config_map_key_delete(params).await,
             Method::ConfigMapKeyRename => self.handle_config_map_key_rename(params).await,
             Method::ConfigTemplates => self.handle_config_templates(),
 
@@ -13500,14 +13500,27 @@ impl RpcDispatcher {
         })
     }
 
-    async fn handle_config_map_key_delete(&self, params: &Value) -> RpcResult {
-        let req: ConfigMapKeyDeleteParams = parse_params(params)?;
+    // Choose the delete path before constructing its future. Registry edits
+    // need neither the agent lifecycle state nor the generic cascade frame.
+    fn handle_config_map_key_delete(&self, params: &Value) -> BoxRpcFuture<'_> {
+        let req: ConfigMapKeyDeleteParams = match parse_params(params) {
+            Ok(req) => req,
+            Err(err) => return Box::pin(std::future::ready(Err(err))),
+        };
         if matches!(
             req.path.as_str(),
             "connections" | "models" | "model_presets" | "fallback"
         ) {
-            return self.handle_config_registry_key_delete(req).await;
+            Box::pin(self.handle_config_registry_key_delete(req))
+        } else {
+            Box::pin(self.handle_config_non_registry_key_delete(req))
         }
+    }
+
+    async fn handle_config_non_registry_key_delete(
+        &self,
+        req: ConfigMapKeyDeleteParams,
+    ) -> RpcResult {
         let key_path = format!("{}.{}", req.path, req.key);
         zeroclaw_config::schema::reject_retired_provider_edit_path(
             &self.ctx.config.read(),
