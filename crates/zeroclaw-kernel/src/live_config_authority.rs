@@ -137,6 +137,19 @@ impl LiveConfigAuthority {
     }
 
     #[doc(hidden)]
+    pub fn record_registry_admission(
+        &self,
+        observed: zeroclaw_config::live::ConfigRevision,
+        target: ConfigApplicationTarget,
+        refreshed: bool,
+        installed: bool,
+    ) {
+        self.application_results
+            .lock()
+            .registry_admission(observed, target, refreshed, installed);
+    }
+
+    #[doc(hidden)]
     pub fn complete_application(
         &self,
         revision: zeroclaw_config::live::ConfigRevision,

@@ -1756,7 +1756,24 @@ fn runtime_shell_assembly(
     runtime: Arc<dyn RuntimeAdapter>,
     risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
     root_config: &Config,
+    held_sandbox: Option<Arc<dyn Sandbox>>,
 ) -> RuntimeShellAssembly {
+    let sandbox =
+        held_sandbox.unwrap_or_else(|| agent_sandbox(&security, risk_profile, root_config));
+    let shell_tool = ShellTool::new_with_sandbox(security, runtime, sandbox.clone());
+    RuntimeShellAssembly {
+        shell_tool,
+        sandbox,
+    }
+}
+
+/// Look for the sandbox an agent's commands run in. The answer depends on the
+/// host at this moment: a launcher can be missing, and paths are resolved.
+pub(crate) fn agent_sandbox(
+    security: &SecurityPolicy,
+    risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
+    root_config: &Config,
+) -> Arc<dyn Sandbox> {
     let sandbox_cfg = risk_profile.sandbox_config();
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -1790,12 +1807,7 @@ fn runtime_shell_assembly(
         Some(&security.workspace_dir),
         &sandbox_extra_roots,
     );
-    let sandbox: Arc<dyn Sandbox> = Arc::new(task_ssh_sandbox::TaskSshSandbox::new(sandbox));
-    let shell_tool = ShellTool::new_with_sandbox(security, runtime, sandbox.clone());
-    RuntimeShellAssembly {
-        shell_tool,
-        sandbox,
-    }
+    Arc::new(task_ssh_sandbox::TaskSshSandbox::new(sandbox))
 }
 
 /// Assemble a shell tool through the same runtime/sandbox ownership seam used
@@ -1807,7 +1819,7 @@ pub fn shell_tool_for_runtime(
     risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
     root_config: &Config,
 ) -> ShellTool {
-    runtime_shell_assembly(security, runtime, risk_profile, root_config).shell_tool
+    runtime_shell_assembly(security, runtime, risk_profile, root_config, None).shell_tool
 }
 
 #[cfg(feature = "plugins-wasm")]
@@ -1983,6 +1995,7 @@ pub fn all_tools_with_runtime_context(
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     execution_capability: Option<AgentExecutionCapability>,
     acp_sessions: Option<AcpSessionReadView>,
+    held_sandbox: Option<Arc<dyn Sandbox>>,
 ) -> anyhow::Result<AllToolsResult> {
     let owner = memory.principal_scope();
     #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
@@ -2022,6 +2035,7 @@ pub fn all_tools_with_runtime_context(
             live_config,
             execution_capability,
             acp_sessions,
+            held_sandbox,
         )
     };
     std::thread::scope(|scope| -> anyhow::Result<AllToolsResult> {
@@ -2108,6 +2122,7 @@ pub fn all_tools_with_runtime_and_acp_sessions(
         live_config,
         None,
         acp_sessions,
+        None,
     )
 }
 
@@ -2166,6 +2181,7 @@ pub fn all_tools_with_runtime_and_execution_capability(
         live_config,
         execution_capability,
         None,
+        None,
     )
 }
 
@@ -2199,6 +2215,7 @@ fn all_tools_with_runtime_on_thread(
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     execution_capability: Option<AgentExecutionCapability>,
     acp_sessions: Option<AcpSessionReadView>,
+    held_sandbox: Option<Arc<dyn Sandbox>>,
 ) -> anyhow::Result<AllToolsResult> {
     #[cfg(feature = "tools-external")]
     let browser_config = _browser_config;
@@ -2207,7 +2224,13 @@ fn all_tools_with_runtime_on_thread(
     let RuntimeShellAssembly {
         shell_tool,
         sandbox,
-    } = runtime_shell_assembly(security.clone(), runtime.clone(), risk_profile, root_config);
+    } = runtime_shell_assembly(
+        security.clone(),
+        runtime.clone(),
+        risk_profile,
+        root_config,
+        held_sandbox,
+    );
     sandbox.check_initialization().map_err(|error| {
         let context = format!("agents.{agent_alias}: {error}");
         anyhow::Error::new(error).context(context)

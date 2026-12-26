@@ -501,6 +501,9 @@ pub struct NativeRecipeInputs<'a> {
     pub execution_capability: Option<crate::live_config_authority::AgentExecutionCapability>,
     /// A read view of ACP sessions, for entry points that serve ACP.
     pub acp_sessions: Option<crate::tools::AcpSessionReadView>,
+    /// The sandbox an open session keeps when its tools are built again.
+    /// Without one, the build looks for the agent's sandbox itself.
+    pub sandbox: Option<Arc<dyn crate::security::Sandbox>>,
 }
 
 /// A native compatibility recipe: builds the native registry for one eager
