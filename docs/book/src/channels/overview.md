@@ -42,6 +42,7 @@ Real-time messaging where the agent can hold a conversation, get notified of new
 | WhatsApp Cloud API | `channel-whatsapp-cloud` | [WhatsApp](./whatsapp.md) |
 | WhatsApp Web | `whatsapp-web` | [WhatsApp](./whatsapp.md) |
 | WeCom (Bot Webhook / AI Bot WS) | `channel-wecom`, `channel-wecom-ws` | [Other chat platforms](./chat-others.md) |
+| Sendblue (iMessage/SMS) | `channel-sendblue` | [Other chat platforms](./chat-others.md#sendblue-imessagesms-any-os) |
 | iMessage, WeChat personal iLink Bot, DingTalk, Lark, QQ, Mochat, Notion | per channel | [Other chat platforms](./chat-others.md) |
 
 ### Social & broadcast
@@ -167,6 +168,18 @@ Secrets (bot tokens, API keys, passwords) are stored encrypted; set them through
 | `approval_timeout_secs` | Seconds to wait for operator approval on `always_ask` tools before auto-denying |
 
 Inbound senders are gated through [peer groups](./peer-groups.md). Some channels also expose explicit channel-level grants, such as Telegram's `trusted_groups` and `trusted_dm_users`, which admit members of listed groups or topics, or listed direct-message senders, without replacing the sender allowlist or granting approval authority. When a group has only topic entries, those topics become the group's complete allowlist and all other messages in that group are ignored; the exact `"*"` group wildcard admits every group and topic.
+
+### Tool-round progress status
+
+`channels.tool_status_mode` controls the draft progress status emitted after the model requests tool calls. It applies globally to the shared channel orchestrator and CLI streaming status output, and is read from the live config at turn start. Gateway web chat, ZeroCode, RPC, and ACP agent turns do not emit this channel draft status and are unchanged.
+
+| Mode | Draft status |
+|---|---|
+| `thinking` (default) | Liveness-only `🤔 Thinking...` / `🤔 Thinking (round N)...` line |
+| `detailed` | Legacy tool-call summary with the tool-call count and elapsed seconds |
+| `off` | No tool-round status line or per-tool start/completion progress lines |
+
+`off` suppresses the tool-round status line and the per-tool `⏳ <tool>` / `✅ <tool> (Xs)` draft progress lines; other draft updates and the final reply are unchanged. Channel draft policies still apply: Telegram drops raw progress status text and renders typed lifecycle/reasoning progress according to its own settings, so `detailed` does not expose the tool-call count there; Slack normalizes legacy status lines to its lifecycle labels, so `detailed` appears as its standard planning status rather than the tool-call count; Lark, Matrix, and ordinary draft surfaces render the emitted status text subject to their own scrubbing and limits. `channels.show_tool_calls` still controls separate observer tool-notification messages, not this draft status. Set the mode with `zeroclaw config set channels.tool_status_mode thinking`.
 
 ### Model fallback notices
 

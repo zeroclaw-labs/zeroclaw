@@ -5,16 +5,26 @@
 
 use std::sync::Arc;
 
-use super::components::DiscordActionRow;
+use super::components::{DiscordActionRow, DiscordContainer};
 use super::embed::DiscordEmbed;
 use super::slash_options::OptionSpec;
+
+/// Discord message flag `IS_COMPONENTS_V2` (`1 << 15`): enables the newer
+/// layout components (text displays, containers, separators) and disables
+/// `content`/`embeds` on that message.
+pub(crate) const DISCORD_FLAG_IS_COMPONENTS_V2: u64 = 1 << 15;
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct DiscordOutgoing {
     pub(crate) content: Option<String>,
     pub(crate) embeds: Vec<DiscordEmbed>,
     pub(crate) components: Vec<DiscordActionRow>,
+    pub(crate) v2_components: Vec<DiscordContainer>,
     pub(crate) flags: DiscordMessageFlags,
+    /// When set, the payload carries an explicit `allowed_mentions` policy:
+    /// nothing parsed from the content pings anyone, and only these user IDs
+    /// may be pinged. `None` omits the key and keeps Discord's defaults.
+    pub(crate) allowed_mentions: Option<Vec<String>>,
 }
 
 /// Message flags (e.g. ephemeral, components-v2). Zero by default and omitted
@@ -24,8 +34,8 @@ pub(crate) struct DiscordMessageFlags(pub(crate) u64);
 
 impl DiscordOutgoing {
     /// A content-only payload (no embeds/components/flags) — the shape plain
-    /// channel messages use. Payloads with embeds or
-    /// components are built alongside this one (see `with_components`).
+    /// channel messages use. Payloads with embeds or components are built
+    /// alongside this one.
     pub(crate) fn text(content: impl Into<String>) -> Self {
         Self {
             content: Some(content.into()),
@@ -33,16 +43,12 @@ impl DiscordOutgoing {
         }
     }
 
-    /// A payload carrying text plus one or more component action rows — the
-    /// shape the buttoned approval prompt sends. Rows are capped to Discord's
-    /// per-message limit at serialization time via `to_rest_json`.
-    pub(crate) fn with_components(
-        content: impl Into<String>,
-        components: Vec<DiscordActionRow>,
-    ) -> Self {
+    /// A Components V2 payload (no `content`/`embeds`): the container(s) carry
+    /// all visible text, and the message flag enables the V2 layout components.
+    pub(crate) fn with_v2_components(v2_components: Vec<DiscordContainer>) -> Self {
         Self {
-            content: Some(content.into()),
-            components,
+            v2_components,
+            flags: DiscordMessageFlags(DISCORD_FLAG_IS_COMPONENTS_V2),
             ..Default::default()
         }
     }
@@ -63,14 +69,20 @@ impl DiscordOutgoing {
                 self.embeds.iter().map(DiscordEmbed::to_api).collect();
             obj.insert("embeds".to_string(), serde_json::Value::Array(embeds));
         }
-        // Components: emit each action row that renders to a non-empty object; an
-        // empty `components` vec omits the key (preserving the content-only
-        // byte-identity invariant).
-        let components: Vec<serde_json::Value> = self
-            .components
-            .iter()
-            .filter_map(DiscordActionRow::to_api)
-            .collect();
+        // Components: V2 containers take precedence when present; otherwise
+        // emit legacy action rows. Empty vectors omit the key (preserving the
+        // content-only byte-identity invariant).
+        let components: Vec<serde_json::Value> = if !self.v2_components.is_empty() {
+            self.v2_components
+                .iter()
+                .filter_map(DiscordContainer::to_api)
+                .collect()
+        } else {
+            self.components
+                .iter()
+                .filter_map(DiscordActionRow::to_api)
+                .collect()
+        };
         if !components.is_empty() {
             obj.insert(
                 "components".to_string(),
@@ -82,6 +94,14 @@ impl DiscordOutgoing {
             obj.insert(
                 "flags".to_string(),
                 serde_json::Value::Number(self.flags.0.into()),
+            );
+        }
+        // Mentions: omitted unless a sender set a policy, so a default
+        // payload stays byte-identical.
+        if let Some(users) = &self.allowed_mentions {
+            obj.insert(
+                "allowed_mentions".to_string(),
+                serde_json::json!({ "parse": [], "users": users }),
             );
         }
         serde_json::Value::Object(obj)
@@ -252,6 +272,16 @@ mod tests {
             DiscordOutgoing::default().to_rest_json(),
             serde_json::json!({})
         );
+    }
+
+    #[test]
+    fn v2_payload_sets_flag_and_serializes_containers() {
+        let card = DiscordContainer::new(Some(0xFEE75C)).text("approval");
+        let out = DiscordOutgoing::with_v2_components(vec![card]);
+        let json = out.to_rest_json();
+        assert!(json.get("content").is_none());
+        assert_eq!(json["flags"], serde_json::json!(32768));
+        assert_eq!(json["components"][0]["type"], serde_json::json!(17));
     }
 
     #[test]

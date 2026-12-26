@@ -207,6 +207,7 @@ channels-full = [
   "channel-lark",
   "channel-line",
   "channel-linq",
+  "channel-sendblue",
   "channel-mattermost",
   "channel-zulip",
   "channel-mochat",
@@ -302,6 +303,7 @@ channel-mqtt = ["dep:rumqttc"]
 channel-filesystem = ["dep:notify", "dep:glob"]
 channel-amqp = ["dep:lapin", "dep:tokio-executor-trait", "dep:tokio-reactor-trait", "dep:async-reactor-trait", "dep:p12-keystore", "dep:rustls-pemfile"]
 channel-linq = []
+channel-sendblue = []
 channel-nextcloud = []
 channel-mochat = []
 channel-wechat = [
@@ -349,7 +351,7 @@ matrix-sdk = { version = "0.20", default-features = false, features = [
 ] }
 matrix-sdk-base = { version = "0.20", default-features = false, features = ["e2e-encryption"] }
 matrix-sdk-test = "0.20"
-rcgen = "0.13"
+rcgen = "0.14"
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 toml = "1.0"
 wiremock = "0.6"

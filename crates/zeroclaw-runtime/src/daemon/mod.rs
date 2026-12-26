@@ -391,6 +391,8 @@ impl Drop for StartupReadinessAttempt {
     }
 }
 
+#[cfg(unix)]
+mod disk_updates;
 mod registry;
 pub use registry::{DaemonInboundAuthority, DaemonRegistry, GatewayReloadControls};
 
@@ -793,14 +795,10 @@ pub async fn run_with_authority(
     // live `[gateway.pairing_dashboard]` on every use, for /pair and
     // certificate enrollment alike.
     let pairing_guard = std::sync::Arc::new(
-        zeroclaw_config::pairing::PairingGuard::new(
-            config.gateway.require_pairing,
-            &config.gateway.paired_tokens,
-            config.gateway.pairing_code,
-        )
-        .with_live_limits(zeroclaw_config::pairing::PairingLimits::live(
-            live_config_authority.live_handle(),
-        )),
+        zeroclaw_config::pairing::PairingGuard::from_gateway_config(&config.gateway)
+            .with_live_limits(zeroclaw_config::pairing::PairingLimits::live(
+                live_config_authority.live_handle(),
+            )),
     );
 
     // One inbound-auth state for this daemon generation. The RPC context
@@ -872,6 +870,19 @@ pub async fn run_with_authority(
                 "device refresh grants could not be reconciled with the accepted provider policy: {error:#}"
             ))
         })?;
+
+    // Arm after fallible initialization, before the first external writer.
+    #[cfg(unix)]
+    if !ephemeral
+        && let Some(observer) = disk_updates::start(
+            live_config_authority.clone(),
+            &config,
+            channels_cancel.child_token(),
+        )
+        .await
+    {
+        handles.push(observer);
+    }
 
     if let Some(gateway_start) = registry.take_gateway_start() {
         // RPC deletion and every supervised gateway restart use the same
@@ -1416,6 +1427,17 @@ pub async fn run_with_authority(
         Ok(Some(exit)) => Ok(exit),
         Ok(None) if startup_feedback_enabled => {
             record_daemon_started(&config, &host, port);
+            // A service launcher captures stderr into a file, and without
+            // `--verbose` no log event reaches it. Leave a dated pointer there
+            // so older content is not mistaken for the current state.
+            if !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                let mut stderr = std::io::stderr().lock();
+                let _ = write_log_destination_notice(
+                    Utc::now(),
+                    ::zeroclaw_log::active_log_path().as_deref(),
+                    &mut stderr,
+                );
+            }
             let readiness =
                 await_startup_readiness(startup_readiness_rx, gateway_required, socket_required);
             tokio::pin!(readiness);
@@ -1632,6 +1654,25 @@ pub fn stderr_is_interactive_foreground() -> bool {
 #[cfg(unix)]
 fn stderr_foreground_decision(foreground_pgrp: i32, own_pgrp: i32) -> bool {
     foreground_pgrp > 0 && foreground_pgrp == own_pgrp
+}
+
+/// Tell the reader of a captured stderr stream where log events are recorded.
+fn write_log_destination_notice<W: std::io::Write>(
+    started_at: chrono::DateTime<Utc>,
+    log_path: Option<&std::path::Path>,
+    mut out: W,
+) -> std::io::Result<()> {
+    use crate::i18n::get_required_cli_string_with_args as cli_ta;
+
+    let time = started_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let notice = match log_path {
+        Some(path) => cli_ta(
+            "cli-daemon-log-destination",
+            &[("time", &time), ("path", &path.display().to_string())],
+        ),
+        None => cli_ta("cli-daemon-log-destination-none", &[("time", &time)]),
+    };
+    writeln!(out, "{notice}")
 }
 
 /// Write the localized foreground startup banner before daemon initialization.
@@ -2222,7 +2263,14 @@ async fn connect_heartbeat_mcp_registry(
     // the "construct the registry once per worker" guarantee
     // still holds whenever the registry IS reachable — the healthy
     // case this targets.
-    match crate::tools::McpRegistry::connect_all(&servers).await {
+    // The heartbeat worker is the background runtime: it never opens a
+    // browser (design §5), so an unauthorized `oauth = true` server is
+    // skipped by the same non-fatal path as any unreachable server, with an
+    // actionable "sign in from an interactive session" error in the log.
+    let oauth_manager = zeroclaw_tools::mcp_oauth::shared_oauth_manager(config);
+    match crate::tools::McpRegistry::connect_all_with_oauth(&servers, oauth_manager.as_ref(), false)
+        .await
+    {
         Ok(registry) => Ok(Some(std::sync::Arc::new(registry))),
         Err(e) => {
             ::zeroclaw_log::record!(
@@ -5051,6 +5099,78 @@ mod tests {
             .expect("task should not panic")
             .expect("signal handler should not error");
         assert_eq!(result, DaemonExit::Reload);
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn disk_updates_preserve_running_daemon_generation() {
+        let _broadcast_guard = hold_broadcast_hooks().await;
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        config.pacing.step_timeout_secs = Some(45);
+        let path = config.config_path.clone();
+        config.loaded_from = Some(path.clone());
+        std::fs::write(
+            &path,
+            "schema_version = 4\n[pacing]\nstep_timeout_secs = 45\n",
+        )
+        .unwrap();
+        // Some umasks create a group-writable path, which the observer refuses.
+        let private = |path: &std::path::Path, mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        private(tmp.path(), 0o700);
+        private(&path, 0o600);
+        let authority = crate::LiveConfigAuthority::new_owned(config).unwrap();
+        let live = authority.live_handle();
+        let before = live.revision();
+        let mut registry = DaemonRegistry::new();
+        let (ready, mut started) = tokio::sync::mpsc::unbounded_channel();
+        registry.register_gateway(Box::new(move |_, _, _, _, _, controls, _, _, _, _| {
+            let ready = ready.clone();
+            Box::pin(async move {
+                ready.send(controls.unwrap().reload_tx).unwrap();
+                std::future::pending::<Result<()>>().await
+            })
+        }));
+        let running = zeroclaw_spawn::spawn!(run_with_authority(
+            authority,
+            "127.0.0.1".to_string(),
+            0,
+            registry,
+            false,
+            false,
+        ));
+        let reload = tokio::time::timeout(DAEMON_DEADLOCK_GUARD, started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let updated = "schema_version = 4\n[pacing]\nstep_timeout_secs = 90\n# preserve\n";
+        let temp = tmp.path().join("replacement");
+        std::fs::write(&temp, updated).unwrap();
+        private(&temp, 0o600);
+        std::fs::rename(temp, &path).unwrap();
+        let observed = tokio::time::timeout(DAEMON_DEADLOCK_GUARD, async {
+            while live.read().pacing.step_timeout_secs != Some(90) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        assert!(!*reload.borrow());
+        assert!(!running.is_finished());
+        reload.send(true).unwrap();
+        let (exit, _ownership) = tokio::time::timeout(DAEMON_DEADLOCK_GUARD, running)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit, DaemonExit::Reload);
+        observed.expect("file replacement should publish without reload");
+        assert!(live.revision().same_epoch(&before));
+        assert_eq!(live.revision().sequence(), before.sequence() + 1);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), updated);
     }
 
     #[allow(clippy::await_holding_lock)]

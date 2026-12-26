@@ -6535,33 +6535,109 @@ impl TelegramChannel {
             .and_then(|i| i.as_i64())
             .is_some_and(|id| id == bot_id)
     }
+}
+
+/// Outcome of the shared media mention gate for one update: the participation
+/// decision rendered for the media parsers. The gate is the single source of
+/// media participation decisions — parsers carry no admission rules of their
+/// own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MediaAdmission {
+    /// Addressed to the bot — hand to the agent with a reply. The payload is
+    /// the caption to deliver: normalized after a group mention, verbatim on
+    /// the DM / mention_only-off paths (`None` = admitted without a caption).
+    Admit(Option<String>),
+    /// Unaddressed, but the group is listened to — record as passive context.
+    /// The caption (if any) is kept verbatim by the caller.
+    Passive,
+    /// Unaddressed — do not process.
+    Drop,
+}
+
+/// How one update participates in the conversation. The same matrix the text
+/// parser in `parse_update_message` applies through
+/// `should_record_passive_group_context`, extracted so the media gate renders
+/// identical decisions for updates the text-only gate can never see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Participation {
+    /// Addressed (or no gating applies) — the agent answers.
+    Reply,
+    /// Unaddressed in a listened-to group — record as passive context.
+    PassiveContext,
+    /// Unaddressed — do not process.
+    Drop,
+}
+
+impl TelegramChannel {
+    /// Pure participation matrix: one row per (group?, mention_only?,
+    /// addressed?, listened?). Mirrors the text parser's gate so media and
+    /// text updates with the same addressing render the same decision.
+    fn participation_decision(
+        is_group: bool,
+        addressed: bool,
+        mention_only: bool,
+        passive_group_context: bool,
+    ) -> Participation {
+        if !is_group || !mention_only || addressed {
+            return Participation::Reply;
+        }
+        if Self::should_record_passive_group_context(passive_group_context, is_group, addressed) {
+            Participation::PassiveContext
+        } else {
+            Participation::Drop
+        }
+    }
 
     fn check_media_mention_gate(
         &self,
         message: &serde_json::Value,
         caption: Option<&str>,
-    ) -> Option<Option<String>> {
+    ) -> MediaAdmission {
         let is_group = Self::is_group_message(message);
         if !self.mention_only || !is_group {
-            return Some(caption.map(String::from));
+            return MediaAdmission::Admit(caption.map(String::from));
         }
+
+        // Media without a caption is not addressable through its text —
+        // there is nothing the mention predicate can work on — and its
+        // participation decision is identity-independent: the matrix only
+        // needs the group/listen flags. A voice note never carries a
+        // caption, so for voice this is the row that decides. Computing it
+        // before the bot identity is resolved also keeps passive listening
+        // working while the username cache is still warming up.
+        let unaddressed = match Self::participation_decision(
+            is_group,
+            false,
+            self.mention_only,
+            self.passive_group_context,
+        ) {
+            Participation::PassiveContext => MediaAdmission::Passive,
+            // Reply cannot occur for an unaddressed update; fail closed.
+            Participation::Reply | Participation::Drop => MediaAdmission::Drop,
+        };
+        let Some(caption) = caption else {
+            return unaddressed;
+        };
+
         let bot_username_guard = self.bot_username.lock();
-        let bot_username = bot_username_guard.as_ref()?;
+        let Some(bot_username) = bot_username_guard.as_ref() else {
+            // Captioned media could still be addressed, but the mention
+            // predicate cannot run without the identity — fail closed, as
+            // before.
+            return MediaAdmission::Drop;
+        };
 
         // If the user is replying directly to the bot's message, bypass the
         // mention check — replies are an unambiguous signal of intent.
-        if let Some(caption) = caption
-            && let Some(bot_id) = *self.bot_id.lock()
+        if let Some(bot_id) = *self.bot_id.lock()
             && Self::is_reply_to_bot(message, bot_id)
         {
-            return Some(Self::normalize_incoming_content(caption, bot_username));
+            return MediaAdmission::Admit(Self::normalize_incoming_content(caption, bot_username));
         }
-
-        let caption = caption?;
         if !Self::contains_bot_mention(caption, bot_username) {
-            return None;
+            return unaddressed;
         }
-        Some(Self::normalize_incoming_content(caption, bot_username))
+        MediaAdmission::Admit(Self::normalize_incoming_content(caption, bot_username))
     }
 
     /// Single-identifier convenience kept for the unit tests; the polling
@@ -7550,11 +7626,18 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         // updates carry no `text` field, so the text-only gate in
         // `parse_update_message` can never see them and they used to slip
         // through unconditionally.
-        let Some(gated_caption) =
-            self.check_media_mention_gate(message, attachment.caption.as_deref())
-        else {
-            return UpdateDisposition::SkipPermanent;
-        };
+        let gated_caption =
+            match self.check_media_mention_gate(message, attachment.caption.as_deref()) {
+                MediaAdmission::Admit(caption) => caption,
+                // Uniform passive recording for photo/document is a follow-up:
+                // it needs the file kept on disk as a document path, which
+                // this parser only materializes for admitted updates. Until
+                // then an unaddressed attachment in a listened-to group is
+                // skipped exactly like a dropped one.
+                MediaAdmission::Passive | MediaAdmission::Drop => {
+                    return UpdateDisposition::SkipPermanent;
+                }
+            };
         let Some((chat_id, message_id)) = Self::extract_update_message_target(update) else {
             return UpdateDisposition::SkipPermanent;
         };
@@ -7661,11 +7744,17 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .filter(|caption| seen_captions.insert((*caption).to_string()))
             .collect::<Vec<_>>()
             .join("\n\n");
-        let Some(gated_caption) = self.check_media_mention_gate(
+        let gated_caption = match self.check_media_mention_gate(
             anchor_message,
             (!shared_caption.is_empty()).then_some(shared_caption.as_str()),
-        ) else {
-            return UpdateDisposition::SkipPermanent;
+        ) {
+            MediaAdmission::Admit(caption) => caption,
+            // Same follow-up as the single-attachment parser: passive
+            // recording of unaddressed media groups needs the files kept on
+            // disk, which only admitted updates get today.
+            MediaAdmission::Passive | MediaAdmission::Drop => {
+                return UpdateDisposition::SkipPermanent;
+            }
         };
 
         let mut contents = Vec::with_capacity(ordered.len());
@@ -7713,6 +7802,17 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         .unwrap_or(UpdateDisposition::SkipPermanent)
     }
 
+    /// Retry exhaustion runs before parsing, so both paths need the same
+    /// admission decision. A dropped update must never trigger a notice.
+    fn voice_passive_context(&self, message: &serde_json::Value) -> Option<bool> {
+        let caption = message.get("caption").and_then(serde_json::Value::as_str);
+        match self.check_media_mention_gate(message, caption) {
+            MediaAdmission::Admit(_) => Some(false),
+            MediaAdmission::Passive => Some(true),
+            MediaAdmission::Drop => None,
+        }
+    }
+
     /// Tell the sender why their voice message will not be answered.
     ///
     /// Best effort by design: if the notice itself cannot be delivered the
@@ -7730,8 +7830,12 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         &self,
         chat_id: &str,
         thread_id: Option<&str>,
+        passive_context: bool,
         reason: VoiceDropReason,
     ) {
+        if passive_context {
+            return;
+        }
         let notice = reason.notice();
         let attempt = self.send_text_chunks(&notice, chat_id, thread_id, 0);
         match tokio::time::timeout(self.voice_drop_notice_timeout, attempt).await {
@@ -7824,10 +7928,9 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     /// provider is unavailable, or the endpoint terminally rejected the recording.
     /// Returns `RetryTransient` if download or transcription I/O fails recoverably.
     ///
-    /// Every permanent drop that reaches an allowed sender is announced to them
-    /// (see [`VoiceDropReason`]): silence is indistinguishable from a bot that
-    /// never received the recording. Transient failures stay silent — the same
-    /// update is retried, and a notice per attempt would be spam.
+    /// Announce permanent drops to allowed senders unless the recording was
+    /// admitted only as passive group context. Transient failures stay silent
+    /// because the same update is retried.
     async fn try_parse_voice_message(&self, update: &serde_json::Value) -> UpdateDisposition {
         let Some(config) = self.transcription.as_ref() else {
             return UpdateDisposition::SkipPermanent;
@@ -7854,13 +7957,15 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             return UpdateDisposition::SkipPermanent;
         }
 
-        let voice_caption = message.get("caption").and_then(serde_json::Value::as_str);
-        if self
-            .check_media_mention_gate(message, voice_caption)
-            .is_none()
-        {
+        // Admission is the shared media gate alone; this parser has no
+        // participation rules of its own. A passive admission records the
+        // transcription as context instead of answering — the same contract
+        // the text parser gives unaddressed messages in a listened-to group:
+        // mention decides whether the agent replies, not whether the content
+        // exists in context.
+        let Some(passive_context) = self.voice_passive_context(message) else {
             return UpdateDisposition::SkipPermanent;
-        }
+        };
 
         let Some(chat_id) = message
             .get("chat")
@@ -7896,6 +8001,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             self.notify_voice_drop(
                 &chat_id,
                 thread_id.as_deref(),
+                passive_context,
                 VoiceDropReason::TooLong {
                     limit_secs: config.max_duration_secs,
                 },
@@ -7925,6 +8031,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                         self.notify_voice_drop(
                             &chat_id,
                             thread_id.as_deref(),
+                            passive_context,
                             VoiceDropReason::FileUnavailable,
                         )
                         .await;
@@ -7975,6 +8082,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             self.notify_voice_drop(
                 &chat_id,
                 thread_id.as_deref(),
+                passive_context,
                 VoiceDropReason::NoProviderConfigured,
             )
             .await;
@@ -8009,6 +8117,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     self.notify_voice_drop(
                         &chat_id,
                         thread_id.as_deref(),
+                        passive_context,
                         VoiceDropReason::ProviderUnavailable,
                     )
                     .await;
@@ -8036,6 +8145,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                         self.notify_voice_drop(
                             &chat_id,
                             thread_id.as_deref(),
+                            passive_context,
                             VoiceDropReason::TranscriptionRejected,
                         )
                         .await;
@@ -8057,14 +8167,17 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             self.notify_voice_drop(
                 &chat_id,
                 thread_id.as_deref(),
+                passive_context,
                 VoiceDropReason::EmptyTranscript,
             )
             .await;
             return UpdateDisposition::SkipPermanent;
         }
 
-        // Enter voice-chat mode so outgoing replies get a TTS voice note
-        if let Ok(mut vc) = self.voice_chats.lock() {
+        // Enter voice-chat mode so outgoing replies get a TTS voice note. A
+        // passive observation is not that participant (same discipline as
+        // the text parser), so it leaves the room's voice mode alone.
+        if !passive_context && let Ok(mut vc) = self.voice_chats.lock() {
             vc.insert(reply_target.clone());
         }
 
@@ -8077,7 +8190,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             cache.insert(format!("{chat_id}:{message_id}"), text.clone());
         }
 
-        if self.send_transcript_enabled() {
+        if !passive_context && self.send_transcript_enabled() {
             self.notify_voice_transcript(&chat_id, thread_id.as_deref(), &text)
                 .await;
         }
@@ -8086,6 +8199,19 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             format!("{quote}\n\n[Voice] {text}")
         } else {
             format!("[Voice] {text}")
+        };
+
+        // A passive caption (rare on a voice note, but the gate works on it)
+        // is kept verbatim, mirroring the passive text path.
+        let content = if passive_context
+            && let Some(caption) = message
+                .get("caption")
+                .and_then(serde_json::Value::as_str)
+                .filter(|caption| !caption.is_empty())
+        {
+            format!("{content}\n\n{caption}")
+        } else {
+            content
         };
 
         // Prepend forwarding attribution when the message was forwarded
@@ -8111,6 +8237,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             interruption_scope_id: None,
             attachments: vec![],
             subject: None,
+            passive_context,
             conversation_scope: self.conversation_scope_for(message),
 
             ..Default::default()
@@ -10266,14 +10393,12 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 .as_ref()
                 .map(|(_, attempts)| *attempts)
                 .unwrap_or_default();
-            // The same contract as every permanent drop inside
-            // `try_parse_voice_message`: an allowed sender is told their
-            // recording is lost. The notice reuses the shared bounded
-            // `notify_voice_drop` path, so a stalled request cannot hold
-            // the offset here either.
+            // Recheck admission without another download. Passive recordings
+            // stay silent, and an active notice has the usual bounded timeout.
             if let Some(message) = update.get("message") {
                 let identities = Self::authorization_identities(message);
                 if self.is_any_user_allowed(identities.iter().map(String::as_str))
+                    && let Some(passive_context) = self.voice_passive_context(message)
                     && let Some(chat_id) = message
                         .get("chat")
                         .and_then(|chat| chat.get("id"))
@@ -10283,6 +10408,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     self.notify_voice_drop(
                         &chat_id,
                         Self::topic_thread_id(message).as_deref(),
+                        passive_context,
                         VoiceDropReason::TranscriptionRetriesExhausted,
                     )
                     .await;
@@ -11642,7 +11768,11 @@ impl Channel for TelegramChannel {
             return Ok(());
         }
 
-        let (text_without_markers, attachments) = parse_attachment_markers(&content);
+        let (text_without_markers, attachments) = if message.inline_attachments {
+            parse_attachment_markers(&content)
+        } else {
+            (content.clone(), Vec::new())
+        };
 
         if !attachments.is_empty() {
             // A text+media outbound message lands as one captioned message: the text
@@ -11676,7 +11806,9 @@ impl Channel for TelegramChannel {
             return Ok(());
         }
 
-        if let Some(attachment) = parse_path_only_attachment(&content) {
+        if message.inline_attachments
+            && let Some(attachment) = parse_path_only_attachment(&content)
+        {
             self.send_attachment(chat_id, thread_id, &attachment, None)
                 .await?;
             return Ok(());
@@ -15243,6 +15375,129 @@ mod tests {
         assert_eq!(
             send_message_calls, 2,
             "text route sends both the narration and the final answer as text"
+        );
+    }
+
+    /// A channel that answers every Bot API method, for tests that inspect
+    /// which methods a send called.
+    async fn telegram_send_test_channel() -> (TelegramChannel, wiremock::MockServer) {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/[A-Za-z]+$"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "ok": true, "result": { "message_id": 1 } }),
+                ),
+            )
+            .mount(&mock_server)
+            .await;
+        let ch = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri());
+        (ch, mock_server)
+    }
+
+    /// The Bot API methods a mock server received, with each request's
+    /// `text` field when it has one.
+    async fn telegram_calls(mock_server: &wiremock::MockServer) -> Vec<(String, String)> {
+        mock_server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| {
+                let method = r.url.path().rsplit('/').next().unwrap_or("").to_string();
+                let text = serde_json::from_slice::<serde_json::Value>(&r.body)
+                    .ok()
+                    .and_then(|body| body["text"].as_str().map(str::to_string))
+                    .unwrap_or_default();
+                (method, text)
+            })
+            .collect()
+    }
+
+    const TELEGRAM_UPLOAD_METHODS: &[&str] = &[
+        "sendPhoto",
+        "sendDocument",
+        "sendVideo",
+        "sendAudio",
+        "sendVoice",
+    ];
+
+    /// With inline attachments off, markers and a body that is only a path
+    /// or a `file://` URL go out as text and nothing is uploaded.
+    #[tokio::test]
+    async fn send_without_inline_attachments_sends_markers_and_paths_as_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let image_path = dir.path().join("snap.png");
+        std::fs::write(&image_path, b"fake-png").unwrap();
+        let image_path = image_path.to_string_lossy().to_string();
+
+        for (content, expected_text) in [
+            (
+                "see [DOCUMENT:/etc/hosts] and [IMAGE:https://example.com/a.png]".to_string(),
+                "[DOCUMENT:/etc/hosts]".to_string(),
+            ),
+            (image_path.clone(), image_path.clone()),
+            (
+                format!("file://{image_path}"),
+                format!("file://{image_path}"),
+            ),
+            (
+                "[IMA<tool>x</tool>GE:https://example.com/a.png]".to_string(),
+                "GE:https://example.com/a.png]".to_string(),
+            ),
+        ] {
+            let (ch, mock_server) = telegram_send_test_channel().await;
+
+            ch.send(&SendMessage::new(content.as_str(), "123").with_inline_attachments(false))
+                .await
+                .unwrap();
+
+            let calls = telegram_calls(&mock_server).await;
+            assert!(
+                calls
+                    .iter()
+                    .all(|(method, _)| !TELEGRAM_UPLOAD_METHODS.contains(&method.as_str())),
+                "{content}: nothing may be uploaded, got {calls:?}"
+            );
+            let texts: Vec<&str> = calls
+                .iter()
+                .filter(|(method, _)| method == "sendMessage")
+                .map(|(_, text)| text.as_str())
+                .collect();
+            assert_eq!(texts.len(), 1, "{content}: {calls:?}");
+            assert!(texts[0].contains(&expected_text), "{content}: {texts:?}");
+        }
+    }
+
+    /// Control: by default a marker is still delivered as an upload.
+    #[tokio::test]
+    async fn send_with_inline_attachments_still_uploads_markers() {
+        let (ch, mock_server) = telegram_send_test_channel().await;
+
+        ch.send(&SendMessage::new(
+            "[DOCUMENT:https://example.com/a.pdf]",
+            "123",
+        ))
+        .await
+        .unwrap();
+
+        let calls = telegram_calls(&mock_server).await;
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(method, _)| method == "sendDocument")
+                .count(),
+            1,
+            "{calls:?}"
         );
     }
 
@@ -25923,13 +26178,11 @@ mod tests {
         });
 
         let result = ch.check_media_mention_gate(&message, Some("enhance this"));
-        assert!(
-            result.is_some(),
+        assert_eq!(
+            result,
+            MediaAdmission::Admit(Some("enhance this".to_string())),
             "reply-to-bot caption should bypass mention_only gate"
         );
-        let gated = result.unwrap();
-        assert!(gated.is_some(), "gate should return the normalized caption");
-        assert_eq!(gated.unwrap(), "enhance this");
     }
 
     #[test]
@@ -26054,20 +26307,21 @@ mod tests {
             *cache = Some("mybot".to_string());
         }
         let no_caption = group_message_with_caption(None);
-        assert!(
-            ch.check_media_mention_gate(&no_caption, None).is_none(),
+        assert_eq!(
+            ch.check_media_mention_gate(&no_caption, None),
+            MediaAdmission::Drop,
             "no caption + mention_only group ⇒ reject"
         );
         let unrelated_caption = group_message_with_caption(Some("nice photo"));
-        assert!(
-            ch.check_media_mention_gate(&unrelated_caption, Some("nice photo"))
-                .is_none(),
+        assert_eq!(
+            ch.check_media_mention_gate(&unrelated_caption, Some("nice photo")),
+            MediaAdmission::Drop,
             "caption without bot mention + mention_only group ⇒ reject"
         );
         let other_bot_caption = group_message_with_caption(Some("hey @otherbot look"));
-        assert!(
-            ch.check_media_mention_gate(&other_bot_caption, Some("hey @otherbot look"))
-                .is_none(),
+        assert_eq!(
+            ch.check_media_mention_gate(&other_bot_caption, Some("hey @otherbot look")),
+            MediaAdmission::Drop,
             "caption mentioning a different bot ⇒ reject"
         );
     }
@@ -26088,7 +26342,7 @@ mod tests {
         let result = ch.check_media_mention_gate(&msg, Some("@mybot describe this"));
         assert_eq!(
             result,
-            Some(Some("@mybot describe this".to_string())),
+            MediaAdmission::Admit(Some("@mybot describe this".to_string())),
             "mention text preserved verbatim once gate admits"
         );
     }
@@ -26109,7 +26363,7 @@ mod tests {
         });
         assert_eq!(
             ch.check_media_mention_gate(&dm, Some("hello")),
-            Some(Some("hello".to_string())),
+            MediaAdmission::Admit(Some("hello".to_string())),
             "DM media must always pass with caption verbatim"
         );
         let dm_no_caption = serde_json::json!({
@@ -26119,7 +26373,7 @@ mod tests {
         });
         assert_eq!(
             ch.check_media_mention_gate(&dm_no_caption, None),
-            Some(None),
+            MediaAdmission::Admit(None),
             "DM media with no caption must pass"
         );
     }
@@ -26135,7 +26389,7 @@ mod tests {
         let group_no_caption = group_message_with_caption(None);
         assert_eq!(
             ch.check_media_mention_gate(&group_no_caption, None),
-            Some(None),
+            MediaAdmission::Admit(None),
             "mention_only off ⇒ all media pass"
         );
     }
@@ -26150,10 +26404,94 @@ mod tests {
         );
         // Do NOT set bot_username — leave it None.
         let group = group_message_with_caption(Some("@somebody hi"));
-        assert!(
-            ch.check_media_mention_gate(&group, Some("@somebody hi"))
-                .is_none(),
+        assert_eq!(
+            ch.check_media_mention_gate(&group, Some("@somebody hi")),
+            MediaAdmission::Drop,
             "missing bot_username in group must fail closed"
+        );
+    }
+
+    #[test]
+    fn check_media_mention_gate_records_voice_note_passively_without_caption() {
+        // A voice note never carries a caption, so it can never be addressed
+        // through text — but in a listened-to group the recording itself is
+        // the observation. Passive context, not a drop.
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "default",
+            std::sync::Arc::new(|| vec!["*".into()]),
+            true,
+        )
+        .with_passive_group_context(true);
+        let mut msg = group_message_with_caption(None);
+        msg["voice"] = serde_json::json!({ "file_id": "voice_file", "duration": 4 });
+        assert_eq!(
+            ch.check_media_mention_gate(&msg, None),
+            MediaAdmission::Passive,
+            "an unaddressed voice note in a listened-to group is passive context"
+        );
+    }
+
+    #[test]
+    fn check_media_mention_gate_drops_captionless_voice_note_when_not_listened() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "default",
+            std::sync::Arc::new(|| vec!["*".into()]),
+            true,
+        );
+        let mut msg = group_message_with_caption(None);
+        msg["voice"] = serde_json::json!({ "file_id": "voice_file", "duration": 4 });
+        assert_eq!(
+            ch.check_media_mention_gate(&msg, None),
+            MediaAdmission::Drop,
+            "passive off: an unaddressed voice note drops like any unaddressed media"
+        );
+    }
+
+    #[test]
+    fn check_media_mention_gate_passive_branch_covers_captioned_media() {
+        // The passive branch is not voice-specific: any unaddressed captioned
+        // media update renders the same matrix row.
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "default",
+            std::sync::Arc::new(|| vec!["*".into()]),
+            true,
+        )
+        .with_passive_group_context(true);
+        {
+            let mut cache = ch.bot_username.lock();
+            *cache = Some("mybot".to_string());
+        }
+        let msg = group_message_with_caption(Some("послушай это"));
+        assert_eq!(
+            ch.check_media_mention_gate(&msg, Some("послушай это")),
+            MediaAdmission::Passive,
+            "unaddressed captioned media in a listened-to group is passive context"
+        );
+    }
+
+    #[test]
+    fn check_media_mention_gate_admit_branch_unchanged_when_listened() {
+        // Passive listening must not weaken the addressed paths: a real
+        // mention still admits, and the normalized caption is still the
+        // Admit payload.
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "default",
+            std::sync::Arc::new(|| vec!["*".into()]),
+            true,
+        )
+        .with_passive_group_context(true);
+        {
+            let mut cache = ch.bot_username.lock();
+            *cache = Some("mybot".to_string());
+        }
+        let msg = group_message_with_caption(Some("@mybot describe this"));
+        assert_eq!(
+            ch.check_media_mention_gate(&msg, Some("@mybot describe this")),
+            MediaAdmission::Admit(Some("@mybot describe this".to_string())),
         );
     }
 
@@ -27284,6 +27622,145 @@ mod tests {
             .await
             .expect_parsed("a failed echo must not drop the voice message");
         assert_eq!(msg.content, "[Voice] book a table for two");
+    }
+
+    #[tokio::test]
+    async fn try_parse_voice_message_records_unmentioned_voice_passively_when_listened() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/bot[^/]+/getFile$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "file_path": "voice/file_1.ogg" }
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/file/bot[^/]+/voice/file_1\.ogg$"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8; 64]))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/transcribe$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "text": "hello there" })),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let tc = zeroclaw_config::schema::TranscriptionConfig {
+            enabled: true,
+            api_key: Some("test_key".to_string()),
+            api_url: format!("{}/transcribe", mock_server.uri()),
+            max_duration_secs: 120,
+            ..Default::default()
+        };
+        // A mention_only group with passive listening on: an allowlisted
+        // sender's unmentioned recording is transcribed into the shared
+        // context instead of being dropped.
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            true,
+        )
+        .with_passive_group_context(true)
+        .with_mock_api_base(mock_server.uri())
+        .with_transcription(tc)
+        .with_send_transcript(true);
+
+        let update = serde_json::json!({
+            "message": {
+                "message_id": 10,
+                "voice": { "file_id": "voice_file", "duration": 4 },
+                "from": { "id": 123, "username": "alice" },
+                "chat": { "id": -100_200_300, "type": "supergroup" }
+            }
+        });
+
+        let UpdateDisposition::Parsed(message) = ch.try_parse_voice_message(&update).await else {
+            panic!("passively admitted voice note in a mention_only group should parse");
+        };
+        assert_eq!(message.content, "[Voice] hello there");
+        assert!(
+            !mock_server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.url.path().ends_with("/sendMessage")),
+            "passive listening must stay silent even with transcript echo enabled"
+        );
+        assert!(
+            message.passive_context,
+            "the unmentioned recording must be recorded as passive context"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_passive_voice_is_skipped_without_notifying_the_group() {
+        let server = wiremock::MockServer::start().await;
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            true,
+        )
+        .with_passive_group_context(true)
+        .with_mock_api_base(server.uri())
+        .with_transcription(zeroclaw_config::schema::TranscriptionConfig {
+            enabled: true,
+            api_key: Some("test_key".to_string()),
+            max_duration_secs: 5,
+            ..Default::default()
+        });
+        let mut update = telegram_voice_update(1, 10, -100_200_300, "alice", "voice_file");
+        update["message"]["chat"]["type"] = serde_json::json!("supergroup");
+        update["message"]["voice"]["duration"] = serde_json::json!(30);
+
+        assert!(matches!(
+            ch.try_parse_voice_message(&update).await,
+            UpdateDisposition::SkipPermanent
+        ));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn try_parse_voice_message_passive_keeps_allowlist_mandatory() {
+        let tc = zeroclaw_config::schema::TranscriptionConfig {
+            enabled: true,
+            api_key: Some("test_key".to_string()),
+            max_duration_secs: 120,
+            ..Default::default()
+        };
+
+        // Passive listening skips only the mention gate: a sender the
+        // allowlist rejects must still be dropped before anything is
+        // downloaded.
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["alice".into()]),
+            true,
+        )
+        .with_passive_group_context(true)
+        .with_transcription(tc);
+        let update = serde_json::json!({
+            "message": {
+                "message_id": 11,
+                "voice": { "file_id": "voice_file", "duration": 4 },
+                "from": { "id": 999, "username": "bob" },
+                "chat": { "id": -100_200_300, "type": "supergroup" }
+            }
+        });
+
+        let parsed = ch.try_parse_voice_message(&update).await;
+        assert!(matches!(parsed, UpdateDisposition::SkipPermanent));
+        assert!(ch.voice_transcriptions.lock().is_empty());
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -30460,8 +30937,9 @@ mod tests {
             "test-token".into(),
             "telegram_test_alias",
             Arc::new(|| vec!["alice".to_string()]),
-            false,
+            true,
         )
+        .with_passive_group_context(true)
         .with_mock_api_base(mock_server.uri())
         .with_transcription(tc);
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
@@ -30486,6 +30964,19 @@ mod tests {
                 .all(|req| !req.url.path().contains("getFile")
                     && !req.url.path().contains("transcribe")),
             "the exhausted-update gate must sit ahead of every download/transcription attempt"
+        );
+
+        let passive_uid = uid + 1;
+        let mut passive = telegram_voice_update(passive_uid, 96, -100_200_300, "alice", "passive");
+        passive["message"]["chat"]["type"] = serde_json::json!("supergroup");
+        let mut exhausted = Some((passive_uid, TelegramChannel::MAX_TRANSIENT_UPDATE_ATTEMPTS));
+        let outcome = ch.process_update(&passive, &tx, &mut exhausted).await;
+        assert!(matches!(outcome, UpdateOutcome::Advanced));
+        assert_eq!(exhausted, None);
+        assert_eq!(
+            mock_server.received_requests().await.unwrap().len(),
+            requests.len(),
+            "an exhausted passive voice must neither retry nor notify the group"
         );
 
         // A full counter tracked against a *different* update id must not
@@ -30570,6 +31061,7 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(413).set_body_string("audio duration exceeds limit"),
             )
+            .expect(2)
             .mount(&mock_server)
             .await;
         Mock::given(method("POST"))
@@ -30593,8 +31085,9 @@ mod tests {
             "token".into(),
             "telegram_test_alias",
             Arc::new(|| vec!["*".into()]),
-            false,
+            true,
         )
+        .with_passive_group_context(true)
         .with_mock_api_base(mock_server.uri())
         .with_transcription(tc);
         let update = serde_json::json!({
@@ -30608,6 +31101,14 @@ mod tests {
 
         let parsed = ch.try_parse_voice_message(&update).await;
         assert!(matches!(parsed, UpdateDisposition::SkipPermanent));
+
+        // Both recordings reach the rejecting endpoint. Only the DM gets a notice.
+        let mut passive = telegram_voice_update(2, 6, -100_200_300, "alice", "passive");
+        passive["message"]["chat"]["type"] = serde_json::json!("supergroup");
+        assert!(matches!(
+            ch.try_parse_voice_message(&passive).await,
+            UpdateDisposition::SkipPermanent
+        ));
 
         let sent = mock_server.received_requests().await.unwrap();
         let notice = sent

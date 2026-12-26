@@ -11,6 +11,7 @@
 
 # Keep the DISMISSED status marker literal when translating the surrounding text.
 tool-ask-user-result-dismissed = DISMISSED: the question was closed without a choice.
+tool-ask-user-timeout-secs-argument = 'timeout_secs' must be a non-negative whole number of seconds
 # Keep the DISMISSED status marker literal when translating the surrounding text.
 tool-escalate-result-dismissed = DISMISSED: the escalation was closed without a reply.
 
@@ -19,11 +20,21 @@ tool-backup = Create, list, verify, and restore shared data directory backups
 tool-browser = Web/browser automation with pluggable backends (agent-browser, rust-native, computer_use). Supports DOM actions plus optional OS-level actions (mouse_move, mouse_click, mouse_drag, key_type, key_press, screen_capture) through a computer-use sidecar. Use 'snapshot' to map interactive elements to refs (@e1, @e2). Enforces browser.allowed_domains for open actions.
 tool-browser-error-zero-timeout = browser.timeout_secs must be > 0
 tool-browser-error-action-timeout = agent-browser '{ $action }' timed out after { $seconds }s (browser.timeout_secs); the subprocess was killed
+tool-browser-error-probe-timeout = browser.backend='{ $backend }': agent-browser did not answer '--version' within { $seconds }s, so it was treated as unavailable. Check that `agent-browser --version` returns promptly on this host.
+tool-browser-error-auto-probe-timeout = browser.backend='auto' found no usable backend: agent-browser did not answer '--version' within { $seconds }s, and neither rust-native nor computer-use is available. Check that `agent-browser --version` returns promptly on this host.
+tool-browser-error-auto-probe-timeout-computer-use = browser.backend='auto' found no usable backend: agent-browser did not answer '--version' within { $seconds }s, rust-native is unavailable and computer-use is invalid ({ $error }). Check that `agent-browser --version` returns promptly on this host.
 
 tool-browser-delegate = Delegate browser-based tasks to a browser-capable CLI for interacting with web applications like Teams, Outlook, Jira, Confluence
 
 tool-browser-open = Open an approved HTTPS URL in the system browser. Security constraints: allowlist-only domains, no local/private hosts, no scraping.
 
+tool-canvas-rendered = Rendered { $content_type } content to canvas '{ $canvas_id }' (frame: { $frame_id })
+tool-canvas-cleared = Canvas '{ $canvas_id }' cleared
+tool-canvas-already-empty = Canvas '{ $canvas_id }' was already empty
+tool-canvas-eval-sent = Eval request sent to canvas '{ $canvas_id }' (frame: { $frame_id }). Result will be available to connected viewers.
+tool-canvas-snapshot-empty = Canvas '{ $canvas_id }' has no content: it was never rendered or has been cleared, so nothing is displayed. Render it again to show something.
+tool-canvas-render-not-saved = Canvas '{ $canvas_id }' shows content that could not be saved, so after a restart it may be empty or show older content.
+tool-canvas-clear-not-saved = Canvas '{ $canvas_id }' is empty now, but its saved copy could not be removed, so the old content may come back after a restart.
 tool-calculator-error-non-finite = Result is not a finite number ({ $value }); the inputs overflow or are outside the function's domain
 
 tool-channel-room = Create rooms and invite users through an active channel. Provide a channel key such as 'matrix.default', action 'create_room' or 'invite_user', and the action-specific room fields.
@@ -54,6 +65,7 @@ tool-cloud-ops = Cloud transformation advisory tool. Analyzes IaC plans, assesse
 tool-cloud-patterns = Cloud pattern library. Given a workload description, suggests applicable cloud-native architectural patterns (containerization, serverless, database modernization, etc.).
 
 tool-composio = Execute actions on 1000+ apps via Composio (Gmail, Notion, GitHub, Slack, etc.). Use action='list' to see available actions (includes parameter names). action='execute' with action_name/tool_slug and params to run an action. If you are unsure of the exact params, pass 'text' instead with a natural-language description of what you want (Composio will resolve the correct parameters via NLP). action='list_accounts' or action='connected_accounts' to list OAuth-connected accounts. action='connect' with app/auth_config_id to get OAuth URL. connected_account_id is auto-resolved when omitted.
+tool-composio-params-argument = 'params' must be a JSON object keyed by the action's parameter names
 
 tool-content-search = Search file contents by regex pattern within the workspace. Supports ripgrep (rg) with grep or internal fallback. Output modes: 'content' (matching lines with context), 'files_with_matches' (file paths only), 'count' (match counts per file). Example: pattern='fn main', include='*.rs', output_mode='content'.
 
@@ -80,6 +92,7 @@ tool-escalate-to-human-error-send-failed-alerts-failed = Failed to send escalati
 tool-escalate-to-human-error-no-reply-origin-failed = Channel '{ $channel }' could not take the escalation ({ $error }), so it was sent to `[escalation] alert_channels` instead, and { $alerted } accepted it. Those channels cannot return a reply to this turn, so `wait_for_response` cannot be honored. The escalation has been delivered; do not send it again.
 tool-escalate-to-human-error-no-reply-undeliverable-origin = Channel '{ $channel }' cannot deliver an escalation message, so it was sent to `[escalation] alert_channels` instead, and { $delivered } accepted it. Those channels cannot return a reply to this turn, so `wait_for_response` cannot be honored. The escalation has been delivered; do not send it again.
 tool-escalate-to-human-note-delivered-via-alerts = Channel '{ $channel }' could not take the escalation; it was delivered to the configured alert channels instead.
+tool-escalate-to-human-timeout-secs-argument = 'timeout_secs' must be a non-negative whole number of seconds
 tool-escalate-to-human-note-no-alert-accepted = No configured `[escalation] alert_channels` accepted this alert; only the origin channel received it.
 
 tool-file-edit = Edit a file by replacing an exact string match with new content
@@ -125,6 +138,7 @@ tool-file-write-error-parent-binding = Failed to resolve the file-write parent p
 tool-file-write-error-missing-name = Invalid path: missing file name
 tool-file-write-error-runtime-config = Runtime configuration files cannot be changed with file_write: '{ $path }'
 tool-file-write-error-capability-binding = Failed to bind the file-write parent to an authorized directory
+tool-identity-history-unavailable = Cannot preserve identity history. The file was not replaced.
 tool-file-write-error-symlink = Refusing to write through a symlink: '{ $path }'
 tool-filesystem-boundary-error-symlink = Refusing to follow a symlink at '{ $path }'
 tool-filesystem-boundary-error-contained = Path must be relative and contained: '{ $path }'
@@ -153,6 +167,20 @@ tool-git-operations-error-not-in-repo = Not in a Git repository at '{ $path }'. 
 tool-git-operations-error-repository-outside-authorized-roots = No Git repository is reachable within the authorized roots for '{ $path }'. Choose a path inside a repository covered by the applicable allowed root, or initialize a repository before running git_operations.
 tool-git-operations-error-repository-not-authorized = Git repository metadata at '{ $path }' is not authorized for this operation. Choose a repository covered by the applicable allowed root.
 tool-git-operations-error-path-not-authorized = Git path '{ $path }' is not authorized for this operation. Choose a path covered by the applicable allowed root.
+tool-git-operations-error-preflight-read-denied = { $operation } blocked: '{ $path }' is denied by the current read policy
+tool-git-operations-error-preflight-write-denied = { $operation } blocked: '{ $path }' is denied by the current write policy
+tool-git-operations-error-pathset-unlisted = { $operation } blocked: cannot determine which files it would affect: { $error }
+tool-git-operations-error-pathset-trailing-bytes = { $operation } blocked: preflight could not prove the affected pathset (NUL-delimited git output ended with trailing non-NUL bytes)
+tool-git-operations-error-pathset-empty-entry = { $operation } blocked: preflight could not prove the affected pathset (empty entry inside NUL-delimited git output)
+tool-git-operations-error-pathset-non-utf8 = { $operation } blocked: preflight could not prove the affected pathset (repository path is not valid UTF-8: { $path }); refusing to authorize a pathname that cannot be matched exactly against the policy
+tool-git-operations-error-worktree-remove-unlisted = Worktree remove blocked: cannot enumerate '{ $path }': { $error }
+tool-git-operations-error-worktree-remove-uninspectable = Worktree remove blocked: cannot inspect '{ $path }': { $error }
+tool-git-operations-error-branch-moved = branch '{ $branch }' moved or vanished between resolution and execution; HEAD can no longer be attached to the pinned commit '{ $pinned }' — the working tree stays detached at the authorized commit
+tool-git-operations-error-branch-occupied = branch '{ $branch }' is already checked out in worktree at '{ $holder }'; refusing to attach HEAD — the working tree stays detached at the pinned commit '{ $pinned }'
+tool-git-operations-error-remote-ref-moved = { $operation } failed: remote-tracking ref '{ $refname }' moved between resolution and execution ('{ $tip }' is not the pinned commit '{ $pinned }'); refusing to create '{ $branch }' anywhere but at the pinned commit
+tool-git-operations-error-stash-empty = No stash entries found.
+tool-git-operations-error-stash-base-changed = Stash pop blocked because tracked paths were removed or changed type since the stash was created. Git may restore files to unchecked destinations. The stash is unchanged.
+tool-git-operations-note-stash-kept = Restored stash entry '{ $commit }'. It stays in the stash list: Git can drop a stash entry only by position, which another Git process can change, so removing it is left to you (the stash drop action, or git stash drop).
 
 tool-git-forge-error-requires-field = { $resource }.{ $action } requires '{ $field }'.
 tool-git-forge-error-requires-number = { $resource }.{ $action } requires 'number'.
@@ -184,8 +212,10 @@ tool-jira = Interact with Jira: read tickets, search with JQL, add comments, lis
 
 tool-knowledge = Manage a knowledge graph of architecture decisions, solution patterns, lessons learned, experts, and relationship links.
 tool-knowledge-desc-filters = Filter by node type, source project and all listed tags. Text search returns the 20 highest-ranked matches across the filtered nodes.
+tool-knowledge-capture-tags-argument = 'tags' for capture must be an array of strings
 
 tool-linkedin = Manage LinkedIn: create posts, list your posts, comment, react, delete posts, view engagement, get profile info, and read the configured content strategy. Requires LINKEDIN_* credentials in .env file.
+tool-linkedin-scheduled-at-argument = 'scheduled_at' must be an RFC 3339 timestamp with a UTC offset, e.g. '2026-03-17T08:00:00Z'
 
 tool-discord-search = Search Discord message history stored in discord.db. Use to find past messages, summarize channel activity, or look up what users said. Supports keyword search and optional filters: channel_id, since, until.
 
@@ -197,10 +227,13 @@ tool-memory-purge-session = Purged { $count } memories from session '{ $session_
 tool-memory-purge-error-session = Failed to purge session: { $error }
 
 tool-memory-recall = Search long-term memory for relevant facts, preferences, or context. Returns scored results ranked by relevance. Omit the query or pass bare * to return recent memories.
+tool-memory-recall-search-mode = Override the configured strategy for this SQLite search. Choose bm25 (keywords), embedding (semantic), or hybrid (both). Private memory and other backends keep their native search.
+tool-memory-recall-invalid-search-mode = Invalid search_mode. Use bm25, embedding, or hybrid.
 
 tool-memory-store = Store a fact, preference, or note in long-term memory. Use category 'core' for permanent facts, 'daily' for session notes, 'conversation' for chat context, or a custom category name.
 
 tool-microsoft365 = Microsoft 365 integration: manage Outlook mail, Teams messages, Calendar events, OneDrive files, and SharePoint search via Microsoft Graph API
+tool-microsoft365-attendees-argument = attendees must be an array of email addresses
 
 tool-model-routing-config = Manage default model settings, scenario-based provider/model routes, classification rules, and aliased agent profiles
 tool-model-routing-config-invalid-scenario = Invalid upsert_scenario arguments. Supply nonempty strings for: { $required }. Fix missing, non-string, or blank fields: { $invalid }.
@@ -353,6 +386,13 @@ tool-web-search-tool-error-specstream-config-read = Failed to read config file {
 tool-web-search-tool-error-specstream-config-parse = Failed to parse config file { $path } for SpecStream API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
 tool-web-search-tool-error-specstream-config-parse-line = , line={ $line }
 tool-web-search-tool-error-specstream-invalid-response = Invalid SpecStream API response
+tool-web-search-tool-error-exa-api-key-not-configured = Exa API key not configured. Set [web_search] exa_api_key in config.toml (or ZEROCLAW_web_search__exa_api_key). Create one at https://dashboard.exa.ai/api-keys
+tool-web-search-tool-error-exa-api-key-decrypted-empty = Exa API key not configured (decrypted value is empty)
+tool-web-search-tool-error-exa-config-read = Failed to read config file { $path } for Exa API key: { $error }
+tool-web-search-tool-error-exa-config-parse = Failed to parse config file { $path } for Exa API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-exa-config-parse-line = , line={ $line }
+tool-web-search-tool-error-exa-invalid-response = Invalid Exa API response
+tool-web-search-tool-error-exa-invalid-search-type = Invalid [web_search] exa_search_type { $value }: expected "auto" or "lite"
 tool-web-search-tool-error-autom-api-key-not-configured = Autom API key not configured. Set [web_search] autom_api_key in config.toml (or ZEROCLAW_web_search__autom_api_key). Obtain one at https://autom.dev
 tool-web-search-tool-error-autom-api-key-decrypted-empty = Autom API key not configured (decrypted value is empty)
 tool-web-search-tool-error-autom-config-read = Failed to read config file { $path } for Autom API key: { $error }
@@ -377,6 +417,13 @@ tool-web-search-tool-error-searchapi-config-parse-line = , line={ $line }
 tool-web-search-tool-error-searchapi-invalid-response = Invalid SearchApi API response
 tool-web-search-tool-error-searchapi-api = SearchApi returned an error: { $message }
 tool-web-search-tool-searchapi-no-title = No title
+tool-web-search-tool-error-tinyfish-api-key-not-configured = TinyFish API key not configured. Set [web_search] tinyfish_api_key in config.toml (or ZEROCLAW_web_search__tinyfish_api_key). Obtain one at https://agent.tinyfish.ai/api-keys
+tool-web-search-tool-error-tinyfish-api-key-decrypted-empty = TinyFish API key not configured (decrypted value is empty)
+tool-web-search-tool-error-tinyfish-config-read = Failed to read config file { $path } for TinyFish API key: { $error }
+tool-web-search-tool-error-tinyfish-config-parse = Failed to parse config file { $path } for TinyFish API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-tinyfish-config-parse-line = , line={ $line }
+tool-web-search-tool-error-tinyfish-invalid-response = Invalid TinyFish API response
+tool-web-search-tool-tinyfish-no-title = No title
 tool-web-search-tool-error-perplexity-api-key-not-configured = Perplexity API key not configured. Set [web_search] perplexity_api_key in config.toml (or ZEROCLAW_web_search__perplexity_api_key). Obtain one at https://console.perplexity.ai
 tool-web-search-tool-error-perplexity-api-key-decrypted-empty = Perplexity API key not configured (decrypted value is empty)
 tool-web-search-tool-error-perplexity-config-read = Failed to read config file { $path } for Perplexity API key: { $error }
@@ -415,6 +462,8 @@ tool-a2a-send-desc-message = The task prompt to send to the peer agent.
 tool-a2a-send-desc-return-immediately = Default false (block for a terminal state). Set true to return immediately with a non-terminal (working/input-required) task for polling.
 tool-a2a-send-desc-context-id = Optional context ID for multi-turn continuation (from a prior send's response).
 tool-a2a-send-desc-task-id = Optional task ID for continuing an existing task (e.g. after INPUT_REQUIRED).
+tool-a2a-send-return-immediately-argument = 'return_immediately' must be a boolean (true or false)
+tool-llm-task-temperature-argument = 'temperature' must be a number
 tool-a2a-get-task = Retrieve the current state and artifacts of an in-flight A2A task on a peer. Use to poll a task that a2a_send returned in a non-terminal state (working/input-required).
 tool-a2a-get-task-desc-peer = Configured peer name hosting the task.
 tool-a2a-get-task-desc-task-id = The task id returned by a2a_send.
@@ -430,6 +479,7 @@ tool-http-credential-missing = Scoped HTTP credential unavailable
 tool-http-credential-invalid = Invalid stored HTTP credential
 tool-http-credential-origin = Scoped HTTP credential does not allow this HTTPS origin
 tool-http-credential-argument = 'credential' must be a string
+tool-http-body-argument = 'body' must be a string; serialize JSON payloads to a string first
 tool-http-credential-host = A custom Host header is forbidden when using a scoped credential.
 tool-http-credential-alias = Credential alias must contain 1 to 64 ASCII letters, numbers, underscores, or hyphens.
 tool-http-credential-not-granted = HTTP Request is not authorized to use this credential
@@ -455,10 +505,39 @@ tool-native-ssh-latched = This SSH transport already failed in this task and wil
 tool-native-ssh-host-key = SSH host-key verification failed. Check the operator-managed known-hosts configuration.
 tool-native-ssh-authentication = SSH authentication failed. Check the configured service agent and identity.
 
+tool-send-via-param-attachments = Workspace file paths to attach to an immediate send. Only accepted together with body and target; refused for routing instructions. Paths follow the same read policy as file_read. The target channel must support attachments and the recipient's peer group must enable them. At most { $max_attachments } files, { $max_attachment_bytes } bytes per file, { $max_total_attachment_bytes } bytes in total; any refused file means nothing is sent.
+tool-send-via-error-attachments-not-array = `attachments` must be an array of file path strings
+tool-send-via-error-attachments-need-immediate-send = `attachments` need an immediate send: pass `body` and `target` with them; a routing instruction cannot carry files
+tool-send-via-error-channel-no-attachments = Channel '{ $channel }' cannot deliver file attachments; send without `attachments` or pick a channel that supports them
+tool-send-via-error-attachments-disabled = Attachments are not enabled for peer group '{ $peer_group }'; the operator must set `attachments_enabled = true` on it
+tool-send-via-error-too-many-attachments = Too many attachments: { $count } (limit: { $limit } per call)
+tool-send-via-error-attachments-total-too-large = Attachments exceed the combined limit of { $limit } bytes per call (reached at '{ $path }')
+tool-send-via-error-attachments-load-failed = Attachments could not be loaded ({ $err }); nothing was sent
+tool-outbound-attachment-error-empty-path = attachment path is empty
+tool-outbound-attachment-error-nul-byte = attachment '{ $path }' is not allowed: the path contains a NUL byte
+tool-outbound-attachment-error-parent-dir = attachment '{ $path }' is not allowed: '..' path components are refused
+tool-outbound-attachment-error-policy = attachment '{ $path }' is not allowed by security policy
+tool-outbound-attachment-error-resolve = attachment '{ $path }' cannot be resolved: { $err }
+tool-outbound-attachment-error-outside-readable = attachment '{ $path }' is outside the readable workspace
+tool-outbound-attachment-error-runtime-config = attachment '{ $path }' is a runtime configuration file and cannot be sent
+tool-outbound-attachment-error-pattern-not-allowed = attachment '{ $path }' is not allowed by the file_read allowed patterns
+tool-outbound-attachment-error-inspect = attachment '{ $path }' cannot be inspected: { $err }
+tool-outbound-attachment-error-not-regular = attachment '{ $path }' is not a regular file
+tool-outbound-attachment-error-too-large = attachment '{ $path }' is too large: { $len } bytes (limit: { $limit } bytes per file)
+tool-outbound-attachment-error-no-file-name = attachment '{ $path }' has no file name
+tool-outbound-attachment-error-open = attachment '{ $path }' cannot be opened: { $err }
+tool-outbound-attachment-error-symlink = attachment '{ $path }' was refused: a symlink appeared on its path while it was opened
+tool-outbound-attachment-error-read = attachment '{ $path }' cannot be read: { $err }
+# send_via: external-peer routes
+tool-send-via-error-no-routed-peer = Peer group '{ $group }' has no routed external peer on '{ $channel }'. This channel identifies external peers by user, not by a place to post, so delivery needs an explicit route: add [peer_groups.{ $group }.routes."<peer>"] with destination = "<where to post>"
+tool-send-via-error-routes-unsupported = Peer group '{ $group }' sets routes, but '{ $channel }' does not support peer routes; remove [peer_groups.{ $group }.routes] or use a channel that supports them
+tool-send-via-error-several-routed-peers = Peer group '{ $group }' has several routed external peers on '{ $channel }' ({ $peers }), so send_via cannot choose one; use send_message_to_peer to address one peer
+tool-send-via-error-route-conflict = External peer '{ $peer }' is routed differently on '{ $channel }' by peer groups { $groups }; make those routes agree or keep the route in one group
+
 tool-send-via-error-no-active-reply = No active channel reply to redirect. To start or resume a conversation, call send_via with both `target` and a non-empty `body`.
 
 tool-send-via-description-background =
-    Send a message immediately to a configured channel peer. Both `target` and a non-empty `body` are required: this task has no active channel reply to redirect. Sending starts or resumes the recipient's conversation; no inbound message is required. The target must be a channel alias or a peer group the active agent belongs to. `modality` defaults to the peer group's output modality.
+    Send a message immediately to a configured channel peer. Both `target` and a non-empty `body` are required: this task has no active channel reply to redirect. Sending starts or resumes the recipient's conversation; no inbound message is required. The target must be a channel alias or a peer group the active agent belongs to. `modality` defaults to the peer group's output modality. To attach workspace files, pass `attachments` with the send.
 
 tool-send-via-description-routing =
     Control where and how this turn's reply is delivered, or send an extra message to another channel.
@@ -475,7 +554,8 @@ tool-send-via-description-routing =
 
     With `body` (immediate fanout — main reply still goes to originating channel):
     - `send_via(target: "email.default", body: "...")` — send separate content elsewhere
-    `target` is required when `body` is present.
+    - `send_via(target: "email.default", body: "...", attachments: ["out/report.pdf"])` — also attach workspace files
+    `target` is required when `body` is present. `attachments` is accepted only here.
 
     `target` must be a channel alias (e.g. `telegram.default`) or a peer group name the active agent belongs to. `modality` defaults to the peer group's output_modality.
 

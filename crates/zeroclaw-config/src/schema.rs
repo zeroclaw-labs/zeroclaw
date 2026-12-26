@@ -96,6 +96,7 @@ const SUPPORTED_PROXY_SERVICE_KEYS: &[&str] = &[
     "tool.composio",
     "tool.file_download",
     "tool.http_request",
+    "tool.mcp",
     "tool.pushover",
     "tool.web_search",
     "memory.embeddings",
@@ -620,8 +621,9 @@ pub struct Config {
     pub oidc: HashMap<String, OidcConfig>,
 
     /// Local user roster (`[users.<name>]`) for credential-to-principal
-    /// mapping of local auth providers (peer credentials today). OIDC
-    /// identities are NOT listed here; they are keyed by issuer + subject.
+    /// mapping of local auth providers (peer credentials and passwords).
+    /// OIDC identities are NOT listed here; they are keyed by issuer +
+    /// subject.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub users: HashMap<String, UserConfig>,
@@ -1016,6 +1018,16 @@ pub struct ModelProviderConfig {
     #[tab(Connection)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
+    /// Override the wire field name for reasoning content on chat-completions
+    /// requests. Unset (default) sends the canonical `reasoning_content`;
+    /// set to `"reasoning"` for backends that only accept that alias (some
+    /// vLLM builds). Honored by compatible adapters sending Chat Completions.
+    /// Actual Responses adapters and branded clients ignore it. Choose a key
+    /// dedicated to reasoning: reusing an existing message field overwrites
+    /// that field. Stored assistant history stays under `reasoning_content`.
+    #[tab(Connection)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_key: Option<String>,
     /// Model identifier to send with each request: the ID string from the model_provider's catalog (e.g. `gpt-4o`, `claude-sonnet-4-5`, `llama-3.3-70b`). Must match a model the model_provider actually serves on this account.
     #[tab(Model)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3127,6 +3139,78 @@ pub struct ObscurifyModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── TrustedRouter ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TrustedRouterEndpoint {
+    #[default]
+    Default,
+}
+
+impl TrustedRouterEndpoint {
+    /// Canonical TrustedRouter endpoint. Single source of truth:
+    /// `CompatFamilySpec::DEFAULT_URL` for `TrustedRouterModelProviderConfig`
+    /// references this const so the schema and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.trustedrouter.com/v1";
+}
+
+impl ModelEndpoint for TrustedRouterEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.trustedrouter"]
+pub struct TrustedRouterModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+#[cfg(test)]
+mod trustedrouter_tests {
+    use super::*;
+
+    #[test]
+    fn trustedrouter_endpoint_uri() {
+        assert_eq!(
+            TrustedRouterEndpoint::Default.uri(),
+            "https://api.trustedrouter.com/v1"
+        );
+    }
+
+    #[test]
+    fn trustedrouter_config_defaults_empty() {
+        let cfg = TrustedRouterModelProviderConfig::default();
+        assert!(cfg.base.api_key.is_none());
+        assert!(cfg.base.model.is_none());
+    }
+
+    #[test]
+    fn trustedrouter_alias_round_trips_through_config() {
+        let toml = r#"
+[providers.models.trustedrouter.default]
+model = "trustedrouter/auto"
+"#;
+        let config: Config = toml::from_str(toml).expect("trustedrouter alias deserializes");
+        let alias = config
+            .providers
+            .models
+            .trustedrouter
+            .get("default")
+            .expect("trustedrouter.default present");
+        assert_eq!(alias.base.model.as_deref(), Some("trustedrouter/auto"));
+    }
+}
+
 // ── Inference.net ──
 
 #[derive(
@@ -3158,6 +3242,42 @@ impl ModelEndpoint for InferenceNetEndpoint {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "providers.models.inference_net"]
 pub struct InferenceNetModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+// ── Sidehop ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SidehopEndpoint {
+    #[default]
+    Default,
+}
+
+impl SidehopEndpoint {
+    /// Canonical Sidehop endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `SidehopModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.sidehop.com/v1";
+}
+
+impl ModelEndpoint for SidehopEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.sidehop"]
+pub struct SidehopModelProviderConfig {
     #[nested]
     #[serde(flatten)]
     pub base: ModelProviderConfig,
@@ -3230,6 +3350,150 @@ impl ModelEndpoint for AtmorouterEndpoint {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "providers.models.atmorouter"]
 pub struct AtmorouterModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+// ── AIGROW ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AigrowEndpoint {
+    #[default]
+    Default,
+}
+
+impl AigrowEndpoint {
+    /// Canonical AIGROW endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `AigrowModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://aigrow.gg/v1";
+}
+
+impl ModelEndpoint for AigrowEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.aigrow"]
+pub struct AigrowModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+// ── CommentLLM ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CommentLlmEndpoint {
+    #[default]
+    Default,
+}
+
+impl CommentLlmEndpoint {
+    /// Canonical CommentLLM endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `CommentLlmModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.commentllm.com/v1";
+}
+
+impl ModelEndpoint for CommentLlmEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.commentllm"]
+pub struct CommentLlmModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+// ── Synap ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Synap402Endpoint {
+    #[default]
+    Default,
+}
+
+impl Synap402Endpoint {
+    /// Canonical Synap endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `Synap402ModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://synap402.com/v1";
+}
+
+impl ModelEndpoint for Synap402Endpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.synap402"]
+pub struct Synap402ModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+// ── GMI Cloud ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GmiCloudEndpoint {
+    #[default]
+    Default,
+}
+
+impl GmiCloudEndpoint {
+    /// Canonical GMI Cloud endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `GmiCloudModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.gmi-serving.com/v1";
+}
+
+impl ModelEndpoint for GmiCloudEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.gmicloud"]
+pub struct GmiCloudModelProviderConfig {
     #[nested]
     #[serde(flatten)]
     pub base: ModelProviderConfig,
@@ -4546,9 +4810,15 @@ impl_default_family_endpoint! {
     LowRefusalModelProviderConfig,
     HopscotchModelProviderConfig,
     ObscurifyModelProviderConfig,
+    TrustedRouterModelProviderConfig,
     InferenceNetModelProviderConfig,
+    SidehopModelProviderConfig,
     MartllmModelProviderConfig,
     AtmorouterModelProviderConfig,
+    AigrowModelProviderConfig,
+    CommentLlmModelProviderConfig,
+    Synap402ModelProviderConfig,
+    GmiCloudModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,
@@ -4980,6 +5250,11 @@ pub struct AliasedAgentConfig {
     #[tab(General)]
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Optional operator dashboard avatar. Use a workspace-relative PNG, JPEG or
+    /// WebP path (up to 256 KiB), or leave empty for the default robot icon.
+    #[tab(General)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     /// Channel aliases this agent handles (e.g. `["telegram.<alias>", "discord.<alias>"]`).
     /// Each entry is a `ChannelRef` resolving through `[channels.<type>.<alias>]`;
     /// `Config::validate()` fails loud on dangling references.
@@ -5179,6 +5454,7 @@ impl Default for AliasedAgentConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            avatar: None,
             channels: Vec::new(),
             model_provider: crate::providers::ModelProviderRef::default(),
             risk_profile: crate::providers::RiskProfileRef::default(),
@@ -6266,6 +6542,12 @@ impl Config {
                 .get(alias)
                 .map(ActiveStorage::Postgres)
                 .unwrap_or(ActiveStorage::None),
+            "mariadb" | "mysql" => self
+                .storage
+                .mariadb
+                .get(alias)
+                .map(ActiveStorage::Mariadb)
+                .unwrap_or(ActiveStorage::None),
             "qdrant" => self
                 .storage
                 .qdrant
@@ -6295,6 +6577,8 @@ pub enum ActiveStorage<'a> {
     Sqlite(&'a SqliteStorageConfig),
     /// PostgreSQL storage instance.
     Postgres(&'a PostgresStorageConfig),
+    /// MariaDB/MySQL storage instance.
+    Mariadb(&'a MariadbStorageConfig),
     /// Qdrant storage instance.
     Qdrant(&'a QdrantStorageConfig),
     /// Markdown directory storage instance.
@@ -6309,6 +6593,7 @@ impl ActiveStorage<'_> {
             ActiveStorage::None => "none",
             ActiveStorage::Sqlite(_) => "sqlite",
             ActiveStorage::Postgres(_) => "postgres",
+            ActiveStorage::Mariadb(_) => "mariadb",
             ActiveStorage::Qdrant(_) => "qdrant",
             ActiveStorage::Markdown(_) => "markdown",
         }
@@ -6803,7 +7088,7 @@ fn mcp_required_by_transport() -> serde_json::Value {
 }
 
 /// Configuration for a single external MCP server.
-#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(
     feature = "schema-export",
@@ -6843,6 +7128,27 @@ pub struct McpServerConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub headers: HashMap<String, String>,
+    /// Enable OAuth (authorization-code + PKCE) for this server's HTTP/SSE
+    /// transport: discovery via RFC 9728/8414, dynamic public-client
+    /// registration via RFC 7591 when `oauth_client_id` is unset, and a
+    /// loopback browser callback. Mutually exclusive with a configured
+    /// `authorization` header. Access/refresh tokens are persisted in the
+    /// encrypted auth-profile store and never appear in this file. Ignored
+    /// by stdio (validated as an error).
+    #[serde(default)]
+    pub oauth: bool,
+    /// Pre-registered public client id for `oauth = true`. Public metadata
+    /// under RFC 8252/9728, not a secret; ZeroClaw never manages a client
+    /// secret. When unset, dynamic registration is used if the
+    /// authorization server advertises it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[credential_class = "public_value"]
+    pub oauth_client_id: Option<String>,
+    /// OAuth scopes to request with `oauth = true` (RFC 6749 scope-token
+    /// grammar each). Sent as one space-joined `scope` parameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[credential_class = "public_value"]
+    pub oauth_scopes: Option<Vec<String>>,
     /// Optional per-call timeout in seconds (hard capped in validation).
     #[serde(default)]
     pub tool_timeout_secs: Option<u64>,
@@ -6913,6 +7219,9 @@ impl Default for McpServerConfig {
             args: Vec::new(),
             env: HashMap::new(),
             headers: HashMap::new(),
+            oauth: false,
+            oauth_client_id: None,
+            oauth_scopes: None,
             tool_timeout_secs: None,
             max_response_bytes: None,
             deny_delegate_inheritance: false,
@@ -7916,8 +8225,8 @@ pub struct PacingConfig {
     #[serde(default = "default_loop_detection_enabled")]
     pub loop_detection_enabled: bool,
 
-    /// Sliding window size for the pattern-based loop detector.
-    /// Defaults to 20.
+    /// Recent-call lookback for exact-repeat and no-progress loop detection.
+    /// Defaults to 20. Ping-pong detection may retain more calls for escalation.
     #[serde(default = "default_loop_detection_window_size")]
     pub loop_detection_window_size: usize,
 
@@ -7931,6 +8240,14 @@ pub struct PacingConfig {
     /// caps at Block — it never terminates the turn. Defaults to 5.
     #[serde(default = "default_loop_detection_no_progress_min_calls")]
     pub loop_detection_no_progress_min_calls: usize,
+
+    /// Full A↔B tool-name cycles before the first ping-pong Warning. Block
+    /// escalates at `min + 1`, Break at `min + 2`. Defaults to 8 so ordinary
+    /// multi-file read/write workflows are not aborted at six cycles.
+    /// Runtime retains at least `2 * (min + 2)` calls so Break stays reachable,
+    /// without widening the other detectors' `loop_detection_window_size`.
+    #[serde(default = "default_loop_detection_ping_pong_min_cycles")]
+    pub loop_detection_ping_pong_min_cycles: usize,
 }
 
 fn default_loop_detection_enabled() -> bool {
@@ -7949,6 +8266,10 @@ fn default_loop_detection_no_progress_min_calls() -> usize {
     5
 }
 
+fn default_loop_detection_ping_pong_min_cycles() -> usize {
+    8
+}
+
 impl Default for PacingConfig {
     fn default() -> Self {
         Self {
@@ -7960,6 +8281,7 @@ impl Default for PacingConfig {
             loop_detection_window_size: default_loop_detection_window_size(),
             loop_detection_max_repeats: default_loop_detection_max_repeats(),
             loop_detection_no_progress_min_calls: default_loop_detection_no_progress_min_calls(),
+            loop_detection_ping_pong_min_cycles: default_loop_detection_ping_pong_min_cycles(),
         }
     }
 }
@@ -8552,10 +8874,14 @@ pub struct CostConfig {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "cost.enforcement"]
 pub struct CostEnforcementConfig {
-    /// Enforcement mode: "warn", "block", or "route_down".
+    /// What happens when a shared daily or monthly limit is exceeded:
+    /// "block" (default) refuses the request, and "warn" logs a warning and
+    /// lets it through. "route_down" does not substitute a model yet and
+    /// refuses like "block", as does any other value. A delegated agent's
+    /// per-hop cost ceiling refuses that agent's own calls in every mode.
     #[serde(default = "default_cost_enforcement_mode")]
     pub mode: String,
-    /// Model hint to route to when budget is exceeded (used with "route_down" mode).
+    /// Model hint for "route_down" mode, which does not substitute it yet.
     #[serde(default)]
     pub route_down_model: Option<String>,
     /// Reserve this percentage of budget for critical operations.
@@ -8564,7 +8890,7 @@ pub struct CostEnforcementConfig {
 }
 
 fn default_cost_enforcement_mode() -> String {
-    "warn".to_string()
+    "block".to_string()
 }
 
 fn default_reserve_percent() -> u8 {
@@ -8931,6 +9257,14 @@ pub struct GatewayConfig {
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub paired_tokens: Vec<String>,
 
+    /// Paired bearer tokens bound to a `[users.<name>]` roster entry
+    /// (managed automatically, not user-edited): each token's SHA-256 hash
+    /// mapped to the entry's durable principal id. A token listed here
+    /// authenticates as that roster user and is never also listed in
+    /// `paired_tokens`. Written with `paired_tokens` in one save.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub paired_token_users: HashMap<String, String>,
+
     /// Max `/pair` requests per minute per client key.
     #[serde(default = "default_pair_rate_limit")]
     pub pair_rate_limit_per_minute: u32,
@@ -8977,6 +9311,12 @@ pub struct GatewayConfig {
     /// Persist gateway WebSocket chat sessions to SQLite. Default: true.
     #[serde(default = "default_true")]
     pub session_persistence: bool,
+
+    /// At gateway startup, import legacy WebChat sessions and disable legacy chat writes.
+    /// Requires session persistence and a restart after older gateway processes have stopped.
+    /// Enable only when clients are ready to use `/acp` for WebChat.
+    #[serde(default)]
+    pub acp_webchat_cutover: bool,
 
     /// Auto-archive stale gateway sessions older than N hours. 0 = disabled. Default: 0.
     #[serde(default)]
@@ -9156,6 +9496,7 @@ impl Default for GatewayConfig {
             allow_public_bind: false,
             allow_remote_admin: false,
             paired_tokens: Vec::new(),
+            paired_token_users: HashMap::new(),
             pair_rate_limit_per_minute: default_pair_rate_limit(),
             webhook_rate_limit_per_minute: default_webhook_rate_limit(),
             webhook_secret: None,
@@ -9165,6 +9506,7 @@ impl Default for GatewayConfig {
             idempotency_ttl_secs: default_idempotency_ttl_secs(),
             idempotency_max_keys: default_gateway_idempotency_max_keys(),
             session_persistence: true,
+            acp_webchat_cutover: false,
             session_ttl_hours: 0,
             session_titles: true,
             websocket_ping_interval_secs: default_gateway_websocket_ping_interval_secs(),
@@ -10543,7 +10885,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), or "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "tinyfish" (requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), "exa" (requires API key), or "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Subscription model to use only for the explicit "codex" search backend.
@@ -10628,6 +10970,12 @@ pub struct WebSearchConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub searchapi_api_key: Option<String>,
+    /// TinyFish Search API key (required if search_provider is `"tinyfish"`). Obtain at <https://agent.tinyfish.ai/api-keys>.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub tinyfish_api_key: Option<String>,
     /// Perplexity Search API key (required if search_provider is `"perplexity"`). Obtain at <https://console.perplexity.ai>.
     #[serde(default)]
     #[secret]
@@ -10640,6 +10988,18 @@ pub struct WebSearchConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub deepseek_api_key: Option<String>,
+    /// Exa API key (required if search_provider is `"exa"`). Obtain at <https://dashboard.exa.ai/api-keys>.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub exa_api_key: Option<String>,
+    /// Search type Exa runs when search_provider is `"exa"`: `"auto"` (default,
+    /// live retrieval, full parameter set) or `"lite"` (cache-only, never
+    /// fetches a page live, and rejects `contents.summary`, `outputSchema`,
+    /// `subpages` and freshness parameters).
+    #[serde(default)]
+    pub exa_search_type: Option<String>,
     /// SearXNG instance URL (required if search_provider is `"searxng"`), e.g. `"https://searx.example.com"`.
     #[serde(default)]
     pub searxng_instance_url: Option<String>,
@@ -10690,8 +11050,11 @@ impl Default for WebSearchConfig {
             autom_engine: None,
             sofya_api_key: None,
             searchapi_api_key: None,
+            tinyfish_api_key: None,
             perplexity_api_key: None,
             deepseek_api_key: None,
+            exa_api_key: None,
+            exa_search_type: None,
             searxng_instance_url: None,
             searxng_tls_ca_cert_path: None,
             max_results: default_web_search_max_results(),
@@ -11929,6 +12292,55 @@ impl Default for FileUploadBundleConfig {
     }
 }
 
+// ── send_via attachments ────────────────────────────────────────
+
+/// Limits on the workspace files the `send_via` tool attaches to one immediate
+/// send (`[tools.send_via]`).
+///
+/// Attachments are refused unless the recipient's peer group sets
+/// `attachments_enabled = true` and the target channel can deliver files. A call
+/// that exceeds any limit sends nothing.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[prefix = "tools.send_via"]
+pub struct SendViaToolConfig {
+    /// Maximum number of files attached to one `send_via` call. Default: 10.
+    #[serde(default = "default_send_via_max_attachments")]
+    pub max_attachments: u32,
+
+    /// Maximum size in bytes of each attached file. Default: 10 MiB.
+    #[serde(default = "default_send_via_max_attachment_bytes")]
+    pub max_attachment_bytes: u64,
+
+    /// Maximum combined size in bytes of all files attached to one `send_via`
+    /// call. Default: 20 MiB.
+    #[serde(default = "default_send_via_max_total_attachment_bytes")]
+    pub max_total_attachment_bytes: u64,
+}
+
+fn default_send_via_max_attachments() -> u32 {
+    10
+}
+
+fn default_send_via_max_attachment_bytes() -> u64 {
+    10 * 1024 * 1024
+}
+
+fn default_send_via_max_total_attachment_bytes() -> u64 {
+    20 * 1024 * 1024
+}
+
+impl Default for SendViaToolConfig {
+    fn default() -> Self {
+        Self {
+            max_attachments: default_send_via_max_attachments(),
+            max_attachment_bytes: default_send_via_max_attachment_bytes(),
+            max_total_attachment_bytes: default_send_via_max_total_attachment_bytes(),
+        }
+    }
+}
+
 // ── File Download ───────────────────────────────────────────────
 
 /// Standalone file download tool configuration (`[file_download]`).
@@ -12996,6 +13408,12 @@ fn validate_mcp_config(config: &McpConfig) -> Result<()> {
                         );
                     }
                 }
+                if server.oauth || server.oauth_client_id.is_some() || server.oauth_scopes.is_some()
+                {
+                    anyhow::bail!(
+                        "mcp.servers[{i}] oauth settings require transport=http or transport=sse"
+                    );
+                }
             }
             McpTransport::Http | McpTransport::Sse => {
                 let url = server
@@ -13044,9 +13462,76 @@ fn validate_mcp_config(config: &McpConfig) -> Result<()> {
                         );
                     }
                 }
+
+                validate_mcp_oauth_fields(server, i)?;
             }
         }
     }
+    Ok(())
+}
+
+/// OAuth contract for one MCP server entry: opt-in, remote transports only,
+/// never alongside a configured `authorization` header (two bearer credentials
+/// would be ambiguous), and oauth sub-fields require `oauth = true`.
+fn validate_mcp_oauth_fields(server: &McpServerConfig, i: usize) -> Result<()> {
+    if server.oauth {
+        if server
+            .headers
+            .keys()
+            .any(|key| key.trim().eq_ignore_ascii_case("authorization"))
+        {
+            anyhow::bail!(
+                "mcp.servers[{i}] cannot combine oauth = true with a configured authorization header; remove the header or set oauth = false"
+            );
+        }
+    } else if server.oauth_client_id.is_some() || server.oauth_scopes.is_some() {
+        anyhow::bail!("mcp.servers[{i}].oauth_client_id and oauth_scopes require oauth = true");
+    }
+
+    if let Some(client_id) = server.oauth_client_id.as_deref() {
+        if client_id.trim().is_empty() {
+            validation_bail!(
+                RequiredFieldEmpty,
+                format!("mcp.servers[{i}].oauth_client_id"),
+                "mcp.servers[{i}].oauth_client_id must not be empty when set"
+            );
+        }
+        // Deliberately stricter than RFC 6749's *VSCHAR client-id (Appendix
+        // A.1, which technically permits spaces, '"', and '\\'): control
+        // characters and whitespace in a client id would be percent-encoded
+        // into the authorization URL and rejected by real ASes anyway, so
+        // ZeroClaw requires the RFC 6749 scope-token alphabet
+        // ( %x21 / %x23-5B / %x5D-7E ) fail-closed at config validation.
+        if !client_id
+            .bytes()
+            .all(|b| matches!(b, 0x21 | 0x23..=0x5B | 0x5D..=0x7E))
+        {
+            anyhow::bail!(
+                "mcp.servers[{i}].oauth_client_id contains characters outside the accepted client-id alphabet (printable ASCII except space, \", and '\\')"
+            );
+        }
+    }
+
+    if let Some(scopes) = server.oauth_scopes.as_ref() {
+        if scopes.is_empty() {
+            anyhow::bail!("mcp.servers[{i}].oauth_scopes must not be empty when set");
+        }
+        for scope in scopes {
+            // RFC 6749 section 3.3: scope-token = 1*( %x21 / %x23-5B / %x5D-7E ).
+            // Rejects empty tokens and embedded whitespace, which would corrupt
+            // the single space-joined `scope` parameter.
+            let valid = !scope.is_empty()
+                && scope
+                    .bytes()
+                    .all(|b| matches!(b, 0x21 | 0x23..=0x5B | 0x5D..=0x7E));
+            if !valid {
+                anyhow::bail!(
+                    "mcp.servers[{i}].oauth_scopes contains an invalid scope token (RFC 6749 scope-token grammar required, no whitespace): {scope:?}"
+                );
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -14159,7 +14644,8 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 /// parallel to `[providers.models.<type>.<alias>]`. Each backend has its own typed
 /// config struct. `MemoryConfig.backend` carries a dotted reference (`"sqlite.default"`,
 /// `"postgres.work"`) that resolves to one of these entries via
-/// [`Config::resolve_active_storage`].
+/// [`Config::resolve_active_storage`]. Supported kinds: SQLite (default),
+/// PostgreSQL, MariaDB/MySQL, Qdrant, and Markdown.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "storage"]
@@ -14172,6 +14658,11 @@ pub struct StorageConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub postgres: HashMap<String, PostgresStorageConfig>,
+    /// MariaDB/MySQL storage instances (`[storage.mariadb.<alias>]`).
+    /// Keyword recall only; embeddings/vector search are not stored.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub mariadb: HashMap<String, MariadbStorageConfig>,
     /// Qdrant storage instances (`[storage.qdrant.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -14236,6 +14727,50 @@ impl Default for PostgresStorageConfig {
     }
 }
 
+/// MariaDB/MySQL storage backend (`[storage.mariadb.<alias>]`).
+///
+/// Mirrors the PostgreSQL connection fields. Persists memory rows without
+/// embeddings: CRUD plus case-insensitive substring recall. `[memory]
+/// embedding_*`, `search_mode`, and vector settings have no effect while this
+/// backend is active. Native MariaDB `VECTOR` support is not implemented.
+/// Requires MariaDB 11.4.5+ (CI tests 11.8) or MySQL 8.0.17+ for the NO PAD
+/// collation used by exact keys and scope identifiers; recall also uses
+/// `CAST(... AS DOUBLE)`.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "storage_mariadb"]
+#[serde(default)]
+pub struct MariadbStorageConfig {
+    /// Connection URL (e.g. `"mysql://user:pass@host:3306/zeroclaw"`).
+    /// Accepts legacy aliases: dbURL, database_url, databaseUrl.
+    #[serde(alias = "dbURL", alias = "database_url", alias = "databaseUrl")]
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub db_url: Option<String>,
+    /// Optional database name. Empty uses the database from `db_url`;
+    /// the PostgreSQL default `"public"` is treated as unset for
+    /// MariaDB/MySQL compatibility.
+    pub schema: String,
+    /// Table name for memory entries.
+    pub table: String,
+    /// Optional connection timeout in seconds.
+    pub connect_timeout_secs: Option<u64>,
+    /// Require TLS for the connection.
+    pub tls: bool,
+}
+
+impl Default for MariadbStorageConfig {
+    fn default() -> Self {
+        Self {
+            db_url: None,
+            schema: String::new(),
+            table: default_storage_table(),
+            connect_timeout_secs: None,
+            tls: false,
+        }
+    }
+}
+
 /// Qdrant vector database backend (`[storage.qdrant.<alias>]`).
 ///
 /// URL, collection, and API key are typed config values. Use schema-mirror env
@@ -14293,18 +14828,10 @@ fn default_qdrant_collection() -> String {
     "zeroclaw_memories".into()
 }
 
-/// Search strategy for memory recall.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, zeroclaw_macros::ConfigEnum)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum SearchMode {
-    /// Pure keyword search (FTS5 BM25)
-    Bm25,
-    /// Pure vector/semantic search
-    Embedding,
-    /// Weighted combination of keyword + vector (default)
-    #[default]
-    Hybrid,
+pub use zeroclaw_api::memory_traits::SearchMode;
+
+impl HasPropKind for SearchMode {
+    const PROP_KIND: PropKind = PropKind::Enum;
 }
 
 /// Memory backend configuration (`[memory]` section).
@@ -14445,7 +14972,10 @@ pub struct MemoryConfig {
     /// Minimum candidate count to trigger the advanced rerank strategy.
     #[serde(default = "default_rerank_threshold")]
     pub rerank_threshold: usize,
-    /// Advanced rerank strategy. Valid: "none", "mmr".
+    /// Advanced rerank strategy. Valid: "none", "mmr", "external".
+    /// `"external"` orders the candidate pool with the endpoint in
+    /// `[memory.external_rerank]`, and keeps the local order whenever that
+    /// endpoint fails.
     #[serde(default = "default_rerank_strategy")]
     pub rerank_strategy: String,
     /// MMR relevance-vs-diversity weight, where 1.0 means relevance-only.
@@ -14467,6 +14997,15 @@ pub struct MemoryConfig {
     /// live turn it is prepended to.
     #[serde(default = "default_true")]
     pub recall_date_stamp: bool,
+    /// Inject a recalled memory into a turn only if the timestamp its backend
+    /// returns is fewer than this many days before the turn. Unset (the
+    /// default) injects memories of any age. What the timestamp means depends
+    /// on the backend: SQLite keeps the first-stored time when a key is saved
+    /// again, Qdrant replaces it, and Markdown daily notes carry their date.
+    /// A memory whose timestamp cannot be read as a date is not injected
+    /// while this is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inject_max_age_days: Option<u32>,
 
     // ── Namespace Isolation ─────────────────────────────────────
     /// Default namespace for memory entries.
@@ -14528,6 +15067,12 @@ pub struct MemoryConfig {
     #[serde(default)]
     #[nested]
     pub types: MemoryTypesConfig,
+
+    /// Rerank endpoint for `rerank_strategy = "external"`
+    /// (`[memory.external_rerank]` section).
+    #[serde(default)]
+    #[nested]
+    pub external_rerank: MemoryExternalRerankConfig,
     // Backend-specific config fields (sqlite_open_timeout_secs, qdrant.*,
     // postgres.*) live on `[storage.<backend>.<alias>]`. The `backend` field
     // carries a dotted alias reference and the runtime looks up the typed
@@ -14547,6 +15092,81 @@ pub struct MemoryTypesConfig {
     /// Assign a first-class MemoryKind to new consolidation writes.
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// Rerank endpoint for the memory recall stage (`[memory.external_rerank]`
+/// section), used when `rerank_enabled = true` and
+/// `rerank_strategy = "external"`.
+///
+/// The recall query and the text of each candidate memory are sent to this
+/// endpoint. Point it at a service you trust with that content, such as a
+/// local llama.cpp server started with `--reranking`. When the endpoint times
+/// out, errors or answers in an unexpected shape, recall keeps the order it
+/// would have used without it.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "memory.external_rerank"]
+pub struct MemoryExternalRerankConfig {
+    /// Base URL of the rerank service, such as `http://127.0.0.1:8098`; the
+    /// request goes to `/v1/rerank` under it. A URL whose path already ends in
+    /// `/rerank` is used as given. Required with the external strategy.
+    #[serde(default)]
+    pub endpoint: String,
+    /// Model name passed through in the request. Empty omits it.
+    #[serde(default)]
+    pub model: String,
+    /// Request timeout in milliseconds (1..=60000). On expiry recall keeps
+    /// its local order.
+    #[serde(default = "default_external_rerank_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Most candidates sent per turn (1..=256), taken from the head of the
+    /// prepared pool after the relevance floor. The pool itself stays bounded
+    /// by the recall limit times `candidate_multiplier`.
+    #[serde(default = "default_external_rerank_max_candidates")]
+    pub max_candidates: usize,
+    /// Allow an endpoint on a private, loopback or local host (`127.0.0.1`,
+    /// `192.168.x.x`, `localhost`, a `.local` name), such as a reranker on
+    /// this machine or the home network. Off by default: memory text then goes
+    /// only to globally routable addresses. Cloud metadata addresses are
+    /// refused either way, including through a configured
+    /// `security.nat64_prefixes` translation.
+    #[serde(default)]
+    pub allow_private_endpoint: bool,
+    /// Keep only candidates the endpoint scores at or above this, in the
+    /// endpoint's own score units (a bge reranker returns raw logits, so
+    /// `-4.0` is a plausible floor there). When set, the endpoint is asked
+    /// even about a single candidate, and when it fails or answers in an
+    /// unexpected shape nothing is injected for that turn. Unset (the default)
+    /// keeps every candidate in the endpoint's order and falls back to the
+    /// local order on failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_score: Option<f64>,
+}
+
+impl Default for MemoryExternalRerankConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            model: String::new(),
+            timeout_ms: default_external_rerank_timeout_ms(),
+            max_candidates: default_external_rerank_max_candidates(),
+            allow_private_endpoint: false,
+            min_score: None,
+        }
+    }
+}
+
+/// Upper bound for `memory.external_rerank.timeout_ms`.
+pub const MAX_EXTERNAL_RERANK_TIMEOUT_MS: u64 = 60_000;
+/// Upper bound for `memory.external_rerank.max_candidates`.
+pub const MAX_EXTERNAL_RERANK_CANDIDATES: usize = 256;
+
+fn default_external_rerank_timeout_ms() -> u64 {
+    1_500
+}
+
+fn default_external_rerank_max_candidates() -> usize {
+    16
 }
 
 /// Memory policy configuration (`[memory.policy]` section).
@@ -14647,9 +15267,11 @@ fn default_fts_early_return_score() -> f64 {
     0.85
 }
 
-fn validate_memory_rerank_config(memory: &MemoryConfig) -> Result<()> {
+fn validate_memory_rerank_config(memory: &MemoryConfig, nat64_prefixes: &[String]) -> Result<()> {
     if !(1..=MAX_MEMORY_RERANK_CANDIDATE_MULTIPLIER).contains(&memory.candidate_multiplier) {
-        anyhow::bail!(
+        validation_bail!(
+            InvalidNumericRange,
+            "memory.candidate_multiplier",
             "memory.candidate_multiplier must be in 1..={MAX_MEMORY_RERANK_CANDIDATE_MULTIPLIER} (got {})",
             memory.candidate_multiplier
         );
@@ -14662,10 +15284,109 @@ fn validate_memory_rerank_config(memory: &MemoryConfig) -> Result<()> {
         ("memory.recency_weight", memory.recency_weight),
     ] {
         if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-            anyhow::bail!("{path} must be a finite number in 0.0..=1.0 (got {value})");
+            validation_bail!(
+                InvalidNumericRange,
+                path,
+                "{path} must be a finite number in 0.0..=1.0 (got {value})"
+            );
         }
     }
 
+    // Same condition the runtime uses to build the endpoint client: with the
+    // stage off, the section is never read, so it must not block loading.
+    if memory.rerank_enabled
+        && memory
+            .rerank_strategy
+            .trim()
+            .eq_ignore_ascii_case("external")
+    {
+        validate_external_rerank_config(&memory.external_rerank, nat64_prefixes)?;
+    }
+
+    Ok(())
+}
+
+/// `nat64_prefixes` is the deployment's `security.nat64_prefixes`: the rerank
+/// client hands it to the network guard on every call and refuses every call
+/// when it does not parse, so a typo is reported here, once, with the key to
+/// fix, instead of as a quiet fallback to the local order on every turn.
+fn validate_external_rerank_config(
+    external: &MemoryExternalRerankConfig,
+    nat64_prefixes: &[String],
+) -> Result<()> {
+    let endpoint = external.endpoint.trim();
+    if endpoint.is_empty() {
+        anyhow::bail!(
+            "memory.external_rerank.endpoint is required when memory.rerank_enabled = true \
+             and memory.rerank_strategy = \"external\""
+        );
+    }
+    let parsed = url::Url::parse(endpoint).map_err(|error| {
+        anyhow::Error::msg(format!(
+            "memory.external_rerank.endpoint is not a valid URL ({error}): {endpoint}"
+        ))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        anyhow::bail!(
+            "memory.external_rerank.endpoint must be an http or https URL with a host (got {endpoint})"
+        );
+    }
+    let host = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            validate_external_rerank_ip(ip.into(), endpoint)?;
+            ip.to_string()
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            validate_external_rerank_ip(ip.into(), endpoint)?;
+            ip.to_string()
+        }
+        Some(url::Host::Domain(domain)) => domain.to_string(),
+        None => String::new(),
+    };
+    if zeroclaw_infra::net_guard::is_private_or_local_host(&host)
+        && !external.allow_private_endpoint
+    {
+        anyhow::bail!(
+            "memory.external_rerank.endpoint {endpoint} is a private or local host; set \
+             memory.external_rerank.allow_private_endpoint = true to send memory text to it"
+        );
+    }
+    if !(1..=MAX_EXTERNAL_RERANK_TIMEOUT_MS).contains(&external.timeout_ms) {
+        anyhow::bail!(
+            "memory.external_rerank.timeout_ms must be in 1..={MAX_EXTERNAL_RERANK_TIMEOUT_MS} (got {})",
+            external.timeout_ms
+        );
+    }
+    if !(1..=MAX_EXTERNAL_RERANK_CANDIDATES).contains(&external.max_candidates) {
+        anyhow::bail!(
+            "memory.external_rerank.max_candidates must be in 1..={MAX_EXTERNAL_RERANK_CANDIDATES} (got {})",
+            external.max_candidates
+        );
+    }
+    if let Some(min_score) = external.min_score
+        && !min_score.is_finite()
+    {
+        anyhow::bail!("memory.external_rerank.min_score must be a finite number (got {min_score})");
+    }
+    zeroclaw_infra::net_guard::parse_nat64_prefixes(nat64_prefixes, "security.nat64_prefixes")
+        .map_err(|error| {
+            anyhow::Error::msg(format!(
+                "{error} With memory.rerank_strategy = \"external\", every rerank call is \
+                 refused until this is fixed."
+            ))
+        })?;
+    Ok(())
+}
+
+/// Cloud metadata addresses, and the link-local range that holds them, are
+/// never a rerank endpoint, whatever `allow_private_endpoint` says.
+fn validate_external_rerank_ip(ip: std::net::IpAddr, endpoint: &str) -> Result<()> {
+    if zeroclaw_infra::net_guard::is_cloud_metadata_ip(ip) {
+        anyhow::bail!(
+            "memory.external_rerank.endpoint {endpoint} is a cloud metadata or link-local \
+             address, which is never allowed"
+        );
+    }
     Ok(())
 }
 fn default_namespace() -> String {
@@ -14764,6 +15485,46 @@ pub fn validate_email_smtp_semantics(
         ),
         format!("channels.email.{alias}.{missing}"),
     )]
+}
+
+/// Warn when a Sendblue instance has both inbound paths armed.
+///
+/// Polling and the webhook are meant to be exclusive: each dispatches every
+/// inbound record on its own, and they share no de-duplication, so an operator
+/// who registers the webhook and leaves the default poll interval in place gets
+/// the same message answered twice.
+///
+/// This warns rather than forcing the modes apart because a configured secret
+/// is not proof a webhook is registered — only Sendblue knows that — and
+/// silently disabling the poller would strand an operator who set a secret
+/// ahead of time and still relies on polling.
+pub fn validate_sendblue_semantics(
+    alias: &str,
+    sb: &SendblueConfig,
+) -> Vec<crate::validation_warnings::ValidationWarning> {
+    let mut out = Vec::new();
+
+    let secret_set = sb
+        .signing_secret
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|secret| !secret.is_empty());
+
+    if sb.enabled && secret_set && sb.poll_interval_secs > 0 {
+        out.push(crate::validation_warnings::ValidationWarning::new(
+            "sendblue_both_inbound_paths_armed",
+            format!(
+                "channels.sendblue.{alias} has a signing_secret set and polling enabled. \
+                 Those are the two inbound paths and they do not share de-duplication, so \
+                 a registered webhook will deliver the same message the poller also picks \
+                 up, and the agent answers twice. Set poll_interval_secs = 0 for \
+                 webhook-only, or clear signing_secret for polling-only."
+            ),
+            format!("channels.sendblue.{alias}.poll_interval_secs"),
+        ));
+    }
+
+    out
 }
 
 /// Surface WhatsApp chat-policy keys that are accepted but never consulted.
@@ -14995,6 +15756,7 @@ impl Default for MemoryConfig {
             recency_weight: default_recency_weight(),
             fts_early_return_score: default_fts_early_return_score(),
             recall_date_stamp: true,
+            inject_max_age_days: None,
             default_namespace: default_namespace(),
             conflict_threshold: default_conflict_threshold(),
             conflict_supersede_enabled: default_conflict_supersede_enabled(),
@@ -15011,6 +15773,7 @@ impl Default for MemoryConfig {
             audit_retention_days: default_audit_retention_days(),
             policy: MemoryPolicyConfig::default(),
             types: MemoryTypesConfig::default(),
+            external_rerank: MemoryExternalRerankConfig::default(),
         }
     }
 }
@@ -15633,7 +16396,7 @@ fn is_valid_env_var_name(name: &str) -> bool {
 /// aliases (which become the `oidc.<alias>` provider selection key) and
 /// roster entry names / durable principal ids. Conservative charset so the
 /// composed keys stay unambiguous in logs, TOML paths, and principal ids.
-fn is_valid_auth_section_name(name: &str) -> bool {
+pub(crate) fn is_valid_auth_section_name(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
         Some(first) if first.is_ascii_alphanumeric() => {}
@@ -16522,9 +17285,10 @@ fn is_scope_token(scope: &str) -> bool {
 }
 
 /// One local roster identity (`[users.<name>]`) for the local auth
-/// providers (peer credentials today; SSH keys and passwords are
-/// separately tracked extensions).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+/// providers: peer credentials, passwords, and gateway pairing tokens the
+/// operator bound to the entry when minting their code. Every credential
+/// an entry carries resolves to the same principal.
+#[derive(Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "user"]
 #[serde(default)]
@@ -16538,13 +17302,37 @@ pub struct UserConfig {
     /// new principal.
     pub principal_id: Option<String>,
     /// Unix uid accepted for this user over the local socket (peer
-    /// credential). Required today: it is the only roster credential the
-    /// accepted provider set supports.
+    /// credential). An entry needs at least one credential: this uid, a
+    /// `password_hash`, or both.
     pub uid: Option<u32>,
+    /// Hash of this user's password, as a scrypt PHC string
+    /// (`$scrypt$ln=<log2 N>,r=8,p=<p>$<salt>$<hash>`); never the password
+    /// itself. A value that is not such a hash, or whose cost falls outside
+    /// the accepted bounds, fails validation. The `password` auth provider
+    /// checks it only while `security.password_auth.enabled` is on.
+    /// Encrypted at rest.
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub password_hash: Option<String>,
     /// The `[permission_profiles.<alias>]` entries granting this user's
     /// permissions, merged by deterministic union. Required; a user with
     /// no profile cannot authenticate.
     pub permission_profiles: Vec<String>,
+}
+
+impl std::fmt::Debug for UserConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserConfig")
+            .field("principal_id", &self.principal_id)
+            .field("uid", &self.uid)
+            .field(
+                "password_hash",
+                &self.password_hash.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("permission_profiles", &self.permission_profiles)
+            .finish()
+    }
 }
 
 impl UserConfig {
@@ -16573,11 +17361,21 @@ impl UserConfig {
                 "users.{name}.principal_id {id:?} is invalid: expected [A-Za-z0-9][A-Za-z0-9_-]* (max 64 chars)"
             );
         }
-        if self.uid.is_none() {
-            anyhow::bail!(
-                "users.{name}.uid is required: the peer-credential provider is the only \
-                 supported roster credential today, and an entry with no credential can \
-                 never authenticate"
+        if self.uid.is_none() && self.password_hash.is_none() {
+            validation_bail!(
+                RequiredFieldEmpty,
+                format!("users.{name}"),
+                "users.{name} has no credential: set uid (a local peer credential), \
+                 password_hash, or both; an entry with no credential can never authenticate",
+            );
+        }
+        if let Some(hash) = &self.password_hash
+            && let Err(reason) = crate::password_hash::validate_phc(hash)
+        {
+            validation_bail!(
+                InvalidFormat,
+                format!("users.{name}.password_hash"),
+                "users.{name}.password_hash {reason}",
             );
         }
         if self.permission_profiles.iter().all(|p| p.trim().is_empty()) {
@@ -16670,6 +17468,142 @@ impl PermissionProfileConfig {
 
 // ── Profiles & Bundles ───────────────────────────────────────────
 
+/// Filesystem and network policy for OS-level sandbox backends
+/// (`[risk_profiles.<alias>.sandbox_policy]`).
+///
+/// **Canonical policy model.** Two distinct compatibility mechanisms exist:
+///
+/// 1. **TOML aliases** — within this `[sandbox_policy]` subtable only, `forbidden_paths`
+///    is an alias for `deny_read` and `allowed_roots` is an alias for `allow_read`.
+///    These are serde parse-time aliases; they do not read the top-level
+///    `RiskProfileConfig.forbidden_paths` / `allowed_roots` fields. Note that the
+///    `allowed_roots` TOML alias populates only `allow_read` — not `allow_write`. The
+///    runtime resolver (mechanism 2) maps the top-level `allowed_roots` to *both* fields.
+///
+/// 2. **Runtime compat mapping** — the four path-policy fields (`deny_read`, `allow_read`,
+///    `allow_write`, `deny_write`) are `Option<Vec<String>>`, not `Vec<String>`, so
+///    "omitted" and "explicitly empty" are distinguishable. `SandboxPolicy::from_risk_profile`
+///    (`zeroclaw-config::sandbox_policy`) is the single resolver both OS-sandbox and
+///    app-layer (`SecurityPolicy::from_profiles`) enforcement consume:
+///    - `deny_read: None` falls back to the top-level `RiskProfileConfig.forbidden_paths`.
+///    - `allow_read: None` falls back to the top-level `RiskProfileConfig.allowed_roots`.
+///    - `allow_write: None` with effective `workspace_only = true` scopes the implicit
+///      grant to the workspace root; otherwise `None` falls back to [`DEFAULT_ALLOW_WRITE`]
+///      merged with the legacy `allowed_roots` compat field. An explicit `Some(v)` is
+///      authoritative regardless of `workspace_only`.
+///    - `deny_write` stays operator-only in the effective inputs; the
+///      [`MANDATORY_DENY_WRITE`] guardrail list is always active on top of it
+///      (RFC 6996: no all-or-nothing switch), relaxable per entry via
+///      `guardrail_exceptions`.
+///
+///    An explicit `Some(v)` — even one shaped identically to a prior default — always wins
+///    outright over the legacy fallback; only `None` (the field was never written) triggers
+///    compat mapping. New configs should use `sandbox_policy.*` directly.
+///
+/// **Enforcement matrix.** `deny_read`/`allow_read`/`allow_write`/`deny_write` are enforced
+/// today at the app layer for file tools (`file_write`, `file_edit`, `git_operations`, and
+/// `PathGuardedTool` read paths) via `SecurityPolicy`, regardless of which OS sandbox backend
+/// (if any) is active. They are NOT enforced against arbitrary shell/script child-process I/O
+/// until per-backend OS sandbox wiring lands (tracked per RFC 6996 Phase 2 as follow-up PRs,
+/// one per backend).
+///
+/// **No network fields.** Per RFC 6996, this filesystem slice exposes no network-shaped
+/// fields: `allowed_domains`, `denied_domains`, `allow_unix_sockets`, and raw
+/// `bubblewrap_args` escape-hatch flags are rejected at parse time rather than accepted
+/// and silently ignored. A public schema field with no enforcement behind it is worse than
+/// no field at all — an operator cannot distinguish "no policy configured" from "policy
+/// accepted but silently ignored" by reading the schema alone. They are reintroduced only
+/// alongside the separately reviewed network-policy RFC and its enforcing consumer.
+///
+/// Filesystem read semantics: deny-then-allow (`allow_read` overrides `deny_read`).
+/// Filesystem write semantics: allow-only (`deny_write` overrides `allow_write`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxPolicyConfig {
+    /// Paths denied for read access. `~` is expanded to the user home directory.
+    /// Accepts `forbidden_paths` as a compat alias within the `sandbox_policy` table.
+    ///
+    /// Presence-preserving: omitted (`None`) falls back to the top-level
+    /// `RiskProfileConfig.forbidden_paths` compat field; an explicit `[]` clears
+    /// that fallback outright; an explicit non-empty value wins outright, even if
+    /// it happens to equal a prior default shape.
+    #[serde(alias = "forbidden_paths", default)]
+    pub deny_read: Option<Vec<String>>,
+    /// Paths re-allowed for read within denied regions. Takes precedence over `deny_read`.
+    /// Accepts `allowed_roots` as a compat alias within the `sandbox_policy` table.
+    /// Same `Option` presence semantics as `deny_read` (falls back to
+    /// `RiskProfileConfig.allowed_roots` when omitted).
+    #[serde(alias = "allowed_roots", default)]
+    pub allow_read: Option<Vec<String>>,
+    /// Paths allowed for write access. All other paths are denied for writes.
+    /// Same `Option` presence semantics as `deny_read`: omitted falls back to
+    /// [`DEFAULT_ALLOW_WRITE`] merged with the legacy `allowed_roots` compat field;
+    /// an explicit value (including one shaped like the default) wins outright.
+    #[serde(default)]
+    pub allow_write: Option<Vec<String>>,
+    /// Write exceptions within `allow_write` regions. Takes precedence over `allow_write`.
+    /// Same `Option` presence semantics as `deny_read`. Operator entries are
+    /// absolute and exception-proof; the always-on [`MANDATORY_DENY_WRITE`]
+    /// guardrail list is enforced on top of them (see `guardrail_exceptions`
+    /// for the per-entry relaxation).
+    #[serde(default)]
+    pub deny_write: Option<Vec<String>>,
+    /// Per-entry exceptions to the default write guardrail list
+    /// ([`MANDATORY_DENY_WRITE`]) — RFC 6996. There is deliberately no switch
+    /// that disables the whole default list at once: an exception entry uses
+    /// the same matching rules as a guardrail entry and re-permits only the
+    /// named file or subtree for writes; every sibling default entry stays
+    /// enforced. Exceptions never relax operator-supplied `deny_write`
+    /// entries (those are absolute) and never weaken `deny_read`. A
+    /// non-empty list emits a visible WARN at policy construction.
+    #[serde(default)]
+    pub guardrail_exceptions: Vec<String>,
+}
+
+/// Default `allow_write` roots used when `SandboxPolicyConfig.allow_write` is
+/// omitted (`None`): workspace root (`.`, resolved relative to the effective
+/// workspace) plus `/tmp` scratch space for OS-sandbox bind-mount needs.
+pub const DEFAULT_ALLOW_WRITE: &[&str] = &[".", "/tmp"];
+
+/// Default `deny_write` guardrail entries merged into the resolved policy
+/// regardless of whether `deny_write` was configured (RFC 6996: there is no
+/// switch that disables the whole list; relaxation is per-entry via
+/// `SandboxPolicyConfig::guardrail_exceptions`). Covers shell configs, git
+/// hooks, and other files an agent should never be able to rewrite even with
+/// broad write access. Directory entries (trailing `/`) cover the directory
+/// and all its descendants; a bare entry matches that file name at any depth
+/// under a covered root.
+pub const MANDATORY_DENY_WRITE: &[&str] = &[
+    ".bashrc",
+    ".bash_profile",
+    ".zshrc",
+    ".zprofile",
+    ".profile",
+    ".gitconfig",
+    ".gitmodules",
+    ".git/hooks/",
+    ".git/config",
+    ".env",
+    ".mcp.json",
+    ".claude/agents/",
+    ".vscode/",
+    ".idea/",
+    // ZeroClaw's own control surfaces (RFC 6996 closing record — the addition
+    // was pre-approved inside the accepted rollout): install config, the
+    // install secret key, provider auth profiles, per-agent identity/SOP
+    // files, and the install-shared skill bundles. An agent must not be able
+    // to rewrite any of these even with broad write access. Per-agent skills
+    // under an agent's own workspace are deliberately NOT listed — the
+    // skill_manage tool owns that surface by design.
+    "config.toml",
+    ".secret_key",
+    "auth-profiles.json",
+    "IDENTITY.md",
+    "SOUL.md",
+    "shared/skills/",
+];
+
 /// Named risk/autonomy profile (`[risk_profiles.<alias>]`).
 ///
 /// Unified policy surface. Agents reference a profile by alias and the
@@ -16687,10 +17621,22 @@ pub struct RiskProfileConfig {
     /// Autonomy level applied to this profile. Default: `supervised`.
     pub level: AutonomyLevel,
     /// Restrict filesystem access to workspace-relative paths. Default: `false`.
+    /// Compatibility field: `workspace_only = true` scopes the IMPLICIT workspace
+    /// read and write grants (preserving the legacy behavior); it does not
+    /// override the canonical `sandbox_policy` lists. An explicit canonical
+    /// `sandbox_policy.allow_write` (including an explicit empty list) is
+    /// authoritative regardless of `workspace_only` — name `"."` in the list to
+    /// keep the workspace writable — and an explicit `sandbox_policy.allow_read`
+    /// is authoritative the same way. `deny_read` and `deny_write` always win
+    /// over any workspace-scoped grant, including the workspace grant itself.
+    /// At `Full` autonomy `workspace_only` is always treated as `false`, with
+    /// `deny_read` still enforced. Prefer `sandbox_policy` for new configs.
     pub workspace_only: bool,
     /// Allowlist of executable names for shell execution.
     pub allowed_commands: Vec<String>,
-    /// Explicit path denylist.
+    /// Explicit path denylist applied at the application layer.
+    /// Compatibility field: the runtime resolver maps this into `sandbox_policy.deny_read`.
+    /// Prefer `sandbox_policy.deny_read` for new configs.
     pub forbidden_paths: Vec<String>,
     /// Require approval for medium-risk operations.
     pub require_approval_for_medium_risk: bool,
@@ -16717,6 +17663,9 @@ pub struct RiskProfileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_prompt_approval: Option<SessionPromptApproval>,
     /// Extra directory roots the agent may access.
+    /// Compatibility field: the runtime resolver maps this into `sandbox_policy.allow_read`
+    /// and `sandbox_policy.allow_write`. Prefer `sandbox_policy.allow_read` / `allow_write`
+    /// for new configs.
     #[serde(alias = "allowed_path", alias = "allowed_paths")]
     pub allowed_roots: Vec<String>,
     /// Whether agents using this profile may initiate delegation. Defaults to
@@ -16787,6 +17736,17 @@ pub struct RiskProfileConfig {
     pub sandbox_backend: Option<String>,
     /// Extra arguments forwarded to firejail when sandbox_backend = "firejail".
     pub firejail_args: Vec<String>,
+    /// OS-level sandbox filesystem and network policy. Canonical model.
+    /// `forbidden_paths`, `allowed_roots`, and `workspace_only` are compatibility
+    /// inputs translated into this struct by `SandboxPolicy::from_risk_profile`.
+    ///
+    /// `#[nested]` is required for the `Configurable` tree to descend into the
+    /// struct: without it the property tree exposes only the object root, so
+    /// `zeroclaw config get/set`, the config API, and environment overrides
+    /// cannot reach `deny_read`, `allow_write`, or any other leaf.
+    #[serde(default)]
+    #[nested]
+    pub sandbox_policy: SandboxPolicyConfig,
     /// Container image the docker sandbox runs commands in when
     /// `sandbox_backend = "docker"`. `None` inherits the built-in default.
     /// Set this to pin a digest or a specific tag so the sandbox stops
@@ -16826,6 +17786,7 @@ impl Default for RiskProfileConfig {
             sandbox_enabled: None,
             sandbox_backend: None,
             firejail_args: Vec::new(),
+            sandbox_policy: SandboxPolicyConfig::default(),
             sandbox_image: None,
         }
     }
@@ -18170,6 +19131,10 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub linq: HashMap<String, LinqConfig>,
+    /// Sendblue iMessage/SMS channel instances (`[channels.sendblue.<alias>]`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub sendblue: HashMap<String, SendblueConfig>,
     /// Nextcloud Talk bot channel instances (`[channels.nextcloud_talk.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -18319,6 +19284,12 @@ pub struct ChannelsConfig {
     /// not forwarded as individual channel messages. Default: `false`.
     #[serde(default = "default_false")]
     pub show_tool_calls: bool,
+    /// Controls the tool-round progress status and per-tool start/completion
+    /// progress emitted into streaming channel drafts and CLI streaming.
+    /// Applies globally to orchestrated channels and CLI streaming, and is
+    /// read from live config at turn start.
+    #[serde(default)]
+    pub tool_status_mode: ToolStatusMode,
     /// Periodic plain-text liveness notices during channel turns. Zero disables
     /// them (default). Nonzero values are clamped to 15..3600 seconds. Notices
     /// contain no tool arguments, model reasoning or completion claims.
@@ -18468,6 +19439,13 @@ impl ChannelsConfig {
                 name: "Linq",
                 desc: "iMessage/RCS/SMS via Linq API",
                 configured: !self.linq.is_empty(),
+            },
+            ChannelInfo {
+                kind: "sendblue",
+                config_key: "sendblue",
+                name: "Sendblue",
+                desc: "iMessage/SMS via Sendblue API",
+                configured: !self.sendblue.is_empty(),
             },
             ChannelInfo {
                 kind: "nextcloud",
@@ -18702,6 +19680,7 @@ impl ChannelsConfig {
             "signal" => excluded!(signal),
             "whatsapp" => excluded!(whatsapp),
             "linq" => excluded!(linq),
+            "sendblue" => excluded!(sendblue),
             "nextcloud_talk" => excluded!(nextcloud_talk),
             "email" => excluded!(email),
             "gmail_push" => excluded!(gmail_push),
@@ -18748,6 +19727,7 @@ impl ChannelsConfig {
             || self.signal.values().any(|c| c.enabled)
             || self.whatsapp.values().any(|c| c.enabled)
             || self.linq.values().any(|c| c.enabled)
+            || self.sendblue.values().any(|c| c.enabled)
             || self.nextcloud_talk.values().any(|c| c.enabled)
             || self.email.values().any(|c| c.enabled)
             || self.gmail_push.values().any(|c| c.enabled)
@@ -18781,7 +19761,7 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 36] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 37] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
@@ -18795,6 +19775,7 @@ impl ChannelsConfig {
             ("signal", !self.signal.is_empty(), true),
             ("whatsapp", !self.whatsapp.is_empty(), true),
             ("linq", !self.linq.is_empty(), true),
+            ("sendblue", !self.sendblue.is_empty(), true),
             ("nextcloud_talk", !self.nextcloud_talk.is_empty(), true),
             ("email", !self.email.is_empty(), true),
             ("gmail_push", !self.gmail_push.is_empty(), true),
@@ -18894,6 +19875,7 @@ impl Default for ChannelsConfig {
             signal: HashMap::new(),
             whatsapp: HashMap::new(),
             linq: HashMap::new(),
+            sendblue: HashMap::new(),
             nextcloud_talk: HashMap::new(),
             email: HashMap::new(),
             gmail_push: HashMap::new(),
@@ -18927,6 +19909,7 @@ impl Default for ChannelsConfig {
             ack_reaction_done: default_ack_reaction_done(),
             ack_reaction_error: default_ack_reaction_error(),
             show_tool_calls: false,
+            tool_status_mode: ToolStatusMode::default(),
             message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -19043,6 +20026,23 @@ pub enum StreamReasoningMode {
     Status,
     /// Emit raw provider reasoning text into the Matrix progress draft.
     Full,
+}
+
+/// What the runtime emits as the tool-round progress status on streaming
+/// channel drafts after the model requests tool calls.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ToolStatusMode {
+    /// Emit the legacy tool-round summary with tool-call count and duration.
+    Detailed,
+    /// Emit the liveness-only thinking status line (default).
+    #[default]
+    Thinking,
+    /// Emit nothing for the tool-round status or per-tool progress lines.
+    Off,
 }
 
 /// Base policy for Matrix single-message tool argument progress.
@@ -19421,6 +20421,16 @@ pub struct TelegramConfig {
     /// Recording passive messages requires `mention_only = true`: with the
     /// default `mention_only = false` the bot already answers every
     /// authorized group message, so no unaddressed message is left to record.
+    ///
+    /// With transcription enabled, eligible unaddressed Telegram voice notes
+    /// and audio file messages are downloaded and sent to the configured
+    /// transcription service, which may be remote. Their transcripts enter
+    /// the shared group/topic history and can inform later addressed turns.
+    /// Existing configurations with both settings enabled will process these
+    /// recordings without another config change. Sender/chat authorization
+    /// and transcription limits still apply. Passive recordings never trigger
+    /// a reply, transcript echo, or failure notice. Unaddressed photos,
+    /// documents, and media groups remain skipped.
     ///
     /// Shared history is not gated that way. Enabling this flag puts every
     /// group/topic message on one shared session, the way
@@ -20634,6 +21644,21 @@ pub struct MatrixConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub interrupt_on_new_message: bool,
+    /// Optional Matrix user ID of the operator to notify when an inbound
+    /// message is turned away by the sender allowlist (e.g.
+    /// `"@operator:example.org"`). When set, the channel delivers a short
+    /// heads-up DM naming the sender, the source room, and a bounded preview
+    /// of the turned-away message, plus an authorization hint. The sender
+    /// allowlist runs before room and mention filtering. Blank values behave
+    /// as unset. Restart or rebuild the Matrix listener to apply changes.
+    /// Unlike the Telegram owner notice there is no sender-echo guard:
+    /// Matrix sends no public stub to the turned-away sender, so the notice
+    /// is the only signal: an operator testing from an unauthorized MXID
+    /// still receives it. Notices are limited to one per (sender, room) pair
+    /// and one in total per alias every five minutes.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub owner_user_id: Option<String>,
     /// Streaming mode for progressive response delivery.
     /// `"off"` (default): single final message. `"partial"`: edit-in-place draft.
     /// `"single_message"`: progress draft plus separate final message.
@@ -21386,6 +22411,111 @@ impl ChannelConfig for LinqConfig {
     }
 }
 
+/// Sendblue iMessage/SMS configuration (polling or webhook receive, REST send).
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "channels.sendblue"]
+pub struct SendblueConfig {
+    /// Whether this channel is active. The runtime only loads channels whose
+    /// `enabled = true`. Default: `false` so an operator who pastes a partial
+    /// `[channels.<type>.<alias>]` block doesn't accidentally bring a channel
+    /// live before the rest of its config is filled in.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub enabled: bool,
+    /// Sendblue API key ID, sent as the `sb-api-key-id` header.
+    #[secret]
+    #[tab(Connection)]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    #[serde(default)]
+    pub api_key_id: String,
+    /// Sendblue API secret key, sent as the `sb-api-secret-key` header.
+    #[secret]
+    #[tab(Connection)]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    #[serde(default)]
+    pub api_secret_key: String,
+    /// Sendblue phone number to send from (E.164 format).
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub from_number: String,
+    /// Shared secret for inbound webhooks, configured on both ends.
+    ///
+    /// Required to receive webhooks. A delivery carrying
+    /// `X-Sendblue-Signature` is verified as an HMAC over the raw body with a
+    /// five-minute freshness window; otherwise the gateway compares the
+    /// `sb-signing-secret` echo that message webhooks send. With no secret
+    /// configured the gateway refuses inbound requests with `401` rather than
+    /// accepting them unauthenticated.
+    ///
+    /// The echo is not bound to the request body, so a captured header can be
+    /// replayed with forged content. Terminate the endpoint over TLS.
+    #[serde(default)]
+    #[secret]
+    #[tab(Connection)]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub signing_secret: Option<String>,
+    /// Seconds between polls of Sendblue's message list. Values below 5 are
+    /// clamped to 5. Set to `0` to disable polling and receive only through the
+    /// gateway's `/sendblue` webhook route. Default: `15`.
+    ///
+    /// Polling is the default because it needs nothing but the API credentials
+    /// — no publicly reachable endpoint, and none of the replay exposure that
+    /// comes with the webhook secret echo.
+    #[tab(Advanced)]
+    #[serde(default = "default_sendblue_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+    /// Mark a conversation read once an inbound message is accepted, so the
+    /// sender sees it landed while the agent is still composing. Default:
+    /// `false`.
+    ///
+    /// Off by default because Sendblue gates the endpoint per account: their
+    /// engineering team has to enable read receipts before
+    /// `POST /api/mark-read` will serve your line. Receipts are also
+    /// best-effort and iMessage/RCS only, since SMS carries no read state.
+    ///
+    /// Sendblue can do the same thing server-side with its account-level
+    /// auto-mark-read setting, which needs no configuration here.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub read_receipts: bool,
+
+    /// When true, a newer message from the same sender cancels the in-flight
+    /// request and starts a fresh response with preserved history.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub interrupt_on_new_message: bool,
+
+    /// Tools excluded from this channel's tool spec. When set, these tools
+    /// are not exposed to the model when responding via this channel.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub excluded_tools: Vec<String>,
+}
+
+fn default_sendblue_poll_interval_secs() -> u64 {
+    15
+}
+
+impl Default for SendblueConfig {
+    /// Derived from the serde defaults rather than restated, so
+    /// `SendblueConfig::default()` and a deserialized empty table cannot drift
+    /// apart on `poll_interval_secs`.
+    fn default() -> Self {
+        serde_json::from_str("{}")
+            .expect("every SendblueConfig field declares a serde default or is Option")
+    }
+}
+
+impl ChannelConfig for SendblueConfig {
+    fn name() -> &'static str {
+        "Sendblue"
+    }
+    fn desc() -> &'static str {
+        "iMessage/SMS via Sendblue API"
+    }
+}
+
 /// Nextcloud Talk bot configuration (webhook receive + signed bot send API).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -21992,6 +23122,78 @@ fn broad_root_names_match<'a>(root_names: impl Iterator<Item = &'a str>, names: 
             .all(|(root_name, name)| *root_name == "*" || root_name.eq_ignore_ascii_case(name))
 }
 
+/// WSL DrvFs mounts look like `/mnt/c`. Watching one is as broad as watching a
+/// Windows drive root; named bind mounts such as `/mnt/inbox` stay allowed.
+fn filesystem_path_is_drvfs_mnt_letter(path: &str) -> bool {
+    if !path.starts_with('/') {
+        return false;
+    }
+    // Normalize the whole absolute spelling before recognizing /mnt/<drive>:
+    // dot/parent segments can appear before /mnt as well as after it.
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                let _ = parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    matches!(
+        parts.as_slice(),
+        ["mnt", letter]
+            if letter.len() == 1 && letter.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+    )
+}
+
+#[cfg(test)]
+mod filesystem_path_drvfs_tests {
+    use super::{FilesystemConfig, filesystem_path_is_drvfs_mnt_letter};
+
+    #[test]
+    fn normalizes_equivalent_spellings() {
+        assert!(filesystem_path_is_drvfs_mnt_letter("/mnt/c"));
+        assert!(filesystem_path_is_drvfs_mnt_letter("/mnt/c/"));
+        assert!(filesystem_path_is_drvfs_mnt_letter("/mnt/./c"));
+        assert!(filesystem_path_is_drvfs_mnt_letter("/mnt//c"));
+        assert!(filesystem_path_is_drvfs_mnt_letter("/mnt/c/."));
+        assert!(filesystem_path_is_drvfs_mnt_letter("/mnt/./c/."));
+        assert!(!filesystem_path_is_drvfs_mnt_letter("/mnt/c/Users"));
+        assert!(!filesystem_path_is_drvfs_mnt_letter("/mnt"));
+        assert!(!filesystem_path_is_drvfs_mnt_letter("/media/c"));
+    }
+
+    #[test]
+    fn a_resolved_wsl_drive_mount_is_refused_like_a_configured_one() {
+        let config = FilesystemConfig {
+            paths: vec!["/srv/inbox".to_string()],
+            ..FilesystemConfig::default()
+        };
+        // A link that resolves into a DrvFs mount is still a drive watch.
+        let err = config
+            .ensure_resolved_path_is_not_broad("/srv/inbox", std::path::Path::new("/mnt/c"))
+            .expect_err("a resolved /mnt/c must be refused");
+        assert!(
+            err.to_string().contains("WSL drive mount"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            config
+                .ensure_resolved_path_is_not_broad(
+                    "/srv/inbox",
+                    std::path::Path::new("/mnt/c/projects")
+                )
+                .is_ok()
+        );
+        assert!(
+            config
+                .ensure_resolved_path_is_not_broad("/srv/inbox", std::path::Path::new("/srv/inbox"))
+                .is_ok()
+        );
+    }
+}
+
 impl FilesystemConfig {
     /// Validate the filesystem listener configuration. This reads each path
     /// as written; [`Self::validate_resolved_path`] also checks where a path
@@ -22004,6 +23206,11 @@ impl FilesystemConfig {
             if !self.allow_broad_roots && is_filesystem_broad_root(path) {
                 anyhow::bail!(
                     "path '{path}' is a broad system root; set allow_broad_roots = true to watch it"
+                );
+            }
+            if !self.allow_broad_roots && filesystem_path_is_drvfs_mnt_letter(path) {
+                anyhow::bail!(
+                    "path '{path}' is a WSL drive mount; set allow_broad_roots = true to watch it"
                 );
             }
         }
@@ -22034,9 +23241,27 @@ impl FilesystemConfig {
             Ok(resolved) => resolved,
             Err(err) => anyhow::bail!("path '{path}' cannot be resolved: {err}"),
         };
-        if is_filesystem_broad_root(&resolved.to_string_lossy()) {
+        self.ensure_resolved_path_is_not_broad(path, &resolved)
+    }
+
+    /// The resolved spelling has to pass the same broad-root rules as the
+    /// configured one, or a link such as `/srv/inbox -> /mnt/c` would be
+    /// watched as if it were a narrow path.
+    fn ensure_resolved_path_is_not_broad(
+        &self,
+        path: &str,
+        resolved: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        let resolved_text = resolved.to_string_lossy();
+        if is_filesystem_broad_root(&resolved_text) {
             anyhow::bail!(
                 "path '{path}' resolves to broad system root '{}'; set allow_broad_roots = true to watch it",
+                resolved.display()
+            );
+        }
+        if filesystem_path_is_drvfs_mnt_letter(&resolved_text) {
+            anyhow::bail!(
+                "path '{path}' resolves to WSL drive mount '{}'; set allow_broad_roots = true to watch it",
                 resolved.display()
             );
         }
@@ -22506,6 +23731,25 @@ pub struct LarkConfig {
     #[tab(Behavior)]
     #[serde(default = "default_draft_update_interval_ms")]
     pub draft_update_interval_ms: u64,
+
+    /// Optional maximum inbound image download size in bytes. When `None`,
+    /// defaults to 10 MiB (`10 * 1024 * 1024`). Must be greater than zero.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub max_image_bytes: Option<usize>,
+
+    /// Optional maximum inbound non-image file download/inline size in bytes.
+    /// When `None`, defaults to 512 KiB (`512 * 1024`). Must be greater than
+    /// zero.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub max_file_bytes: Option<usize>,
+
+    /// Optional maximum inbound audio download size in bytes. When `None`,
+    /// defaults to 25 MiB (`25 * 1024 * 1024`). Must be greater than zero.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub max_audio_bytes: Option<u64>,
 }
 
 impl Default for LarkConfig {
@@ -22713,6 +23957,13 @@ pub struct SecurityConfig {
     /// `[users.<name>].uid` or present a credential.
     #[serde(default = "default_true")]
     pub trust_daemon_uid: bool,
+
+    /// Local password verification against `[users.<name>].password_hash`.
+    /// See `[security.password_auth]`.
+    #[serde(default)]
+    #[nested]
+    pub password_auth: PasswordAuthConfig,
+
     /// Audit logging configuration
     #[serde(default)]
     #[nested]
@@ -22745,6 +23996,7 @@ impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
             trust_daemon_uid: default_true(),
+            password_auth: PasswordAuthConfig::default(),
             audit: AuditConfig::default(),
             leak_detection: LeakDetectionConfig::default(),
             otp: OtpConfig::default(),
@@ -22799,6 +24051,23 @@ impl Default for LeakDetectionConfig {
             high_entropy_tokens: default_leak_detection_high_entropy_tokens(),
         }
     }
+}
+
+/// Local password verification (`[security.password_auth]`).
+///
+/// Off by default. While it is off, `[users.<name>].password_hash` values
+/// are still validated, but no auth provider accepts a password.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "security.password_auth"]
+#[serde(default)]
+pub struct PasswordAuthConfig {
+    /// Register the `password` auth provider, which checks a roster
+    /// entry's name and password against its `password_hash`. Requires
+    /// `gateway.require_pairing`: the provider stays unregistered while
+    /// pairing is off. Default: false.
+    #[credential_class = "public_value"]
+    pub enabled: bool,
 }
 
 /// WebAuthn / FIDO2 hardware key authentication configuration (`[security.webauthn]`).
@@ -26975,6 +28244,9 @@ impl Config {
         for (alias, wa) in &self.channels.whatsapp {
             warnings.extend(validate_whatsapp_semantics(alias, wa));
         }
+        for (alias, sb) in &self.channels.sendblue {
+            warnings.extend(validate_sendblue_semantics(alias, sb));
+        }
         for (alias, em) in &self.channels.email {
             warnings.extend(validate_email_smtp_semantics(alias, em));
         }
@@ -27720,6 +28992,369 @@ impl Config {
                 format!("peer_groups.{group_name}.channel"),
             ));
         }
+
+        // A route for a peer the same group ignores can never be used: an
+        // ignored peer is not routable. Keep it loadable but say so.
+        let mut group_names: Vec<&String> = self.peer_groups.keys().collect();
+        group_names.sort();
+        for group_name in group_names {
+            let group = &self.peer_groups[group_name];
+            let ignored: std::collections::HashSet<String> = group
+                .ignore
+                .iter()
+                .map(|entry| entry.as_str().trim().trim_start_matches('@').to_lowercase())
+                .collect();
+            let mut route_keys: Vec<&String> = group.routes.keys().collect();
+            route_keys.sort();
+            for key in route_keys {
+                let peer = key.trim().trim_start_matches('@').to_lowercase();
+                if ignored.contains("*") || ignored.contains(&peer) {
+                    warnings.push(crate::validation_warnings::ValidationWarning::new(
+                        "peer_group_route_ignored",
+                        format!(
+                            "peer_groups.{group_name}.routes.{key} is unused: peer_groups.{group_name}.ignore covers {key:?}, and an ignored peer is not routable"
+                        ),
+                        format!("peer_groups.{group_name}.routes.{key}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Validate one configured agent without requiring unrelated agents to be complete.
+    pub fn validate_agent(&self, alias: &str) -> Result<()> {
+        let Some(agent) = self.agents.get(alias) else {
+            validation_bail!(
+                DanglingReference,
+                format!("agents.{alias}"),
+                "agents.{alias} is not configured",
+            );
+        };
+
+        // model_provider: mandatory, dotted `<type>.<inner>` ref into
+        // model_providers.<type>.<inner>.
+        let mp = agent.model_provider.trim();
+        if mp.is_empty() {
+            validation_bail!(
+                RequiredFieldEmpty,
+                format!("agents.{alias}.model_provider"),
+                "agents.{alias}.model_provider must reference a configured model model_provider (e.g. \"anthropic.default\")",
+            );
+        }
+        match mp.split_once('.') {
+            Some((ty, inner)) if !ty.is_empty() && !inner.is_empty() => {
+                if !crate::providers::ModelProviders::slot_names().contains(&ty) {
+                    validation_bail!(
+                        DanglingReference,
+                        format!("agents.{alias}.model_provider"),
+                        "agents.{alias}.model_provider = {mp:?} but {ty:?} is not a known provider family; check [providers.models.<family>.<alias>] in config.toml (valid families: `zeroclaw providers`)",
+                    );
+                }
+                let exists = self
+                    .get_map_keys(&format!("providers.models.{ty}"))
+                    .is_some_and(|keys| keys.iter().any(|k| k == inner));
+                if !exists {
+                    validation_bail!(
+                        DanglingReference,
+                        format!("agents.{alias}.model_provider"),
+                        "agents.{alias}.model_provider = {mp:?} but [providers.models.{ty}.{inner}] is not configured",
+                    );
+                }
+            }
+            _ => validation_bail!(
+                InvalidFormat,
+                format!("agents.{alias}.model_provider"),
+                "agents.{alias}.model_provider must be dotted form `<type>.<alias>` (got {mp:?})",
+            ),
+        }
+
+        self.validate_agent_channels(alias, &agent.channels)?;
+
+        // Per-agent provider refs that resolve into the typed provider
+        // sections. Empty = no preference for that category (no TTS / no
+        // STT for this agent), which is valid — for STT,
+        // `[transcription].default_provider` is the deployment-wide
+        // fallback then. Non-empty values must match a configured
+        // `[providers.<category>.<type>.<alias>]`
+        // entry, fail loud with the dangling ref otherwise.
+        // there is no global default for the other categories — every
+        // consumer either picks a configured alias or opts out entirely.
+        let typed_provider_refs: &[(&str, &str, &str)] = &[
+            ("providers.tts", "tts_provider", agent.tts_provider.trim()),
+            (
+                "providers.transcription",
+                "transcription_provider",
+                agent.transcription_provider.trim(),
+            ),
+            // New field:
+            (
+                "providers.models",
+                "classifier_provider",
+                agent.classifier_provider.trim(),
+            ),
+            // Agent-level context-compression summarizer override.
+            (
+                "providers.models",
+                "summary_provider",
+                agent.summary_provider.trim(),
+            ),
+        ];
+        for (section_prefix, field, value) in typed_provider_refs {
+            if value.is_empty() {
+                continue;
+            }
+            match value.split_once('.') {
+                Some((ty, inner)) if !ty.is_empty() && !inner.is_empty() => {
+                    let exists = self
+                        .get_map_keys(&format!("{section_prefix}.{ty}"))
+                        .is_some_and(|keys| keys.iter().any(|k| k == inner));
+                    if !exists {
+                        validation_bail!(
+                            DanglingReference,
+                            format!("agents.{alias}.{field}"),
+                            "agents.{alias}.{field} = {value:?} but {section_prefix}.{ty}.{inner} is not configured",
+                        );
+                    }
+                }
+                _ => validation_bail!(
+                    InvalidFormat,
+                    format!("agents.{alias}.{field}"),
+                    "agents.{alias}.{field} must be dotted form `<type>.<alias>` (got {value:?})",
+                ),
+            }
+        }
+
+        // Bare-alias bundle refs. Tuple is (kebab section path, kebab
+        // agent field name, value list). Both names use the schema's
+        // kebab form: section name matches what `get_map_keys` expects
+        // (macro converts snake→kebab via `snake_to_kebab` per
+        // crates/zeroclaw-macros/src/lib.rs:1056); field name matches
+        // what `prop_fields()` emits, so DanglingReference paths bind
+        // directly to the right inline error in the dashboard form.
+        let bare_multi: &[(&str, &str, &[String])] = &[
+            ("skill_bundles", "skill_bundles", &agent.skill_bundles),
+            (
+                "knowledge_bundles",
+                "knowledge_bundles",
+                &agent.knowledge_bundles,
+            ),
+            ("mcp_bundles", "mcp_bundles", &agent.mcp_bundles),
+        ];
+        for (section, field, values) in bare_multi {
+            for (i, key) in values.iter().enumerate() {
+                let trimmed = key.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let exists = self
+                    .get_map_keys(section)
+                    .is_some_and(|keys| keys.iter().any(|k| k == trimmed));
+                if !exists {
+                    validation_bail!(
+                        DanglingReference,
+                        format!("agents.{alias}.{field}[{i}]"),
+                        "agents.{alias}.{field}[{i}] = {trimmed:?} but {section}.{trimmed} is not configured",
+                    );
+                }
+            }
+        }
+        let bare_single: &[(&str, &str, &str)] = &[
+            ("risk_profiles", "risk_profile", agent.risk_profile.as_str()),
+            (
+                "runtime_profiles",
+                "runtime_profile",
+                agent.runtime_profile.as_str(),
+            ),
+        ];
+        for (section, field, raw) in bare_single {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let exists = self
+                .get_map_keys(section)
+                .is_some_and(|keys| keys.iter().any(|k| k == trimmed));
+            if !exists {
+                validation_bail!(
+                    DanglingReference,
+                    format!("agents.{alias}.{field}"),
+                    "agents.{alias}.{field} = {trimmed:?} but {section}.{trimmed} is not configured",
+                );
+            }
+        }
+
+        // risk_profile is mandatory for enabled agents — there is no
+        // global fallback, so an enabled agent with no profile can't
+        // gate its actions. Run this check last so the more specific
+        // dangling/format errors above surface first.
+        if agent.enabled && agent.risk_profile.trim().is_empty() {
+            validation_bail!(
+                RequiredFieldEmpty,
+                format!("agents.{alias}.risk_profile"),
+                "agents.{alias}.risk_profile must reference a configured [risk_profiles.<alias>] entry",
+            );
+        }
+
+        // delegates: explicit roster entries must point at OTHER
+        // configured agents, never self. Cross-profile targets are
+        // permitted (they run under the target's own policy), so no
+        // profile match is required here.
+        let mut seen_delegates: std::collections::BTreeSet<&str> =
+            std::collections::BTreeSet::new();
+        for (i, target) in agent.delegates.iter().enumerate() {
+            let target_str = target.agent().trim();
+            if target_str.is_empty() {
+                validation_bail!(
+                    RequiredFieldEmpty,
+                    format!("agents.{alias}.delegates[{i}].agent"),
+                    "agents.{alias}.delegates[{i}].agent is empty; remove it or name a configured agent",
+                );
+            }
+            if target_str == alias {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("agents.{alias}.delegates[{i}].agent"),
+                    "agents.{alias}.delegates[{i}].agent = {target_str:?} names this agent itself; an agent cannot delegate to itself",
+                );
+            }
+            if !self.agents.contains_key(target_str) {
+                validation_bail!(
+                    DanglingReference,
+                    format!("agents.{alias}.delegates[{i}].agent"),
+                    "agents.{alias}.delegates[{i}].agent = {target_str:?} but agents.{target_str} is not configured",
+                );
+            }
+            if !seen_delegates.insert(target_str) {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("agents.{alias}.delegates[{i}].agent"),
+                    "agents.{alias}.delegates[{i}].agent = {target_str:?} duplicates an earlier delegate target",
+                );
+            }
+        }
+
+        // workspace.access: keys must point at OTHER agents, never
+        // self, and every target must be a configured agent.
+        for (target, mode) in &agent.workspace.access {
+            let target_str = target.as_str();
+            if target_str == alias {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("agents.{alias}.workspace.access.{target_str}"),
+                    "agents.{alias}.workspace.access.{target_str} = {mode:?} but {target_str} is this agent itself; an agent always has full access to its own workspace, so self-references in the cross-agent allowlist are not permitted",
+                );
+            }
+            if !self.agents.contains_key(target_str) {
+                validation_bail!(
+                    DanglingReference,
+                    format!("agents.{alias}.workspace.access.{target_str}"),
+                    "agents.{alias}.workspace.access.{target_str} = {mode:?} but agents.{target_str} is not configured",
+                );
+            }
+        }
+
+        // workspace.read_memory_from: every grant must name a configured
+        // agent, use the same MemoryBackendKind as the declaring agent,
+        // and appear at most once. Legacy string grants are unrestricted;
+        // structured grants may carry an exact category allowlist. An
+        // explicitly empty category list is invalid rather than silently
+        // becoming unrestricted. Mismatched backends fail at config load
+        // rather than producing a runtime error when the per-agent memory
+        // plumbing consumes the allowlist.
+        let agent_backend = agent.memory.backend;
+        let mut seen_memory_grants: std::collections::BTreeSet<&str> =
+            std::collections::BTreeSet::new();
+        for (i, target) in agent.workspace.read_memory_from.iter().enumerate() {
+            let target_str = target.as_str();
+            if target
+                .categories()
+                .is_some_and(|categories| categories.is_empty())
+            {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("agents.{alias}.workspace.read_memory_from[{i}].categories"),
+                    "agents.{alias}.workspace.read_memory_from[{i}].categories must contain at least one category when present",
+                );
+            }
+            if !seen_memory_grants.insert(target_str) {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("agents.{alias}.workspace.read_memory_from[{i}].agent"),
+                    "agents.{alias}.workspace.read_memory_from[{i}].agent = {target_str:?} duplicates an earlier memory grant; combine categories into one grant",
+                );
+            }
+            if target_str == alias {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("agents.{alias}.workspace.read_memory_from[{i}]"),
+                    "agents.{alias}.workspace.read_memory_from[{i}] = {target_str:?} but {target_str} is this agent itself; an agent always sees its own memory rows, so self-references in the cross-agent allowlist are not permitted",
+                );
+            }
+            let Some(target_agent) = self.agents.get(target_str) else {
+                validation_bail!(
+                    DanglingReference,
+                    format!("agents.{alias}.workspace.read_memory_from[{i}]"),
+                    "agents.{alias}.workspace.read_memory_from[{i}] = {target_str:?} but agents.{target_str} is not configured",
+                );
+            };
+            if target.categories().is_some()
+                && matches!(
+                    agent_backend,
+                    crate::multi_agent::MemoryBackendKind::Markdown
+                )
+            {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("agents.{alias}.workspace.read_memory_from[{i}].categories"),
+                    "agents.{alias}.workspace.read_memory_from[{i}] uses a category-scoped grant, but Markdown memory does not preserve per-row categories; use an unrestricted grant or a backend with category attribution",
+                );
+            }
+            if target_agent.memory.backend != agent_backend {
+                let target_backend = target_agent.memory.backend;
+                validation_bail!(
+                    InvalidFormat,
+                    format!("agents.{alias}.workspace.read_memory_from[{i}]"),
+                    "agents.{alias}.workspace.read_memory_from[{i}] points at agents.{target_str} which uses memory backend {target_backend:?}, but agents.{alias} uses {agent_backend:?}; the allowlist must point at same-backend siblings only",
+                );
+            }
+        }
+        self.validate_agent_typed_memory_backend(alias, agent)?;
+        Self::validate_agent_precheck_timeout(alias, agent)?;
+        Ok(())
+    }
+
+    fn validate_agent_typed_memory_backend(
+        &self,
+        alias: &str,
+        agent: &AliasedAgentConfig,
+    ) -> Result<()> {
+        if (self.memory.types.enabled || self.memory.consolidation_extract_facts)
+            && agent.memory.backend != crate::multi_agent::MemoryBackendKind::Sqlite
+        {
+            let flag_path = if self.memory.types.enabled {
+                "memory.types.enabled"
+            } else {
+                "memory.consolidation_extract_facts"
+            };
+            let agent_backend = agent.memory.backend;
+            validation_bail!(
+                InvalidFormat,
+                format!("agents.{alias}.memory.backend") => flag_path,
+                "{flag_path} = true requires every agent on the sqlite memory backend (typed memory storage is SQLite-only), but agents.{alias}.memory.backend = {agent_backend:?}",
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_agent_precheck_timeout(alias: &str, agent: &AliasedAgentConfig) -> Result<()> {
+        if agent.precheck.timeout_secs == 0 {
+            validation_bail!(
+                InvalidNumericRange,
+                format!("agents.{alias}.precheck.timeout_secs"),
+                "agents.{alias}.precheck.timeout_secs must be greater than 0"
+            );
+        }
+        Ok(())
     }
 
     /// Report an enabled section for a tool ZeroClaw no longer ships.
@@ -27769,7 +29404,7 @@ impl Config {
     /// Called after TOML deserialization and env-override application to catch
     /// obviously invalid values early instead of failing at arbitrary runtime points.
     pub fn validate(&self) -> Result<()> {
-        validate_memory_rerank_config(&self.memory)?;
+        validate_memory_rerank_config(&self.memory, &self.security.nat64_prefixes)?;
         self.cost.rates.validate()?;
 
         if self.channels.session_prompts_enabled && self.channels.session_backend != "sqlite" {
@@ -28287,6 +29922,29 @@ impl Config {
                 "transcription.max_audio_bytes must be greater than zero"
             );
         }
+        for (alias, cfg) in &self.channels.lark {
+            if matches!(cfg.max_image_bytes, Some(0)) {
+                validation_bail!(
+                    InvalidNumericRange,
+                    format!("channels.lark.{alias}.max_image_bytes"),
+                    "channels.lark.{alias}.max_image_bytes must be greater than zero"
+                );
+            }
+            if matches!(cfg.max_file_bytes, Some(0)) {
+                validation_bail!(
+                    InvalidNumericRange,
+                    format!("channels.lark.{alias}.max_file_bytes"),
+                    "channels.lark.{alias}.max_file_bytes must be greater than zero"
+                );
+            }
+            if matches!(cfg.max_audio_bytes, Some(0)) {
+                validation_bail!(
+                    InvalidNumericRange,
+                    format!("channels.lark.{alias}.max_audio_bytes"),
+                    "channels.lark.{alias}.max_audio_bytes must be greater than zero"
+                );
+            }
+        }
         if self.channels.max_concurrent_per_channel == 0 {
             validation_bail!(
                 InvalidNumericRange,
@@ -28347,24 +30005,27 @@ impl Config {
                 );
             }
             for (alias, agent) in &self.agents {
-                if agent.memory.backend != crate::multi_agent::MemoryBackendKind::Sqlite {
-                    let agent_backend = agent.memory.backend;
-                    validation_bail!(
-                        InvalidFormat,
-                        format!("agents.{alias}.memory.backend") => flag_path,
-                        "{flag_path} = true requires every agent on the sqlite memory backend (typed memory storage is SQLite-only), but agents.{alias}.memory.backend = {agent_backend:?}",
-                    );
-                }
+                self.validate_agent_typed_memory_backend(alias, agent)?;
             }
         }
         for (alias, agent) in &self.agents {
-            if agent.precheck.timeout_secs == 0 {
+            if let Some(path) = agent.avatar.as_deref().filter(|p| !p.is_empty())
+                && (path.contains([':', '\\', '\0'])
+                    || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+                    || !matches!(
+                        zeroclaw_api::media::image_mime_from_extension(
+                            path.rsplit_once('.').map_or("", |(_, ext)| ext)
+                        ),
+                        Some("image/png" | "image/jpeg" | "image/webp")
+                    ))
+            {
                 validation_bail!(
-                    InvalidNumericRange,
-                    format!("agents.{alias}.precheck.timeout_secs"),
-                    "agents.{alias}.precheck.timeout_secs must be greater than 0"
+                    InvalidFormat,
+                    format!("agents.{alias}.avatar"),
+                    "agents.{alias}.avatar must be a workspace-relative PNG, JPEG or WebP path"
                 );
             }
+            Self::validate_agent_precheck_timeout(alias, agent)?;
         }
         // Heartbeat agent: when heartbeat is enabled, the agent field
         // must name a configured agent.
@@ -28578,12 +30239,25 @@ impl Config {
         if self.wss.enabled
             && self.oidc.is_empty()
             && self.gateway.paired_tokens.is_empty()
+            && self.gateway.paired_token_users.is_empty()
             && !self.gateway.require_pairing
         {
             validation_bail!(
                 ValidationFailed,
                 "wss.enabled",
                 "wss.enabled requires a remote credential path: configure [oidc.<alias>], enable gateway.require_pairing (then pair a device), or keep an existing paired token",
+            );
+        }
+
+        // With pairing off the gateway serves requests that present no
+        // credential at all, so a password could never be what grants
+        // access there; an operator enabling it would believe the dashboard
+        // is protected when it is not.
+        if self.security.password_auth.enabled && !self.gateway.require_pairing {
+            validation_bail!(
+                ValidationFailed,
+                "security.password_auth.enabled",
+                "security.password_auth.enabled requires gateway.require_pairing: with pairing off the gateway accepts requests that carry no credential, so a password would protect nothing",
             );
         }
 
@@ -29428,331 +31102,12 @@ impl Config {
             }
         }
 
-        // Per-agent validation. Mandatory + alias-existence checks live
-        // here so the gateway PATCH path returns structured per-field
-        // errors and the frontend never owns this rule. Sorted iteration
-        // keeps error ordering stable across runs.
+        // Per-agent validation. Sorted iteration keeps whole-config error
+        // ordering stable, while `validate_agent` also supports scoped editors.
         let mut agent_aliases: Vec<&String> = self.agents.keys().collect();
         agent_aliases.sort();
         for alias in agent_aliases {
-            let agent = &self.agents[alias];
-
-            // model_provider: mandatory, dotted `<type>.<inner>` ref into
-            // model_providers.<type>.<inner>.
-            let mp = agent.model_provider.trim();
-            if mp.is_empty() {
-                validation_bail!(
-                    RequiredFieldEmpty,
-                    format!("agents.{alias}.model_provider"),
-                    "agents.{alias}.model_provider must reference a configured model model_provider (e.g. \"anthropic.default\")",
-                );
-            }
-            match mp.split_once('.') {
-                Some((ty, inner)) if !ty.is_empty() && !inner.is_empty() => {
-                    if !crate::providers::ModelProviders::slot_names().contains(&ty) {
-                        validation_bail!(
-                            DanglingReference,
-                            format!("agents.{alias}.model_provider"),
-                            "agents.{alias}.model_provider = {mp:?} but {ty:?} is not a known provider family; check [providers.models.<family>.<alias>] in config.toml (valid families: `zeroclaw providers`)",
-                        );
-                    }
-                    let exists = self
-                        .get_map_keys(&format!("providers.models.{ty}"))
-                        .is_some_and(|keys| keys.iter().any(|k| k == inner));
-                    if !exists {
-                        validation_bail!(
-                            DanglingReference,
-                            format!("agents.{alias}.model_provider"),
-                            "agents.{alias}.model_provider = {mp:?} but [providers.models.{ty}.{inner}] is not configured",
-                        );
-                    }
-                }
-                _ => validation_bail!(
-                    InvalidFormat,
-                    format!("agents.{alias}.model_provider"),
-                    "agents.{alias}.model_provider must be dotted form `<type>.<alias>` (got {mp:?})",
-                ),
-            }
-
-            // channels: each entry is a dotted `<type>.<inner>` ref into
-            // channels.<type>.<inner>. Empty list is valid (delegate-only agent).
-            // Uses the schema-derived `get_map_keys` so new channel types
-            // surface here automatically — no per-type match arm.
-            for (i, ch) in agent.channels.iter().enumerate() {
-                let trimmed = ch.trim();
-                match trimmed.split_once('.') {
-                    Some((ty, inner)) if !ty.is_empty() && !inner.is_empty() => {
-                        // `get_map_keys` stores section names using the raw
-                        // field ident (snake), the same dotted form the
-                        // operator sees in TOML (`gmail_push`, `voice_call`,
-                        // `nextcloud_talk`). Look up verbatim.
-                        let exists = self
-                            .get_map_keys(&format!("channels.{ty}"))
-                            .is_some_and(|keys| keys.iter().any(|k| k == inner));
-                        if !exists {
-                            validation_bail!(
-                                DanglingReference,
-                                format!("agents.{alias}.channels[{i}]"),
-                                "agents.{alias}.channels[{i}] = {trimmed:?} but channels.{ty}.{inner} is not configured",
-                            );
-                        }
-                    }
-                    _ => validation_bail!(
-                        InvalidFormat,
-                        format!("agents.{alias}.channels[{i}]"),
-                        "agents.{alias}.channels[{i}] must be dotted form `<type>.<alias>` (got {trimmed:?})",
-                    ),
-                }
-            }
-
-            // Per-agent provider refs that resolve into the typed provider
-            // sections. Empty = no preference for that category (no TTS / no
-            // STT for this agent), which is valid — for STT,
-            // `[transcription].default_provider` is the deployment-wide
-            // fallback then. Non-empty values must match a configured
-            // `[providers.<category>.<type>.<alias>]`
-            // entry, fail loud with the dangling ref otherwise.
-            // there is no global default for the other categories — every
-            // consumer either picks a configured alias or opts out entirely.
-            let typed_provider_refs: &[(&str, &str, &str)] = &[
-                ("providers.tts", "tts_provider", agent.tts_provider.trim()),
-                (
-                    "providers.transcription",
-                    "transcription_provider",
-                    agent.transcription_provider.trim(),
-                ),
-                // New field:
-                (
-                    "providers.models",
-                    "classifier_provider",
-                    agent.classifier_provider.trim(),
-                ),
-                // Agent-level context-compression summarizer override.
-                (
-                    "providers.models",
-                    "summary_provider",
-                    agent.summary_provider.trim(),
-                ),
-            ];
-            for (section_prefix, field, value) in typed_provider_refs {
-                if value.is_empty() {
-                    continue;
-                }
-                match value.split_once('.') {
-                    Some((ty, inner)) if !ty.is_empty() && !inner.is_empty() => {
-                        let exists = self
-                            .get_map_keys(&format!("{section_prefix}.{ty}"))
-                            .is_some_and(|keys| keys.iter().any(|k| k == inner));
-                        if !exists {
-                            validation_bail!(
-                                DanglingReference,
-                                format!("agents.{alias}.{field}"),
-                                "agents.{alias}.{field} = {value:?} but {section_prefix}.{ty}.{inner} is not configured",
-                            );
-                        }
-                    }
-                    _ => validation_bail!(
-                        InvalidFormat,
-                        format!("agents.{alias}.{field}"),
-                        "agents.{alias}.{field} must be dotted form `<type>.<alias>` (got {value:?})",
-                    ),
-                }
-            }
-
-            // Bare-alias bundle refs. Tuple is (kebab section path, kebab
-            // agent field name, value list). Both names use the schema's
-            // kebab form: section name matches what `get_map_keys` expects
-            // (macro converts snake→kebab via `snake_to_kebab` per
-            // crates/zeroclaw-macros/src/lib.rs:1056); field name matches
-            // what `prop_fields()` emits, so DanglingReference paths bind
-            // directly to the right inline error in the dashboard form.
-            let bare_multi: &[(&str, &str, &[String])] = &[
-                ("skill_bundles", "skill_bundles", &agent.skill_bundles),
-                (
-                    "knowledge_bundles",
-                    "knowledge_bundles",
-                    &agent.knowledge_bundles,
-                ),
-                ("mcp_bundles", "mcp_bundles", &agent.mcp_bundles),
-            ];
-            for (section, field, values) in bare_multi {
-                for (i, key) in values.iter().enumerate() {
-                    let trimmed = key.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let exists = self
-                        .get_map_keys(section)
-                        .is_some_and(|keys| keys.iter().any(|k| k == trimmed));
-                    if !exists {
-                        validation_bail!(
-                            DanglingReference,
-                            format!("agents.{alias}.{field}[{i}]"),
-                            "agents.{alias}.{field}[{i}] = {trimmed:?} but {section}.{trimmed} is not configured",
-                        );
-                    }
-                }
-            }
-            let bare_single: &[(&str, &str, &str)] = &[
-                ("risk_profiles", "risk_profile", agent.risk_profile.as_str()),
-                (
-                    "runtime_profiles",
-                    "runtime_profile",
-                    agent.runtime_profile.as_str(),
-                ),
-            ];
-            for (section, field, raw) in bare_single {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let exists = self
-                    .get_map_keys(section)
-                    .is_some_and(|keys| keys.iter().any(|k| k == trimmed));
-                if !exists {
-                    validation_bail!(
-                        DanglingReference,
-                        format!("agents.{alias}.{field}"),
-                        "agents.{alias}.{field} = {trimmed:?} but {section}.{trimmed} is not configured",
-                    );
-                }
-            }
-
-            // risk_profile is mandatory for enabled agents — there is no
-            // global fallback, so an enabled agent with no profile can't
-            // gate its actions. Run this check last so the more specific
-            // dangling/format errors above surface first.
-            if agent.enabled && agent.risk_profile.trim().is_empty() {
-                validation_bail!(
-                    RequiredFieldEmpty,
-                    format!("agents.{alias}.risk_profile"),
-                    "agents.{alias}.risk_profile must reference a configured [risk_profiles.<alias>] entry",
-                );
-            }
-
-            // delegates: explicit roster entries must point at OTHER
-            // configured agents, never self. Cross-profile targets are
-            // permitted (they run under the target's own policy), so no
-            // profile match is required here.
-            let mut seen_delegates: std::collections::BTreeSet<&str> =
-                std::collections::BTreeSet::new();
-            for (i, target) in agent.delegates.iter().enumerate() {
-                let target_str = target.agent().trim();
-                if target_str.is_empty() {
-                    validation_bail!(
-                        RequiredFieldEmpty,
-                        format!("agents.{alias}.delegates[{i}].agent"),
-                        "agents.{alias}.delegates[{i}].agent is empty; remove it or name a configured agent",
-                    );
-                }
-                if target_str == alias.as_str() {
-                    validation_bail!(
-                        InvalidFormat,
-                        format!("agents.{alias}.delegates[{i}].agent"),
-                        "agents.{alias}.delegates[{i}].agent = {target_str:?} names this agent itself; an agent cannot delegate to itself",
-                    );
-                }
-                if !self.agents.contains_key(target_str) {
-                    validation_bail!(
-                        DanglingReference,
-                        format!("agents.{alias}.delegates[{i}].agent"),
-                        "agents.{alias}.delegates[{i}].agent = {target_str:?} but agents.{target_str} is not configured",
-                    );
-                }
-                if !seen_delegates.insert(target_str) {
-                    validation_bail!(
-                        InvalidFormat,
-                        format!("agents.{alias}.delegates[{i}].agent"),
-                        "agents.{alias}.delegates[{i}].agent = {target_str:?} duplicates an earlier delegate target",
-                    );
-                }
-            }
-
-            // workspace.access: keys must point at OTHER agents, never
-            // self, and every target must be a configured agent.
-            for (target, mode) in &agent.workspace.access {
-                let target_str = target.as_str();
-                if target_str == alias.as_str() {
-                    validation_bail!(
-                        InvalidFormat,
-                        format!("agents.{alias}.workspace.access.{target_str}"),
-                        "agents.{alias}.workspace.access.{target_str} = {mode:?} but {target_str} is this agent itself; an agent always has full access to its own workspace, so self-references in the cross-agent allowlist are not permitted",
-                    );
-                }
-                if !self.agents.contains_key(target_str) {
-                    validation_bail!(
-                        DanglingReference,
-                        format!("agents.{alias}.workspace.access.{target_str}"),
-                        "agents.{alias}.workspace.access.{target_str} = {mode:?} but agents.{target_str} is not configured",
-                    );
-                }
-            }
-
-            // workspace.read_memory_from: every grant must name a configured
-            // agent, use the same MemoryBackendKind as the declaring agent,
-            // and appear at most once. Legacy string grants are unrestricted;
-            // structured grants may carry an exact category allowlist. An
-            // explicitly empty category list is invalid rather than silently
-            // becoming unrestricted. Mismatched backends fail at config load
-            // rather than producing a runtime error when the per-agent memory
-            // plumbing consumes the allowlist.
-            let agent_backend = agent.memory.backend;
-            let mut seen_memory_grants: std::collections::BTreeSet<&str> =
-                std::collections::BTreeSet::new();
-            for (i, target) in agent.workspace.read_memory_from.iter().enumerate() {
-                let target_str = target.as_str();
-                if target
-                    .categories()
-                    .is_some_and(|categories| categories.is_empty())
-                {
-                    validation_bail!(
-                        InvalidFormat,
-                        format!("agents.{alias}.workspace.read_memory_from[{i}].categories"),
-                        "agents.{alias}.workspace.read_memory_from[{i}].categories must contain at least one category when present",
-                    );
-                }
-                if !seen_memory_grants.insert(target_str) {
-                    validation_bail!(
-                        InvalidFormat,
-                        format!("agents.{alias}.workspace.read_memory_from[{i}].agent"),
-                        "agents.{alias}.workspace.read_memory_from[{i}].agent = {target_str:?} duplicates an earlier memory grant; combine categories into one grant",
-                    );
-                }
-                if target_str == alias.as_str() {
-                    validation_bail!(
-                        InvalidFormat,
-                        format!("agents.{alias}.workspace.read_memory_from[{i}]"),
-                        "agents.{alias}.workspace.read_memory_from[{i}] = {target_str:?} but {target_str} is this agent itself; an agent always sees its own memory rows, so self-references in the cross-agent allowlist are not permitted",
-                    );
-                }
-                let Some(target_agent) = self.agents.get(target_str) else {
-                    validation_bail!(
-                        DanglingReference,
-                        format!("agents.{alias}.workspace.read_memory_from[{i}]"),
-                        "agents.{alias}.workspace.read_memory_from[{i}] = {target_str:?} but agents.{target_str} is not configured",
-                    );
-                };
-                if target.categories().is_some()
-                    && matches!(
-                        agent_backend,
-                        crate::multi_agent::MemoryBackendKind::Markdown
-                    )
-                {
-                    validation_bail!(
-                        InvalidFormat,
-                        format!("agents.{alias}.workspace.read_memory_from[{i}].categories"),
-                        "agents.{alias}.workspace.read_memory_from[{i}] uses a category-scoped grant, but Markdown memory does not preserve per-row categories; use an unrestricted grant or a backend with category attribution",
-                    );
-                }
-                if target_agent.memory.backend != agent_backend {
-                    let target_backend = target_agent.memory.backend;
-                    validation_bail!(
-                        InvalidFormat,
-                        format!("agents.{alias}.workspace.read_memory_from[{i}]"),
-                        "agents.{alias}.workspace.read_memory_from[{i}] points at agents.{target_str} which uses memory backend {target_backend:?}, but agents.{alias} uses {agent_backend:?}; the allowlist must point at same-backend siblings only",
-                    );
-                }
-            }
+            self.validate_agent(alias)?;
         }
 
         // Peer groups: every member alias must exist as a configured
@@ -29842,6 +31197,50 @@ impl Config {
                         InvalidFormat,
                         format!("peer_groups.{group_name}.agents[{i}]"),
                         "peer_groups.{group_name}.agents[{i}] = {member_str:?} but agents.{member_str}.channels has no {needs_msg}",
+                    );
+                }
+            }
+            // Routes give an external peer an explicit delivery address. A
+            // route never grants admission: its key must already be one of the
+            // group's `external_peers`. Whether the group's channel takes routes
+            // is the channel's own declaration, which config cannot see; a send
+            // on a channel without peer routes refuses the route instead.
+            let mut route_keys: Vec<&String> = group.routes.keys().collect();
+            route_keys.sort();
+            let mut routed_peers = std::collections::HashSet::new();
+            for key in route_keys {
+                let route_path = format!("peer_groups.{group_name}.routes.{key}");
+                let peer = key.trim().trim_start_matches('@').to_lowercase();
+                if peer.is_empty() || peer == "*" {
+                    validation_bail!(
+                        InvalidFormat,
+                        route_path,
+                        "{route_path} must be keyed by one external peer, not {key:?}",
+                    );
+                }
+                if !routed_peers.insert(peer.clone()) {
+                    validation_bail!(
+                        InvalidFormat,
+                        route_path,
+                        "{route_path} routes a peer that another key of peer_groups.{group_name}.routes already routes",
+                    );
+                }
+                let listed = group.external_peers.iter().any(|entry| {
+                    entry.as_str().trim().trim_start_matches('@').to_lowercase() == peer
+                });
+                if !listed {
+                    validation_bail!(
+                        DanglingReference,
+                        route_path,
+                        "{route_path} is keyed by {key:?}, which is not in peer_groups.{group_name}.external_peers; a route does not admit a peer",
+                    );
+                }
+                let destination = group.routes[key].destination.trim();
+                if destination.is_empty() {
+                    validation_bail!(
+                        RequiredFieldEmpty,
+                        format!("{route_path}.destination"),
+                        "{route_path}.destination must name where messages to this peer are posted",
                     );
                 }
             }
@@ -30086,6 +31485,8 @@ impl Config {
     /// custom endpoint.
     ///
     /// This returns the same structured error used by [`Config::validate`].
+    /// Goal execution admission calls this against the current config at each
+    /// Start, Resume, and execution acquisition. Do not cache its result.
     pub fn validate_goal_config(&self) -> Result<()> {
         if let Err(error) = self.goal.validate() {
             match error {
@@ -30380,6 +31781,667 @@ impl Config {
         Ok(())
     }
 
+    /// True when `error` is an empty agent required field that staged repair is
+    /// expected to leave behind, rather than a complaint about the value just
+    /// written to `edited_path`.
+    ///
+    /// Two shapes qualify. The complementary field of the agent being edited:
+    /// an agent completed field-by-field is invalid between writes. And any
+    /// required field of a *different* agent: `validate()` walks agents in
+    /// sorted alias order and stops at its first error, so an unrelated staged
+    /// agent must not block this one from being repaired.
+    ///
+    /// The edited field itself never qualifies -- if the value just written is
+    /// the empty one, that is this write's own error.
+    fn is_complementary_required_agent_field(
+        &self,
+        edited_path: &str,
+        error: &crate::api_error::ConfigApiError,
+    ) -> bool {
+        use crate::api_error::ConfigApiCode;
+
+        if error.code != ConfigApiCode::RequiredFieldEmpty {
+            return false;
+        }
+        let Some(error_path) = error.path.as_deref() else {
+            return false;
+        };
+
+        // Staged model/embedding routes mirror staged agents: a route completed
+        // field-by-field is invalid between writes. `validate()` reports route
+        // fields by array index, while the RPC edit path is hint-keyed, so the
+        // edited hint is resolved to its index before the comparison.
+        if let Some((kind, edited_index, edited_field)) = self.route_required_field(edited_path) {
+            let Some((error_kind, error_index, error_field)) = Self::route_error_field(error_path)
+            else {
+                return false;
+            };
+            if kind != error_kind {
+                return false;
+            }
+            if edited_index != error_index {
+                return true;
+            }
+            return edited_field != error_field;
+        }
+
+        let Some((error_agent, error_field)) = Self::agent_required_field(error_path) else {
+            return false;
+        };
+        // The edited path may be one of the agent's required references itself, or
+        // any other field on the agent being authored (`enabled`, `channels`, ...).
+        // Building an agent field-by-field is legitimate, but only while the agent
+        // is still a blank scaffold: the caller re-validates with the companion
+        // fields filled, so a value that references something dangling is rejected.
+        let mut parts = edited_path.split('.');
+        let (edited_agent, edited_field) =
+            match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some("agents"), Some(agent), Some(field), None) => (agent, field),
+                _ => return false,
+            };
+
+        if edited_agent != error_agent {
+            return true;
+        }
+        // Editing the very required field the error names is not a companion case.
+        if edited_path == format!("agents.{error_agent}.{error_field}") {
+            return false;
+        }
+        // Editing one required reference while its companion is still empty is the
+        // staged reference-authoring case.
+        if edited_field == "model_provider" || edited_field == "risk_profile" {
+            return true;
+        }
+        // Editing any other field (`enabled`, `channels`, ...) only counts as
+        // scaffolding while the agent has no required reference configured at all.
+        // Once one reference is set, enabling the agent with the other still empty
+        // must surface the incompleteness rather than wave it through.
+        match self.agents.get(edited_agent) {
+            Some(agent) => {
+                agent.model_provider.trim().is_empty() && agent.risk_profile.trim().is_empty()
+            }
+            None => false,
+        }
+    }
+
+    /// Resolve the same natural-key route as the generated property setter.
+    fn route_required_field<'a>(&self, path: &'a str) -> Option<(&'a str, usize, &'static str)> {
+        use crate::helpers::{VecRoute, route_vec_path};
+
+        let (kind, _) = path.split_once('.')?;
+        let route = match kind {
+            "model_routes" => route_vec_path(
+                path,
+                Self::configurable_prefix(),
+                kind,
+                ModelRouteConfig::configurable_prefix(),
+                self.model_routes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| (i, r.hint.as_str())),
+            ),
+            "embedding_routes" => route_vec_path(
+                path,
+                Self::configurable_prefix(),
+                kind,
+                EmbeddingRouteConfig::configurable_prefix(),
+                self.embedding_routes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| (i, r.hint.as_str())),
+            ),
+            _ => return None,
+        };
+        let VecRoute::Hit { index, inner_name } = route else {
+            return None;
+        };
+        let field = inner_name.strip_prefix(kind)?.strip_prefix('.')?;
+        match field {
+            "model" => Some((kind, index, "model")),
+            "model_provider" => Some((kind, index, "model_provider")),
+            _ => None,
+        }
+    }
+
+    /// Parse a route required-field *error* path emitted by `validate()`, which
+    /// is index-keyed: `model_routes[<i>].<field>` / `embedding_routes[<i>].<field>`.
+    fn route_error_field(path: &str) -> Option<(&str, usize, &str)> {
+        let (kind, rest) = path.split_once('[')?;
+        if kind != "model_routes" && kind != "embedding_routes" {
+            return None;
+        }
+        let (index_text, rest) = rest.split_once(']')?;
+        let index = index_text.parse::<usize>().ok()?;
+        let field = rest.strip_prefix('.')?;
+        if field.is_empty() {
+            return None;
+        }
+        matches!(field, "model_provider" | "model").then_some((kind, index, field))
+    }
+
+    fn validate_edited_route_required_field(&self, path: &str) -> Result<()> {
+        let Some((kind, index, field)) = self.route_required_field(path) else {
+            return Ok(());
+        };
+        let values = match kind {
+            "model_routes" => self
+                .model_routes
+                .get(index)
+                .map(|route| (&route.model_provider, &route.model)),
+            "embedding_routes" => self
+                .embedding_routes
+                .get(index)
+                .map(|route| (&route.model_provider, &route.model)),
+            _ => None,
+        };
+        let Some((provider, model)) = values else {
+            validation_bail!(
+                DanglingReference,
+                path,
+                "{path} does not reference a configured route"
+            );
+        };
+        let value = if field == "model" { model } else { provider }.trim();
+        if value.is_empty() {
+            validation_bail!(RequiredFieldEmpty, path, "{path} must not be empty");
+        }
+        if field == "model_provider" {
+            // Whole-config validation can stop at an incomplete sibling before
+            // reaching this route. Judge the edited reference independently.
+            match value.split_once('.') {
+                Some((family, alias)) if !family.is_empty() && !alias.is_empty() => {
+                    if self.providers.models.find(family, alias).is_none() {
+                        validation_bail!(
+                            DanglingReference,
+                            path,
+                            "{path} = {value:?} does not reference a configured model provider"
+                        );
+                    }
+                }
+                _ => validation_bail!(
+                    InvalidFormat,
+                    path,
+                    "{path} must be dotted form `<type>.<alias>` (got {value:?})"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_agent_channels(
+        &self,
+        alias: &str,
+        channels: &[crate::providers::ChannelRef],
+    ) -> Result<()> {
+        // channels: each entry is a dotted `<type>.<inner>` ref into
+        // channels.<type>.<inner>. Empty list is valid (delegate-only agent).
+        // Uses the schema-derived `get_map_keys` so new channel types
+        // surface here automatically — no per-type match arm.
+        for (i, ch) in channels.iter().enumerate() {
+            let trimmed = ch.trim();
+            match trimmed.split_once('.') {
+                Some((ty, inner)) if !ty.is_empty() && !inner.is_empty() => {
+                    // `get_map_keys` stores section names using the raw
+                    // field ident (snake), the same dotted form the
+                    // operator sees in TOML (`gmail_push`, `voice_call`,
+                    // `nextcloud_talk`). Look up verbatim.
+                    let exists = self
+                        .get_map_keys(&format!("channels.{ty}"))
+                        .is_some_and(|keys| keys.iter().any(|k| k == inner));
+                    if !exists {
+                        validation_bail!(
+                            DanglingReference,
+                            format!("agents.{alias}.channels[{i}]"),
+                            "agents.{alias}.channels[{i}] = {trimmed:?} but channels.{ty}.{inner} is not configured",
+                        );
+                    }
+                }
+                _ => validation_bail!(
+                    InvalidFormat,
+                    format!("agents.{alias}.channels[{i}]"),
+                    "agents.{alias}.channels[{i}] must be dotted form `<type>.<alias>` (got {trimmed:?})",
+                ),
+            }
+        }
+
+        Ok(())
+    }
+
+    fn validate_edited_agent_required_reference(&self, path: &str) -> Result<()> {
+        let Some((alias, field)) = Self::agent_required_field(path) else {
+            return Ok(());
+        };
+        let Some(agent) = self.agents.get(alias) else {
+            validation_bail!(
+                DanglingReference,
+                format!("agents.{alias}"),
+                "agents.{alias} is not configured"
+            );
+        };
+        match field {
+            "model_provider" => {
+                let value = agent.model_provider.trim();
+                if value.is_empty() {
+                    validation_bail!(
+                        RequiredFieldEmpty,
+                        path,
+                        "{path} must reference a configured model provider"
+                    );
+                }
+                let Some((family, provider_alias)) = value.split_once(".") else {
+                    validation_bail!(
+                        InvalidFormat,
+                        path,
+                        "{path} must be dotted form `<type>.<alias>` (got {value:?})"
+                    );
+                };
+                let exists = crate::providers::ModelProviders::slot_names().contains(&family)
+                    && self
+                        .get_map_keys(&format!("providers.models.{family}"))
+                        .is_some_and(|keys| keys.iter().any(|key| key == provider_alias));
+                if !exists {
+                    validation_bail!(
+                        DanglingReference,
+                        path,
+                        "{path} = {value:?} does not reference a configured model provider"
+                    );
+                }
+            }
+            "risk_profile" => {
+                let value = agent.risk_profile.trim();
+                if value.is_empty() {
+                    if agent.enabled {
+                        validation_bail!(
+                            RequiredFieldEmpty,
+                            path,
+                            "{path} must reference a configured risk profile"
+                        );
+                    }
+                    return Ok(());
+                }
+                let exists = self
+                    .get_map_keys("risk_profiles")
+                    .is_some_and(|keys| keys.iter().any(|key| key == value));
+                if !exists {
+                    validation_bail!(
+                        DanglingReference,
+                        path,
+                        "{path} = {value:?} but risk_profiles.{value} is not configured"
+                    );
+                }
+            }
+            _ => unreachable!("agent_required_field returned an unsupported field"),
+        }
+        Ok(())
+    }
+
+    fn agent_required_field(path: &str) -> Option<(&str, &str)> {
+        let mut parts = path.split('.');
+        let (Some("agents"), Some(agent), Some(field), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        matches!(field, "model_provider" | "risk_profile").then_some((agent, field))
+    }
+
+    /// Decide whether a candidate-side validation error at `target_paths` was
+    /// introduced by the write just applied, or was already failing in the
+    /// pre-write config (`self`).
+    ///
+    /// A path only says *where* an error lives, not *whether the write caused
+    /// it*: a sibling field (enabling a channel that then reports an empty
+    /// credential) or another error on the same agent (a second dangling
+    /// reference) looks "unrelated" by namespace but is really this write's own
+    /// doing, or really pre-existing. The pre-write config is the baseline. If
+    /// it already validated, every error the candidate surfaces was introduced by
+    /// this write. If it was already failing, walk past the unrelated errors by
+    /// neutralizing them the same way
+    /// [`edited_value_rejected_behind_preexisting_errors`] does, and return
+    /// `false` once the walk reaches the target as a pre-existing error. A walk
+    /// that cannot neutralize an unrelated error returns `false` too (conservative
+    /// warn), so only a proven-new error refuses the write.
+    fn prewrite_error_introduced(&self, target_paths: &std::collections::HashSet<String>) -> bool {
+        use crate::api_error::{ConfigApiCode, ConfigApiError};
+        // A clean pre-write config owns every error the write now surfaces.
+        if self.validate().is_ok() {
+            return true;
+        }
+        let default = Self::default();
+        let neutral_value = |path: &str| -> Option<String> {
+            let value = serde_json::to_value(&default).ok()?;
+            let mut cur = &value;
+            for seg in path.split('.') {
+                cur = cur.get(seg)?;
+            }
+            match cur {
+                serde_json::Value::String(s) => Some(s.clone()),
+                // Minimally-permissive: clear the field's own error without
+                // substituting a large default that changes cross-field math.
+                serde_json::Value::Number(_) => Some("1".to_string()),
+                serde_json::Value::Bool(b) => Some(b.to_string()),
+                _ => None,
+            }
+        };
+        let mut probe = self.clone();
+        for _ in 0..64 {
+            match probe.validate() {
+                Ok(_) => return true,
+                Err(e) => {
+                    let api = ConfigApiError::from_validation(e);
+                    if api.touches_any_path(target_paths) {
+                        return false;
+                    }
+                    // Only numeric/range and empty-required errors are safe to
+                    // neutralize with a placeholder; anything else (a dangling
+                    // reference, a bad format) we cannot repair without guessing,
+                    // so treat the error as pre-existing and warn.
+                    if api.code != ConfigApiCode::InvalidNumericRange
+                        && api.code != ConfigApiCode::RequiredFieldEmpty
+                    {
+                        return false;
+                    }
+                    let Some(path) = api.path.clone() else {
+                        return false;
+                    };
+                    let Some(neutral) = neutral_value(&path) else {
+                        return false;
+                    };
+                    if probe.set_prop(&path, &neutral).is_err() {
+                        return false;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Apply and validate a persistent property update atomically.
+    ///
+    /// Validation runs on a working copy so a rejected value cannot mutate the
+    /// live config or leave a dirty path behind.
+    ///
+    /// The write is refused only when the resulting error belongs to the write
+    /// itself: it is on the path being edited, is pathless, was introduced by
+    /// the write (the pre-write config validated, or the pre-write walk does
+    /// not already reach that error), or fails the edited-value probe. A
+    /// pre-existing validation error does not hold up the write: the candidate
+    /// is installed and that error is returned as a warning, so the boot-time
+    /// repair surface (`config set`) is not wedged by an error elsewhere in the
+    /// file. Staged agent and route completion keeps its companion-field
+    /// exception.
+    pub fn set_prop_persistent_validated(
+        &mut self,
+        name: &str,
+        value_str: &str,
+    ) -> Result<Option<crate::api_error::ConfigApiError>> {
+        let mut candidate = self.clone();
+        candidate.set_prop_persistent(name, value_str)?;
+        // Check edited channel references even when an incomplete agent or an
+        // unrelated earlier error would prevent validate_agent from reaching them.
+        if let Some(alias) = name
+            .strip_prefix("agents.")
+            .and_then(|path| path.strip_suffix(".channels"))
+            && let Some(agent) = candidate.agents.get(alias)
+        {
+            candidate.validate_agent_channels(alias, &agent.channels)?;
+        }
+        candidate.validate_edited_agent_required_reference(name)?;
+        candidate.validate_edited_route_required_field(name)?;
+        let edited_paths = std::collections::HashSet::from([name.to_string()]);
+        let mut pre_existing_warning = None;
+        if let Err(error) = candidate.validate() {
+            let api_error = crate::api_error::ConfigApiError::from_validation(error);
+            let complementary = self.is_complementary_required_agent_field(name, &api_error);
+            let pathless = api_error.path.as_deref().map(str::is_empty).unwrap_or(true);
+            let touches_edited = api_error.touches_any_path(&edited_paths);
+            if !complementary && (pathless || touches_edited) {
+                // The error belongs to the write itself, or has no path to
+                // attribute it to: fail closed and refuse.
+                return Err(anyhow::Error::new(api_error));
+            }
+            if complementary {
+                // The surfaced error is a still-empty companion field on the
+                // entry being authored, so staged repair may proceed. But
+                // `validate()` stops at its first error, and that error says
+                // nothing about the value just written. Re-validate with the
+                // companion fields filled in so any error belonging to *this*
+                // write -- a dangling reference, say -- is not waved through.
+                if let Some(probe) = candidate.probe_with_complementary_agent_fields_filled(name)
+                    && let Err(error) = probe.validate()
+                {
+                    let probe_error = crate::api_error::ConfigApiError::from_validation(error);
+                    if !self.is_complementary_required_agent_field(name, &probe_error) {
+                        // If a staged agent edit exposes an unrelated error,
+                        // compare against the pre-write state with the same
+                        // missing-field placeholders. Do not infer that a
+                        // pathless, edited, or newly exposed error is old.
+                        let prior = if Self::agent_required_field(name).is_some()
+                            && probe_error.code
+                                == crate::api_error::ConfigApiCode::InvalidNumericRange
+                            && probe_error
+                                .path
+                                .as_ref()
+                                .is_some_and(|path| !path.is_empty())
+                            && !probe_error.touches_any_path(&edited_paths)
+                        {
+                            self.probe_with_agent_fields_filled(None)
+                                .and_then(|baseline| baseline.validate().err())
+                                .map(crate::api_error::ConfigApiError::from_validation)
+                        } else {
+                            None
+                        };
+                        if !prior.is_some_and(|old| {
+                            old.code == probe_error.code
+                                && old.path == probe_error.path
+                                && old.message == probe_error.message
+                                && old.related_setting == probe_error.related_setting
+                                && !old
+                                    .related_setting
+                                    .is_some_and(|path| edited_paths.contains(path))
+                        }) {
+                            return Err(anyhow::Error::new(probe_error));
+                        }
+                        if let Some(bad) = Self::edited_value_rejected_behind_preexisting_errors(
+                            &probe,
+                            &edited_paths,
+                        ) {
+                            return Err(anyhow::Error::new(bad));
+                        }
+                        pre_existing_warning = Some(probe_error);
+                    }
+                }
+            } else {
+                // The error is neither the edited path nor a staged companion
+                // field. Decide whether the write introduced it by diffing
+                // against the pre-write config rather than by path namespace:
+                // a sibling field (enabling a channel) or a second error on the
+                // same agent is either this write's own doing or genuinely
+                // pre-existing, and the pre-write walk tells which.
+                let target =
+                    std::collections::HashSet::from([api_error.path.clone().unwrap_or_default()]);
+                if self.prewrite_error_introduced(&target) {
+                    return Err(anyhow::Error::new(api_error));
+                }
+                // Pre-existing or undecidable: the surfaced error does not hold
+                // up the write, but a bad edited value could still be hidden
+                // behind it. Neutralize unrelated errors to reach the edited path.
+                if let Some(bad) =
+                    Self::edited_value_rejected_behind_preexisting_errors(&candidate, &edited_paths)
+                {
+                    return Err(anyhow::Error::new(bad));
+                }
+                pre_existing_warning = Some(api_error);
+            }
+        }
+        *self = candidate;
+        Ok(pre_existing_warning)
+    }
+
+    /// Prove the value just written to `edited_paths` is itself valid, even when
+    /// an unrelated section is already broken.
+    ///
+    /// `validate()` stops at its first error, so an earlier pre-existing error can
+    /// hide an invalid edited value. This clones the candidate and, for each error
+    /// that is *not* on the edited path, neutralizes that field and re-validates.
+    /// It stops when validation passes (the edited value is fine) or surfaces an
+    /// error on the edited path (the edited value is bad). Returns `None` when the
+    /// edited value cannot be faulted in this probe.
+    ///
+    /// Numeric pre-existing fields are neutralized to `1` rather than to their
+    /// shipped default: a large default can itself trip a cross-field check against
+    /// the edited value (e.g. resetting `mdns.announce_interval_secs` to 30 makes a
+    /// valid `peer_ttl_secs = 25` look like a violation, even though 25 > 0 holds
+    /// against the caller's actual zero). `1` clears the field's own out-of-zero
+    /// error while being the least likely value to manufacture a new rejection.
+    fn edited_value_rejected_behind_preexisting_errors(
+        candidate: &Self,
+        edited_paths: &std::collections::HashSet<String>,
+    ) -> Option<crate::api_error::ConfigApiError> {
+        use crate::api_error::ConfigApiCode;
+        use crate::api_error::ConfigApiError;
+        let default = Self::default();
+        let neutral_value = |path: &str| -> Option<String> {
+            let value = serde_json::to_value(&default).ok()?;
+            let mut cur = &value;
+            for seg in path.split('.') {
+                cur = cur.get(seg)?;
+            }
+            match cur {
+                serde_json::Value::String(s) => Some(s.clone()),
+                // Minimally-permissive: clear the field's own error without
+                // substituting a large default that changes cross-field math.
+                serde_json::Value::Number(_) => Some("1".to_string()),
+                serde_json::Value::Bool(b) => Some(b.to_string()),
+                _ => None,
+            }
+        };
+        let mut probe = candidate.clone();
+        for _ in 0..64 {
+            match probe.validate() {
+                Ok(_) => return None,
+                Err(e) => {
+                    let api = ConfigApiError::from_validation(e);
+                    if api.touches_any_path(edited_paths) {
+                        return Some(api);
+                    }
+                    // Only numeric/range pre-existing errors are safe to neutralize
+                    // with a placeholder; pathless or enum/reference errors we
+                    // cannot repair without guessing, so defer to the caller.
+                    if api.code != ConfigApiCode::InvalidNumericRange
+                        && api.code != ConfigApiCode::RequiredFieldEmpty
+                    {
+                        return None;
+                    }
+                    let path = api.path.clone()?;
+                    let neutral = neutral_value(&path)?;
+                    probe.set_prop(&path, &neutral).ok()?;
+                }
+            }
+        }
+        None
+    }
+
+    /// Clones `self` with every empty agent required field filled with a
+    /// placeholder that satisfies its existence check, except the field named by
+    /// `edited_path`.
+    ///
+    /// Staged repair means agents are legitimately incomplete, so `validate()`
+    /// keeps reporting an empty required field and never reaches the checks that
+    /// would judge the value just written. `validate()` also walks agents in
+    /// sorted alias order and stops at its first error, so an unrelated
+    /// incomplete agent can be the one it reports about. Filling every staged
+    /// field except the edited one lets the next `validate()` pass move past all
+    /// of that, leaving only errors that genuinely belong to this write.
+    ///
+    /// The edited field keeps the caller's value so it is the thing under test.
+    /// Returns `None` when `edited_path` is not an agent required field or no
+    /// placeholder is available, in which case the caller keeps its original
+    /// decision.
+    fn probe_with_complementary_agent_fields_filled(&self, edited_path: &str) -> Option<Self> {
+        // Staged routes: fill the empty companion field on the edited route so
+        // the next `validate()` moves past it and judges the value just written.
+        if let Some((kind, index, edited_field)) = self.route_required_field(edited_path) {
+            return self.probe_route_companion(kind, index, edited_field);
+        }
+        let (edited_agent, edited_field) = Self::agent_required_field(edited_path)?;
+        self.agents.get(edited_agent)?;
+        self.probe_with_agent_fields_filled(Some((edited_agent, edited_field)))
+    }
+
+    /// Use placeholders solely on a disposable validation copy. The baseline
+    /// probe fills all missing references; the candidate retains the edit.
+    fn probe_with_agent_fields_filled(&self, edited: Option<(&str, &str)>) -> Option<Self> {
+        let mut probe = self.clone();
+        let placeholder_provider = self.any_configured_model_provider();
+        let placeholder_risk_profile = self
+            .get_map_keys("risk_profiles")
+            .and_then(|keys| keys.first().cloned());
+
+        for (alias, agent) in probe.agents.iter_mut() {
+            if agent.model_provider.trim().is_empty()
+                && edited != Some((alias.as_str(), "model_provider"))
+            {
+                let (family, provider_alias) = placeholder_provider.clone()?;
+                agent.model_provider = format!("{family}.{provider_alias}").into();
+            }
+            if agent.risk_profile.trim().is_empty()
+                && edited != Some((alias.as_str(), "risk_profile"))
+            {
+                agent.risk_profile = placeholder_risk_profile.clone()?.into();
+            }
+        }
+
+        Some(probe)
+    }
+
+    /// Clones `self` with the edited route's empty companion required field
+    /// filled with a placeholder, so a re-validation can reach the check of the
+    /// value just written. The edited field keeps the caller's value.
+    fn probe_route_companion(&self, kind: &str, index: usize, edited_field: &str) -> Option<Self> {
+        let mut probe = self.clone();
+        let fill_provider = |route: &mut String| {
+            let (family, provider_alias) = self.any_configured_model_provider()?;
+            *route = format!("{family}.{provider_alias}");
+            Some(())
+        };
+        match kind {
+            "model_routes" => {
+                let route = probe.model_routes.get_mut(index)?;
+                if route.model_provider.trim().is_empty() && edited_field != "model_provider" {
+                    fill_provider(&mut route.model_provider)?;
+                }
+                if route.model.trim().is_empty() && edited_field != "model" {
+                    route.model = "staged-probe-model".into();
+                }
+            }
+            "embedding_routes" => {
+                let route = probe.embedding_routes.get_mut(index)?;
+                if route.model_provider.trim().is_empty() && edited_field != "model_provider" {
+                    fill_provider(&mut route.model_provider)?;
+                }
+                if route.model.trim().is_empty() && edited_field != "model" {
+                    route.model = "staged-probe-model".into();
+                }
+            }
+            _ => return None,
+        }
+        Some(probe)
+    }
+
+    /// Returns any configured `providers.models.<family>.<alias>` pair.
+    fn any_configured_model_provider(&self) -> Option<(String, String)> {
+        crate::providers::ModelProviders::slot_names()
+            .iter()
+            .find_map(|family| {
+                let alias = self
+                    .get_map_keys(&format!("providers.models.{family}"))?
+                    .first()?
+                    .clone();
+                Some(((*family).to_string(), alias))
+            })
+    }
+
     pub fn set_secret_persistent(&mut self, name: &str, value: String) -> Result<()> {
         self.reject_ambiguous_persistent_map_key_path(name)?;
         crate::helpers::refuse_secret_placeholder(name, &value)?;
@@ -30636,6 +32698,23 @@ impl Config {
         Ok(config_path)
     }
 
+    fn finish_dirty_save(&mut self) {
+        // The writer intentionally skips restoring references at explicitly
+        // edited paths. Retire those old references only after the write
+        // succeeds, before this config is published or used for another save.
+        self.onepassword_reference_snapshots.retain(|path, _| {
+            if self.dirty_paths.contains(path) {
+                return false;
+            }
+            // Removing a route marks the whole entry dirty. Match the
+            // full hint so deleting "fast" preserves "fast.code".
+            path.strip_prefix("model_routes.")
+                .and_then(|field| field.strip_suffix(".api_key"))
+                .is_none_or(|hint| self.model_routes.iter().any(|r| r.hint == hint))
+        });
+        self.clear_dirty();
+    }
+
     /// Incremental save: only the paths in `self.dirty_paths` are written
     /// against the existing on-disk file. Non-dirty entries (including
     /// secret ciphertext) are left untouched; dirty paths whose value
@@ -30691,7 +32770,7 @@ impl Config {
                     // This value just created the file; `written` is the
                     // path the full save actually wrote.
                     self.loaded_from = Some(written);
-                    self.clear_dirty();
+                    self.finish_dirty_save();
                     Ok(())
                 }
                 Err(e) => Err(e),
@@ -30829,7 +32908,7 @@ impl Config {
         write_config_atomically(&config_path, &toml_str).await?;
         log_migration_saved(&migrated);
         log_retirements_saved(&retired);
-        self.clear_dirty();
+        self.finish_dirty_save();
         Ok(())
     }
 }
@@ -33062,6 +35141,10 @@ impl HasPropKind for crate::autonomy::DelegationPolicy {
     const PROP_KIND: PropKind = PropKind::Enum;
 }
 
+impl HasPropKind for SandboxPolicyConfig {
+    const PROP_KIND: PropKind = PropKind::Object;
+}
+
 impl HasPropKind for serde_json::Value {
     // `serde_json::Value` is an arbitrary JSON document, not an enum.
     // Classifying it as `Enum` previously made `enum_variants_for::<Value>()`
@@ -34546,6 +36629,220 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn memory_external_rerank_defaults_are_off_and_bounded() {
+        let cfg: super::MemoryConfig = serde_json::from_str("{}").unwrap();
+        assert!(cfg.external_rerank.endpoint.is_empty());
+        assert!(cfg.external_rerank.model.is_empty());
+        assert_eq!(cfg.external_rerank.timeout_ms, 1_500);
+        assert_eq!(cfg.external_rerank.max_candidates, 16);
+        assert!(!cfg.external_rerank.allow_private_endpoint);
+
+        let def = super::MemoryConfig::default();
+        assert_eq!(
+            def.external_rerank.timeout_ms,
+            cfg.external_rerank.timeout_ms
+        );
+        assert_eq!(
+            def.external_rerank.max_candidates,
+            cfg.external_rerank.max_candidates
+        );
+        super::Config::default()
+            .validate()
+            .expect("the default config validates");
+    }
+
+    #[::core::prelude::v1::test]
+    fn memory_external_rerank_section_parses_from_toml() {
+        let cfg: super::MemoryConfig = toml::from_str(
+            r#"
+rerank_enabled = true
+rerank_strategy = "external"
+
+[external_rerank]
+endpoint = "http://127.0.0.1:8098"
+model = "bge-reranker-v2-m3"
+timeout_ms = 900
+max_candidates = 12
+allow_private_endpoint = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.external_rerank.endpoint, "http://127.0.0.1:8098");
+        assert_eq!(cfg.external_rerank.model, "bge-reranker-v2-m3");
+        assert_eq!(cfg.external_rerank.timeout_ms, 900);
+        assert_eq!(cfg.external_rerank.max_candidates, 12);
+        assert!(cfg.external_rerank.allow_private_endpoint);
+    }
+
+    #[::core::prelude::v1::test]
+    fn config_validate_guards_the_external_rerank_endpoint_host() {
+        let external = |endpoint: &str, allow_private: bool| {
+            let mut config = super::Config::default();
+            config.memory.rerank_enabled = true;
+            config.memory.rerank_strategy = "external".into();
+            config.memory.external_rerank.endpoint = endpoint.into();
+            config.memory.external_rerank.allow_private_endpoint = allow_private;
+            config.validate()
+        };
+
+        // A metadata or link-local literal is refused before any client is
+        // built, with or without the private opt-in.
+        for endpoint in [
+            "http://169.254.169.254/",
+            "http://169.254.169.254:8080/latest",
+            "http://169.254.10.20:8091",
+            "http://[fd00:ec2::254]/",
+            "http://100.100.100.200/",
+        ] {
+            for allow_private in [false, true] {
+                let err = external(endpoint, allow_private)
+                    .expect_err("a metadata endpoint must fail validation");
+                assert!(
+                    err.to_string().contains("never allowed"),
+                    "{endpoint} (allow_private {allow_private}): {err}"
+                );
+            }
+        }
+
+        // Private, loopback and local hosts need the opt-in.
+        for endpoint in [
+            "http://127.0.0.1:8098",
+            "http://[::1]:8098",
+            "http://localhost:8098",
+            "http://192.168.5.65:8091",
+            "http://reranker.local:8091",
+        ] {
+            let err = external(endpoint, false).expect_err("a private endpoint needs the opt-in");
+            assert!(
+                err.to_string()
+                    .contains("memory.external_rerank.allow_private_endpoint"),
+                "{endpoint}: {err}"
+            );
+            external(endpoint, true).expect("the opt-in admits a private endpoint");
+        }
+
+        external("https://rerank.example.com", false).expect("a public endpoint needs no opt-in");
+    }
+
+    #[::core::prelude::v1::test]
+    fn config_validate_checks_nat64_prefixes_when_the_external_rerank_is_on() {
+        let with_prefixes = |strategy: &str, prefixes: &[&str]| {
+            let mut config = super::Config::default();
+            config.memory.rerank_enabled = true;
+            config.memory.rerank_strategy = strategy.into();
+            config.memory.external_rerank.endpoint = "https://rerank.example.com/v1/rerank".into();
+            config.security.nat64_prefixes = prefixes.iter().map(|p| (*p).to_string()).collect();
+            config.validate()
+        };
+
+        with_prefixes("external", &[]).expect("no prefixes validates");
+        with_prefixes("external", &["64:ff9b::/96"]).expect("a valid prefix validates");
+        let err = with_prefixes("external", &["64:ff9b::/96", "not-a-prefix"])
+            .expect_err("a malformed prefix must fail validation");
+        let message = err.to_string();
+        assert!(message.contains("security.nat64_prefixes"), "{message}");
+        assert!(message.contains("not-a-prefix"), "{message}");
+        assert!(message.contains("rerank call is refused"), "{message}");
+
+        // Without the external strategy the rerank never reads the list, so
+        // this check leaves it to the paths that do.
+        with_prefixes("none", &["not-a-prefix"])
+            .expect("the list is not checked here when the external rerank is off");
+    }
+
+    #[::core::prelude::v1::test]
+    fn config_validate_skips_the_external_rerank_section_while_the_stage_is_off() {
+        // The runtime builds the endpoint client only with the stage on, so
+        // an unused section must not stop the config from loading.
+        let mut config = super::Config::default();
+        config.memory.rerank_enabled = false;
+        config.memory.rerank_strategy = "external".into();
+        config.memory.external_rerank.endpoint = String::new();
+        config.security.nat64_prefixes = vec!["not-a-prefix".to_string()];
+        config
+            .validate()
+            .expect("an unused external rerank section is not validated");
+
+        config.memory.rerank_enabled = true;
+        let err = config
+            .validate()
+            .expect_err("the same section fails once the stage is on");
+        assert!(
+            err.to_string()
+                .contains("memory.external_rerank.endpoint is required"),
+            "{err}"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn config_validate_checks_the_external_rerank_endpoint_and_bounds() {
+        let external = |endpoint: &str, timeout_ms: u64, max_candidates: usize| {
+            let mut config = super::Config::default();
+            config.memory.rerank_enabled = true;
+            config.memory.rerank_strategy = " External ".into();
+            config.memory.external_rerank.endpoint = endpoint.into();
+            config.memory.external_rerank.timeout_ms = timeout_ms;
+            config.memory.external_rerank.max_candidates = max_candidates;
+            config.memory.external_rerank.allow_private_endpoint = true;
+            config.validate()
+        };
+
+        external("http://127.0.0.1:8098", 1_500, 16).expect("a local endpoint validates");
+        external("https://rerank.example.com/v1/rerank", 1, 256).expect("bounds are inclusive");
+
+        for (endpoint, timeout_ms, max_candidates, field) in [
+            ("", 1_500, 16, "memory.external_rerank.endpoint"),
+            ("not a url", 1_500, 16, "memory.external_rerank.endpoint"),
+            (
+                "ftp://127.0.0.1/x",
+                1_500,
+                16,
+                "memory.external_rerank.endpoint",
+            ),
+            (
+                "http://127.0.0.1:8098",
+                0,
+                16,
+                "memory.external_rerank.timeout_ms",
+            ),
+            (
+                "http://127.0.0.1:8098",
+                super::MAX_EXTERNAL_RERANK_TIMEOUT_MS + 1,
+                16,
+                "memory.external_rerank.timeout_ms",
+            ),
+            (
+                "http://127.0.0.1:8098",
+                1_500,
+                0,
+                "memory.external_rerank.max_candidates",
+            ),
+            (
+                "http://127.0.0.1:8098",
+                1_500,
+                super::MAX_EXTERNAL_RERANK_CANDIDATES + 1,
+                "memory.external_rerank.max_candidates",
+            ),
+        ] {
+            let err = external(endpoint, timeout_ms, max_candidates)
+                .expect_err("invalid external rerank settings must fail validation");
+            assert!(
+                err.to_string().contains(field),
+                "expected {field}, got {err}"
+            );
+        }
+
+        // Another strategy leaves the section unchecked, so an empty
+        // endpoint does not stop a config that never uses it.
+        let mut config = super::Config::default();
+        config.memory.rerank_strategy = "mmr".into();
+        config.memory.external_rerank.timeout_ms = 0;
+        config
+            .validate()
+            .expect("unused external settings are not checked");
+    }
+
+    #[::core::prelude::v1::test]
     fn skill_bundle_admits_skill_honors_include_and_exclude() {
         let mut bundle = super::SkillBundleConfig::default();
         assert!(bundle.admits_skill("anything"));
@@ -35029,12 +37326,84 @@ mod tests {
         );
     }
 
+    /// A PHC string inside the password policy, with filler salt and output.
+    /// Validation never hashes, so it needs no real password.
+    const POLICY_SHAPED_HASH: &str = "$scrypt$ln=15,r=8,p=3$BwcHBwcHBwcHBwcHBwcHBw$\
+                                      CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk";
+
     #[::core::prelude::v1::test]
-    fn users_without_uid_fail_closed_at_load() {
+    fn users_without_any_credential_fail_closed_at_load() {
         let mut config = auth_config();
         config.users.get_mut("alice").unwrap().uid = None;
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("users.alice.uid"), "got: {err}");
+        let err = config.validate().unwrap_err();
+        let api_err = crate::api_error::ConfigApiError::from_validation(err);
+        assert_eq!(api_err.path.as_deref(), Some("users.alice"));
+        assert!(api_err.message.contains("no credential"), "got: {api_err}");
+    }
+
+    #[::core::prelude::v1::test]
+    fn users_with_only_a_password_hash_are_valid() {
+        let mut config = auth_config();
+        let user = config.users.get_mut("alice").unwrap();
+        user.uid = None;
+        user.password_hash = Some(POLICY_SHAPED_HASH.to_string());
+        config
+            .validate()
+            .expect("a password hash is a credential on its own");
+    }
+
+    #[::core::prelude::v1::test]
+    fn users_password_hash_outside_the_policy_fails_without_echoing_it() {
+        for value in [
+            "zeroclaw-plain-password",
+            "$scrypt$ln=15,r=8,p=1$BwcHBwcHBwcHBwcHBwcHBw$CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
+        ] {
+            let mut config = auth_config();
+            config.users.get_mut("alice").unwrap().password_hash = Some(value.to_string());
+            let err = config.validate().unwrap_err();
+            let api_err = crate::api_error::ConfigApiError::from_validation(err);
+            assert_eq!(
+                api_err.path.as_deref(),
+                Some("users.alice.password_hash"),
+                "{value}"
+            );
+            assert!(!api_err.message.contains(value), "echoed: {api_err}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn password_auth_is_off_by_default_via_both_paths() {
+        assert!(!SecurityConfig::default().password_auth.enabled);
+        let parsed: Config = toml::from_str("[security]\n").unwrap();
+        assert!(!parsed.security.password_auth.enabled);
+        let parsed: Config = toml::from_str("[security.password_auth]\nenabled = true\n").unwrap();
+        assert!(parsed.security.password_auth.enabled);
+    }
+
+    #[::core::prelude::v1::test]
+    fn password_auth_requires_pairing() {
+        let mut config = auth_config();
+        config.security.password_auth.enabled = true;
+        config
+            .validate()
+            .expect("pairing is on by default, so enabling is valid");
+
+        config.gateway.require_pairing = false;
+        let err = config.validate().unwrap_err();
+        let api_err = crate::api_error::ConfigApiError::from_validation(err);
+        assert_eq!(
+            api_err.path.as_deref(),
+            Some("security.password_auth.enabled")
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn user_debug_redacts_password_hash() {
+        let mut config = auth_config();
+        config.users.get_mut("alice").unwrap().password_hash = Some(POLICY_SHAPED_HASH.to_string());
+        let dbg = format!("{:?}", config.users["alice"]);
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+        assert!(!dbg.contains("CQkJ"), "{dbg}");
     }
 
     #[::core::prelude::v1::test]
@@ -35066,6 +37435,7 @@ mod tests {
             UserConfig {
                 principal_id: Some("alice".to_string()),
                 uid: Some(2000),
+                password_hash: None,
                 permission_profiles: vec!["operator".to_string()],
             },
         );
@@ -35181,6 +37551,44 @@ zeroclaw-operators = "operator"
         config
             .validate()
             .expect("an existing paired token is a path");
+
+        config.gateway.paired_tokens.clear();
+        config
+            .gateway
+            .paired_token_users
+            .insert("a".repeat(64), "alice".into());
+        config
+            .validate()
+            .expect("a roster-bound paired token is a path too");
+    }
+
+    /// The binding map is gateway-managed state: no property-path surface
+    /// (the gateway's config API, RPC `config/set`) may read or write it.
+    #[::core::prelude::v1::test]
+    fn paired_token_users_is_not_a_config_property() {
+        let mut config = Config::default();
+        config
+            .gateway
+            .paired_token_users
+            .insert("a".repeat(64), "alice".into());
+        assert!(
+            !config
+                .prop_fields()
+                .iter()
+                .any(|p| p.name.starts_with("gateway.paired_token_users")
+                    || p.name.starts_with("gateway.paired-token-users")),
+            "the binding map must not surface as a property"
+        );
+        for path in [
+            "gateway.paired_token_users",
+            "gateway.paired-token-users",
+            &format!("gateway.paired_token_users.{}", "b".repeat(64)),
+        ] {
+            assert!(
+                config.set_prop(path, "alice").is_err(),
+                "{path} must not be settable"
+            );
+        }
     }
 
     #[::core::prelude::v1::test]
@@ -36259,6 +38667,55 @@ service_scopes = ["api://zeroclaw/.default"]
     }
 
     #[test]
+    async fn filesystem_validate_rejects_drvfs_mnt_letter_by_default() {
+        for root in [
+            "/mnt/c",
+            "/mnt/C/",
+            "/mnt/d",
+            "/mnt/./c",
+            "/mnt//c",
+            "/mnt/c/.",
+            "/./mnt/c",
+            "/mnt/../mnt/c",
+            "/tmp/../mnt/c",
+            "/../../mnt/c",
+        ] {
+            let cfg = FilesystemConfig {
+                enabled: true,
+                paths: vec![root.into()],
+                ..FilesystemConfig::default()
+            };
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("WSL drive mount"),
+                "root {root} must be rejected by default: {err}"
+            );
+        }
+    }
+
+    #[test]
+    async fn filesystem_validate_allows_named_mnt_bind_and_drvfs_escape_hatch() {
+        let named = FilesystemConfig {
+            enabled: true,
+            paths: vec![
+                "/mnt/inbox".into(),
+                "/mnt/c/Users".into(),
+                "/./mnt/inbox".into(),
+            ],
+            ..FilesystemConfig::default()
+        };
+        assert!(named.validate().is_ok());
+
+        let escape = FilesystemConfig {
+            enabled: true,
+            paths: vec!["/mnt/c".into(), "/./mnt/c".into(), "/mnt/../mnt/c".into()],
+            allow_broad_roots: true,
+            ..FilesystemConfig::default()
+        };
+        assert!(escape.validate().is_ok());
+    }
+
+    #[test]
     async fn filesystem_defaults_are_safe() {
         let cfg = FilesystemConfig::default();
         assert!(!cfg.enabled);
@@ -36271,6 +38728,7 @@ service_scopes = ["api://zeroclaw/.default"]
         assert_eq!(cfg.max_content_bytes, Some(65536));
         assert_eq!(cfg.events.len(), 4);
     }
+
     use super::*;
     use std::ffi::OsString;
     #[cfg(unix)]
@@ -37501,6 +39959,7 @@ enabled = true
             "",
             "sofya",
             "searchapi",
+            "tinyfish",
         ] {
             config.web_search.search_provider = name.into();
             config
@@ -37558,6 +40017,797 @@ enabled = true
                 .contains("gateway.websocket_ping_interval_secs"),
             "error must name the offending path; got: {err}"
         );
+    }
+
+    #[test]
+    async fn persistent_set_validation_is_atomic() {
+        let mut config = Config::default();
+        let gateway_before = toml::to_string(&config.gateway).unwrap();
+        let dirty_before = config.dirty_paths.clone();
+        let path = "gateway.websocket_ping_interval_secs";
+
+        let err = config
+            .set_prop_persistent_validated(
+                path,
+                &(GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS + 1).to_string(),
+            )
+            .expect_err("out-of-range persistent update must be rejected");
+
+        assert!(err.to_string().contains(path));
+        assert_eq!(toml::to_string(&config.gateway).unwrap(), gateway_before);
+        assert_eq!(config.dirty_paths, dirty_before);
+    }
+
+    fn staged_agent_repair_config() -> Config {
+        let mut config: Config = toml::from_str(
+            r#"
+                [providers.models.openai.primary]
+                api_key = "test-key"
+                model = "gpt-test"
+
+                [risk_profiles.standard]
+                level = "supervised"
+            "#,
+        )
+        .unwrap();
+        config
+            .agents
+            .insert("worker".to_string(), AliasedAgentConfig::default());
+        config
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_allows_staged_model_route_completion() {
+        // A model route created field-by-field is invalid between writes: the
+        // companion required field stays empty until the next write. The staged
+        // exception must tolerate that companion error, exactly as it does for
+        // staged agents, while still leaving the route incomplete until both
+        // fields are populated.
+        let mut config: Config = toml::from_str(
+            r#"
+                [providers.models.openai.primary]
+                api_key = "test-key"
+                model = "gpt-test"
+            "#,
+        )
+        .unwrap();
+        config.model_routes.push(ModelRouteConfig {
+            hint: "reasoning".into(),
+            ..ModelRouteConfig::default()
+        });
+
+        config
+            .set_prop_persistent_validated(
+                "model_routes.reasoning.model_provider",
+                "openai.primary",
+            )
+            .expect("the staged route provider write must succeed");
+        assert_eq!(config.model_routes[0].model_provider, "openai.primary");
+        assert!(
+            config.validate().is_err(),
+            "a route with only its provider set must stay incomplete"
+        );
+
+        config
+            .set_prop_persistent_validated("model_routes.reasoning.model", "gpt-test")
+            .expect("completing the staged route must succeed");
+        assert!(config.validate().is_ok(), "the route is now complete");
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_rejects_dangling_staged_route_provider() {
+        let mut config: Config = toml::from_str(
+            r#"
+                [providers.models.openai.primary]
+                api_key = "test-key"
+                model = "gpt-test"
+            "#,
+        )
+        .unwrap();
+        config.model_routes.push(ModelRouteConfig {
+            hint: "reasoning".into(),
+            ..ModelRouteConfig::default()
+        });
+
+        let err = config
+            .set_prop_persistent_validated("model_routes.reasoning.model_provider", "nope.missing")
+            .expect_err("a dangling route provider must be rejected even while staged");
+        assert!(err.to_string().contains("nope.missing"));
+        assert_eq!(config.model_routes[0].model_provider, "");
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_rejects_bad_route_with_incomplete_sibling() {
+        for (kind, hint) in ["model_routes", "embedding_routes"]
+            .into_iter()
+            .flat_map(|kind| ["beta", "beta.local"].map(|hint| (kind, hint)))
+        {
+            let sibling = if hint == "beta" { "alpha" } else { "beta" };
+            for (field, value) in [
+                ("model_provider", "nope.missing"),
+                ("model_provider", "openai.missing"),
+                ("model_provider", "not-dotted"),
+                ("model_provider", ""),
+                ("model", "   "),
+            ] {
+                let mut config: Config = toml::from_str(&format!(
+                    r#"
+                        [providers.models.openai.primary]
+                        api_key = "test-key"
+                        model = "gpt-test"
+
+                        [[{kind}]]
+                        hint = "{sibling}"
+
+                        [[{kind}]]
+                        hint = "{hint}"
+                        model_provider = "openai.primary"
+                        model = "gpt-test"
+                    "#
+                ))
+                .unwrap();
+                config.mark_dirty("gateway.port");
+                let before = toml::to_string(&config).unwrap();
+                let dirty_before = config.dirty_paths.clone();
+                let path = format!("{kind}.{hint}.{field}");
+
+                let error = config
+                    .set_prop_persistent_validated(&path, value)
+                    .expect_err("an incomplete sibling must not hide an invalid edited field");
+
+                assert!(error.to_string().contains(&path), "{kind}: {error}");
+                assert_eq!(toml::to_string(&config).unwrap(), before, "{path}");
+                assert_eq!(config.dirty_paths, dirty_before, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_repairs_route_with_incomplete_sibling() {
+        for (kind, hint) in ["model_routes", "embedding_routes"]
+            .into_iter()
+            .flat_map(|kind| ["beta", "beta.local"].map(|hint| (kind, hint)))
+        {
+            let sibling = if hint == "beta" { "alpha" } else { "beta" };
+            for fields in [
+                [("model_provider", "openai.primary"), ("model", "gpt-test")],
+                [("model", "gpt-test"), ("model_provider", "openai.primary")],
+            ] {
+                let mut config: Config = toml::from_str(&format!(
+                    r#"
+                        [providers.models.openai.primary]
+                        api_key = "test-key"
+                        model = "gpt-test"
+
+                        [[{kind}]]
+                        hint = "{sibling}"
+
+                        [[{kind}]]
+                        hint = "{hint}"
+                    "#
+                ))
+                .unwrap();
+                for (field, value) in fields {
+                    let path = format!("{kind}.{hint}.{field}");
+                    config
+                        .set_prop_persistent_validated(&path, value)
+                        .expect("a valid staged write must tolerate an incomplete sibling");
+                    assert!(config.dirty_paths.contains(&path));
+                }
+                let routes = toml::Value::try_from(&config).unwrap();
+                let routes = routes[kind].as_array().unwrap();
+                assert_eq!(routes[0]["model_provider"].as_str(), Some(""));
+                assert_eq!(routes[0]["model"].as_str(), Some(""));
+                assert_eq!(routes[1]["model_provider"].as_str(), Some("openai.primary"));
+                assert_eq!(routes[1]["model"].as_str(), Some("gpt-test"));
+            }
+        }
+    }
+
+    #[test]
+    async fn validate_agent_ignores_other_incomplete_agents() {
+        let mut config = staged_agent_repair_config();
+        config
+            .agents
+            .insert("alpha".to_string(), AliasedAgentConfig::default());
+        config.agents.get_mut("worker").unwrap().model_provider = "openai.primary".into();
+        config.agents.get_mut("worker").unwrap().risk_profile = "standard".into();
+
+        config
+            .validate_agent("worker")
+            .expect("the selected complete agent should validate independently");
+        assert!(config.validate_agent("alpha").is_err());
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    async fn validate_agent_checks_selected_precheck_timeout() {
+        let mut config = staged_agent_repair_config();
+        let worker = config.agents.get_mut("worker").unwrap();
+        worker.model_provider = "openai.primary".into();
+        worker.risk_profile = "standard".into();
+        let mut sibling = worker.clone();
+        sibling.precheck.timeout_secs = 0;
+        config.agents.insert("alpha".into(), sibling);
+        config.validate_agent("worker").unwrap();
+        let error = config.validate_agent("alpha").unwrap_err().to_string();
+        assert!(
+            error.contains("agents.alpha.precheck.timeout_secs"),
+            "{error}"
+        );
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    async fn validate_agent_checks_selected_typed_memory_backend() {
+        let mut config = staged_agent_repair_config();
+        let worker = config.agents.get_mut("worker").unwrap();
+        worker.model_provider = "openai.primary".into();
+        worker.risk_profile = "standard".into();
+        let mut sibling = worker.clone();
+        sibling.memory.backend = crate::multi_agent::MemoryBackendKind::Markdown;
+        config.agents.insert("alpha".into(), sibling);
+        config.validate_agent("alpha").unwrap();
+        for (types, extract, flag) in [
+            (true, false, "memory.types.enabled"),
+            (false, true, "memory.consolidation_extract_facts"),
+        ] {
+            config.memory.types.enabled = types;
+            config.memory.consolidation_extract_facts = extract;
+            config.validate_agent("worker").unwrap();
+            let error = config.validate_agent("alpha").unwrap_err().to_string();
+            assert!(
+                error.contains("agents.alpha.memory.backend") && error.contains(flag),
+                "{error}"
+            );
+            assert!(config.validate().is_err());
+        }
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_allows_provider_first_agent_repair() {
+        let mut config = staged_agent_repair_config();
+
+        config
+            .set_prop_persistent_validated("agents.worker.model_provider", "openai.primary")
+            .unwrap();
+        assert_eq!(config.agents["worker"].model_provider, "openai.primary");
+        assert!(config.validate().is_err());
+
+        config
+            .set_prop_persistent_validated("agents.worker.risk_profile", "standard")
+            .unwrap();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_allows_risk_profile_first_agent_repair() {
+        let mut config = staged_agent_repair_config();
+
+        config
+            .set_prop_persistent_validated("agents.worker.risk_profile", "standard")
+            .unwrap();
+        assert_eq!(config.agents["worker"].risk_profile, "standard");
+        assert!(config.validate().is_err());
+
+        config
+            .set_prop_persistent_validated("agents.worker.model_provider", "openai.primary")
+            .unwrap();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_rejects_dangling_risk_profile_during_agent_repair() {
+        // A freshly staged agent has BOTH required fields empty, so the first
+        // error `validate()` reports is RequiredFieldEmpty on `model_provider`
+        // -- the complementary-field error the staged-repair exception is meant
+        // to tolerate. Writing a `risk_profile` that has no
+        // [risk_profiles.<alias>] entry must still be rejected: the exception
+        // only sees that first error, so a DanglingReference on the field being
+        // written can otherwise ride along and be persisted.
+        let mut config = staged_agent_repair_config();
+
+        let err = config
+            .set_prop_persistent_validated("agents.worker.risk_profile", "does-not-exist")
+            .expect_err("a risk_profile with no [risk_profiles.<alias>] entry must be rejected");
+
+        assert!(
+            err.to_string().contains("does-not-exist"),
+            "error should name the missing risk profile, got: {err}"
+        );
+        assert_eq!(
+            config.agents["worker"].risk_profile, "",
+            "a rejected write must not persist a dangling reference"
+        );
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_rejects_dangling_risk_profile_without_any_provider() {
+        let mut config: Config = toml::from_str(
+            r#"
+                [risk_profiles.standard]
+                level = "supervised"
+            "#,
+        )
+        .unwrap();
+        config
+            .agents
+            .insert("worker".to_string(), AliasedAgentConfig::default());
+        let agents_before = toml::to_string(&config.agents).unwrap();
+        let dirty_before = config.dirty_paths.clone();
+
+        let err = config
+            .set_prop_persistent_validated("agents.worker.risk_profile", "does-not-exist")
+            .expect_err("the edited risk profile must be checked without a provider placeholder");
+
+        assert!(err.to_string().contains("does-not-exist"));
+        assert_eq!(toml::to_string(&config.agents).unwrap(), agents_before);
+        assert_eq!(config.dirty_paths, dirty_before);
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_allows_valid_risk_profile_without_any_provider() {
+        let mut config: Config = toml::from_str(
+            r#"
+                [risk_profiles.standard]
+                level = "supervised"
+            "#,
+        )
+        .unwrap();
+        config
+            .agents
+            .insert("worker".to_string(), AliasedAgentConfig::default());
+
+        config
+            .set_prop_persistent_validated("agents.worker.risk_profile", "standard")
+            .expect("a valid edited reference should remain a supported staged write");
+
+        assert_eq!(config.agents["worker"].risk_profile, "standard");
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_repairs_agent_despite_other_incomplete_agent() {
+        // Two staged agents, both incomplete. `validate()` walks agents in
+        // sorted alias order and stops at the first error, so "alpha" is the
+        // one it reports about. Repairing "worker" must still be possible: the
+        // staged-repair exception has to recognise that the surfaced error
+        // belongs to a different agent than the one being edited, otherwise an
+        // alphabetically earlier incomplete agent permanently blocks every
+        // later agent from being completed field-by-field.
+        let mut config = staged_agent_repair_config();
+        config
+            .agents
+            .insert("alpha".to_string(), AliasedAgentConfig::default());
+
+        config
+            .set_prop_persistent_validated("agents.worker.model_provider", "openai.primary")
+            .expect("an unrelated incomplete agent must not block repairing this one");
+        assert_eq!(config.agents["worker"].model_provider, "openai.primary");
+
+        config
+            .set_prop_persistent_validated("agents.worker.risk_profile", "standard")
+            .expect("an unrelated incomplete agent must not block repairing this one");
+        assert_eq!(config.agents["worker"].risk_profile, "standard");
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_allows_repairing_empty_agent_model_provider() {
+        let mut config: Config = toml::from_str(
+            r#"
+                [providers.models.openai.primary]
+                api_key = "test-key"
+                model = "gpt-test"
+
+                [risk_profiles.standard]
+                level = "supervised"
+
+                [agents.worker]
+                enabled = true
+                model_provider = ""
+                risk_profile = "standard"
+            "#,
+        )
+        .unwrap();
+
+        config
+            .set_prop_persistent_validated("agents.worker.model_provider", "openai.primary")
+            .unwrap();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_rejects_invalid_blank_agent_channels() {
+        for mut config in [
+            staged_agent_repair_config(),
+            toml::from_str("[agents.worker]\n").unwrap(),
+        ] {
+            for value in [r#"["telegram.missing"]"#, r#"["malformed"]"#] {
+                let before = toml::to_string(&config.agents).unwrap();
+                let dirty = config.dirty_paths.clone();
+                let err = config
+                    .set_prop_persistent_validated("agents.worker.channels", value)
+                    .expect_err("blank agents must reject invalid channel references");
+                assert!(err.to_string().contains("agents.worker.channels[0]"));
+                assert_eq!(toml::to_string(&config.agents).unwrap(), before);
+                assert_eq!(config.dirty_paths, dirty);
+            }
+            config
+                .set_prop_persistent_validated("agents.worker.channels", "[]")
+                .expect("a delegate-only blank agent can still be authored");
+        }
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_repairs_staged_agent_with_unrelated_numeric_error() {
+        let mut config = staged_agent_repair_config();
+        config.plugins.max_active_instances = 0;
+        let warning = config
+            .set_prop_persistent_validated("agents.worker.model_provider", "openai.primary")
+            .expect("an unrelated plugin limit must not prevent valid staged repair")
+            .expect("the existing plugin limit must be reported");
+        assert_eq!(
+            warning.path.as_deref(),
+            Some("plugins.max_active_instances")
+        );
+        assert_eq!(config.agents["worker"].model_provider, "openai.primary");
+        assert_eq!(config.agents["worker"].risk_profile, "");
+        assert_eq!(config.plugins.max_active_instances, 0);
+        assert!(!config.dirty_paths.contains("agents.worker.risk_profile"));
+        assert!(!config.dirty_paths.contains("plugins.max_active_instances"));
+        let dirty = config.dirty_paths.clone();
+        assert!(
+            config
+                .set_prop_persistent_validated("agents.worker.risk_profile", "missing")
+                .is_err()
+        );
+        assert_eq!(config.dirty_paths, dirty);
+        config
+            .set_prop_persistent_validated("agents.worker.risk_profile", "standard")
+            .unwrap();
+        config
+            .set_prop_persistent_validated("plugins.max_active_instances", "1")
+            .unwrap();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_repairs_memory_rerank_preexisting_error() {
+        let mut config = Config::default();
+        config.memory.candidate_multiplier = 0;
+        let warning = config
+            .set_prop_persistent_validated("scheduler.max_concurrent", "4")
+            .expect("pre-existing memory range error must not block unrelated valid edit")
+            .expect("remaining memory error must be reported");
+        assert_eq!(warning.path.as_deref(), Some("memory.candidate_multiplier"));
+        let before = config.dirty_paths.clone();
+        assert!(
+            config
+                .set_prop_persistent_validated("memory.candidate_multiplier", "0")
+                .is_err()
+        );
+        assert_eq!(config.dirty_paths, before);
+        config
+            .set_prop_persistent_validated("memory.candidate_multiplier", "4")
+            .unwrap();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_rejects_invalid_agent_array_element() {
+        let mut config: Config = toml::from_str(
+            r#"
+                [providers.models.openai.primary]
+                api_key = "test-key"
+                model = "gpt-test"
+
+                [risk_profiles.standard]
+                level = "supervised"
+
+                [agents.worker]
+                enabled = true
+                model_provider = "openai.primary"
+                risk_profile = "standard"
+            "#,
+        )
+        .unwrap();
+        let agents_before = toml::to_string(&config.agents).unwrap();
+        let dirty_before = config.dirty_paths.clone();
+
+        let err = config
+            .set_prop_persistent_validated("agents.worker.channels", r#"["telegram.missing"]"#)
+            .expect_err("an invalid array element at the edited path must be rejected");
+
+        assert!(err.to_string().contains("agents.worker.channels[0]"));
+        assert_eq!(toml::to_string(&config.agents).unwrap(), agents_before);
+        assert_eq!(config.dirty_paths, dirty_before);
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_rejects_non_required_cross_field_error() {
+        let mut config: Config = toml::from_str(
+            r#"
+                [providers.models.openai.primary]
+                api_key = "test-key"
+                model = "gpt-test"
+
+                [agents.worker]
+                enabled = false
+                model_provider = "openai.primary"
+                risk_profile = ""
+            "#,
+        )
+        .unwrap();
+        let agents_before = toml::to_string(&config.agents).unwrap();
+        let dirty_before = config.dirty_paths.clone();
+
+        let err = config
+            .set_prop_persistent_validated("agents.worker.enabled", "true")
+            .expect_err("only the two required agent references may be staged");
+
+        assert!(err.to_string().contains("agents.worker.risk_profile"));
+        assert_eq!(toml::to_string(&config.agents).unwrap(), agents_before);
+        assert_eq!(config.dirty_paths, dirty_before);
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_rejects_enabling_voice_call_without_account_id() {
+        // Enabling a `channels.voice_call.<alias>` block whose `account_id` is
+        // empty must be refused even though the error path (`account_id`) is a
+        // sibling of the path being edited (`enabled`). On an otherwise-valid
+        // config the pre-write state validated, so the write introduced the
+        // required-field error; deciding by path namespace would mislabel it as
+        // "pre-existing" and save a channel the supervisor would crashloop on.
+        let mut config: Config = toml::from_str(
+            r#"
+                [channels.voice_call.main]
+                enabled = false
+                account_id = ""
+                auth_token = ""
+                from_number = ""
+            "#,
+        )
+        .unwrap();
+        assert!(
+            config.validate().is_ok(),
+            "a disabled partial voice_call block must validate"
+        );
+        let vc_before = toml::to_string(&config.channels.voice_call).unwrap();
+        let dirty_before = config.dirty_paths.clone();
+
+        let err = config
+            .set_prop_persistent_validated("channels.voice_call.main.enabled", "true")
+            .expect_err("enabling voice_call without an account_id must be refused");
+
+        assert!(
+            err.to_string()
+                .contains("channels.voice_call.main.account_id")
+        );
+        assert_eq!(
+            toml::to_string(&config.channels.voice_call).unwrap(),
+            vc_before
+        );
+        assert_eq!(config.dirty_paths, dirty_before);
+    }
+
+    #[test]
+    async fn set_prop_persistent_validated_repairs_two_dangling_refs_in_one_agent_sequentially() {
+        // An agent with two independent dangling references must be repairable
+        // one `config set` at a time. On the path-namespace rule, clearing
+        // either one left the other dangling reference, which the same-agent
+        // branch refused — a deadlock. The pre-write diff treats the
+        // still-dangling sibling as pre-existing and warns instead.
+        let mut config: Config = toml::from_str(
+            r#"
+                [providers.models.openai.primary]
+                api_key = "test-key"
+                model = "gpt-test"
+
+                [risk_profiles.standard]
+                level = "supervised"
+
+                [agents.alpha]
+                enabled = true
+                model_provider = "openai.primary"
+                risk_profile = "standard"
+                channels = ["telegram.missing"]
+                tts_provider = "openai.missing"
+            "#,
+        )
+        .unwrap();
+        assert!(
+            config.validate().is_err(),
+            "both dangling refs should fail validation"
+        );
+
+        // First repair: clear the dangling tts_provider. The channels ref is
+        // still dangling and comes back as a warning rather than refusing the
+        // write.
+        let warning = config
+            .set_prop_persistent_validated("agents.alpha.tts_provider", "")
+            .expect("clearing one dangling ref must not be refused by the other")
+            .expect("the still-dangling channels ref is surfaced as a warning");
+        assert_eq!(warning.path.as_deref(), Some("agents.alpha.channels[0]"));
+        assert_eq!(config.agents["alpha"].tts_provider, "");
+
+        // Second repair: clear the dangling channels. The config is now
+        // consistent.
+        let resolved = config
+            .set_prop_persistent_validated("agents.alpha.channels", "[]")
+            .expect("clearing the remaining dangling ref must succeed");
+        assert!(
+            resolved.is_none(),
+            "config should be valid after both repairs"
+        );
+        config.validate().expect("config valid after both repairs");
+    }
+
+    #[test]
+    async fn set_prop_repairs_unrelated_preexisting_errors_one_at_a_time() {
+        // Two pre-existing validation errors on unrelated sections must not
+        // deadlock `config set`: each repair installs and surfaces the other
+        // remaining error as a warning until the file is fully consistent.
+        let mut config: Config = toml::from_str(
+            r#"
+                [gateway]
+                websocket_ping_interval_secs = 999999
+
+                [scheduler]
+                max_concurrent = 0
+            "#,
+        )
+        .unwrap();
+
+        // First write repairs the scheduler error; the gateway error remains and
+        // comes back as a warning.
+        let warning = config
+            .set_prop_persistent_validated("scheduler.max_concurrent", "4")
+            .expect("a valid repair must not be refused by an unrelated error")
+            .expect("the unrelated gateway error is surfaced as a warning");
+        assert_eq!(
+            warning.path.as_deref(),
+            Some("gateway.websocket_ping_interval_secs")
+        );
+        assert_eq!(config.scheduler.max_concurrent, 4);
+
+        // Now repair the gateway error; nothing should remain.
+        let resolved = config
+            .set_prop_persistent_validated("gateway.websocket_ping_interval_secs", "30")
+            .expect("repairing the last unrelated error must succeed");
+        assert!(
+            resolved.is_none(),
+            "config should be fully valid after both repairs"
+        );
+        config.validate().expect("config valid after both repairs");
+    }
+
+    #[test]
+    async fn set_prop_allows_unrelated_write_with_existing_error() {
+        // A write to one section must succeed while an unrelated section is
+        // still invalid; the unrelated error is reported, not held against the
+        // valid write.
+        let mut config: Config = toml::from_str(
+            r#"
+                [gateway]
+                port = 8080
+                websocket_ping_interval_secs = 999999
+            "#,
+        )
+        .unwrap();
+
+        let warning = config
+            .set_prop_persistent_validated("gateway.port", "12345")
+            .expect("a valid unrelated write must not be refused")
+            .expect("the pre-existing ping-interval error is surfaced as a warning");
+        assert_eq!(
+            warning.path.as_deref(),
+            Some("gateway.websocket_ping_interval_secs")
+        );
+        assert_eq!(config.gateway.port, 12345);
+    }
+
+    #[test]
+    async fn set_prop_rejects_invalid_edited_value_behind_earlier_unrelated_error() {
+        // With gateway.websocket_ping_interval_secs already out of range, setting
+        // scheduler.max_concurrent = 0 (itself invalid) must be refused even though
+        // validate() stops at the gateway error first.
+        let mut config: Config = toml::from_str(
+            r#"
+                [gateway]
+                websocket_ping_interval_secs = 999999
+
+                [scheduler]
+                max_concurrent = 8
+            "#,
+        )
+        .unwrap();
+        let dirty_before = config.dirty_paths.clone();
+
+        let err = config
+            .set_prop_persistent_validated("scheduler.max_concurrent", "0")
+            .expect_err(
+                "an invalid edited value must be refused even behind an earlier unrelated error",
+            );
+        assert!(err.to_string().contains("scheduler.max_concurrent"));
+        assert_eq!(config.scheduler.max_concurrent, 8);
+        assert_eq!(config.dirty_paths, dirty_before);
+    }
+
+    #[test]
+    async fn set_prop_does_not_false_refuse_edited_value_behind_neutralized_cross_field_error() {
+        // announce_interval_secs == 0 is pre-existing. peer_ttl_secs must be
+        // greater than announce_interval_secs. Neutralizing the zero announce to a
+        // large shipped default (30) would make a valid peer_ttl = 25 look like a
+        // violation (25 > 30 is false). The edited value must be accepted: against
+        // the caller's own announce = 0, 25 > 0 holds, and only the zero announce
+        // needs repair.
+        let mut config: Config = toml::from_str(
+            r#"
+                [nodes.mdns]
+                announce_interval_secs = 0
+                peer_ttl_secs = 20
+            "#,
+        )
+        .unwrap();
+
+        let warning = config
+            .set_prop_persistent_validated("nodes.mdns.peer_ttl_secs", "25")
+            .expect("a valid edited value must proceed behind an unrelated error")
+            .expect("the pre-existing announce_interval error is surfaced as a warning");
+        assert_eq!(
+            warning.path.as_deref(),
+            Some("nodes.mdns.announce_interval_secs")
+        );
+        assert_eq!(config.nodes.mdns.peer_ttl_secs, 25);
+    }
+
+    #[test]
+    async fn set_prop_allows_valid_edited_value_behind_earlier_unrelated_error() {
+        // Same pre-existing gateway error, but the edited value is itself valid:
+        // the write must proceed and surface the gateway error as a warning.
+        let mut config: Config = toml::from_str(
+            r#"
+                [gateway]
+                websocket_ping_interval_secs = 999999
+
+                [scheduler]
+                max_concurrent = 8
+            "#,
+        )
+        .unwrap();
+
+        let warning = config
+            .set_prop_persistent_validated("scheduler.max_concurrent", "4")
+            .expect("a valid edited value must proceed behind an unrelated error")
+            .expect("the pre-existing gateway error is surfaced as a warning");
+        assert_eq!(
+            warning.path.as_deref(),
+            Some("gateway.websocket_ping_interval_secs")
+        );
+        assert_eq!(config.scheduler.max_concurrent, 4);
+    }
+
+    #[test]
+    async fn set_prop_rejects_bad_edited_value_despite_unrelated_error() {
+        // A bad value on the field being edited is still refused even when
+        // another, unrelated section is already invalid.
+        let mut config: Config = toml::from_str(
+            r#"
+                [scheduler]
+                max_concurrent = 0
+            "#,
+        )
+        .unwrap();
+        let dirty_before = config.dirty_paths.clone();
+
+        let err = config
+            .set_prop_persistent_validated("gateway.websocket_ping_interval_secs", "999999")
+            .expect_err("a value out of range on the edited field must be refused");
+        assert!(
+            err.to_string()
+                .contains("gateway.websocket_ping_interval_secs")
+        );
+        assert_eq!(config.dirty_paths, dirty_before);
     }
 
     #[test]
@@ -39639,6 +42889,7 @@ auto_save = true
         let storage = StorageConfig::default();
         assert!(storage.sqlite.is_empty());
         assert!(storage.postgres.is_empty());
+        assert!(storage.mariadb.is_empty());
         assert!(storage.qdrant.is_empty());
         assert!(storage.markdown.is_empty());
     }
@@ -39669,6 +42920,59 @@ auto_save = true
         assert_eq!(pg.vector_dimensions, 1536);
         assert_eq!(pg.schema, "public");
         assert_eq!(pg.table, "memories");
+    }
+
+    #[test]
+    async fn storage_mariadb_defaults_and_roundtrip() {
+        let toml = r#"
+            [mariadb.default]
+            dbURL = "mysql://user:pw@host:3306/zeroclaw"
+        "#;
+        let parsed: StorageConfig = toml::from_str(toml).unwrap();
+        let db = parsed.mariadb.get("default").expect("alias present");
+        assert_eq!(
+            db.db_url.as_deref(),
+            Some("mysql://user:pw@host:3306/zeroclaw")
+        );
+        assert_eq!(db.schema, "");
+        assert_eq!(db.table, "memories");
+        assert!(!db.tls);
+
+        let toml = r#"
+            [mariadb.work]
+            db_url = "mysql://user:pw@host:3306/zeroclaw"
+            schema = "zeroclaw_mem"
+            table = "agent_memories"
+            connect_timeout_secs = 5
+            tls = true
+        "#;
+        let parsed: StorageConfig = toml::from_str(toml).unwrap();
+        let db = parsed.mariadb.get("work").expect("alias present");
+        assert_eq!(db.schema, "zeroclaw_mem");
+        assert_eq!(db.table, "agent_memories");
+        assert_eq!(db.connect_timeout_secs, Some(5));
+        assert!(db.tls);
+    }
+
+    #[test]
+    async fn resolve_active_storage_accepts_mariadb_and_mysql_names() {
+        let mut config = Config::default();
+        config
+            .storage
+            .mariadb
+            .insert("default".to_string(), MariadbStorageConfig::default());
+
+        config.memory.backend = "mariadb.default".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mariadb(_)
+        ));
+
+        config.memory.backend = "mysql.default".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mariadb(_)
+        ));
     }
 
     #[test]
@@ -39923,9 +43227,34 @@ auto_save = true
         assert!(c.discord.is_empty());
         assert!(c.wecom_ws.is_empty());
         assert!(!c.show_tool_calls);
+        assert_eq!(c.tool_status_mode, ToolStatusMode::Thinking);
         assert_eq!(
             c.max_concurrent_per_channel,
             default_channel_max_concurrent_per_channel()
+        );
+    }
+
+    #[test]
+    async fn channels_tool_status_mode_defaults_and_round_trips() {
+        let parsed: ChannelsConfig = toml::from_str("cli = true").unwrap();
+        assert_eq!(parsed.tool_status_mode, ToolStatusMode::Thinking);
+
+        for (raw, expected) in [
+            ("thinking", ToolStatusMode::Thinking),
+            ("detailed", ToolStatusMode::Detailed),
+            ("off", ToolStatusMode::Off),
+        ] {
+            let parsed: ChannelsConfig =
+                toml::from_str(&format!("cli = true\ntool_status_mode = \"{raw}\"")).unwrap();
+            assert_eq!(parsed.tool_status_mode, expected);
+            let reparsed: ChannelsConfig =
+                toml::from_str(&toml::to_string(&parsed).unwrap()).unwrap();
+            assert_eq!(reparsed.tool_status_mode, expected);
+        }
+
+        assert!(
+            toml::from_str::<ChannelsConfig>("cli = true\ntool_status_mode = \"internal\"")
+                .is_err()
         );
     }
 
@@ -40263,6 +43592,7 @@ auto_save = true
                 signal: HashMap::new(),
                 whatsapp: HashMap::new(),
                 linq: HashMap::new(),
+                sendblue: HashMap::new(),
                 nextcloud_talk: HashMap::new(),
                 email: HashMap::new(),
                 gmail_push: HashMap::new(),
@@ -40293,6 +43623,7 @@ auto_save = true
                 max_in_flight_messages: default_channel_max_in_flight_messages(),
                 ack_reactions: true,
                 show_tool_calls: true,
+                tool_status_mode: ToolStatusMode::default(),
                 message_progress_interval_secs: 0,
                 model_fallback_notice: ModelFallbackNotice::default(),
                 provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -42568,6 +45899,9 @@ default_temperature = 0.7
                 ack_reactions: None,
                 stream_mode: StreamMode::default(),
                 draft_update_interval_ms: default_draft_update_interval_ms(),
+                max_image_bytes: None,
+                max_file_bytes: None,
+                max_audio_bytes: None,
             },
         );
 
@@ -43108,6 +46442,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
     #[test]
     async fn matrix_config_serde() {
         let mc = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -43153,6 +46488,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
     #[test]
     async fn matrix_config_toml_roundtrip() {
         let mc = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -43383,6 +46719,7 @@ access_token = "tok"
             matrix: HashMap::from([(
                 "default".to_string(),
                 MatrixConfig {
+                    owner_user_id: None,
                     ack_reaction_in_progress: None,
                     ack_reaction_done: None,
                     ack_reaction_error: None,
@@ -43417,6 +46754,7 @@ access_token = "tok"
             signal: HashMap::new(),
             whatsapp: HashMap::new(),
             linq: HashMap::new(),
+            sendblue: HashMap::new(),
             nextcloud_talk: HashMap::new(),
             email: HashMap::new(),
             gmail_push: HashMap::new(),
@@ -43447,6 +46785,7 @@ access_token = "tok"
             max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: true,
+            tool_status_mode: ToolStatusMode::default(),
             message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -44108,6 +47447,7 @@ allowed_numbers = ["+1", "+2"]
                 },
             )]),
             linq: HashMap::new(),
+            sendblue: HashMap::new(),
             nextcloud_talk: HashMap::new(),
             email: HashMap::new(),
             gmail_push: HashMap::new(),
@@ -44138,6 +47478,7 @@ allowed_numbers = ["+1", "+2"]
             max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: true,
+            tool_status_mode: ToolStatusMode::default(),
             message_progress_interval_secs: 0,
             model_fallback_notice: ModelFallbackNotice::default(),
             provider_fallback_footer: ProviderFallbackFooter::default(),
@@ -44223,6 +47564,7 @@ allowed_numbers = ["+1", "+2"]
             g.paired_tokens.is_empty(),
             "No pre-paired tokens by default"
         );
+        assert!(g.paired_token_users.is_empty());
         assert_eq!(g.pair_rate_limit_per_minute, 10);
         assert_eq!(g.webhook_rate_limit_per_minute, 60);
         assert!(!g.trust_forwarded_headers);
@@ -44255,6 +47597,7 @@ allowed_numbers = ["+1", "+2"]
             allow_public_bind: false,
             allow_remote_admin: false,
             paired_tokens: vec!["zc_test_token".into()],
+            paired_token_users: HashMap::from([("a".repeat(64), "alice".to_string())]),
             pair_rate_limit_per_minute: 12,
             webhook_rate_limit_per_minute: 80,
             webhook_secret: None,
@@ -44264,6 +47607,7 @@ allowed_numbers = ["+1", "+2"]
             idempotency_ttl_secs: 600,
             idempotency_max_keys: 4096,
             session_persistence: true,
+            acp_webchat_cutover: false,
             session_ttl_hours: 0,
             session_titles: false,
             websocket_ping_interval_secs: 30,
@@ -44286,6 +47630,7 @@ allowed_numbers = ["+1", "+2"]
         assert!(!parsed.session_titles);
         assert!(!parsed.allow_public_bind);
         assert_eq!(parsed.paired_tokens, vec!["zc_test_token"]);
+        assert_eq!(parsed.paired_token_users, g.paired_token_users);
         assert_eq!(parsed.pair_rate_limit_per_minute, 12);
         assert_eq!(parsed.webhook_rate_limit_per_minute, 80);
         assert!(parsed.trust_forwarded_headers);
@@ -44323,6 +47668,113 @@ default_temperature = 0.7
             !parsed.gateway.allow_public_bind,
             "Missing [gateway] must default to allow_public_bind=false"
         );
+    }
+
+    #[test]
+    async fn sandbox_policy_config_defaults() {
+        let p = SandboxPolicyConfig::default();
+        assert!(
+            p.guardrail_exceptions.is_empty(),
+            "guardrail exceptions must default to empty (every default entry enforced)"
+        );
+        // allow_write/deny_read/etc default to None (omitted) — presence,
+        // not shape, distinguishes "operator never set this" from "operator
+        // explicitly set it to an empty/default-shaped list". The concrete
+        // default write roots live in `DEFAULT_ALLOW_WRITE`, applied by the
+        // runtime resolver (`sandbox_policy::EffectiveSandboxInputs`) when
+        // `allow_write` is `None`, not baked into the schema default itself.
+        assert!(p.allow_write.is_none());
+        assert!(
+            DEFAULT_ALLOW_WRITE.contains(&"."),
+            "default allow_write must include workspace"
+        );
+        assert!(
+            DEFAULT_ALLOW_WRITE.contains(&"/tmp"),
+            "default allow_write must include /tmp"
+        );
+        assert!(p.deny_read.is_none(), "default deny_read must be omitted");
+    }
+
+    #[test]
+    async fn sandbox_policy_config_deserialize_roundtrip() {
+        let toml_in = r#"
+            deny_read = ["~/.ssh"]
+            allow_write = ["."]
+            guardrail_exceptions = [".vscode/settings.json"]
+        "#;
+        let p: SandboxPolicyConfig =
+            toml::from_str(toml_in).expect("deserialize SandboxPolicyConfig");
+        assert_eq!(p.deny_read, Some(vec!["~/.ssh".to_string()]));
+        assert_eq!(p.allow_write, Some(vec![".".to_string()]));
+        assert_eq!(
+            p.guardrail_exceptions,
+            vec![".vscode/settings.json".to_string()]
+        );
+        // fields not set in the TOML must fall back to None (omitted), not
+        // an empty Vec — an operator writing `allow_read = []` explicitly is
+        // a materially different config from never mentioning `allow_read`.
+        assert!(p.allow_read.is_none());
+        assert!(p.deny_write.is_none());
+    }
+
+    #[test]
+    async fn sandbox_policy_config_rejects_network_fields() {
+        // RFC 6996: no network-shaped fields without an enforcing consumer.
+        // Parsing must fail closed with a clear error, never accept-and-ignore.
+        for network_key in [
+            "allowed_domains = [\"api.example.com\"]",
+            "denied_domains = []",
+            "allow_unix_sockets = []",
+            "bubblewrap_args = [\"--unshare-net\"]",
+        ] {
+            let toml_in = format!("deny_read = [\"~/.ssh\"]\n{network_key}\n");
+            let err = toml::from_str::<SandboxPolicyConfig>(&toml_in)
+                .expect_err("network fields must be rejected by the filesystem slice");
+            assert!(
+                err.to_string()
+                    .contains(network_key.split_whitespace().next().unwrap_or("")),
+                "error for {network_key} must name the rejected key, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    async fn mandatory_deny_write_defaults_flow_through_policy() {
+        // The schema-level default no longer bakes the guardrail list in
+        // directly (deny_write is None until resolved); MANDATORY_DENY_WRITE
+        // is the source of truth the runtime resolver merges in.
+        assert!(SandboxPolicyConfig::default().deny_write.is_none());
+        assert!(
+            !MANDATORY_DENY_WRITE.is_empty(),
+            "default deny_write guardrail list must not be empty"
+        );
+        assert!(MANDATORY_DENY_WRITE.contains(&".env"), "must block .env");
+        assert!(
+            MANDATORY_DENY_WRITE.contains(&".git/hooks/"),
+            "must block .git/hooks/"
+        );
+        assert!(
+            MANDATORY_DENY_WRITE.contains(&".bashrc"),
+            "must block .bashrc"
+        );
+        assert!(
+            MANDATORY_DENY_WRITE.contains(&".mcp.json"),
+            "must block .mcp.json"
+        );
+    }
+
+    #[test]
+    async fn sandbox_policy_config_serde_aliases_deserialize() {
+        // `forbidden_paths` is an alias for `deny_read` inside a `[sandbox_policy]` table.
+        // `allowed_roots` is an alias for `allow_read`.
+        let toml_in = r#"
+            forbidden_paths = ["/sensitive"]
+            allowed_roots = ["/shared"]
+        "#;
+        let p: SandboxPolicyConfig =
+            toml::from_str(toml_in).expect("alias keys must deserialize via serde alias");
+        assert_eq!(p.deny_read, Some(vec!["/sensitive".to_string()]));
+        assert_eq!(p.allow_read, Some(vec!["/shared".to_string()]));
     }
 
     #[test]
@@ -45968,6 +49420,9 @@ default_model = "legacy-model"
                 ack_reactions: None,
                 stream_mode: StreamMode::default(),
                 draft_update_interval_ms: default_draft_update_interval_ms(),
+                max_image_bytes: None,
+                max_file_bytes: None,
+                max_audio_bytes: None,
             },
         );
         config.save().await.unwrap();
@@ -46835,6 +50290,14 @@ name = "weather-tool"
             (
                 "security",
                 "[security]\naudit = \"should-be-a-table-not-a-string\"\n",
+            ),
+            (
+                "tools.send_via",
+                "[tools]\noptional = []\n\n[tools.send_via]\nmax_attachments = \"none\" # off\n",
+            ),
+            (
+                "tools",
+                "[tools]\noptional = \"bad\"\n\n[tools.send_via]\nmax_attachments = \"none\" # off\n",
             ),
         ] {
             let raw =
@@ -48671,6 +52134,9 @@ api_token = "tok"
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: default_draft_update_interval_ms(),
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
         let json = serde_json::to_string(&lc).unwrap();
         let parsed: LarkConfig = serde_json::from_str(&json).unwrap();
@@ -48703,6 +52169,9 @@ api_token = "tok"
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: default_draft_update_interval_ms(),
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
         let toml_str = toml::to_string(&lc).unwrap();
         let parsed: LarkConfig = toml::from_str(&toml_str).unwrap();
@@ -48719,6 +52188,64 @@ api_token = "tok"
         assert!(parsed.verification_token.is_none());
         assert!(!parsed.mention_only);
         assert!(!parsed.use_feishu);
+        assert!(parsed.max_image_bytes.is_none());
+        assert!(parsed.max_file_bytes.is_none());
+        assert!(parsed.max_audio_bytes.is_none());
+    }
+
+    #[test]
+    async fn lark_config_attachment_limits_roundtrip_and_reject_zero() {
+        let mut config = Config::default();
+        config.channels.lark.insert(
+            "ops".into(),
+            LarkConfig {
+                enabled: true,
+                app_id: "cli_test".into(),
+                app_secret: "secret".into(),
+                max_image_bytes: Some(2 * 1024 * 1024),
+                max_file_bytes: Some(128 * 1024),
+                max_audio_bytes: Some(5 * 1024 * 1024),
+                ..Default::default()
+            },
+        );
+        config
+            .validate()
+            .expect("positive attachment limits should validate");
+
+        let toml_str = toml::to_string_pretty(&config).unwrap();
+        let parsed = parse_test_config(&toml_str);
+        let lark = parsed.channels.lark.get("ops").unwrap();
+        assert_eq!(lark.max_image_bytes, Some(2 * 1024 * 1024));
+        assert_eq!(lark.max_file_bytes, Some(128 * 1024));
+        assert_eq!(lark.max_audio_bytes, Some(5 * 1024 * 1024));
+
+        type LarkLimitSetter = fn(&mut LarkConfig);
+        let cases: [(&str, LarkLimitSetter); 3] = [
+            ("max_image_bytes", |cfg| cfg.max_image_bytes = Some(0)),
+            ("max_file_bytes", |cfg| cfg.max_file_bytes = Some(0)),
+            ("max_audio_bytes", |cfg| cfg.max_audio_bytes = Some(0)),
+        ];
+        for (field, setter) in cases {
+            let mut bad = Config::default();
+            let mut lark = LarkConfig {
+                enabled: true,
+                app_id: "cli_test".into(),
+                app_secret: "secret".into(),
+                ..Default::default()
+            };
+            setter(&mut lark);
+            bad.channels.lark.insert("ops".into(), lark);
+            let err = bad
+                .validate()
+                .expect_err("zero limit must fail")
+                .to_string();
+            assert!(
+                err.contains(&format!(
+                    "channels.lark.ops.{field} must be greater than zero"
+                )),
+                "unexpected error for {field}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -51130,6 +54657,46 @@ enabled = false
         );
     }
 
+    fn sendblue(secret: Option<&str>, poll_interval_secs: u64) -> SendblueConfig {
+        SendblueConfig {
+            enabled: true,
+            api_key_id: "key".into(),
+            api_secret_key: "secret".into(),
+            from_number: "+15550000000".into(),
+            signing_secret: secret.map(ToOwned::to_owned),
+            poll_interval_secs,
+            ..SendblueConfig::default()
+        }
+    }
+
+    #[test]
+    async fn sendblue_warns_only_when_both_inbound_paths_are_armed() {
+        // Webhook-only and polling-only are the two intended shapes.
+        assert!(validate_sendblue_semantics("main", &sendblue(Some("s"), 0)).is_empty());
+        assert!(validate_sendblue_semantics("main", &sendblue(None, 15)).is_empty());
+        // A blank secret is not a configured webhook.
+        assert!(validate_sendblue_semantics("main", &sendblue(Some("   "), 15)).is_empty());
+
+        let warnings = validate_sendblue_semantics("main", &sendblue(Some("s"), 15));
+        assert_eq!(warnings.len(), 1, "both paths armed must warn exactly once");
+        assert_eq!(warnings[0].code, "sendblue_both_inbound_paths_armed");
+        assert_eq!(
+            warnings[0].path,
+            "channels.sendblue.main.poll_interval_secs"
+        );
+    }
+
+    #[test]
+    async fn sendblue_does_not_warn_while_the_channel_is_disabled() {
+        let mut config = sendblue(Some("s"), 15);
+        config.enabled = false;
+
+        assert!(
+            validate_sendblue_semantics("main", &config).is_empty(),
+            "a disabled channel dispatches on neither path"
+        );
+    }
+
     /// The section is opt-in, so an operator who has not touched it is told
     /// nothing.
     #[test]
@@ -51307,6 +54874,62 @@ enabled = false
         assert_eq!(
             config.get_prop("transcription.max_audio_bytes").unwrap(),
             "<unset>"
+        );
+    }
+
+    #[test]
+    async fn sandbox_policy_leaves_are_exposed_in_the_property_tree() {
+        // `sandbox_policy` needs `#[nested]`, not just `#[serde(default)]`:
+        // without it the derive stops at the object root and every leaf is
+        // invisible to `zeroclaw config get/set`, the config API, and env
+        // overrides — TOML deserialization alone is not the public contract.
+        let mut config = Config::default();
+        config
+            .risk_profiles
+            .insert("default".to_string(), RiskProfileConfig::default());
+
+        let paths: Vec<String> = config.prop_fields().into_iter().map(|f| f.name).collect();
+        for leaf in [
+            "deny_read",
+            "allow_read",
+            "allow_write",
+            "deny_write",
+            "guardrail_exceptions",
+        ] {
+            let expected = format!("risk_profiles.default.sandbox_policy.{leaf}");
+            assert!(
+                paths.contains(&expected),
+                "sandbox_policy leaf `{leaf}` missing from the property tree: {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    async fn sandbox_policy_leaf_round_trips_through_get_and_set_prop() {
+        let mut config = Config::default();
+        config
+            .risk_profiles
+            .insert("default".to_string(), RiskProfileConfig::default());
+
+        let path = "risk_profiles.default.sandbox_policy.deny_read";
+        config.set_prop(path, "/etc/shadow,.env").unwrap();
+        assert_eq!(
+            config.risk_profiles["default"].sandbox_policy.deny_read,
+            Some(vec!["/etc/shadow".to_string(), ".env".to_string()]),
+        );
+        let shown = config.get_prop(path).unwrap();
+        assert!(
+            shown.contains("/etc/shadow") && shown.contains(".env"),
+            "get_prop must report the configured denials, got {shown}"
+        );
+
+        let bool_path = "risk_profiles.default.sandbox_policy.guardrail_exceptions";
+        config.set_prop(bool_path, ".vscode/settings.json").unwrap();
+        assert_eq!(
+            config.risk_profiles["default"]
+                .sandbox_policy
+                .guardrail_exceptions,
+            vec![".vscode/settings.json".to_string()]
         );
     }
 
@@ -51901,6 +55524,206 @@ high_entropy_tokens = false
     }
 
     #[test]
+    async fn validate_mcp_config_accepts_oauth_server() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth: true,
+                oauth_scopes: Some(vec!["openid".to_string(), "profile".to_string()]),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        validate_mcp_config(&cfg).expect("oauth http server should validate");
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_oauth_with_authorization_header() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth: true,
+                headers: HashMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer static".to_string(),
+                )]),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        let err = validate_mcp_config(&cfg).expect_err("two bearer credentials should fail");
+        assert!(
+            err.to_string().contains("authorization header"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_oauth_with_lowercase_authorization_header() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth: true,
+                headers: HashMap::from([("authorization".to_string(), "x".to_string())]),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        let err = validate_mcp_config(&cfg).expect_err("case-insensitive clash should fail");
+        assert!(
+            err.to_string().contains("authorization header"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_oauth_on_stdio() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                name: "svc".to_string(),
+                transport: McpTransport::Stdio,
+                command: "server".to_string(),
+                oauth: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = validate_mcp_config(&cfg).expect_err("oauth on stdio should fail");
+        assert!(
+            err.to_string().contains("require transport=http"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_oauth_fields_without_oauth_enabled() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth_client_id: Some("client-123".to_string()),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        let err = validate_mcp_config(&cfg).expect_err("client id without oauth should fail");
+        assert!(
+            err.to_string().contains("require oauth = true"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_empty_oauth_client_id() {
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth: true,
+                oauth_client_id: Some("  ".to_string()),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        let err = validate_mcp_config(&cfg).expect_err("empty client id should fail");
+        assert!(
+            err.to_string()
+                .contains("oauth_client_id must not be empty"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_non_grammatical_oauth_client_id() {
+        for client_id in ["client 123", "client\u{7}", "cli\"ent"] {
+            let cfg = McpConfig {
+                enabled: true,
+                servers: vec![McpServerConfig {
+                    oauth: true,
+                    oauth_client_id: Some(client_id.to_string()),
+                    ..http_server("svc", "https://mcp.example.com/mcp")
+                }],
+                ..Default::default()
+            };
+            let err = match validate_mcp_config(&cfg) {
+                Ok(()) => panic!("client id {client_id:?} must be rejected"),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains("accepted client-id alphabet"),
+                "got: {err}"
+            );
+        }
+        // RFC 6749-legal ids (including the URL-ish and base64-ish shapes ASes
+        // actually issue) must keep validating.
+        for client_id in [
+            "a",
+            "client-123",
+            "client_123",
+            "a.b~c-d",
+            "c1/2+3=4",
+            "cli/ent",
+        ] {
+            let cfg = McpConfig {
+                enabled: true,
+                servers: vec![McpServerConfig {
+                    oauth: true,
+                    oauth_client_id: Some(client_id.to_string()),
+                    ..http_server("svc", "https://mcp.example.com/mcp")
+                }],
+                ..Default::default()
+            };
+            if let Err(err) = validate_mcp_config(&cfg) {
+                panic!("client id {client_id:?} must validate: {err}");
+            }
+        }
+    }
+
+    #[test]
+    async fn validate_mcp_config_rejects_malformed_oauth_scopes() {
+        for scopes in [
+            vec![],
+            vec!["has space".to_string()],
+            vec!["has\"quote".to_string()],
+            vec!["has\\backslash".to_string()],
+            vec!["".to_string()],
+        ] {
+            let cfg = McpConfig {
+                enabled: true,
+                servers: vec![McpServerConfig {
+                    oauth: true,
+                    oauth_scopes: Some(scopes.clone()),
+                    ..http_server("svc", "https://mcp.example.com/mcp")
+                }],
+                ..Default::default()
+            };
+            let err = validate_mcp_config(&cfg).expect_err("malformed scopes should fail");
+            assert!(err.to_string().contains("scope"), "got: {err}");
+        }
+    }
+
+    #[test]
+    async fn validate_mcp_config_accepts_rfc6749_scope_grammar() {
+        // Printable ASCII except '"' and '\\' is the RFC 6749 scope-token
+        // alphabet (%x21 / %x23-5B / %x5D-7E: backtick and '~' are inside it);
+        // URL-shaped scopes must keep validating.
+        let cfg = McpConfig {
+            enabled: true,
+            servers: vec![McpServerConfig {
+                oauth: true,
+                oauth_scopes: Some(vec![
+                    "openid".to_string(),
+                    "offline_access".to_string(),
+                    "https://mcp.example.com/mcp".to_string(),
+                    "read:items!*()-./_[]`~".to_string(),
+                ]),
+                ..http_server("svc", "https://mcp.example.com/mcp")
+            }],
+            ..Default::default()
+        };
+        validate_mcp_config(&cfg).expect("RFC 6749 scope tokens should validate");
+    }
+
+    #[test]
     async fn mcp_transport_required_leaf_is_the_single_source() {
         // The relationship every consumer reads. Wire names must match the
         // `rename_all = "lowercase"` serde representation.
@@ -52115,6 +55938,70 @@ bot_token = "enc:v1:UNRELATED-CIPHERTEXT-THAT-MUST-SURVIVE"
         config.loaded_from = Some(config_path.clone());
         config.config_path = config_path;
         config
+    }
+
+    /// Every pairing persist rewrites `gateway.paired_token_users` as a whole
+    /// next to `paired_tokens`: an incremental save must add new bindings and
+    /// drop revoked ones on disk, and drop the table once it is empty.
+    #[test]
+    async fn save_dirty_writes_and_prunes_paired_token_users() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "schema_version = {}\n",
+                crate::migration::CURRENT_SCHEMA_VERSION
+            ),
+        )
+        .unwrap();
+        let mut config = Config {
+            config_path: config_path.clone(),
+            ..Default::default()
+        };
+        config.secrets.encrypt = false;
+        let reload = |path: &std::path::Path| -> Config {
+            let written = std::fs::read_to_string(path).unwrap();
+            toml::from_str(&written)
+                .unwrap_or_else(|e| panic!("rewritten config must reparse: {e}\n---\n{written}"))
+        };
+
+        let shared = "c".repeat(64);
+        let alice = "a".repeat(64);
+        let bob = "b".repeat(64);
+        config.gateway.paired_tokens = vec![shared.clone()];
+        config.gateway.paired_token_users =
+            HashMap::from([(alice.clone(), "alice".into()), (bob.clone(), "bob".into())]);
+        config.mark_dirty("gateway.paired_tokens");
+        config.mark_dirty("gateway.paired_token_users");
+        config.save_dirty().await.expect("first save");
+        let on_disk = reload(&config_path);
+        assert_eq!(on_disk.gateway.paired_tokens, vec![shared.clone()]);
+        assert_eq!(
+            on_disk.gateway.paired_token_users,
+            config.gateway.paired_token_users
+        );
+
+        config.gateway.paired_token_users.remove(&alice);
+        config.mark_dirty("gateway.paired_tokens");
+        config.mark_dirty("gateway.paired_token_users");
+        config.save_dirty().await.expect("revocation save");
+        assert_eq!(
+            reload(&config_path).gateway.paired_token_users,
+            HashMap::from([(bob.clone(), "bob".to_string())]),
+            "a revoked binding must be gone from disk"
+        );
+
+        config.gateway.paired_token_users.clear();
+        config.mark_dirty("gateway.paired_tokens");
+        config.mark_dirty("gateway.paired_token_users");
+        config.save_dirty().await.expect("last revocation save");
+        let written = std::fs::read_to_string(&config_path).unwrap();
+        assert!(
+            !written.contains("paired_token_users"),
+            "an empty binding map leaves no table behind; got:\n{written}"
+        );
+        assert_eq!(reload(&config_path).gateway.paired_tokens, vec![shared]);
     }
 
     #[test]
@@ -53088,7 +56975,7 @@ channel = "notion"
     /// what `control` does, on every path: strict and resilient load
     /// (nothing dropped), `config migrate`, and a full and an incremental
     /// save, each reloaded strictly.
-    async fn reads_like(raw: &str, control: &str, paths: &[&str]) {
+    async fn reads_like(raw: &str, control: &str, paths: &[&str], rejected_field: Option<&str>) {
         let control = crate::migration::migrate_to_current(control)
             .unwrap_or_else(|err| panic!("control: {err:#}"));
         let expected = subtrees(&control, paths);
@@ -53111,12 +56998,27 @@ channel = "notion"
         let tmp = tempfile::TempDir::new().unwrap();
         let config_path = tmp.path().join("config.toml");
         std::fs::write(&config_path, raw).unwrap();
-        crate::migration::migrate_file_in_place(&config_path)
-            .unwrap_or_else(|err| panic!("{raw}: migrate failed: {err:#}"));
-        let written = std::fs::read_to_string(&config_path).unwrap();
-        let migrated = crate::migration::migrate_to_current(&written)
-            .unwrap_or_else(|err| panic!("{raw}: reload after migrate failed: {err:#}\n{written}"));
-        assert_eq!(subtrees(&migrated, paths), expected, "{raw}: migrate");
+        let migration = crate::migration::migrate_file_in_place(&config_path);
+        if let Some(field) = rejected_field {
+            use crate::api_error::{ConfigApiCode, ConfigApiError};
+            let err = migration.expect_err("incomplete configuration must not be written in place");
+            let api = ConfigApiError::from_validation(err);
+            assert_eq!(api.code, ConfigApiCode::RequiredFieldEmpty, "{raw}: {api}");
+            assert_eq!(api.path.as_deref(), Some(field), "{raw}: {api}");
+            assert_eq!(std::fs::read(&config_path).unwrap(), raw.as_bytes());
+            let entries = std::fs::read_dir(tmp.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            assert_eq!(entries, [std::ffi::OsString::from("config.toml")]);
+        } else {
+            migration.unwrap_or_else(|err| panic!("{raw}: migrate failed: {err:#}"));
+            let written = std::fs::read_to_string(&config_path).unwrap();
+            let migrated = crate::migration::migrate_to_current(&written).unwrap_or_else(|err| {
+                panic!("{raw}: reload after migrate failed: {err:#}\n{written}")
+            });
+            assert_eq!(subtrees(&migrated, paths), expected, "{raw}: migrate");
+        }
 
         for full in [false, true] {
             let tmp = tempfile::TempDir::new().unwrap();
@@ -53220,7 +57122,7 @@ channel = "notion"
         ];
         for (raw, paths, kept) in cases {
             let control = format!("schema_version = 3\n{raw}");
-            reads_like(raw, &control, paths).await;
+            reads_like(raw, &control, paths, None).await;
             let loaded = toml::Value::try_from(crate::migration::migrate_to_current(raw).unwrap())
                 .unwrap()
                 .to_string();
@@ -53258,6 +57160,7 @@ channel = "notion"
                 &raw,
                 &format!("schema_version = 1\n{raw}"),
                 &["providers", "agents"],
+                None,
             )
             .await;
         }
@@ -53283,7 +57186,15 @@ channel = "notion"
              transcription_provider = \"groq.default\"\n\n\
              [providers.models.openai.main]\nmodel = \"gpt-4o\"\n"
         );
-        for raw in [transcription_only.to_string(), with_an_agent] {
+        let with_complete_agent = with_an_agent.replace(
+            "[agents.helper]",
+            "[risk_profiles.standard]\nlevel = \"supervised\"\n\n[agents.helper]\nrisk_profile = \"standard\"",
+        );
+        for (raw, rejected_field) in [
+            (transcription_only.to_string(), None),
+            (with_an_agent, Some("agents.helper.risk_profile")),
+            (with_complete_agent, None),
+        ] {
             assert_eq!(
                 crate::migration::detect_version(&toml::from_str(&raw).unwrap()).ok(),
                 Some(crate::migration::INFERRED_SCHEMA_VERSION),
@@ -53293,6 +57204,7 @@ channel = "notion"
                 &raw,
                 &format!("schema_version = 3\n{raw}"),
                 &["transcription", "providers.transcription"],
+                rejected_field,
             )
             .await;
             let loaded = crate::migration::migrate_to_current(&raw).unwrap();
@@ -53402,6 +57314,7 @@ channel = "notion"
                 legacy,
                 &format!("schema_version = 1\n{legacy}"),
                 &["channels", "peer_groups"],
+                None,
             )
             .await;
             let loaded =
@@ -53585,6 +57498,30 @@ channel = "notion"
             "{written}"
         );
 
+        // The same aliases for a MariaDB store's `db_url`, under a keyed alias.
+        for alias in ["dbURL", "database_url", "databaseUrl"] {
+            let (written, reloaded) = edit_incrementally(
+                &format!("{current}\n[storage.mariadb.main]\n{alias} = \"mysql://keep\"\n"),
+                |config| {
+                    config.storage.mariadb.get_mut("main").unwrap().db_url =
+                        Some("mysql://edited".to_string());
+                    vec!["storage.mariadb.main.db_url"]
+                },
+            )
+            .await;
+            assert_eq!(
+                reloaded.storage.mariadb["main"].db_url.as_deref(),
+                Some("mysql://edited"),
+                "alias `{alias}`:\n{written}"
+            );
+            let parsed: toml::Value = toml::from_str(&written).unwrap();
+            let main = parsed["storage"]["mariadb"]["main"].as_table().unwrap();
+            assert!(
+                main.contains_key("db_url") && !main.contains_key(alias),
+                "edit must replace alias `{alias}` with `db_url`:\n{written}"
+            );
+        }
+
         // `allowed_paths` for a risk profile's `allowed_roots`.
         let (written, reloaded) = edit_incrementally(
             &format!("{current}\n[risk_profiles.default]\nallowed_paths = [\"/srv/keep\"]\n"),
@@ -53659,6 +57596,7 @@ channel = "notion"
                 raw,
                 &format!("schema_version = 2\n{raw}"),
                 &["agents", "risk_profiles", "runtime_profiles"],
+                Some("agents.x.model_provider"),
             )
             .await;
             if raw.contains("max_tool_iterations") {
@@ -54165,21 +58103,26 @@ channel = "notion"
                 &format!("{section}.enabled"),
             ));
         }
-        for spellings in [
-            ["db_url", "dbURL"],
-            ["db_url", "database_url"],
-            ["db_url", "databaseUrl"],
-            ["dbURL", "database_url"],
-            ["dbURL", "databaseUrl"],
-            ["database_url", "databaseUrl"],
+        for (backend, values) in [
+            ("postgres", ["\"postgres://keep\"", "\"postgres://other\""]),
+            ("mariadb", ["\"mysql://keep\"", "\"mysql://other\""]),
         ] {
-            cases.push(spelling_case(
-                &["storage", "postgres", ANY_KEY],
-                "storage.postgres.work",
-                spellings,
-                ["\"postgres://keep\"", "\"postgres://other\""],
-                "storage.postgres.work.db_url",
-            ));
+            for spellings in [
+                ["db_url", "dbURL"],
+                ["db_url", "database_url"],
+                ["db_url", "databaseUrl"],
+                ["dbURL", "database_url"],
+                ["dbURL", "databaseUrl"],
+                ["database_url", "databaseUrl"],
+            ] {
+                cases.push(spelling_case(
+                    &["storage", backend, ANY_KEY],
+                    &format!("storage.{backend}.work"),
+                    spellings,
+                    values,
+                    &format!("storage.{backend}.work.db_url"),
+                ));
+            }
         }
         for (spellings, values) in [
             (
@@ -55447,12 +59390,17 @@ channel = "notion"
             from_toml.loop_detection_no_progress_min_calls,
             manual.loop_detection_no_progress_min_calls
         );
+        assert_eq!(
+            from_toml.loop_detection_ping_pong_min_cycles,
+            manual.loop_detection_ping_pong_min_cycles
+        );
 
         // Verify concrete values so a silent change to the defaults is caught.
         assert!(from_toml.loop_detection_enabled, "default should be true");
         assert_eq!(from_toml.loop_detection_window_size, 20);
         assert_eq!(from_toml.loop_detection_max_repeats, 3);
         assert_eq!(from_toml.loop_detection_no_progress_min_calls, 5);
+        assert_eq!(from_toml.loop_detection_ping_pong_min_cycles, 8);
     }
 
     // ── Docker baked config template ────────────────────────────
@@ -55514,7 +59462,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn cost_enforcement_config_defaults() {
         let config = CostEnforcementConfig::default();
-        assert_eq!(config.mode, "warn");
+        assert_eq!(config.mode, "block");
         assert_eq!(config.route_down_model, None);
         assert_eq!(config.reserve_percent, 10);
     }
@@ -55522,7 +59470,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn cost_config_includes_enforcement() {
         let config = CostConfig::default();
-        assert_eq!(config.enforcement.mode, "warn");
+        assert_eq!(config.enforcement.mode, "block");
         assert_eq!(config.enforcement.reserve_percent, 10);
     }
 
@@ -55531,6 +59479,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn matrix_secret_fields_discovered() {
         let mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -55575,6 +59524,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn matrix_secret_fields_empty_not_set() {
         let mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -55624,6 +59574,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn set_secret_updates_field() {
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -55662,6 +59613,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn set_secret_unknown_name_fails() {
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -55711,6 +59663,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         config.channels.matrix.insert(
             "default".to_string(),
             MatrixConfig {
+                owner_user_id: None,
                 ack_reaction_in_progress: None,
                 ack_reaction_done: None,
                 ack_reaction_error: None,
@@ -55759,6 +59712,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         config.channels.matrix.insert(
             "default".to_string(),
             MatrixConfig {
+                owner_user_id: None,
                 ack_reaction_in_progress: None,
                 ack_reaction_done: None,
                 ack_reaction_error: None,
@@ -55812,6 +59766,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         config.channels.matrix.insert(
             "default".to_string(),
             MatrixConfig {
+                owner_user_id: None,
                 ack_reaction_in_progress: None,
                 ack_reaction_done: None,
                 ack_reaction_error: None,
@@ -55933,6 +59888,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         let store = crate::secrets::SecretStore::new(dir.path(), true);
 
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -55982,6 +59938,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         let store = crate::secrets::SecretStore::new(dir.path(), true);
 
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56027,6 +59984,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         let store = crate::secrets::SecretStore::new(dir.path(), false);
 
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56067,6 +60025,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
 
     fn test_matrix_config() -> MatrixConfig {
         MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56212,6 +60171,22 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         assert_description(&email, ".observer_mode", "never modifies any IMAP flag");
         assert_description(&email, ".html_image_domains", "reduced to its alt text");
         assert_description(&email, ".quote_original", "quotes the message it answers");
+
+        let send_via = SendViaToolConfig::default().prop_fields();
+        assert_description(&send_via, ".max_attachments", "files attached to one");
+        assert_description(&send_via, ".max_attachment_bytes", "each attached file");
+        assert_description(
+            &send_via,
+            ".max_total_attachment_bytes",
+            "combined size in bytes",
+        );
+
+        let peer_group = crate::multi_agent::PeerGroupConfig::default().prop_fields();
+        assert_description(
+            &peer_group,
+            ".attachments_enabled",
+            "may attach workspace files",
+        );
 
         let model_provider = ModelProviderConfig::default().prop_fields();
         assert_description(
@@ -57276,6 +61251,70 @@ api_key = "op://zeroclaw/provider/openai-api-key"
         );
     }
 
+    /// A header name can contain dots. Losing its reference at load would make
+    /// every direct model edit look like drift, and a full save write the
+    /// resolved value.
+    #[cfg(unix)]
+    #[test]
+    async fn onepassword_reference_under_a_dotted_header_survives_loading() {
+        let _env_guard = env_override_lock().await;
+        let dir = TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        write_fake_op(&bin_dir, "#!/bin/sh\nprintf '%s\\n' 'resolved-header'\n");
+        let path = match std::env::var_os("PATH") {
+            Some(existing) if !existing.is_empty() => {
+                format!("{}:{}", bin_dir.display(), existing.to_string_lossy())
+            }
+            _ => bin_dir.display().to_string(),
+        };
+        let _path_guard = EnvValueGuard::set("PATH", path);
+        let _config_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", dir.path());
+        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+schema_version = 4
+
+[risk_profiles.default]
+
+[agents.research]
+model_provider = "custom.old"
+risk_profile = "default"
+
+[providers.models.custom.old]
+model = "test-model"
+uri = "http://127.0.0.1:9001"
+
+[providers.models.custom.new]
+model = "test-model"
+uri = "http://127.0.0.1:9002"
+
+[providers.models.custom.new.extra_headers]
+"X-Foo.bar" = "op://test/header/key"
+"#,
+        )
+        .unwrap();
+
+        let config = Config::load_or_init().await.unwrap();
+        let (_, _, profile) = config.providers.models.find_by_name("custom.new").unwrap();
+        assert_eq!(profile.extra_headers["X-Foo.bar"], "resolved-header");
+        config
+            .check_model_edit_base("research", "custom.new")
+            .await
+            .expect("nothing changed on disk");
+
+        config.save().await.unwrap();
+        let saved: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            saved["providers"]["models"]["custom"]["new"]["extra_headers"]["X-Foo.bar"].as_str(),
+            Some("op://test/header/key")
+        );
+    }
+
     #[cfg(unix)]
     #[expect(
         clippy::disallowed_methods,
@@ -57406,6 +61445,140 @@ api_key = "op://zeroclaw/provider/openai-api-key"
 
     #[cfg(unix)]
     #[test]
+    async fn model_edit_guard_keeps_loaded_route_references_and_encrypted_oauth() {
+        check_loaded_route_references("op://test/route/key", "resolved-route-fixture").await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    async fn model_edit_guard_distinguishes_overlapping_route_references() {
+        check_loaded_route_references("op://test/route/code", "resolved-code-fixture").await;
+    }
+
+    #[cfg(unix)]
+    async fn check_loaded_route_references(code_ref: &str, code_value: &str) {
+        let _env_guard = env_override_lock().await;
+        let dir = TempDir::new().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let op = write_fake_op(
+            &bin,
+            r#"#!/bin/sh
+test "$1" = read || exit 65
+case "$2" in
+    op://test/route/key) echo resolved-route-fixture ;;
+    op://test/route/code) echo resolved-code-fixture ;;
+    *) exit 65 ;;
+esac
+echo "$2" >> "$0.log"
+"#,
+        );
+        let existing = std::env::var_os("PATH").unwrap_or_default();
+        let search_path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&existing)))
+                .unwrap();
+        let _path_guard = EnvValueGuard::set("PATH", search_path);
+        let _config_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", dir.path());
+        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+        let path = dir.path().join("config.toml");
+        let store = crate::secrets::SecretStore::new(dir.path(), true);
+        let token = store.encrypt("oauth-fixture").unwrap();
+        let input = format!(
+            r#"
+schema_version = 4
+[secrets]
+encrypt = true
+[providers.models.custom.old]
+model = "old"
+uri = "http://127.0.0.1:9001"
+[providers.models.qwen.selected]
+model = "new"
+oauth_refresh_token = "{token}"
+[agents.research]
+model_provider = "custom.old"
+[[model_routes]]
+hint = "fast"
+model_provider = "custom.old"
+model = "old"
+api_key = "op://test/route/key"
+[[model_routes]]
+hint = "fast.code"
+model_provider = "qwen.selected"
+model = "new"
+api_key = "{code_ref}"
+"#
+        );
+        std::fs::write(&path, &input).unwrap();
+        let mut config = Config::load_or_init().await.unwrap();
+        assert_eq!(
+            config.model_routes[0].api_key.as_deref(),
+            Some("resolved-route-fixture")
+        );
+        assert_eq!(config.model_routes[1].api_key.as_deref(), Some(code_value));
+        assert_eq!(
+            config.providers.models.qwen["selected"]
+                .oauth_refresh_token
+                .as_deref(),
+            Some("oauth-fixture")
+        );
+        config
+            .check_model_edit_base("research", "qwen.selected")
+            .await
+            .unwrap();
+
+        for (changed, expected) in [
+            (
+                // In the distinct case, only the longer hint changes.
+                input.replace(code_ref, "op://test/route/other"),
+                crate::ModelEditError::RoutesDrift,
+            ),
+            (
+                input.replace(&token, &store.encrypt("rotated-fixture").unwrap()),
+                crate::ModelEditError::ProviderSettingsDrift,
+            ),
+        ] {
+            std::fs::write(&path, &changed).unwrap();
+            let error = config
+                .check_model_edit_base("research", "qwen.selected")
+                .await
+                .unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+        }
+        std::fs::write(&path, input).unwrap();
+        config
+            .set_prop_persistent("agents.research.model_provider", "qwen.selected")
+            .unwrap();
+        config.save_dirty().await.unwrap();
+        config
+            .check_model_edit_base("research", "custom.old")
+            .await
+            .unwrap();
+        assert!(config.delete_map_key("model_routes", "fast").unwrap());
+        config.mark_dirty("model_routes.fast");
+        config.save_dirty().await.unwrap();
+        config
+            .check_model_edit_base("research", "custom.old")
+            .await
+            .unwrap();
+        config.save().await.unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let parsed: toml::Value = toml::from_str(&saved).unwrap();
+        let routes = parsed["model_routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0]["hint"].as_str(), Some("fast.code"));
+        assert_eq!(routes[0]["api_key"].as_str(), Some(code_ref));
+        assert!(!saved.contains(code_value));
+        assert!(!saved.contains("resolved-route-fixture"));
+        // No additional reads during comparison, drift rejection, or either save.
+        let log = std::fs::read_to_string(op.with_extension("log")).unwrap();
+        let mut reads: Vec<_> = log.lines().collect();
+        reads.sort_unstable();
+        assert_eq!(reads, [code_ref, "op://test/route/key"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     async fn dirty_onepassword_secret_edit_replaces_reference() {
         let _env_guard = env_override_lock().await;
         let dir = TempDir::new().unwrap();
@@ -57469,6 +61642,14 @@ api_key = "op://zeroclaw/provider/openai-api-key"
             .unwrap();
         let store = crate::secrets::SecretStore::new(dir.path(), true);
         assert_eq!(store.decrypt(encrypted).unwrap(), "sk-proj-new-direct-key");
+        config
+            .check_model_edit_base("research", "openai.default")
+            .await
+            .unwrap();
+        config.save().await.unwrap();
+        let saved = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!saved.contains("op://zeroclaw/provider/openai-api-key"));
+        assert!(!saved.contains("sk-proj-new-direct-key"));
     }
 
     #[test]
@@ -59700,6 +63881,10 @@ allowed_users = []
             "root [channels] settings should include show_tool_calls: {direct_channel_paths:?}"
         );
         assert!(
+            direct_channel_paths.contains(&"channels.tool_status_mode"),
+            "root [channels] settings should include tool_status_mode: {direct_channel_paths:?}"
+        );
+        assert!(
             direct_channel_paths.contains(&"channels.ack_reactions"),
             "root [channels] settings should include other global channel controls"
         );
@@ -59749,8 +63934,15 @@ allowed_users = []
             .storage
             .qdrant
             .insert("default".into(), QdrantStorageConfig::default());
+        config.users.insert("default".into(), UserConfig::default());
 
         let fields = config.prop_fields();
+        assert!(
+            fields
+                .iter()
+                .any(|field| field.name == "users.default.password_hash"),
+            "the roster fixture must reach the classification check"
+        );
         let missing: Vec<_> = fields
             .iter()
             .filter(|field| credential_shaped_prop_path(&field.name))
@@ -59924,12 +64116,20 @@ allowed_users = []
             ("chunk_max_tokens", "a token count"),
             ("budget_tokens", "a token count"),
             (
+                "providers.models.*.*.reasoning_key",
+                "the JSON field name for reasoning content in chat requests",
+            ),
+            (
                 "idempotency_max_keys",
                 "how many idempotency keys the gateway remembers",
             ),
             (
                 "rate_limit_max_keys",
                 "how many client keys the rate limiter tracks",
+            ),
+            (
+                "gateway.paired_token_users",
+                "maps SHA-256 hashes of pairing tokens to roster principal IDs",
             ),
             ("max_auth_lifetime_secs", "a duration"),
             ("token_ttl_secs", "a duration"),
@@ -59972,6 +64172,10 @@ allowed_users = []
             (
                 "egress_allow_private",
                 "egress policy for private network addresses",
+            ),
+            (
+                "allow_private_endpoint",
+                "a switch for sending memory text to a private network address",
             ),
             (
                 "trusted_publisher_keys",
@@ -61299,6 +65503,37 @@ allowed_users = []
     }
 
     #[test]
+    async fn agent_avatar_is_optional_and_scoped_to_a_workspace_image() {
+        let mut config = multi_agent_test_config();
+        assert_eq!(config.agents["alpha"].avatar, None);
+        let key = "agents.alpha.avatar";
+        for path in ["avatar.png", "icons/team.JPEG", "a.jpg", "icons/role.webp"] {
+            config.set_prop(key, path).unwrap();
+            config.validate().unwrap();
+            let restored: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(restored.get_prop(key).unwrap(), path);
+        }
+        for path in [
+            "/abs.png",
+            "../other.png",
+            "nested/../other.png",
+            r"C:\avatar.png",
+            "https://example.com/b.jpg",
+            "a.svg",
+            "a.gif",
+            "data:image/png;base64,foo.png",
+        ] {
+            config.set_prop(key, path).unwrap();
+            assert!(
+                config.validate().unwrap_err().to_string().contains(key),
+                "{path}"
+            );
+        }
+        config.set_prop(key, "").unwrap();
+        config.validate().unwrap();
+    }
+
+    #[test]
     async fn plugin_channel_instance_uses_ordinary_agent_channel_reference() {
         let mut config = multi_agent_test_config();
         config.channels.plugin.insert(
@@ -61819,6 +66054,193 @@ allowed_users = []
         config
             .validate()
             .expect("two-member same-channel peer group must validate cleanly");
+    }
+
+    /// `alpha` listening on `discord.ops`, in peer group `bots` with one
+    /// external peer, and `routes` as given: `(key, destination)`.
+    fn discord_route_test_config(group_channel: &str, routes: &[(&str, &str)]) -> Config {
+        let mut config = multi_agent_test_config();
+        config
+            .channels
+            .discord
+            .insert("ops".to_string(), DiscordConfig::default());
+        config
+            .agents
+            .get_mut("alpha")
+            .expect("test config has alpha")
+            .channels
+            .push(crate::providers::ChannelRef::new("discord.ops"));
+        let group = crate::multi_agent::PeerGroupConfig {
+            channel: group_channel.into(),
+            agents: vec![crate::multi_agent::AgentAlias::new("alpha")],
+            external_peers: vec![crate::multi_agent::PeerUsername::new("111111111111111111")],
+            routes: routes
+                .iter()
+                .map(|(key, destination)| {
+                    (
+                        (*key).to_string(),
+                        crate::multi_agent::PeerRouteConfig {
+                            destination: (*destination).to_string(),
+                            mention: false,
+                        },
+                    )
+                })
+                .collect(),
+            ..crate::multi_agent::PeerGroupConfig::default()
+        };
+        config.peer_groups.insert("bots".to_string(), group);
+        config
+    }
+
+    fn route_validation_error(config: &Config) -> String {
+        config
+            .validate()
+            .expect_err("invalid route must fail validation")
+            .to_string()
+    }
+
+    #[test]
+    async fn validate_accepts_discord_peer_route() {
+        let config = discord_route_test_config(
+            "discord.ops",
+            &[("111111111111111111", "333333333333333333")],
+        );
+        config
+            .validate()
+            .expect("a listed peer routed to a channel ID validates");
+    }
+
+    #[test]
+    async fn validate_rejects_route_for_peer_outside_external_peers() {
+        let config = discord_route_test_config(
+            "discord.ops",
+            &[("222222222222222222", "333333333333333333")],
+        );
+        let msg = route_validation_error(&config);
+        assert!(
+            msg.contains("peer_groups.bots.routes.222222222222222222"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("not in peer_groups.bots.external_peers"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_wildcard_route_key() {
+        let mut config = discord_route_test_config("discord.ops", &[("*", "333333333333333333")]);
+        config.peer_groups.get_mut("bots").unwrap().external_peers =
+            vec![crate::multi_agent::PeerUsername::new("*")];
+        let msg = route_validation_error(&config);
+        assert!(msg.contains("must be keyed by one external peer"), "{msg}");
+    }
+
+    #[test]
+    async fn validate_accepts_any_listed_peer_as_a_route_key() {
+        // The key format is the channel's business: config only requires the
+        // key to be one of the group's external peers.
+        let mut config =
+            discord_route_test_config("discord.ops", &[("@operator", "333333333333333333")]);
+        config.peer_groups.get_mut("bots").unwrap().external_peers =
+            vec![crate::multi_agent::PeerUsername::new("@operator")];
+        config
+            .validate()
+            .expect("a listed peer is a valid route key");
+
+        let config = discord_route_test_config(
+            "discord.ops",
+            &[("@111111111111111111", "333333333333333333")],
+        );
+        config
+            .validate()
+            .expect("a leading @ on a listed peer key is accepted");
+    }
+
+    #[test]
+    async fn validate_rejects_an_empty_route_destination() {
+        for destination in ["", "  "] {
+            let config =
+                discord_route_test_config("discord.ops", &[("111111111111111111", destination)]);
+            let msg = route_validation_error(&config);
+            assert!(
+                msg.contains("peer_groups.bots.routes.111111111111111111.destination"),
+                "{destination:?}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    async fn validate_leaves_route_support_to_the_channel() {
+        // Config cannot see whether a channel takes peer routes; the channel
+        // declares it, and a send on a channel without them refuses the route.
+        let mut config = multi_agent_test_config();
+        let group = crate::multi_agent::PeerGroupConfig {
+            channel: "telegram".into(),
+            agents: vec![crate::multi_agent::AgentAlias::new("alpha")],
+            external_peers: vec![crate::multi_agent::PeerUsername::new("@operator")],
+            routes: [(
+                "@operator".to_string(),
+                crate::multi_agent::PeerRouteConfig {
+                    destination: "12345".to_string(),
+                    mention: false,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..crate::multi_agent::PeerGroupConfig::default()
+        };
+        config.peer_groups.insert("team_chat".to_string(), group);
+        config
+            .validate()
+            .expect("route support is checked by the channel at send time");
+    }
+
+    #[test]
+    async fn validate_rejects_two_route_keys_for_one_peer() {
+        let config = discord_route_test_config(
+            "discord",
+            &[
+                ("111111111111111111", "333333333333333333"),
+                ("@111111111111111111", "444444444444444444"),
+            ],
+        );
+        let msg = route_validation_error(&config);
+        assert!(msg.contains("already routes"), "{msg}");
+    }
+
+    #[test]
+    async fn collect_warnings_flags_route_for_a_peer_the_group_ignores() {
+        let mut config = discord_route_test_config(
+            "discord.ops",
+            &[("111111111111111111", "333333333333333333")],
+        );
+        config.peer_groups.get_mut("bots").unwrap().ignore =
+            vec![crate::multi_agent::PeerUsername::new("111111111111111111")];
+        let warnings = warnings_with_code(&config, "peer_group_route_ignored");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(
+            warnings[0].path,
+            "peer_groups.bots.routes.111111111111111111"
+        );
+
+        let clean = discord_route_test_config(
+            "discord.ops",
+            &[("111111111111111111", "333333333333333333")],
+        );
+        assert!(warnings_with_code(&clean, "peer_group_route_ignored").is_empty());
+
+        let mut wildcard = discord_route_test_config(
+            "discord.ops",
+            &[("111111111111111111", "333333333333333333")],
+        );
+        wildcard.peer_groups.get_mut("bots").unwrap().ignore =
+            vec![crate::multi_agent::PeerUsername::new("*")];
+        assert_eq!(
+            warnings_with_code(&wildcard, "peer_group_route_ignored").len(),
+            1,
+            "ignore = [\"*\"] covers every routed peer"
+        );
     }
 
     const PEER_GROUP_CHANNEL_DANGLING_WARNING: &str = "peer_group_channel_dangling";
@@ -63759,6 +68181,23 @@ group_policy = "all"
         config.memory.rerank_threshold = 10;
 
         assert!(inert_knob_paths(&config).is_empty());
+    }
+
+    /// The external rerank stage is wired into memory injection, so its knobs
+    /// are live and must not be reported as having no effect.
+    #[test]
+    async fn validate_memory_semantics_does_not_report_live_rerank_knobs() {
+        let mut config = Config::default();
+        config.memory.rerank_enabled = true;
+        config.memory.rerank_threshold = 10;
+        config.memory.rerank_strategy = "external".into();
+        config.memory.external_rerank.endpoint = "http://127.0.0.1:8098".into();
+
+        assert!(
+            inert_knob_paths(&config).is_empty(),
+            "{:?}",
+            inert_knob_paths(&config)
+        );
     }
 
     #[test]
