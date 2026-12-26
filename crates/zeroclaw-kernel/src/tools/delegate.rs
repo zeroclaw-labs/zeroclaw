@@ -29,6 +29,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::memory_traits::PrincipalScope;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
+use zeroclaw_config::policy::dispatch::{DispatchPolicyError, NativeToolPolicy};
 use zeroclaw_config::schema::{
     AliasedAgentConfig, Config, DelegateExecutionMode, DelegateToolConfig, ModelProviderConfig,
     ResolvedRuntime, RiskProfileConfig, RuntimeProfileConfig, SkillBundleConfig,
@@ -317,6 +318,7 @@ impl UnrestrictedToolWithholding {
 #[derive(Clone)]
 struct OwnedParentTools {
     tools: Arc<RwLock<Vec<Arc<dyn Tool>>>>,
+    dispatch: Option<Arc<NativeToolPolicy>>,
     origins: crate::tools::NativeMemoryOrigins,
     mcp_registry: Arc<std::sync::OnceLock<Arc<zeroclaw_tools::mcp_client::McpRegistry>>>,
     memory_policies: Option<Arc<BoundedMemoryPolicyChain>>,
@@ -443,6 +445,7 @@ impl Default for OwnedParentTools {
     fn default() -> Self {
         Self {
             tools: Arc::new(RwLock::new(Vec::new())),
+            dispatch: None,
             origins: Default::default(),
             mcp_registry: Arc::new(std::sync::OnceLock::new()),
             memory_policies: None,
@@ -812,6 +815,7 @@ impl DelegateTool {
         let exclude_memory = Self::registry_signals_memory_exclusion(&parent_tools);
         self.parent_tools = OwnedParentTools {
             tools: parent_tools,
+            dispatch: self.parent_tools.dispatch,
             origins: Default::default(),
             mcp_registry: Arc::new(std::sync::OnceLock::new()),
             memory_policies: None,
@@ -828,6 +832,7 @@ impl DelegateTool {
         let exclude_memory = Self::registry_signals_memory_exclusion(&tools);
         self.parent_tools = OwnedParentTools {
             tools,
+            dispatch: self.parent_tools.dispatch,
             origins,
             mcp_registry: Arc::new(std::sync::OnceLock::new()),
             memory_policies: None,
@@ -842,6 +847,73 @@ impl DelegateTool {
     /// than re-parsing overlapping server-name prefixes.
     pub(crate) fn bind_mcp_registry(&self, registry: Arc<zeroclaw_tools::mcp_client::McpRegistry>) {
         let _ = self.parent_tools.mcp_registry.set(registry);
+    }
+
+    pub(super) fn with_native_dispatch(mut self, dispatch: Option<Arc<NativeToolPolicy>>) -> Self {
+        self.parent_tools.dispatch = dispatch;
+        self
+    }
+
+    /// Bind a tool built by hand to its policy, as the registry does for the
+    /// one it builds. A tool with a running config and no policy refuses to
+    /// delegate.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn with_native_dispatch_for_test(self) -> Self {
+        let dispatch = super::native_dispatch_policy(
+            self.live_config.as_ref(),
+            self.execution_capability.as_ref(),
+            &self.caller_alias,
+            self.root_config.as_deref().expect("a root config"),
+            &self.security,
+        )
+        .expect("one running config");
+        self.with_native_dispatch(dispatch)
+    }
+
+    fn native_authority(
+        &self,
+    ) -> Result<Option<zeroclaw_config::live::LiveConfigHandle>, DispatchPolicyError> {
+        let owner = self
+            .execution_capability
+            .as_ref()
+            .map(AgentExecutionCapability::config_handle);
+        if let (Some(owner), Some(handle)) = (&owner, &self.live_config)
+            && !owner.same_storage(handle)
+        {
+            return Err(DispatchPolicyError::MismatchedScope);
+        }
+        let live = owner.or_else(|| self.live_config.clone());
+        if live.is_some() != self.parent_tools.dispatch.is_some() {
+            return Err(DispatchPolicyError::MissingScope);
+        }
+        Ok(live)
+    }
+
+    /// `admission` is the target's. It says what an agent may do that was
+    /// created after this tool was registered.
+    pub(super) fn require_current_native_target(
+        &self,
+        agent: &str,
+        admission: Option<&AgentExecutionAdmission>,
+    ) -> anyhow::Result<()> {
+        let (Some(live), Some(source)) = (self.native_authority()?, &self.parent_tools.dispatch)
+        else {
+            return Ok(());
+        };
+        let original = self
+            .root_config
+            .as_deref()
+            .ok_or(DispatchPolicyError::MissingScope)?;
+        let admitted = admission.map(AgentExecutionAdmission::config);
+        source.require_delegate(
+            &live,
+            original,
+            &self.caller_alias,
+            agent,
+            admitted.as_deref(),
+        )?;
+        Ok(())
     }
 
     /// Attach the runtime adapter used to build target-owned tools for
@@ -1699,6 +1771,7 @@ impl DelegateTool {
         kinds: &[crate::tools::NativeMemoryKind],
         memory: Arc<dyn Memory>,
         security: Arc<SecurityPolicy>,
+        dispatch: Option<Arc<NativeToolPolicy>>,
     ) -> (
         HashMap<crate::tools::NativeMemoryKind, Arc<dyn Tool>>,
         std::sync::Weak<crate::tools::NativeMemoryBinding>,
@@ -1713,7 +1786,11 @@ impl DelegateTool {
                 .last()
                 .is_some_and(|policy| Arc::ptr_eq(policy, &security))
         );
-        let binding = Arc::new(crate::tools::NativeMemoryBinding::new(memory, security));
+        let mut binding = crate::tools::NativeMemoryBinding::new(memory, security);
+        // Bind before proving the new native Arc so memory stays projectable
+        // at the next hop and retains its original quota chain.
+        binding.dispatch = dispatch;
+        let binding = Arc::new(binding);
         let mut replacements = HashMap::new();
         for &kind in kinds {
             // The caller supplies first-occurrence admitted kinds. Guard against
@@ -1731,9 +1808,11 @@ impl DelegateTool {
         &self,
         tools: Arc<RwLock<Vec<Arc<dyn Tool>>>>,
         target: &Arc<SecurityPolicy>,
+        dispatch: Option<Arc<NativeToolPolicy>>,
     ) -> OwnedParentTools {
         OwnedParentTools {
             tools,
+            dispatch,
             origins: self.parent_tools.origins.clone(),
             mcp_registry: Arc::clone(&self.parent_tools.mcp_registry),
             memory_policies: Some(self.memory_policies_for_target(target)),
@@ -3236,6 +3315,14 @@ impl Tool for DelegateTool {
             DelegateAction::Delegate => {}
         }
 
+        // The registry also retains a typed Arc for owner and principal
+        // binding. Guard this entry point directly so both views refuse
+        // stale dispatch. Existing cancel and result controls stay usable.
+        self.native_authority()?;
+        if let Some(source) = &self.parent_tools.dispatch {
+            source.require_installed()?;
+        }
+
         // --- Parallel mode ---
         if let Some(parallel_agents) = args.get("parallel").and_then(|v| v.as_array()) {
             return self.execute_parallel(parallel_agents, &args).await;
@@ -3427,6 +3514,9 @@ impl DelegateTool {
         admission: DelegateAdmission,
         execution_admission: Option<AgentExecutionAdmission>,
     ) -> anyhow::Result<ToolResult> {
+        // Re-enter on the actual worker. A queued parallel or detached
+        // operation cannot act on a borrowed parent authority after drift.
+        self.require_current_native_target(agent_name, execution_admission.as_ref())?;
         let context = args
             .get("context")
             .and_then(|v| v.as_str())
@@ -3981,6 +4071,9 @@ impl DelegateTool {
             },
         };
 
+        // Do not create a task or artifact for an already stale binding. The
+        // worker repeats admission after it is scheduled to cover later edits.
+        self.require_current_native_target(agent_name, execution_admission.as_ref())?;
         let task_control_plane = match self.background_control_plane().await {
             Ok(handle) => handle,
             Err(error) => {
@@ -5782,11 +5875,27 @@ impl DelegateTool {
                 } else {
                     None
                 };
+                let child_dispatch = self
+                    .parent_tools
+                    .dispatch
+                    .as_ref()
+                    .map(|owner| {
+                        owner.bounded_child(
+                            self.root_config
+                                .as_ref()
+                                .ok_or(DispatchPolicyError::MissingScope)?,
+                            &self.caller_alias,
+                            agent_name,
+                            target_config,
+                        )
+                    })
+                    .transpose()?;
                 let target_memory_tools = target_memory.as_ref().map(|memory| {
                     self.memory_tools_for_target(
                         &memory_kinds,
                         Arc::clone(memory),
                         Arc::clone(&target_policy),
+                        child_dispatch.clone(),
                     )
                 });
                 let mut bounded_base_tools = Vec::with_capacity(inherited.len() + 1);
@@ -5799,6 +5908,8 @@ impl DelegateTool {
                             return Ok(Self::bounded_tools_refusal(agent_name));
                         };
                         Arc::clone(replacement)
+                    } else if let Some(dispatch) = &child_dispatch {
+                        crate::tools::ArcDelegatingTool::guarded(tool, dispatch)
                     } else {
                         tool
                     };
@@ -5867,8 +5978,11 @@ impl DelegateTool {
                         // route, so this tool enforces the target profile's
                         // own delegation-approval decision itself.
                         operator_approval_available: false,
-                        parent_tools: self
-                            .bounded_parent_tools(Arc::clone(&target_parent_tools), &target_policy),
+                        parent_tools: self.bounded_parent_tools(
+                            Arc::clone(&target_parent_tools),
+                            &target_policy,
+                            child_dispatch,
+                        ),
                         unrestricted_tools: self.unrestricted_tools.for_child(),
                         runtime: Some(Arc::clone(&bounded_runtime)),
                         multimodal_config: self.multimodal_config.clone(),
@@ -9178,6 +9292,7 @@ mod tests {
                 &[kind],
                 Arc::clone(&middle_memory),
                 Arc::clone(&middle_policy),
+                None,
             );
             assert!(
                 first
@@ -9190,6 +9305,7 @@ mod tests {
             middle.parent_tools = caller.bounded_parent_tools(
                 Arc::new(RwLock::new(first.into_values().collect())),
                 &middle_policy,
+                None,
             );
             &middle
         } else {
@@ -9199,6 +9315,7 @@ mod tests {
             &[kind],
             Arc::clone(&target_memory),
             Arc::clone(&target_policy),
+            None,
         );
         let tool = &actual[&kind];
         assert!(owner.parent_tools.origins.prove(tool).is_some());
@@ -9326,7 +9443,7 @@ mod tests {
             let mut middle = DelegateTool::new(HashMap::new(), None, Arc::clone(&middle_policy))
                 .with_caller_alias("a");
             middle.parent_tools =
-                root.bounded_parent_tools(Arc::new(RwLock::new(Vec::new())), &middle_policy);
+                root.bounded_parent_tools(Arc::new(RwLock::new(Vec::new())), &middle_policy, None);
             let target_policy = if two_hops {
                 middle
                     .policy_for_target_from_config(&fixture.config, "b")
@@ -9355,6 +9472,7 @@ mod tests {
                 &[Store, Forget, Purge],
                 Arc::clone(&memory),
                 Arc::clone(&target_policy),
+                None,
             );
             let before = used(&root_policy);
             assert_eq!(before, 0);
@@ -9430,7 +9548,8 @@ mod tests {
             .policy_for_target_from_config(&fixture.config, "a")
             .unwrap();
         let mut child = DelegateTool::new(HashMap::new(), None, Arc::clone(&policy));
-        child.parent_tools = root.bounded_parent_tools(Arc::new(RwLock::new(Vec::new())), &policy);
+        child.parent_tools =
+            root.bounded_parent_tools(Arc::new(RwLock::new(Vec::new())), &policy, None);
         for (index, owner) in [root, &child].into_iter().enumerate() {
             let copied = owner.same_hop_parent_tools();
             assert!(Arc::ptr_eq(&copied.tools, &owner.parent_tools.tools));
@@ -9532,6 +9651,7 @@ mod tests {
                 &selected,
                 Arc::clone(&memory),
                 Arc::clone(&security),
+                None,
             );
             let mut unique = Vec::new();
             for kind in selected {
@@ -14277,8 +14397,11 @@ mod tests {
             .with_root_config(Arc::clone(&config));
         let nested = {
             let mut nested = nested;
-            nested.parent_tools =
-                root.bounded_parent_tools(Arc::clone(&empty_middle_registry), &nested.security);
+            nested.parent_tools = root.bounded_parent_tools(
+                Arc::clone(&empty_middle_registry),
+                &nested.security,
+                None,
+            );
             nested
         };
 
@@ -23328,6 +23451,94 @@ command = "rm independent-delegate-marker"
         }
     }
 
+    #[test]
+    fn dispatch_binding_rejects_omitted_and_conflicting_delegate_owners() {
+        use zeroclaw_config::policy::dispatch::DispatchPolicyError;
+        let (config, _tmp) = fallback_delegate_config(String::new(), String::new(), false);
+        let owner = crate::LiveConfigAuthority::new((*config).clone());
+        let other = crate::LiveConfigAuthority::new((*config).clone());
+        let bare = fallback_delegate_tool(config, None);
+        bare.require_current_native_target("target", None).unwrap();
+        let by_cap = bare.with_execution_capability(Some(owner.execution_capability()));
+        assert_eq!(
+            by_cap
+                .require_current_native_target("target", None)
+                .unwrap_err()
+                .downcast_ref(),
+            Some(&DispatchPolicyError::MissingScope)
+        );
+        let bound = by_cap
+            .with_native_dispatch_for_test()
+            .with_live_config(Some(owner.execution_capability().config_handle()));
+        bound.require_current_native_target("target", None).unwrap();
+        let mixed = bound.with_live_config(Some(other.execution_capability().config_handle()));
+        assert_eq!(
+            mixed
+                .require_current_native_target("target", None)
+                .unwrap_err()
+                .downcast_ref(),
+            Some(&DispatchPolicyError::MismatchedScope)
+        );
+        let by_live = mixed
+            .with_native_dispatch(None)
+            .with_execution_capability(None);
+        assert_eq!(
+            by_live
+                .require_current_native_target("target", None)
+                .unwrap_err()
+                .downcast_ref(),
+            Some(&DispatchPolicyError::MissingScope)
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_binding_rechecks_projected_memory_without_losing_its_origin() {
+        use crate::tools::NativeMemoryKind::Recall;
+        let (config, _tmp) = fallback_delegate_config(String::new(), String::new(), false);
+        let live = zeroclaw_config::live::LiveConfig::new((*config).clone());
+        let parent = fallback_delegate_tool(config.clone(), None)
+            .with_live_config(Some(live.handle()))
+            .with_native_dispatch_for_test();
+        let source = parent.parent_tools.dispatch.as_ref().unwrap();
+        assert!(
+            source
+                .bounded_child(&config, "other", "target", None)
+                .is_err()
+        );
+        assert!(
+            source
+                .bounded_child(&config, "caller", "target", None)
+                .unwrap()
+                .bounded_child(&Arc::new((*config).clone()), "target", "caller", None)
+                .is_err()
+        );
+        let child = source
+            .bounded_child(&config, "caller", "target", None)
+            .unwrap();
+        let (projected, _) = parent.memory_tools_for_target(
+            &[Recall],
+            Arc::new(zeroclaw_memory::NoneMemory::new("none")),
+            parent.policy_for_target("target").unwrap(),
+            Some(child),
+        );
+        let recall = &projected[&Recall];
+        assert!(parent.parent_tools.origins.prove(recall).is_some());
+        let args = json!({"query":"inert"});
+        assert!(recall.execute(args.clone()).await.is_ok());
+        let mut changed = live.snapshot();
+        changed.agents.get_mut("target").unwrap().enabled = false;
+        live.publish(live.next_revision().unwrap(), changed)
+            .unwrap();
+        assert_eq!(
+            recall
+                .execute_with_context(args, &Default::default())
+                .await
+                .unwrap_err()
+                .downcast_ref(),
+            Some(&DispatchPolicyError::BindingChanged)
+        );
+    }
+
     fn assert_generic_fallback_warning(output: &str, primary_uri: &str) {
         let warning = crate::i18n::get_required_cli_string("delegate-provider-fallback-warning");
         assert_eq!(
@@ -24509,7 +24720,8 @@ command = "rm independent-delegate-marker"
             .unwrap();
             let tool = fallback_delegate_tool(config, Some(workspace.path().to_path_buf()))
                 .with_execution_capability(Some(authority.execution_capability()))
-                .with_task_control_plane(task_control_plane(store.clone()));
+                .with_task_control_plane(task_control_plane(store.clone()))
+                .with_native_dispatch_for_test();
             let started = tool
                 .execute(json!({
                     "agent": "target", "prompt": "respond", "background": true,
@@ -26172,7 +26384,8 @@ command = "rm independent-delegate-marker"
             .with_runtime(Arc::new(DelegateTestRuntime))
             .with_risk_profiles(root_config.risk_profiles.clone())
             .with_runtime_profiles(root_config.runtime_profiles.clone())
-            .with_caller_alias("caller");
+            .with_caller_alias("caller")
+            .with_native_dispatch_for_test();
 
         (
             DelegateCostFixture {
@@ -26267,6 +26480,508 @@ command = "rm independent-delegate-marker"
             );
             sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_binding_rechecks_parallel_and_detached_workers() {
+        let (server, wire) = start_scripted_chat_server(&[heavy_usage_completion("unused")]).await;
+        let (fixture, live, store) = nested_delegate_cost_fixture_with_live_config(
+            server.uri.clone(),
+            server.uri.clone(),
+            0,
+        )
+        .await;
+        let original = live.snapshot();
+        let mut changed = original.clone();
+        changed
+            .agents
+            .get_mut("target")
+            .unwrap()
+            .skill_bundles
+            .push("new".into());
+        live.publish(live.next_revision().unwrap(), changed.clone())
+            .unwrap();
+        let expected = DispatchPolicyError::BindingChanged.to_string();
+        let parallel = fixture
+            .tool
+            .execute(json!({"parallel":["target"], "prompt":"check"}))
+            .await
+            .unwrap();
+        assert!(
+            !parallel.success && parallel.output.contains(&expected),
+            "{parallel:?}"
+        );
+        let request = json!({"agent":"target", "prompt":"check", "background":true});
+        let refused = fixture.tool.execute(request.clone()).await.unwrap_err();
+        assert_eq!(
+            refused.downcast_ref(),
+            Some(&DispatchPolicyError::BindingChanged)
+        );
+        assert!(store.list_by_agent("target").await.unwrap().is_empty());
+        assert!(!fixture.tool.results_dir().exists());
+
+        // The first poll queues both children and waits on their handles.
+        // Publish a caller change before this thread yields to either child.
+        live.publish(live.next_revision().unwrap(), original.clone())
+            .unwrap();
+        let mut batch = fixture
+            .tool
+            .execute(json!({"parallel":["target","target2"],"prompt":"check"}));
+        tokio::select! {
+            biased;
+            result = &mut batch => panic!("expected queued children, got {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        let mut narrowed_caller = original.clone();
+        narrowed_caller
+            .agents
+            .get_mut("caller")
+            .unwrap()
+            .skill_bundles
+            .push("changed".into());
+        live.publish(live.next_revision().unwrap(), narrowed_caller)
+            .unwrap();
+        let result = batch.await.unwrap();
+        assert!(!result.success);
+        assert_eq!(result.output.matches(&expected).count(), 2, "{result:?}");
+
+        // The single-thread runtime cannot poll the spawned worker until we
+        // yield. Restore a valid scope for admission, then narrow it again
+        // before that first poll. Both boundaries must check the same target.
+        live.publish(live.next_revision().unwrap(), original)
+            .unwrap();
+        let started = fixture.tool.execute(request).await.unwrap();
+        assert!(started.success, "{started:?}");
+        live.publish(live.next_revision().unwrap(), changed)
+            .unwrap();
+        let (task, error) = poll_detached_delegate_outcome(&store, "target").await;
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert_eq!(error.as_deref(), Some(expected.as_str()));
+        assert!(wire.lock().unwrap().is_empty());
+    }
+
+    /// A target that only answers runs no tools of its own, so nothing after
+    /// the check at the start of its run would notice a change.
+    #[tokio::test]
+    async fn dispatch_binding_rechecks_a_target_without_tools() {
+        let (server, wire) =
+            start_scripted_chat_server(&vec![heavy_usage_completion("answered"); 2]).await;
+        let (config, _tmp) =
+            fallback_delegate_config(server.uri.clone(), server.uri.clone(), false);
+        let live = zeroclaw_config::live::LiveConfig::new((*config).clone());
+        let tool = fallback_delegate_tool(config.clone(), None)
+            .with_live_config(Some(live.handle()))
+            .with_native_dispatch_for_test();
+        let request = json!({"agent":"target", "prompt":"check"});
+        let mut changed = (*config).clone();
+        for edited in [false, true] {
+            if edited {
+                // Neither edit grants or takes away anything.
+                let profile = changed.risk_profiles.get_mut("delegating").unwrap();
+                profile.approval_preview_chars = 100;
+                changed.tools.optional.push("calculator".into());
+                live.publish(live.next_revision().unwrap(), changed.clone())
+                    .unwrap();
+            }
+            let answered = tool.execute(request.clone()).await.unwrap();
+            assert!(
+                answered.success && answered.output.contains("answered"),
+                "{answered:?}"
+            );
+        }
+
+        changed
+            .agents
+            .get_mut("target")
+            .unwrap()
+            .skill_bundles
+            .push("new".into());
+        live.publish(live.next_revision().unwrap(), changed)
+            .unwrap();
+        let refused = tool.execute(request).await.unwrap_err();
+        assert_eq!(
+            refused.downcast_ref(),
+            Some(&DispatchPolicyError::BindingChanged)
+        );
+        assert_eq!(wire.lock().unwrap().len(), 2, "the target was asked again");
+    }
+
+    /// An agent created while a session is open is missing from the config the
+    /// session was built from. Its admission says what it may do, and the
+    /// caller keeps the ceiling it was built with.
+    #[tokio::test]
+    async fn dispatch_binding_admits_an_agent_created_after_the_session() {
+        let (server, wire) =
+            start_scripted_chat_server(&vec![heavy_usage_completion("answered"); 5]).await;
+        let (config, tmp) = fallback_delegate_config(server.uri.clone(), server.uri.clone(), false);
+        let owner = crate::LiveConfigAuthority::new((*config).clone());
+        let store: Arc<dyn TaskRegistry> = Arc::new(SqliteTaskStore::new_in_memory().unwrap());
+        let tool = fallback_delegate_tool(config.clone(), Some(tmp.path().join("workspace")))
+            .with_task_control_plane(task_control_plane(Arc::clone(&store)))
+            .with_execution_capability(Some(owner.execution_capability()))
+            .with_native_dispatch_for_test();
+        let mut grown = (*config).clone();
+        let peer = grown.agents["target"].clone();
+        grown.agents.insert("later".into(), peer.clone());
+        owner.publish_for_test(grown.clone());
+
+        let direct = json!({"agent":"later", "prompt":"check"});
+        let batch = json!({"parallel":["later", "target"], "prompt":"check"});
+        for request in [&direct, &batch] {
+            let answered = tool.execute(request.clone()).await.unwrap();
+            assert!(answered.success, "{answered:?}");
+        }
+        let detached = json!({"agent":"later", "prompt":"check", "background":true});
+        let started = tool.execute(detached).await.unwrap();
+        assert!(started.success, "{started:?}");
+        let (task, error) = poll_detached_delegate_outcome(&store, "later").await;
+        assert_eq!((task.status, error), (TaskStatus::Completed, None));
+        assert_eq!(wire.lock().unwrap().len(), 4);
+
+        // A queued worker is held to the snapshot its agent was admitted from.
+        let expected = DispatchPolicyError::BindingChanged.to_string();
+        let mut queued = tool.execute(batch);
+        tokio::select! {
+            biased;
+            result = &mut queued => panic!("expected queued children, got {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        let mut changed = grown.clone();
+        let later = changed.agents.get_mut("later").unwrap();
+        later.skill_bundles.push("changed".into());
+        owner.publish_for_test(changed);
+        let result = queued.await.unwrap();
+        assert!(!result.success, "{result:?}");
+        assert_eq!(result.output.matches(&expected).count(), 1, "{result:?}");
+        assert_eq!(wire.lock().unwrap().len(), 5, "only the other agent ran");
+
+        // Listing the new agent, or widening the profile it shares, is a new
+        // grant for the caller and still needs a reload.
+        for grant in ["roster", "profile"] {
+            let mut wider = grown.clone();
+            match grant {
+                "roster" => wider
+                    .agents
+                    .get_mut("caller")
+                    .unwrap()
+                    .delegates
+                    .push(DelegateTargetConfig::bounded("later")),
+                _ => wider
+                    .risk_profiles
+                    .get_mut("delegating")
+                    .unwrap()
+                    .allowed_commands
+                    .push("newtool".into()),
+            }
+            owner.publish_for_test(wider);
+            let refused = tool.execute(direct.clone()).await.unwrap_err();
+            assert_eq!(
+                refused.downcast_ref(),
+                Some(&DispatchPolicyError::BindingChanged),
+                "{grant}"
+            );
+        }
+        assert_eq!(wire.lock().unwrap().len(), 5);
+    }
+
+    /// The same while such an agent works: every tool it borrows, and every
+    /// agent it calls, checks the snapshot it was admitted from.
+    #[tokio::test]
+    async fn dispatch_binding_holds_a_later_agent_to_its_admission_during_nested_work() {
+        for changed in [None, Some("caller"), Some("later"), Some("leaf")] {
+            let release = Arc::new(tokio::sync::Notify::new());
+            let (server, wire) = start_scripted_chat_server_released_by(
+                &[
+                    heavy_tool_call_completion(
+                        DelegateTool::NAME,
+                        "next",
+                        json!({"agent":"leaf", "prompt":"check"}),
+                    ),
+                    heavy_tool_call_completion("echo_tool", "probe", json!({"value":"ran"})),
+                    heavy_usage_completion("leaf done"),
+                    heavy_usage_completion("done"),
+                ],
+                Some(release.clone()),
+            )
+            .await;
+            let (config, _tmp) = fallback_delegate_config_with_native_tools(
+                server.uri.clone(),
+                server.uri.clone(),
+                true,
+                Some(true),
+                Some(true),
+            );
+            let mut opened = (*config).clone();
+            let profile = opened.risk_profiles.get_mut("delegating").unwrap();
+            profile.auto_approve = vec![DelegateTool::NAME.into(), "echo_tool".into()];
+            let peer = opened.agents.remove("target").unwrap();
+            let opened = Arc::new(opened);
+            let owner = crate::LiveConfigAuthority::new((*opened).clone());
+            let tool = fallback_delegate_tool(opened.clone(), None)
+                .with_runtime(Arc::new(DelegateTestRuntime))
+                .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])))
+                .with_execution_capability(Some(owner.execution_capability()))
+                .with_native_dispatch_for_test();
+            let mut grown = (*opened).clone();
+            for alias in ["later", "leaf"] {
+                grown.agents.insert(alias.into(), peer.clone());
+            }
+            owner.publish_for_test(grown.clone());
+
+            let run = zeroclaw_spawn::spawn!(async move {
+                tool.execute(json!({"agent":"later", "prompt":"check"}))
+                    .await
+            });
+            for count in 1..=4 {
+                tokio::time::timeout(Duration::from_secs(8), async {
+                    while wire.lock().unwrap().len() < count && !run.is_finished() {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                // Both registries exist, and the leaf is about to be told to
+                // use the borrowed tool.
+                if let Some(alias) = changed.filter(|_| count == 2) {
+                    let mut next = grown.clone();
+                    let agent = next.agents.get_mut(alias).unwrap();
+                    agent.skill_bundles.push("changed".into());
+                    owner.publish_for_test(next);
+                }
+                release.notify_one();
+            }
+            let result = run.await.unwrap().unwrap();
+            assert!(result.success, "{changed:?}: {result:?}");
+            let expected = match changed {
+                None => "echo:ran".to_string(),
+                Some(_) => DispatchPolicyError::BindingChanged.to_string(),
+            };
+            let requests = wire.lock().unwrap();
+            assert_eq!(requests.len(), 4, "{changed:?}: {requests:?}");
+            assert!(requests[2].contains(&expected), "{changed:?}: {requests:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_binding_rechecks_borrowed_tools_during_nested_work() {
+        for alias in ["caller", "target", "target2"] {
+            let (hop, _) = start_scripted_chat_server(&[
+                heavy_tool_call_completion(
+                    DelegateTool::NAME,
+                    "next",
+                    json!({"agent":"target2", "prompt":"check"}),
+                ),
+                heavy_usage_completion("done"),
+            ])
+            .await;
+            let release = Arc::new(tokio::sync::Notify::new());
+            let (leaf, wire) = start_scripted_chat_server_released_by(
+                &[
+                    heavy_tool_call_completion("live_config_flip_tool", "probe", json!({})),
+                    heavy_usage_completion("done"),
+                ],
+                Some(release.clone()),
+            )
+            .await;
+            let (fixture, live, _) =
+                nested_delegate_cost_fixture_with_live_config(hop.uri.clone(), leaf.uri.clone(), 0)
+                    .await;
+            let flipped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let probe = LiveConfigModeFlipTool {
+                live_config: live.clone(),
+                disable_enabled: false,
+                disable_track_per_agent: false,
+                flipped: flipped.clone(),
+            };
+            let tool = fixture
+                .tool
+                .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(probe)])));
+            let run = zeroclaw_spawn::spawn!(async move {
+                tool.execute(json!({"agent":"target", "prompt":"check"}))
+                    .await
+            });
+            // The nested registry already exists. Change just one participant
+            // before the model asks to invoke the borrowed tool.
+            for count in 1..=2 {
+                tokio::time::timeout(Duration::from_secs(8), async {
+                    while wire.lock().unwrap().len() < count {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                if count == 1 {
+                    let mut changed = live.snapshot();
+                    changed
+                        .agents
+                        .get_mut(alias)
+                        .unwrap()
+                        .skill_bundles
+                        .push("changed".into());
+                    live.publish(live.next_revision().unwrap(), changed)
+                        .unwrap();
+                }
+                release.notify_one();
+            }
+            let result = run.await.unwrap().unwrap();
+            assert!(result.success, "{alias}: {result:?}");
+            assert!(
+                !flipped.load(std::sync::atomic::Ordering::SeqCst),
+                "{alias}"
+            );
+            assert!(
+                wire.lock().unwrap()[1].contains(&DispatchPolicyError::BindingChanged.to_string()),
+                "{alias}"
+            );
+        }
+    }
+
+    /// Whatever builds an agent's registry has to hand it the running config.
+    /// Without that its native tools carry no check and outlive a change.
+    #[tokio::test]
+    async fn dispatch_binding_reaches_every_registry_an_agent_runs_on() {
+        use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
+        use zeroclaw_config::schema::OllamaModelProviderConfig;
+
+        let sum = json!({"function": "add", "values": [1, 2]});
+        let (server, wire) = start_scripted_chat_server(&[
+            heavy_tool_call_completion("calculator", "sum", sum.clone()),
+            heavy_usage_completion("done"),
+        ])
+        .await;
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config.tools.optional.push("calculator".into());
+        config.providers.models.ollama.insert(
+            "default".into(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("fixture".into()),
+                    uri: Some(server.uri.clone()),
+                    timeout_secs: Some(10),
+                    ..ModelProviderConfig::default()
+                },
+                ..OllamaModelProviderConfig::default()
+            },
+        );
+        config.risk_profiles.insert(
+            "shared".into(),
+            RiskProfileConfig {
+                delegation_policy: DelegationPolicy {
+                    mode: DelegationMode::Allow,
+                },
+                auto_approve: vec!["calculator".into()],
+                ..RiskProfileConfig::default()
+            },
+        );
+        config.runtime_profiles.insert(
+            "agentic".into(),
+            RuntimeProfileConfig {
+                agentic: true,
+                ..RuntimeProfileConfig::default()
+            },
+        );
+        let target = AliasedAgentConfig {
+            model_provider: "ollama.default".into(),
+            risk_profile: "shared".into(),
+            runtime_profile: "agentic".into(),
+            ..AliasedAgentConfig::default()
+        };
+        let caller = AliasedAgentConfig {
+            delegates: vec![DelegateTargetConfig {
+                agent: "target".into(),
+                mode: DelegateExecutionMode::Independent,
+            }],
+            ..target.clone()
+        };
+        config.agents.insert("target".into(), target);
+        config.agents.insert("caller".into(), caller);
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+
+        let session = crate::agent::Agent::from_live_config_with_tui_env(
+            live.handle(),
+            "caller",
+            None,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let delegate = session.delegate_tool.as_ref().unwrap();
+        let delegated = delegate
+            .independent_agentic_tools_for_target(
+                "target",
+                delegate.policy_for_target("target").unwrap(),
+            )
+            .await
+            .unwrap();
+        let step = crate::agent::turn::assemble_owned_execution(
+            &config,
+            Some(live.handle()),
+            "target",
+            crate::ports::sop::SopEngineHandle::new(Arc::new(())),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let registries: [(&str, &[Box<dyn Tool>]); 3] = [
+            ("a session", session.tools_for_test()),
+            ("an independent delegate", &delegated.tools),
+            ("a step taken by another agent", &step.tools_registry),
+        ];
+        let refusal = DispatchPolicyError::BindingChanged;
+        for admitted in [true, false] {
+            if !admitted {
+                let mut changed = config.clone();
+                changed
+                    .risk_profiles
+                    .get_mut("shared")
+                    .unwrap()
+                    .excluded_tools
+                    .push("shell".into());
+                live.publish(live.next_revision().unwrap(), changed)
+                    .unwrap();
+            }
+            for (owner, tools) in registries {
+                let calculator = tools
+                    .iter()
+                    .find(|tool| tool.name() == "calculator")
+                    .unwrap_or_else(|| panic!("{owner} has no calculator"));
+                match calculator.execute(sum.clone()).await {
+                    Ok(result) => assert!(admitted && result.success, "{owner}: {result:?}"),
+                    Err(error) => {
+                        assert!(!admitted, "{owner}: {error}");
+                        assert_eq!(error.downcast_ref(), Some(&refusal), "{owner}");
+                    }
+                }
+            }
+        }
+
+        // One message is a whole turn. This one read its config before the
+        // change and asks for the tool after it.
+        let reply = crate::agent::process_message_with_live_config(
+            config,
+            live.handle(),
+            "caller",
+            "add 1 and 2",
+            None,
+            zeroclaw_api::ingress::TurnOrigin::Channel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, "done");
+        let requests = wire.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[1].contains(&refusal.to_string()), "{requests:?}");
     }
 
     #[tokio::test]

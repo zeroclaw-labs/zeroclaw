@@ -100,10 +100,9 @@ struct PendingWake {
     /// the wake instead of handing its prompt to the replacement. `None` when
     /// there is no execution capability, and so no lifecycle to pin.
     target_generation: Option<u64>,
-    /// The live config this wake's caller resolved policy from. The follow-up
-    /// turn reads tool and egress policy through it, never through the handle
-    /// of whichever caller started the worker: that worker can outlive a
-    /// reload, and its handle then describes a retired generation.
+    /// This caller's live view for wakes without an execution admission.
+    /// Never reuse the view of whichever caller started the worker. That
+    /// worker can outlive a reload and refer to a retired generation.
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     /// The headless SOP step this wake's caller ran under, restored around the
     /// turn it queues so the target cannot escape that step's tool scope.
@@ -718,12 +717,19 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
                 // Each turn runs through the capabilities its own caller bound,
                 // so a coalesced follow-up never borrows the slot winner's
                 // sources or principal.
+                // Admission can supersede the view used for the initial grant
+                // lookup. Pair the admitted snapshot with its own authority.
+                let turn_live = plan
+                    .admission
+                    .as_ref()
+                    .map(|admission| admission.capability().config_handle())
+                    .or_else(|| plan.live_config.clone());
                 let turn: Pin<Box<dyn Future<Output = Result<String>> + Send + '_>> =
                     match plan.capabilities.clone() {
                         Some(bound) => {
                             Box::pin(crate::agent::loop_::process_message_shared_with_capabilities(
                                 Arc::clone(&plan.cfg),
-                                plan.live_config.clone(),
+                                turn_live,
                                 bound.capabilities,
                                 bound.principal,
                                 &turn_alias,
@@ -737,7 +743,7 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
                         None => Box::pin(
                             crate::agent::loop_::process_message_shared_with_live_config_and_admission_and_principal(
                                 Arc::clone(&plan.cfg),
-                                plan.live_config.clone(),
+                                turn_live,
                                 &turn_alias,
                                 &turn_prompt,
                                 None,

@@ -3886,6 +3886,138 @@ mod tests {
         server.abort();
     }
 
+    /// A subagent runs under the policy object of the run that started it.
+    /// A scheduled run's policy carries exclusions the scheduler added, so
+    /// its child has to be able to use native tools under them too. When the
+    /// operator changes the policy during the run, neither keeps its tools.
+    #[tokio::test]
+    async fn a_managed_scheduled_run_lends_its_policy_to_its_subagent() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use zeroclaw_config::policy::dispatch::DispatchPolicyError;
+        use zeroclaw_config::schema::{ModelProviderConfig, OllamaModelProviderConfig};
+
+        const INPUT: &str = "input only the child reads";
+        const CHILD: &str = "CHILD: read child-input.txt";
+        crate::install_default_ports();
+        // The policy changes just before the model asks for this tool.
+        for changed_before in [None, Some("spawn_subagent"), Some("file_read")] {
+            let tmp = TempDir::new().unwrap();
+            let server = MockServer::start().await;
+            let mut config = test_config(&tmp).await;
+            config.memory.backend = "none".to_string();
+            config.memory.auto_save = false;
+            config.providers.models.ollama.insert(
+                "fixture".into(),
+                OllamaModelProviderConfig {
+                    base: ModelProviderConfig {
+                        model: Some("fixture".into()),
+                        uri: Some(server.uri()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            config.agents.get_mut(TEST_AGENT).unwrap().model_provider = "ollama.fixture".into();
+            config.risk_profiles.get_mut(TEST_AGENT).unwrap().level =
+                crate::security::AutonomyLevel::Full;
+            let authority = crate::LiveConfigAuthority::new(config.clone());
+            let results = Arc::new(std::sync::Mutex::new(Vec::<(bool, String)>::new()));
+
+            let seen = Arc::clone(&results);
+            let live = authority.clone();
+            let mut changed = config.clone();
+            changed
+                .risk_profiles
+                .get_mut(TEST_AGENT)
+                .unwrap()
+                .excluded_tools
+                .push("glob_search".into());
+            Mock::given(method("POST"))
+                .respond_with(move |request: &wiremock::Request| {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    let messages = body["messages"].as_array().unwrap();
+                    let child = messages.iter().any(|message| {
+                        message["role"] == "user" && message["content"].to_string().contains(CHILD)
+                    });
+                    let message = match messages.iter().find(|message| message["role"] == "tool") {
+                        Some(result) => {
+                            let content = result["content"].as_str().unwrap();
+                            seen.lock().unwrap().push((child, content.to_string()));
+                            serde_json::json!({"role": "assistant", "content": "done"})
+                        }
+                        None => {
+                            let (name, arguments) = if child {
+                                ("file_read", serde_json::json!({"path": "child-input.txt"}))
+                            } else {
+                                ("spawn_subagent", serde_json::json!({"prompt": CHILD}))
+                            };
+                            if changed_before == Some(name) {
+                                live.publish_for_test(changed.clone());
+                            }
+                            serde_json::json!({"role": "assistant", "content": "", "tool_calls": [{
+                                "id": name, "type": "function",
+                                "function": {"name": name, "arguments": arguments.to_string()},
+                            }]})
+                        }
+                    };
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "id": "fixture", "model": "fixture",
+                        "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+                    }))
+                })
+                .mount(&server)
+                .await;
+
+            let security = test_security(&config);
+            std::fs::create_dir_all(&security.workspace_dir).unwrap();
+            std::fs::write(security.workspace_dir.join("child-input.txt"), INPUT).unwrap();
+            let mut job = test_job("");
+            job.job_type = JobType::Agent;
+            job.prompt = Some("Hand the reading to a subagent".into());
+            job.uses_memory = false;
+
+            let admission = authority.execution_capability().admit(TEST_AGENT).unwrap();
+            let (success, output) = Box::pin(run_agent_job(
+                &config,
+                &security,
+                TEST_AGENT,
+                &job,
+                Some(admission),
+                None,
+            ))
+            .await;
+            assert!(
+                success,
+                "{changed_before:?}: scheduled run failed: {output}"
+            );
+
+            let results = results.lock().unwrap();
+            let from = |child: bool| -> Vec<&String> {
+                results
+                    .iter()
+                    .filter_map(|(owner, content)| (*owner == child).then_some(content))
+                    .collect()
+            };
+            let refusal = DispatchPolicyError::BindingChanged.to_string();
+            assert_eq!(from(false).len(), 1, "{changed_before:?}: {results:?}");
+            if changed_before == Some("spawn_subagent") {
+                assert!(from(false)[0].contains(&refusal), "{results:?}");
+                assert!(from(true).is_empty(), "no child may start: {results:?}");
+                continue;
+            }
+            assert_eq!(from(true).len(), 1, "{changed_before:?}: {results:?}");
+            let expected = if changed_before.is_some() {
+                refusal.as_str()
+            } else {
+                INPUT
+            };
+            assert!(
+                from(true)[0].contains(expected),
+                "{changed_before:?}: {results:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn run_agent_job_serves_the_job_from_supplied_capabilities() {
         use crate::composition::test_support::{
