@@ -27,6 +27,8 @@ pub struct RegistryState {
     pub reject_claim: bool,
     pub fail_record: bool,
     pub fail_settlement: bool,
+    pub fail_next_settlement: bool,
+    pub settlement_attempts: Vec<GoalControlIntentSettlement>,
     pub restart_pause_write_failure: Option<Arc<tokio::sync::Semaphore>>,
     pub settlement_wait: Option<Arc<tokio::sync::Semaphore>>,
     pub settlement_entered: Option<Arc<tokio::sync::Semaphore>>,
@@ -134,7 +136,8 @@ impl GoalTaskRegistry for Registry {
         settlement: GoalControlIntentSettlement,
     ) -> Result<GoalTransitionResult> {
         let (wait, entered) = {
-            let state = self.0.lock().unwrap();
+            let mut state = self.0.lock().unwrap();
+            state.settlement_attempts.push(settlement.clone());
             (
                 state.settlement_wait.clone(),
                 state.settlement_entered.clone(),
@@ -147,7 +150,7 @@ impl GoalTaskRegistry for Registry {
             wait.acquire().await?.forget();
         }
         let mut state = self.0.lock().unwrap();
-        if state.fail_settlement {
+        if std::mem::take(&mut state.fail_next_settlement) || state.fail_settlement {
             bail!("fixture intent settlement unavailable");
         }
         let Some((_, disposition)) = state

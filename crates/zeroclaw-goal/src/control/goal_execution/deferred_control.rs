@@ -174,10 +174,14 @@ struct IntentGuard {
     open: bool,
     cleanup: Option<(Weak<GoalExecutionSupervisor>, String, Uuid)>,
     drop_reason: GoalControlAbandonReason,
+    /// Set before awaiting the registry so cleanup retries the same audit
+    /// decision even if the write is cancelled.
+    attempted: Option<GoalControlIntentSettlement>,
 }
 
 impl IntentGuard {
     async fn settle(&mut self, settlement: GoalControlIntentSettlement) -> Result<()> {
+        self.attempted = Some(settlement.clone());
         self.registry
             .settle_control_intent(&self.intent.intent_id, settlement)
             .await?;
@@ -196,17 +200,17 @@ impl Drop for IntentGuard {
         let registry = self.registry.clone();
         let intent_id = self.intent.intent_id.clone();
         let open = self.open;
-        let reason = self.drop_reason.token();
+        let settlement =
+            self.attempted
+                .take()
+                .unwrap_or_else(|| GoalControlIntentSettlement::Abandoned {
+                    reason: self.drop_reason.token().into(),
+                });
         let cleanup = self.cleanup.take();
         zeroclaw_spawn::spawn!(async move {
             if open
                 && registry
-                    .settle_control_intent(
-                        &intent_id,
-                        GoalControlIntentSettlement::Abandoned {
-                            reason: reason.into(),
-                        },
-                    )
+                    .settle_control_intent(&intent_id, settlement)
                     .await
                     .is_err()
             {
@@ -215,7 +219,7 @@ impl Drop for IntentGuard {
                 zeroclaw_log::record!(ERROR,
                     zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note)
                         .with_attrs(serde_json::json!({"error_key": "goal_control_intent_settlement_failed"})),
-                    "Goal control intent abandonment could not be persisted");
+                    "Goal control intent settlement could not be persisted");
             }
             if let Some((supervisor, session, generation)) = cleanup
                 && let Some(supervisor) = supervisor.upgrade()
@@ -558,6 +562,7 @@ impl GoalExecutionSupervisor {
             open: true,
             cleanup: None,
             drop_reason: GoalControlAbandonReason::ControlDropped,
+            attempted: None,
         })
     }
 
