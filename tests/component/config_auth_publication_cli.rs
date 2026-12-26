@@ -1456,6 +1456,60 @@ fn config_patch_the_daemon_cannot_replay_is_saved_and_pending() {
         .unwrap_or_else(|error| panic!("the daemon must still grant admin: {error}"));
 }
 
+/// A new provider key goes to the running daemon. Clearing the key is a write
+/// the daemon's config methods refuse, so the CLI saves that one itself.
+#[test]
+fn config_set_saves_a_cleared_provider_key_the_daemon_would_refuse() {
+    let path = "providers.models.openai.fast.api_key";
+    let fixture = Fixture::new("admin");
+    let text = format!(
+        "{}\n[providers.models.openai.fast]\nmodel = \"fixture\"\n",
+        fixture.config_text()
+    );
+    fixture.write_config_text(&text);
+    let daemon = Daemon::start(&fixture);
+    let mut probe = daemon.probe();
+    // `config/get` answers a mask whether or not a key is set.
+    let mut daemon_holds_a_key = || {
+        let listed = probe
+            .call("config/list", json!({"prefix": path}))
+            .unwrap_or_else(|error| panic!("config read is granted to users.me: {error}"));
+        listed["entries"][0]["populated"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("config/list must list {path}: {listed}"))
+    };
+    assert!(!daemon_holds_a_key(), "the fixture sets no key");
+
+    let output = config_set_json(&fixture, path, "sk-fixture");
+    assert!(
+        output.status.success(),
+        "the daemon must take a new key\n{}",
+        describe(&output)
+    );
+    assert_clean_stderr(&output);
+    assert!(
+        daemon_holds_a_key(),
+        "a new key must reach the running daemon, not only config.toml"
+    );
+    assert!(
+        toml_at(&fixture.config_toml(), path).is_some(),
+        "the daemon must have saved the new key"
+    );
+
+    let output = config_set_json(&fixture, path, "");
+    assert!(
+        output.status.success(),
+        "a key must be clearable while the daemon runs\n{}",
+        describe(&output)
+    );
+    assert_clean_stderr(&output);
+    assert_eq!(
+        toml_at(&fixture.config_toml(), path),
+        None,
+        "the CLI must have removed the key from config.toml"
+    );
+}
+
 /// A patch the daemon rejects fails with the JSON error envelope a patch the
 /// CLI rejects itself uses, and saves nothing. The file names a permission
 /// profile the running daemon never loaded, so the CLI's own validation
