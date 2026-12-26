@@ -5331,11 +5331,10 @@ pub struct AliasedAgentConfig {
     pub tts_provider: crate::providers::TtsProviderRef,
     /// Transcription / STT provider as a dotted alias reference
     /// (`<type>.<alias>`, e.g. `"groq.<alias>"`). Resolves through
-    /// `transcription_providers.<type>.<alias>`. Empty = agent has no
-    /// transcription preference; channels that ingest voice still need a
-    /// resolved provider (there is no global default), so an inbound voice
-    /// flow into an agent with empty `transcription_provider` errors loudly
-    /// at the channel boundary.
+    /// `providers.transcription.<type>.<alias>`. An explicit agent reference
+    /// takes precedence. Empty = use the optional
+    /// `[transcription].default_provider` fallback, when configured. Without
+    /// either selection, the channel retains its existing provider selection behavior.
     #[tab(Providers)]
     #[serde(default)]
     pub transcription_provider: crate::providers::TranscriptionProviderRef,
@@ -6913,6 +6912,12 @@ pub struct TranscriptionConfig {
     /// Enable voice transcription for channels that support it.
     #[serde(default)]
     pub enabled: bool,
+    /// Default transcription provider alias (e.g. "groq.default"). When set,
+    /// agents without their own `transcription_provider` use this alias
+    /// instead of failing; an explicit per-agent `transcription_provider`
+    /// always wins.
+    #[serde(default)]
+    pub default_provider: Option<String>,
     /// API key used for transcription requests (Groq transcription provider).
     ///
     /// Use the schema-mirror env grammar (`ZEROCLAW_transcription__api_key=...`)
@@ -6975,6 +6980,7 @@ impl Default for TranscriptionConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            default_provider: None,
             api_key: None,
             api_url: default_transcription_api_url(),
             model: default_transcription_model(),
@@ -29066,11 +29072,13 @@ impl Config {
 
         // Per-agent provider refs that resolve into the typed provider
         // sections. Empty = no preference for that category (no TTS / no
-        // STT for this agent), which is valid. Non-empty values must
-        // match a configured `[providers.<category>.<type>.<alias>]`
+        // STT for this agent), which is valid — for STT,
+        // `[transcription].default_provider` is the deployment-wide
+        // fallback then. Non-empty values must match a configured
+        // `[providers.<category>.<type>.<alias>]`
         // entry, fail loud with the dangling ref otherwise.
-        // there is no global default-X-provider concept — every consumer
-        // either picks a configured alias or opts out entirely.
+        // there is no global default for the other categories — every
+        // consumer either picks a configured alias or opts out entirely.
         let typed_provider_refs: &[(&str, &str, &str)] = &[
             ("providers.tts", "tts_provider", agent.tts_provider.trim()),
             (
@@ -54810,6 +54818,7 @@ enabled = false
         assert!(tc.max_audio_bytes.is_none());
         assert_eq!(tc.max_duration_secs, 120);
         assert!(!tc.transcribe_non_ptt_audio);
+        assert!(tc.default_provider.is_none());
     }
 
     #[test]
@@ -55085,10 +55094,9 @@ high_entropy_tokens = false
 
     // The two `validate_*_transcription_default_provider` tests were removed
     // alongside the deleted `TranscriptionConfig.default_transcription_provider`
-    // field. There is no global default-provider concept; the equivalent
-    // dangling-reference enforcement now lives on the per-agent
-    // `agent.transcription_provider` field (see
-    // `Config::validate()` checks for `tts_provider` / `transcription_provider`).
+    // field. `Config::validate()` currently enforces references on
+    // `agent.transcription_provider`; the optional
+    // `TranscriptionConfig.default_provider` fallback is resolved at runtime.
 
     #[tokio::test]
     async fn channel_secret_telegram_bot_token_roundtrip() {

@@ -305,12 +305,6 @@ pub const RETIRED_KEYS: &[RetiredKey] = &[
     },
     RetiredKey {
         retired_in: 3,
-        path: &["transcription", "default_provider"],
-        reason: RETIRED_GLOBAL_TRANSCRIPTION,
-        reason_id: "cli-config-retired-reason-global-transcription",
-    },
-    RetiredKey {
-        retired_in: 3,
         path: &["transcription", "default_model_provider"],
         reason: RETIRED_GLOBAL_TRANSCRIPTION,
         reason_id: "cli-config-retired-reason-global-transcription",
@@ -518,8 +512,9 @@ pub fn retired_value_reason_id(reason: &str) -> Option<&'static str> {
 const RETIRED_GLOBAL_FALLBACK: &str = "the global fallback lists were removed in V3; set \
      `fallback` on each `[providers.models.<type>.<alias>]` instead";
 
-const RETIRED_GLOBAL_TRANSCRIPTION: &str = "there is no global default transcription provider; \
-     set `transcription_provider` on each `[agents.<alias>]` instead";
+const RETIRED_GLOBAL_TRANSCRIPTION: &str = "use `[transcription].default_provider` for an optional \
+     deployment-wide transcription fallback; an explicit `transcription_provider` on \
+     `[agents.<alias>]` takes precedence";
 
 const RETIRED_WATI: &str = "WATI support was removed; migrate to `[channels.whatsapp.<alias>]` \
      using the Cloud API or WhatsApp Web, then revoke the unused WATI API token";
@@ -722,7 +717,6 @@ const LEGACY_LAYOUT_PATHS: &[&[&str]] = &[
     &["tts", "edge"],
     &["tts", "piper"],
     &["tts", "default_provider"],
-    &["transcription", "default_provider"],
     &["transcription", "default_model_provider"],
     &["transcription", "default_transcription_provider"],
     &["gateway", "pairing_dashboard", "code_length"],
@@ -7202,10 +7196,6 @@ mention_only = false
             "[tts]\ndefault_provider = \"openai\"\n",
         ),
         (
-            "transcription.default_provider",
-            "[transcription]\ndefault_provider = \"groq\"\n",
-        ),
-        (
             "transcription.default_model_provider",
             "[transcription]\ndefault_model_provider = \"groq\"\n",
         ),
@@ -9877,13 +9867,15 @@ summary_model = "opus"
          default_model_provider = \"groq\"\ndefault_transcription_provider = \"groq\"\n\n\
          [identity]\nformat = \"openclaw\"\n";
 
-    const V3_RETIRED_PATHS: [&str; 8] = [
+    // `transcription.default_provider` is deliberately absent: it is a valid
+    // current key again (the deployment-wide transcription default this
+    // feature restores), so the V3 step must keep it.
+    const V3_RETIRED_PATHS: [&str; 7] = [
         "identity",
         "reliability.fallback_providers",
         "reliability.model_fallbacks",
         "swarms",
         "transcription.default_model_provider",
-        "transcription.default_provider",
         "transcription.default_transcription_provider",
         "tts.default_provider",
     ];
@@ -9909,7 +9901,6 @@ summary_model = "opus"
                 "swarms",
                 "fallback_providers",
                 "model_fallbacks",
-                "default_provider",
                 "default_model_provider",
                 "default_transcription_provider",
                 "[identity]",
@@ -9919,6 +9910,11 @@ summary_model = "opus"
                     "V{version} kept {gone}:\n{migrated}"
                 );
             }
+            assert_eq!(
+                value["transcription"]["default_provider"].as_str(),
+                Some("groq"),
+                "V{version}: the restored current key survives the V3 step"
+            );
 
             let load = migrate_to_current_salvaged(&raw);
             assert_eq!(
