@@ -950,45 +950,6 @@ pub trait SessionBackend: Send + Sync {
         self.set_session_trim_breadcrumb(session_key, breadcrumb_present)
     }
 
-    /// Load per-row replay-safe provider-only prefixes (indexed identically to
-    /// `load(session_key)`). Callers must exclude recalled memory and
-    /// turn-only routing metadata/instructions so stored prefixes never
-    /// resurface turn-scoped context on later turns, while `ChatMessage.content`
-    /// remains clean. Legacy rows without saved prefix metadata are omitted.
-    fn load_provider_prefixes(
-        &self,
-        _session_key: &str,
-    ) -> std::collections::BTreeMap<usize, String> {
-        std::collections::BTreeMap::new()
-    }
-
-    /// Persist a provider-only prefix for the most recent unprefixed row
-    /// matching `role` and exact `content`. No-op for backends that do not
-    /// store provider prefixes.
-    fn set_provider_prefix_for_message(
-        &self,
-        _session_key: &str,
-        _role: &str,
-        _content: &str,
-        _prefix: &str,
-    ) -> std::io::Result<()> {
-        Ok(())
-    }
-
-    /// Replace the durable transcript, breadcrumb flag, and per-row
-    /// provider-only prefixes together. `prefixes` is indexed identically to
-    /// `messages`. Backends that override this commit all three under a single
-    /// transaction or mutation lock.
-    fn replace_conversation_state_with_prefixes(
-        &self,
-        session_key: &str,
-        messages: &[ChatMessage],
-        breadcrumb_present: bool,
-        _prefixes: &std::collections::BTreeMap<usize, String>,
-    ) -> std::io::Result<()> {
-        self.replace_conversation_state(session_key, messages, breadcrumb_present)
-    }
-
     /// Replace the durable transcript and breadcrumb flag only if the session
     /// still exists. Returns `Ok(true)` when the replacement was written and
     /// `Ok(false)` when the session was already deleted, in which case

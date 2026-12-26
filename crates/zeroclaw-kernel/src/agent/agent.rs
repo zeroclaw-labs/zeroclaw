@@ -1552,6 +1552,7 @@ impl AgentBuilder {
 struct MemoryPreambleTarget<'a> {
     preamble: &'a str,
     index: usize,
+    placement: super::turn::MemoryPlacement,
 }
 
 impl Agent {
@@ -4680,7 +4681,17 @@ impl Agent {
         let strip_at = injected.as_ref().and_then(|target| {
             loop_messages
                 .get(target.index)
-                .filter(|msg| msg.role == "user" && msg.content.starts_with(target.preamble))
+                .filter(|msg| {
+                    msg.role == "user"
+                        && match target.placement {
+                            super::turn::MemoryPlacement::Prefix => {
+                                msg.content.starts_with(target.preamble)
+                            }
+                            super::turn::MemoryPlacement::Suffix => {
+                                msg.content.ends_with(target.preamble)
+                            }
+                        }
+                })
                 .map(|_| target.index)
         });
         let mut replayed: Vec<ConversationMessage> = Vec::with_capacity(loop_messages.len());
@@ -4797,10 +4808,23 @@ impl Agent {
                 }
             }
             let stripped = if strip_at == Some(index) {
-                crate::agent::memory_inject::strip_memory_context_preamble(
-                    &msg.content,
-                    injected.as_ref().map(|target| target.preamble),
-                )
+                match injected.as_ref() {
+                    Some(target) => match target.placement {
+                        super::turn::MemoryPlacement::Prefix => {
+                            crate::agent::memory_inject::strip_memory_context_preamble(
+                                &msg.content,
+                                Some(target.preamble),
+                            )
+                        }
+                        super::turn::MemoryPlacement::Suffix => {
+                            crate::agent::memory_inject::strip_memory_context_suffix(
+                                &msg.content,
+                                Some(target.preamble),
+                            )
+                        }
+                    },
+                    None => msg.content.as_str(),
+                }
             } else {
                 msg.content.as_str()
             };
@@ -4825,10 +4849,15 @@ impl Agent {
         loop_messages: &[ChatMessage],
         preamble: &str,
         index: usize,
+        placement: super::turn::MemoryPlacement,
     ) -> Vec<ConversationMessage> {
         Self::replay_loop_messages(
             loop_messages,
-            Some(MemoryPreambleTarget { preamble, index }),
+            Some(MemoryPreambleTarget {
+                preamble,
+                index,
+                placement,
+            }),
         )
     }
 
@@ -5249,6 +5278,7 @@ impl Agent {
                     .map(|target| MemoryPreambleTarget {
                         preamble: &target.preamble,
                         index: target.index,
+                        placement: target.placement,
                     });
             self.history.clear();
             self.history
@@ -6075,6 +6105,7 @@ impl Agent {
                         .map(|target| MemoryPreambleTarget {
                             preamble: &target.preamble,
                             index: target.index,
+                            placement: target.placement,
                         });
                 self.history.clear();
                 self.history
@@ -6652,6 +6683,7 @@ mod tests {
             Some(MemoryPreambleTarget {
                 preamble: preamble.as_str(),
                 index: 0,
+                placement: crate::agent::turn::MemoryPlacement::Prefix,
             }),
         );
 
@@ -6667,6 +6699,39 @@ mod tests {
                 .content
                 .contains(zeroclaw_memory::MEMORY_CONTEXT_OPEN),
             "durable history must never carry the recalled-memory preamble"
+        );
+    }
+
+    #[test]
+    fn replay_loop_messages_strips_the_memory_context_suffix() {
+        let suffix = format!(
+            "\n\n{}\n- k: recalled fact\n{}",
+            zeroclaw_memory::MEMORY_CONTEXT_OPEN,
+            zeroclaw_memory::MEMORY_CONTEXT_CLOSE,
+        );
+        let with_suffix = ChatMessage::user(format!("what's the weather like{suffix}"));
+        let assistant = ChatMessage::assistant("it's sunny".to_string());
+        let replayed = Agent::replay_loop_messages(
+            &[with_suffix, assistant],
+            Some(MemoryPreambleTarget {
+                preamble: suffix.as_str(),
+                index: 0,
+                placement: crate::agent::turn::MemoryPlacement::Suffix,
+            }),
+        );
+
+        let ConversationMessage::Chat(user_msg) = &replayed[0] else {
+            panic!(
+                "expected the user message to replay as Chat, got {:?}",
+                replayed[0]
+            );
+        };
+        assert_eq!(user_msg.content, "what's the weather like");
+        assert!(
+            !user_msg
+                .content
+                .contains(zeroclaw_memory::MEMORY_CONTEXT_OPEN),
+            "durable history must never carry the recalled-memory suffix"
         );
     }
 
@@ -6749,6 +6814,7 @@ mod tests {
             Some(MemoryPreambleTarget {
                 preamble: preamble.as_str(),
                 index: 1,
+                placement: crate::agent::turn::MemoryPlacement::Prefix,
             }),
         );
 
@@ -6797,6 +6863,7 @@ mod tests {
             Some(MemoryPreambleTarget {
                 preamble: preamble.as_str(),
                 index: 0,
+                placement: crate::agent::turn::MemoryPlacement::Prefix,
             }),
         );
 

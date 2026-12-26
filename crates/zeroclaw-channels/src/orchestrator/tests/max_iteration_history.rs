@@ -227,8 +227,7 @@ fn a_turn_stopped_at_the_iteration_cap_persists_a_clean_transcript() {
         );
 
         // 2. The follow-up is accepted as first sent, and only its own row
-        //    carries the runtime preamble (turn-only routing metadata is never
-        //    saved or replayed onto earlier turns).
+        //    carries the runtime preamble.
         let calls_before_follow_up = provider.calls.load(Ordering::SeqCst);
         process_channel_message(
             ctx.clone(),
@@ -258,8 +257,7 @@ fn a_turn_stopped_at_the_iteration_cap_persists_a_clean_transcript() {
             "only the current turn may carry the runtime preamble: {follow_up_request:?}"
         );
         assert!(
-            with_preamble[0].content.contains("message_id=m2")
-                && with_preamble[0].content.contains("what is 2+2?"),
+            with_preamble[0].content.contains("what is 2+2?"),
             "the preamble must sit on the current turn: {with_preamble:?}"
         );
 
@@ -270,10 +268,6 @@ fn a_turn_stopped_at_the_iteration_cap_persists_a_clean_transcript() {
         assert!(
             stored.iter().all(|m| !m.content.contains("[turn-context]")),
             "persisted history must never contain the runtime preamble: {stored:?}"
-        );
-        assert!(
-            backend.load_provider_prefixes(&key).is_empty(),
-            "turn-only routing prefixes must never be persisted"
         );
         assert!(
             stored.iter().all(|m| {
@@ -298,7 +292,9 @@ fn a_turn_stopped_at_the_iteration_cap_persists_a_clean_transcript() {
 
 #[test]
 fn preamble_strip_and_summary_drop_target_the_current_turn_row() {
-    let composed = "[turn-context] time=10:00 message_id=7\n\n[ts] real question";
+    let composed = "[ts] real question\n\n[turn-context] time=10:00 message_id=7";
+    let with_memory_suffix =
+        format!("{composed}\n\n[Memory context]\n- k: recalled fact\n[/Memory context]");
     let summary_prompt = format!(
         "Agent exceeded maximum tool iterations (2){}",
         zeroclaw_runtime::agent::history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX
@@ -306,7 +302,7 @@ fn preamble_strip_and_summary_drop_target_the_current_turn_row() {
     let retained = vec![
         ChatMessage::user("[ts0] older turn"),
         ChatMessage::assistant("older answer"),
-        ChatMessage::user(composed),
+        ChatMessage::user(&with_memory_suffix),
         ChatMessage::assistant(
             r#"{"content":null,"tool_calls":[{"id":"c","name":"t","arguments":"{}"}]}"#,
         ),
@@ -315,7 +311,7 @@ fn preamble_strip_and_summary_drop_target_the_current_turn_row() {
     ];
 
     // A user-role row after the current turn is not overwritten; the row
-    // that carries the preamble is the one restored.
+    // that carries the volatile context and recalled memory is restored.
     let cleaned = strip_volatile_preamble_before_persist(
         &retained,
         Some("[ts] real question"),
@@ -333,7 +329,7 @@ fn preamble_strip_and_summary_drop_target_the_current_turn_row() {
         .map(|m| (m.role.as_str(), m.content.as_str()))
         .collect();
     assert_eq!(roles_and_text.len(), 7, "{roles_and_text:?}");
-    assert_eq!(roles_and_text[3], ("user", composed));
+    assert_eq!(roles_and_text[3], ("user", with_memory_suffix.as_str()));
     assert_eq!(roles_and_text[6], ("assistant", "summary"));
     assert!(
         history.iter().all(|m| {

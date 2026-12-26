@@ -838,6 +838,7 @@ mod tests {
         let mut memory = Some(MemoryPreamble {
             preamble: "recalled".into(),
             index: 21,
+            placement: crate::agent::turn::MemoryPlacement::Prefix,
         });
         let mut crumb = false;
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -1068,6 +1069,7 @@ mod tests {
             let mut memory = Some(MemoryPreamble {
                 preamble: "recalled".into(),
                 index: 1,
+                placement: crate::agent::turn::MemoryPlacement::Prefix,
             });
             let outcome = run(Run {
                 provider: &provider,
