@@ -24,10 +24,6 @@ struct MockModelProvider {
 
 #[async_trait]
 impl ModelProvider for MockModelProvider {
-    fn has_stable_request_identity(&self, _model: &str) -> bool {
-        true
-    }
-
     async fn chat_with_system(
         &self,
         _system_prompt: Option<&str>,

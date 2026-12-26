@@ -272,7 +272,6 @@ fn fixture_config(root: &Path, provider_url: &str) -> Config {
     config.gateway.require_pairing = false;
     config.memory.backend = "none".to_string();
     config.memory.auto_save = false;
-    config.memory.response_cache_enabled = false;
     // A title request would take the next scripted reply.
     config.gateway.session_titles = false;
     config.reliability.provider_retries = 0;

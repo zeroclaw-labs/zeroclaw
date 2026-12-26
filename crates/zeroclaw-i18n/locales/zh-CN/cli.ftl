@@ -1030,6 +1030,7 @@ cli-config-retired-reason-tts-default = 没有全局默认的 TTS 提供商；�
 cli-config-retired-reason-global-transcription = 没有全局默认的转写提供商；请改为在每个 `[agents.<alias>]` 上设置 `transcription_provider`
 cli-config-retired-reason-identity = 身份按代理设置；请将其移至 `[agents.<alias>.identity]`
 cli-config-retired-reason-pairing-max-pending = 网关同一时间只保留一个待用配对码，签发新码会使之前的配对码失效
+cli-config-retired-reason-response-cache = 本地 LLM 响应缓存已移除；提供商的提示词缓存仍然有效
 cli-config-retired-value-replaced = 警告：已将 {$path} 中配置键 `{$key}` 的已停用值替换为 `{$replacement}`：{$reason}
 cli-config-retired-reason-lucid = Lucid 记忆后端已移除；其记忆已存储在 `memory.backend = "sqlite"` 读取的 SQLite 存储中
 cli-config-retired-reason-lucid-backend = Lucid 记忆后端已移除；它将每条记忆都存入了 `sqlite` 读取的 SQLite 存储，因此所有记忆都会保留，只有来自外部 Lucid 索引的召回结果不再出现

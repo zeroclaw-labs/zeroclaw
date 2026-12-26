@@ -1031,6 +1031,7 @@ cli-config-retired-reason-tts-default = no hay un proveedor de TTS predeterminad
 cli-config-retired-reason-global-transcription = no hay un proveedor de transcripción predeterminado global; define `transcription_provider` en cada `[agents.<alias>]` en su lugar
 cli-config-retired-reason-identity = la identidad se define por agente; muévela a `[agents.<alias>.identity]`
 cli-config-retired-reason-pairing-max-pending = el gateway mantiene un solo código de emparejamiento pendiente a la vez, y emitir un código nuevo cancela el anterior
+cli-config-retired-reason-response-cache = se eliminó la caché local de respuestas del LLM; el almacenamiento en caché de prompts del proveedor sigue aplicándose
 cli-config-retired-value-replaced = advertencia: se reemplazó el valor retirado de la clave de configuración `{$key}` de {$path} por `{$replacement}`: {$reason}
 cli-config-retired-reason-lucid = se eliminó el backend de memoria Lucid; sus memorias ya están en el almacén SQLite que lee `memory.backend = "sqlite"`
 cli-config-retired-reason-lucid-backend = se eliminó el backend de memoria Lucid; guardaba cada memoria en el almacén SQLite que lee `sqlite`, así que se conservan todas, y solo dejan de aparecer los resultados de recuperación que venían del índice externo de Lucid

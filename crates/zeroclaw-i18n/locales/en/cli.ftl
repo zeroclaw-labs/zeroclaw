@@ -1247,6 +1247,7 @@ cli-config-retired-reason-tts-default = there is no global default TTS provider;
 cli-config-retired-reason-global-transcription = there is no global default transcription provider; set `transcription_provider` on each `[agents.<alias>]` instead
 cli-config-retired-reason-identity = identity is set per agent; move it to `[agents.<alias>.identity]`
 cli-config-retired-reason-pairing-max-pending = the gateway keeps one pending pairing code at a time, and issuing a new code cancels the previous one
+cli-config-retired-reason-response-cache = the local LLM response cache was removed; provider prompt caching still applies
 cli-config-retired-value-replaced = warning: replaced the retired value of config key `{$key}` in {$path} with `{$replacement}`: {$reason}
 cli-config-retired-reason-lucid = the Lucid memory backend was removed; its memories are already in the SQLite store that `memory.backend = "sqlite"` reads
 cli-config-retired-reason-lucid-backend = the Lucid memory backend was removed; it stored every memory in the SQLite store that `sqlite` reads, so they are all kept, and only recall results that came from the external Lucid index stop appearing

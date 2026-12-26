@@ -1034,6 +1034,7 @@ cli-config-retired-reason-tts-default = il n’y a pas de fournisseur TTS global
 cli-config-retired-reason-global-transcription = il n’y a pas de fournisseur de transcription global par défaut ; définissez plutôt `transcription_provider` sur chaque `[agents.<alias>]`
 cli-config-retired-reason-identity = l’identité se définit par agent ; déplacez-la vers `[agents.<alias>.identity]`
 cli-config-retired-reason-pairing-max-pending = la passerelle ne garde qu’un seul code d’appairage en attente à la fois, et émettre un nouveau code annule le précédent
+cli-config-retired-reason-response-cache = le cache local des réponses du LLM a été supprimé ; la mise en cache des prompts par le fournisseur s’applique toujours
 cli-config-retired-value-replaced = avertissement : la valeur obsolète de la clé de configuration `{$key}` de {$path} a été remplacée par `{$replacement}` : {$reason}
 cli-config-retired-reason-lucid = le backend mémoire Lucid a été supprimé ; ses mémoires se trouvent déjà dans le stockage SQLite que lit `memory.backend = "sqlite"`
 cli-config-retired-reason-lucid-backend = le backend mémoire Lucid a été supprimé ; il enregistrait chaque mémoire dans le stockage SQLite que lit `sqlite`, donc toutes sont conservées, et seuls les résultats de rappel issus de l’index Lucid externe n’apparaissent plus

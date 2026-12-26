@@ -1029,6 +1029,7 @@ cli-config-retired-reason-tts-default = グローバルな既定の TTS プロ�
 cli-config-retired-reason-global-transcription = グローバルな既定の文字起こしプロバイダーはありません。代わりに各 `[agents.<alias>]` に `transcription_provider` を設定してください
 cli-config-retired-reason-identity = アイデンティティはエージェントごとに設定します。`[agents.<alias>.identity]` に移動してください
 cli-config-retired-reason-pairing-max-pending = ゲートウェイが保持する保留中のペアリングコードは常に 1 つで、新しいコードを発行すると以前のコードは無効になります
+cli-config-retired-reason-response-cache = ローカルの LLM レスポンスキャッシュは削除されました。プロバイダー側のプロンプトキャッシュは引き続き有効です
 cli-config-retired-value-replaced = 警告: {$path} の設定キー `{$key}` の廃止された値を `{$replacement}` に置き換えました: {$reason}
 cli-config-retired-reason-lucid = Lucid メモリバックエンドは削除されました。そのメモリは `memory.backend = "sqlite"` が読み込む SQLite ストアにすでに保存されています
 cli-config-retired-reason-lucid-backend = Lucid メモリバックエンドは削除されました。Lucid はすべてのメモリを `sqlite` が読み込む SQLite ストアに保存していたため、メモリはすべて保持されます。表示されなくなるのは、外部の Lucid インデックスから得られていた想起結果だけです
