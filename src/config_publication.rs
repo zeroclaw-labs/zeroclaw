@@ -1477,7 +1477,7 @@ mod tests {
             .expect_err("the decrypted password hash must satisfy the policy");
         assert_would_not_compile(&failure, false);
         assert!(!failure.to_string().contains("invalid-hash"));
-        assert!(std::fs::read_to_string(&staged.config_path).unwrap() == saved);
+        assert_eq!(std::fs::read_to_string(&staged.config_path).unwrap(), saved);
     }
 
     #[tokio::test]
