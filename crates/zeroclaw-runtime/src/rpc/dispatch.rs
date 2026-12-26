@@ -8207,7 +8207,7 @@ impl RpcDispatcher {
                     Ok(session.admit_provider_turn(sid, &mut agent_guard))
                 })
                 .await?;
-            agent_guard.pin_stream_generation();
+            agent_guard.pin_stream_generation(&checked);
             let (_, model_provider, model) = agent_guard.attribution_fields();
             drop(admission);
             drop(agent_guard);
