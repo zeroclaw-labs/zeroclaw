@@ -40,6 +40,7 @@ pub mod node_tool;
 pub mod nodes;
 mod oidc_refresh_handoff;
 pub mod openapi;
+mod personality_draft;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_webhook;
 pub mod principal_gate;
@@ -932,6 +933,7 @@ impl DashboardFeed {
 /// whatever its URL prefix.
 fn config_admin_router(route_auth: principal_gate::ConfigRouteAuth) -> Router<AppState> {
     Router::new()
+        .route("/api/personality/draft", post(personality_draft::generate))
         .route(
             "/api/config",
             get(api_config::handle_config_get)

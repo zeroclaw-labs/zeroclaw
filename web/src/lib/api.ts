@@ -723,6 +723,23 @@ export function getOpenApiSchema(): Promise<unknown> {
 
 // ── Personality files ────────────────────────────────────────────────
 
+export interface PersonalityDraft {
+  name: string;
+  personality: string;
+  instructions: string;
+}
+
+export function generatePersonalityDraft(
+  provider: string,
+  name: string,
+  brief: string,
+): Promise<PersonalityDraft> {
+  return apiFetch<PersonalityDraft>("/api/personality/draft", {
+    method: "POST",
+    body: JSON.stringify({ provider, name, brief }),
+  });
+}
+
 export interface PersonalityIndexEntry {
   filename: string;
   exists: boolean;
