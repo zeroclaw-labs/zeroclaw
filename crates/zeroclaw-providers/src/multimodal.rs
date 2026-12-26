@@ -71,6 +71,67 @@ const BASE64_LENGTH_SLACK_BYTES: usize = 64;
 /// source string before any allocation proportional to it occurs.
 const DATA_URI_HEADER_SLACK_BYTES: usize = 256;
 
+/// Turn-local PNG attachments are shorter-lived than the local image cache.
+const EPHEMERAL_PNG_REFERENCE_PREFIX: &str = "zeroclaw-ephemeral-png:";
+const EPHEMERAL_PNG_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const EPHEMERAL_PNG_MAX_COUNT: usize = 32;
+const EPHEMERAL_PNG_INPUT: &str = "[ephemeral PNG]";
+
+#[derive(Default)]
+struct EphemeralPngRegistry {
+    images: HashMap<String, Arc<Vec<u8>>>,
+    bytes: usize,
+}
+
+impl EphemeralPngRegistry {
+    fn register(&mut self, bytes: Vec<u8>) -> anyhow::Result<String> {
+        validate_size(
+            EPHEMERAL_PNG_INPUT,
+            bytes.len(),
+            MAX_PROVIDER_IMAGE_RAW_BYTES,
+        )?;
+        let mime = detect_mime(None, &bytes, None).unwrap_or_else(|| "unknown".to_string());
+        if mime != "image/png" {
+            return Err(MultimodalError::UnsupportedMime {
+                input: EPHEMERAL_PNG_INPUT.to_string(),
+                mime,
+            }
+            .into());
+        }
+        validate_mime(EPHEMERAL_PNG_INPUT, &mime)?;
+        let next_bytes = self
+            .bytes
+            .checked_add(bytes.len())
+            .ok_or_else(|| anyhow::Error::msg("ephemeral PNG aggregate size limit exceeded"))?;
+        if self.images.len() >= EPHEMERAL_PNG_MAX_COUNT {
+            anyhow::bail!("ephemeral PNG attachment count limit exceeded");
+        }
+        if next_bytes > EPHEMERAL_PNG_MAX_TOTAL_BYTES {
+            anyhow::bail!("ephemeral PNG aggregate size limit exceeded");
+        }
+        let reference = loop {
+            let candidate = format!(
+                "{EPHEMERAL_PNG_REFERENCE_PREFIX}{}",
+                uuid::Uuid::new_v4().simple()
+            );
+            if !self.images.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        self.bytes = next_bytes;
+        self.images.insert(reference.clone(), Arc::new(bytes));
+        Ok(reference)
+    }
+
+    fn get(&self, reference: &str) -> Option<Arc<Vec<u8>>> {
+        self.images.get(reference).cloned()
+    }
+}
+
+tokio::task_local! {
+    static EPHEMERAL_PNG_REGISTRY: std::cell::RefCell<EphemeralPngRegistry>;
+}
+
 // Counts full decodes performed by `validate_image_content`.
 //
 // Budget exhaustion is observable two ways — an image can be skipped because it
@@ -334,14 +395,28 @@ pub(crate) const MAX_ENCODED_IMAGE_PAYLOAD_BYTES: usize = 10 * 1024 * 1024;
 /// padded base64 encoding.
 pub const MAX_PROVIDER_IMAGE_RAW_BYTES: usize = (MAX_ENCODED_IMAGE_PAYLOAD_BYTES / 4) * 3;
 
-/// Preserve the turn-boundary API while media references are now carried as
-/// structured attachments. There is no registry to scope anymore, so the
-/// future runs directly and attachments remain owned by the message result.
 pub async fn scope_ephemeral_images<F>(future: F) -> F::Output
 where
     F: std::future::Future,
 {
-    future.await
+    if EPHEMERAL_PNG_REGISTRY.try_with(|_| ()).is_ok() {
+        future.await
+    } else {
+        EPHEMERAL_PNG_REGISTRY
+            .scope(
+                std::cell::RefCell::new(EphemeralPngRegistry::default()),
+                future,
+            )
+            .await
+    }
+}
+
+pub fn register_ephemeral_png(bytes: Vec<u8>) -> anyhow::Result<String> {
+    EPHEMERAL_PNG_REGISTRY
+        .try_with(|registry| registry.borrow_mut().register(bytes))
+        .map_err(|_| {
+            anyhow::Error::msg("ephemeral PNG registration requires an active turn scope")
+        })?
 }
 
 /// Splits a `data:` image reference into its media type and base64 payload,
@@ -3137,6 +3212,19 @@ async fn normalize_image_reference(
     cache: Option<&mut LocalImageCache>,
     remaining_budget: &mut u64,
 ) -> anyhow::Result<String> {
+    if source.starts_with(EPHEMERAL_PNG_REFERENCE_PREFIX) {
+        let bytes = EPHEMERAL_PNG_REGISTRY
+            .try_with(|registry| registry.borrow().get(source))
+            .map_err(|_| anyhow::Error::msg("ephemeral PNG reference is outside its turn scope"))?
+            .ok_or_else(|| anyhow::Error::msg("ephemeral PNG reference is not registered"))?;
+        validate_size(EPHEMERAL_PNG_INPUT, bytes.len(), max_bytes)?;
+        validate_mime(EPHEMERAL_PNG_INPUT, "image/png")?;
+        validate_within_budget(EPHEMERAL_PNG_INPUT, "image/png", &bytes, remaining_budget).await?;
+        return Ok(format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(bytes.as_slice())
+        ));
+    }
     if source.starts_with("data:") {
         return normalize_data_uri(source, max_bytes, remaining_budget).await;
     }

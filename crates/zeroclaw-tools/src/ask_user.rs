@@ -5,7 +5,9 @@ use parking_lot::RwLock;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
-use zeroclaw_api::channel::{Channel, ChannelChoiceOutcome, ChannelMessage, SendMessage};
+use zeroclaw_api::channel::{
+    AskOutcome, Channel, ChannelChoiceOutcome, ChannelMessage, SendMessage,
+};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::policy::ToolOperation;
@@ -58,6 +60,46 @@ fn format_question(question: &str, choices: Option<&[String]>) -> String {
     }
 
     lines.join("\n")
+}
+
+/// Ask through the channel's structured request API and map the result to the
+/// common tool result used by ask_user and escalation.
+pub(crate) async fn answer_through_request(
+    channel: &dyn Channel,
+    channel_name: &str,
+    question: &str,
+    choices: &[String],
+    timeout_secs: u64,
+    dismissed: String,
+) -> ToolResult {
+    let timeout = std::time::Duration::from_secs(timeout_secs);
+    let answer = match channel.request_answer(question, choices, timeout).await {
+        Ok(AskOutcome::Answered(text)) => text,
+        Ok(AskOutcome::Dismissed) => dismissed,
+        Err(error) if error.is::<tokio::time::error::Elapsed>() => {
+            return ToolResult {
+                success: false,
+                output: "TIMEOUT".to_string().into(),
+                error: Some(format!(
+                    "No response received within {timeout_secs} seconds"
+                )),
+            };
+        }
+        Err(error) => {
+            return ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(format!(
+                    "Failed to ask question on channel '{channel_name}': {error}"
+                )),
+            };
+        }
+    };
+    ToolResult {
+        success: true,
+        output: answer.into(),
+        error: None,
+    }
 }
 
 #[async_trait]
