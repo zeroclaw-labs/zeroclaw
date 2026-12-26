@@ -533,6 +533,7 @@ async fn send_ws_session_start<S>(
     session_name: Option<&str>,
     session_generation: u64,
     handshake_guard: Option<crate::session_queue::SessionGuard>,
+    codex_usage_available: Option<bool>,
 ) -> Result<WsStarted, serde_json::Value>
 where
     S: SinkExt<Message> + Unpin,
@@ -637,6 +638,9 @@ where
     });
     if let Some(name) = effective_name {
         session_start["name"] = serde_json::Value::String(name);
+    }
+    if let Some(available) = codex_usage_available {
+        session_start["codex_usage_available"] = serde_json::Value::Bool(available);
     }
     let _ = sender
         .send(Message::Text(session_start.to_string().into()))
@@ -1129,6 +1133,23 @@ async fn send_codex_usage(
     }
 }
 
+/// How often a cold operator socket looks for a config change that moved its
+/// configured route onto or off native Codex.
+const CODEX_USAGE_REFRESH: Duration = Duration::from_secs(2);
+
+/// Whether an operator's Codex usage button applies to the installed route.
+/// `None` for anyone else, so the field stays off their frames.
+fn codex_usage_available_for_operator(
+    state: &AppState,
+    auth_subject: Option<&str>,
+    session: Option<&crate::dashboard_session::SessionWatch>,
+    agent: &zeroclaw_runtime::agent::Agent,
+) -> Option<bool> {
+    let admin = session.is_some_and(crate::dashboard_session::SessionWatch::is_operator);
+    usage::operator(&state.pairing, auth_subject, admin)
+        .then(|| crate::codex_usage_route::supports_installed(agent))
+}
+
 async fn handle_socket(
     socket: WebSocket,
     state: AppState,
@@ -1268,6 +1289,18 @@ async fn handle_socket(
     } else {
         None
     };
+    let admin = session_watch
+        .as_ref()
+        .is_some_and(crate::dashboard_session::SessionWatch::is_operator);
+    // The value and the revision it was read from, until an Agent exists.
+    let mut cold_codex_usage = usage::operator(&state.pairing, auth_subject.as_deref(), admin)
+        .then(|| {
+            let live_config = state.config.read();
+            (
+                crate::codex_usage_route::supports_configured(&live_config, &agent_alias),
+                live_config.revision(),
+            )
+        });
     let hs = match send_ws_session_start(
         &mut sender,
         &state,
@@ -1276,6 +1309,7 @@ async fn handle_socket(
         session_name.as_deref(),
         session_generation,
         handshake_guard,
+        cold_codex_usage.map(|(available, _)| available),
     )
     .await
     {
@@ -1295,6 +1329,13 @@ async fn handle_socket(
         }
     };
 
+    // A warm socket reports its installed provider, which only a turn can
+    // change, so only this wait for the first message needs the refresh.
+    let mut codex_usage_refresh = cold_codex_usage.map(|_| {
+        let mut interval = tokio::time::interval(CODEX_USAGE_REFRESH);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval
+    });
     loop {
         let first = tokio::select! {
             // A frame that has already arrived is answered before the socket
@@ -1312,6 +1353,47 @@ async fn handle_socket(
             _ = tick_websocket_ping(&mut ping_interval) => {
                 if sender.send(Message::Ping(Vec::new().into())).await.is_err() {
                     return;
+                }
+                continue;
+            }
+            _ = tick_websocket_ping(&mut codex_usage_refresh) => {
+                let Some((sent, seen)) = cold_codex_usage.as_mut() else { continue };
+                let available = {
+                    let live_config = state.config.read();
+                    if live_config.revision() == *seen {
+                        continue;
+                    }
+                    *seen = live_config.revision();
+                    crate::codex_usage_route::supports_configured(&live_config, &agent_alias)
+                };
+                let admin = session_watch
+                    .as_ref()
+                    .is_some_and(crate::dashboard_session::SessionWatch::is_operator);
+                if available == *sent
+                    || !usage::operator(&state.pairing, auth_subject.as_deref(), admin)
+                {
+                    continue;
+                }
+                *sent = available;
+                let frame = serde_json::json!({
+                    "type": "codex_usage_status",
+                    "codex_usage_available": available,
+                });
+                match send_unless_lost(
+                    &mut sender,
+                    Message::Text(frame.to_string().into()),
+                    &mut session_watch,
+                    &state,
+                )
+                .await
+                {
+                    Sent::Delivered => {}
+                    Sent::PeerGone => return,
+                    Sent::SessionLost(code) => {
+                        close_with(&mut sender, &mut receiver, code, "dashboard session ended")
+                            .await;
+                        return;
+                    }
                 }
                 continue;
             }
@@ -2995,7 +3077,7 @@ async fn process_chat_message(
         }) {
             Ok(budget) => budget,
             Err(error) => {
-                let _ = send_ws_turn_failure(sender, &error, None).await;
+                let _ = send_ws_turn_failure(sender, &error, None, None).await;
                 return false;
             }
         };
@@ -3453,7 +3535,13 @@ async fn process_chat_message(
         }
 
         // Inform the client the turn was aborted
-        let aborted = serde_json::json!({ "type": "aborted" });
+        let mut aborted = serde_json::json!({ "type": "aborted" });
+        // A model switch earlier in the turn stays installed after a stop.
+        if let Some(available) =
+            codex_usage_available_for_operator(state, auth_subject, session.as_ref(), agent)
+        {
+            aborted["codex_usage_available"] = serde_json::Value::Bool(available);
+        }
         let _ = sender.send(Message::Text(aborted.to_string().into())).await;
 
         if let Some(ref backend) = state.session_backend
@@ -3640,6 +3728,11 @@ async fn process_chat_message(
             // The turn's id, also the `trace_id` of its log events, so a
             // client can match its own turn record to them.
             done["turn_id"] = serde_json::Value::String(turn_id.clone());
+            if let Some(available) =
+                codex_usage_available_for_operator(state, auth_subject, session.as_ref(), agent)
+            {
+                done["codex_usage_available"] = serde_json::Value::Bool(available);
+            }
             for frame in success_terminal_ws_frames(safeguard_notice, done) {
                 let _ = sender.send(Message::Text(frame.to_string().into())).await;
             }
@@ -3716,7 +3809,15 @@ async fn process_chat_message(
             );
             let user_message =
                 zeroclaw_runtime::agent::terminal_completion_error_message(&e.error, None);
-            let err = send_ws_turn_failure(sender, &e.error, user_message.as_deref()).await;
+            let codex_usage_available =
+                codex_usage_available_for_operator(state, auth_subject, session.as_ref(), agent);
+            let err = send_ws_turn_failure(
+                sender,
+                &e.error,
+                user_message.as_deref(),
+                codex_usage_available,
+            )
+            .await;
 
             // Broadcast error event
             let _ = state.event_tx.send(serde_json::json!({
@@ -3781,11 +3882,15 @@ async fn send_ws_turn_failure<S>(
     sender: &mut S,
     error: &anyhow::Error,
     user_message: Option<&str>,
+    codex_usage_available: Option<bool>,
 ) -> serde_json::Value
 where
     S: futures_util::Sink<Message> + Unpin,
 {
-    let frame = ws_turn_failure_frame(&error.to_string(), user_message, user_message.is_some());
+    let mut frame = ws_turn_failure_frame(&error.to_string(), user_message, user_message.is_some());
+    if let Some(available) = codex_usage_available {
+        frame["codex_usage_available"] = serde_json::Value::Bool(available);
+    }
     let _ = sender.send(Message::Text(frame.to_string().into())).await;
     frame
 }
@@ -5670,7 +5775,9 @@ data: {\"type\":\"message_stop\"}\n\n",
                 upgrade.headers().get(header::CACHE_CONTROL).unwrap(),
                 "no-store"
             );
-            assert_eq!(next_text_frame(&mut paired).await["type"], "session_start");
+            let paired_start = next_text_frame(&mut paired).await;
+            assert_eq!(paired_start["type"], "session_start");
+            assert_eq!(paired_start["codex_usage_available"], false);
             send_raw(&mut paired, serde_json::json!({"type": "connect"})).await;
             assert_eq!(next_text_frame(&mut paired).await["type"], "connected");
             send_raw(&mut paired, request(4)).await;
@@ -5783,7 +5890,8 @@ data: {\"type\":\"message_stop\"}\n\n",
                 assert!(matches!(provider_messages(&request).last(),
                     Some((role, text)) if role == "user" && text.ends_with(prompt)));
                 fixture.release_next();
-                next_frame_of(client, "done").await;
+                let done = next_frame_of(client, "done").await;
+                assert_eq!(done["codex_usage_available"], false);
                 // A subsequent frame on this same socket acts as a barrier.
                 send_chat(client, "").await;
                 assert_eq!(
@@ -5992,6 +6100,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             let (cookie, _) = fixture.sign_in(3600).await;
             let (mut client, start) = fixture.connect_signed_in("codex-usage-cold", &cookie).await;
             assert_eq!(start["message_count"], 0);
+            assert_eq!(start["codex_usage_available"], true);
             send_raw(
                 &mut client,
                 serde_json::json!({
@@ -6017,10 +6126,106 @@ data: {\"type\":\"message_stop\"}\n\n",
     }
 
     #[test]
+    fn codex_usage_refreshes_an_idle_cold_socket_after_a_config_change() {
+        run_ws_regression("ws-codex-usage-idle-refresh", async || {
+            use zeroclaw_config::schema::{ModelProviderConfig, OpenAIModelProviderConfig};
+            let idp = crate::dashboard_session::test_support::idp(&["admins", "ops"], "gw").await;
+            let fixture = ParkedTurnFixture::spawn_signed_in_with(&idp.uri(), |config| {
+                config.providers.models.openai.insert(
+                    "codex".into(),
+                    OpenAIModelProviderConfig {
+                        base: ModelProviderConfig {
+                            model: Some("codex-test".into()),
+                            requires_openai_auth: true,
+                            ..Default::default()
+                        },
+                    },
+                );
+            })
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut client, start) = fixture.connect_signed_in("codex-idle", &cookie).await;
+            assert_eq!(start["codex_usage_available"], false);
+
+            for (provider, available) in [("openai.codex", true), ("anthropic.fixture", false)] {
+                fixture.state.publish_test_config(|config| {
+                    config.agents.get_mut("web").unwrap().model_provider = provider.into();
+                });
+                assert_eq!(
+                    next_text_frame(&mut client).await,
+                    serde_json::json!({
+                        "type": "codex_usage_status",
+                        "codex_usage_available": available,
+                    })
+                );
+            }
+            assert!(
+                fixture.request_seen.is_empty(),
+                "a refresh does not run inference"
+            );
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn codex_usage_is_reported_on_a_failed_turn() {
+        run_ws_regression("ws-codex-usage-failed-turn", async || {
+            use zeroclaw_config::schema::{ModelProviderConfig, OpenAIModelProviderConfig};
+            let idp = crate::dashboard_session::test_support::idp(&["admins", "ops"], "gw").await;
+            let fixture = ParkedTurnFixture::spawn_signed_in_with(&idp.uri(), |config| {
+                // No stored Codex sign-in and no fallback: the turn fails.
+                config.providers.models.openai.insert(
+                    "codex".into(),
+                    OpenAIModelProviderConfig {
+                        base: ModelProviderConfig {
+                            model: Some("codex-test".into()),
+                            requires_openai_auth: true,
+                            ..Default::default()
+                        },
+                    },
+                );
+                config.agents.get_mut("web").unwrap().model_provider = "openai.codex".into();
+            })
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut client, _) = fixture.connect_signed_in("codex-failed", &cookie).await;
+            send_chat(&mut client, "failing turn").await;
+            let error = next_frame_of(&mut client, "error").await;
+            assert_eq!(error["codex_usage_available"], true);
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn codex_usage_is_reported_on_an_aborted_turn() {
+        run_ws_regression("ws-codex-usage-aborted-turn", async || {
+            let idp = crate::dashboard_session::test_support::idp(&["admins", "ops"], "gw").await;
+            let mut fixture = ParkedTurnFixture::spawn_signed_in(&idp.uri()).await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut client, _) = fixture.connect_signed_in("codex-aborted", &cookie).await;
+            send_chat(&mut client, "stopped turn").await;
+            let _ = fixture.next_provider_request().await;
+            for entry in fixture
+                .state
+                .cancel_tokens
+                .lock()
+                .expect("cancel_tokens lock")
+                .values()
+            {
+                entry.token.cancel();
+            }
+            let aborted = next_frame_of(&mut client, "aborted").await;
+            assert_eq!(aborted["codex_usage_available"], false);
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
     fn codex_usage_refuses_an_open_gateway_socket() {
         run_ws_regression("ws-codex-usage-open", async || {
-            let fixture = ParkedTurnFixture::spawn().await;
-            let (mut socket, _) = fixture.connect("codex-open").await;
+            let mut fixture = ParkedTurnFixture::spawn().await;
+            let (mut socket, start) = fixture.connect("codex-open").await;
+            assert!(start.get("codex_usage_available").is_none());
             send_raw(
                 &mut socket,
                 serde_json::json!({"type": usage::REQUEST, "request_id": 1}),
@@ -6031,7 +6236,101 @@ data: {\"type\":\"message_stop\"}\n\n",
                 usage::unavailable(1, "not_permitted")
             );
             assert!(fixture.request_seen.is_empty());
+            send_chat(&mut socket, "open turn").await;
+            let _ = fixture.next_provider_request().await;
+            fixture.release_next();
+            let done = next_frame_of(&mut socket, "done").await;
+            assert!(done.get("codex_usage_available").is_none());
             fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn codex_usage_reports_true_on_warm_native_codex_done_frame() {
+        run_ws_regression("ws-codex-usage-warm-done", async || {
+            use zeroclaw_config::schema::{
+                AnthropicModelProviderConfig, ModelProviderConfig, OpenAIModelProviderConfig,
+            };
+            let (fallback_tx, mut fallback_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+            let fallback_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind fallback mock");
+            let fallback_addr = fallback_listener.local_addr().expect("fallback mock addr");
+            let fallback_app = Router::new().route(
+                "/v1/messages",
+                post(move |Json(request): Json<serde_json::Value>| {
+                    let fallback_tx = fallback_tx.clone();
+                    async move {
+                        let _ = fallback_tx.send(request["stream"].as_bool() == Some(true));
+                        if request["stream"].as_bool() == Some(true) {
+                            let body = format!("{PARKED_STREAM_HEAD}{}", parked_stream_tail());
+                            axum::response::Response::builder()
+                                .header("content-type", "text/event-stream")
+                                .body(axum::body::Body::from(body))
+                                .expect("sse response")
+                        } else {
+                            Json(serde_json::json!({
+                                "model": "claude-test",
+                                "stop_reason": "end_turn",
+                                "content": [{"type": "text", "text": "fallback reply"}]
+                            }))
+                            .into_response()
+                        }
+                    }
+                }),
+            );
+            let fallback_server = ::zeroclaw_spawn::spawn!(async move {
+                let _ = axum::serve(fallback_listener, fallback_app).await;
+            });
+
+            let idp = crate::dashboard_session::test_support::idp(&["admins", "ops"], "gw").await;
+            let fixture = ParkedTurnFixture::spawn_signed_in_with(&idp.uri(), |config| {
+                config.providers.models.anthropic.insert(
+                    "fallback_ok".into(),
+                    AnthropicModelProviderConfig {
+                        base: ModelProviderConfig {
+                            api_key: Some("test-key".into()),
+                            uri: Some(format!("http://{fallback_addr}")),
+                            model: Some("claude-test".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                );
+                config.providers.models.openai.insert(
+                    "fixture".into(),
+                    OpenAIModelProviderConfig {
+                        base: ModelProviderConfig {
+                            model: Some("codex-test".into()),
+                            requires_openai_auth: true,
+                            // Let the local Anthropic mock serve the turn when
+                            // auth-profiles.json is absent; supports_installed
+                            // must still evaluate the installed primary route.
+                            fallback: vec!["anthropic.fallback_ok".into()],
+                            ..Default::default()
+                        },
+                    },
+                );
+                config.agents.get_mut("web").unwrap().model_provider = "openai.fixture".into();
+            })
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut client, start) = fixture
+                .connect_signed_in("codex-usage-warm-done", &cookie)
+                .await;
+            assert_eq!(start["codex_usage_available"], true);
+            send_chat(&mut client, "warm codex turn").await;
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(10), fallback_rx.recv())
+                    .await
+                    .expect("fallback request deadline")
+                    .is_some(),
+                "warm turn should complete through fallback while openai.fixture stays primary"
+            );
+            let done = next_frame_of(&mut client, "done").await;
+            assert_eq!(done["codex_usage_available"], true);
+            fixture.shutdown();
+            fallback_server.abort();
         });
     }
 

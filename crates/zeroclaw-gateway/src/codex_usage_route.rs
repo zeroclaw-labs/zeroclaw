@@ -2,7 +2,18 @@
 //! serving/fallback route, or substitute the configured default for an Agent.
 
 use zeroclaw_config::schema::Config;
+use zeroclaw_providers::openai_codex::usage::is_native_codex_usage_route;
 use zeroclaw_runtime::agent::Agent;
+
+/// Return whether a warm socket's installed route supports Codex usage checks.
+pub(super) fn supports_installed(agent: &Agent) -> bool {
+    installed(agent).is_some_and(|(config, route)| is_native_codex_usage_route(config, route))
+}
+
+/// Return whether a cold socket's configured route supports Codex usage checks.
+pub(super) fn supports_configured(config: &Config, alias: &str) -> bool {
+    configured(config, alias).is_some_and(|route| is_native_codex_usage_route(config, route))
+}
 
 /// A warm socket uses the installed provider and the generation it belongs to.
 pub(super) fn installed(agent: &Agent) -> Option<(&Config, &str)> {
@@ -228,5 +239,63 @@ mod tests {
             agent.disable_automatic_model_routing();
             assert!(installed(&agent).is_none());
         }
+    }
+
+    #[test]
+    fn supports_helpers_require_a_fixed_native_codex_route() {
+        let mut cfg = config();
+        assert!(!supports_configured(&cfg, "web"));
+        cfg.providers
+            .models
+            .openai
+            .get_mut("configured")
+            .unwrap()
+            .base
+            .requires_openai_auth = true;
+        assert!(supports_configured(&cfg, "web"));
+
+        let cfg = Arc::new(cfg);
+        let mut ollama = builder().build().unwrap();
+        ollama.set_config_generation(cfg.clone());
+        assert!(!supports_installed(&ollama));
+
+        ollama.set_model_provider_name("openai.configured".into());
+        assert!(supports_installed(&ollama));
+
+        let mut prompt_routed = cfg.as_ref().clone();
+        prompt_routed
+            .runtime_profiles
+            .get_mut("fixture")
+            .unwrap()
+            .effort_routing = Some(Default::default());
+        assert!(!supports_configured(&prompt_routed, "web"));
+
+        let mut prompt_routed_agent = builder().build().unwrap();
+        prompt_routed_agent.set_config_generation(Arc::new(prompt_routed));
+        prompt_routed_agent.set_model_provider_name("openai.configured".into());
+        assert!(!supports_installed(&prompt_routed_agent));
+
+        let mut auto_cfg = AliasedAgentConfig::default();
+        auto_cfg.resolved.auto_classify = Some(Default::default());
+        let mut routed_cfg = cfg.as_ref().clone();
+        routed_cfg.model_routes.push(hint());
+        let mut auto_agent = builder().config(auto_cfg).build().unwrap();
+        auto_agent.set_config_generation(Arc::new(routed_cfg));
+        auto_agent.set_model_provider_name("openai.configured".into());
+        assert!(!supports_installed(&auto_agent));
+
+        let mut custom_uri = cfg.as_ref().clone();
+        custom_uri
+            .providers
+            .models
+            .openai
+            .get_mut("configured")
+            .unwrap()
+            .base
+            .uri = Some("https://proxy.example/v1".into());
+        let mut custom_uri_agent = builder().build().unwrap();
+        custom_uri_agent.set_config_generation(Arc::new(custom_uri));
+        custom_uri_agent.set_model_provider_name("openai.configured".into());
+        assert!(!supports_installed(&custom_uri_agent));
     }
 }

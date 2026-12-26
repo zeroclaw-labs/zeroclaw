@@ -298,6 +298,7 @@ async fn run_tool_call_loop_executes_queued_sop_steps_after_sop_execute() {
         sop_reassembly: None,
         capability_binding: None,
         exec: ResolvedAgentExecution {
+            live_sop_interactive: false,
             model_access: ResolvedModelAccess {
                 model_provider: &model_provider,
                 provider_name: "mock-provider",
@@ -625,6 +626,7 @@ async fn run_tool_call_loop_enforces_sop_step_tool_scope() {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",

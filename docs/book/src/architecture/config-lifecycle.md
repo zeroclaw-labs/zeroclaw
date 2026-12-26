@@ -193,12 +193,39 @@ The HTTP view contains daemon records only. RPC session records additionally req
 
 The ledger keeps the latest observed change or attempt for each path and target, not a durable event history or an inventory of every subsystem. Retention is bounded by `record_limit`; `truncated` reports eviction. A missing record is not application evidence. An unrelated edit does not relabel earlier acknowledgements with the latest revision. A new authority after full reload starts a new epoch with no recorded live-change acknowledgements. Clearing `pending_reload` or returning a healthy response cannot change application outcomes. This slice adds no watcher delivery or watcher-health claim.
 
+### Changing one agent's default model
+
+With the supervised daemon running, select a configured V4 provider profile
+for one agent. For example, if the installation already has an agent named
+`research` and a profile named `custom.local`, run the following command.
+
+```sh
+zeroclaw config set agents.research.model_provider custom.local
+```
+
+The CLI sends a single `config/set` request. An idle session that inherits
+the default can use the new profile immediately. A running session finishes
+on its admitted profile and adopts the latest saved choice between turns.
+An explicit session selection takes precedence. If a request is cancelled,
+the next prompt can finish the handoff before using the model.
+
+Check the session's record in RPC `config/status`. A successful save can
+leave a session `pending` until it installs the change and reports
+`applied_live`. A retry that saves the same value can advance the published
+revision while the record still identifies the original change.
+
+Each profile owns its endpoint and model ID. Two profiles can point to the
+same endpoint and serve different models. Editing the shared profile itself,
+changing routes or sending a batch can still return `SESSION_BUSY`. Direct
+file edits and dashboard writes follow their existing reload rules.
+
 ## Reload access
 
 Local reload is allowed from loopback. Remote reload requires both:
 
 1. `gateway.allow_remote_admin = true`
-2. pairing enabled and a valid paired bearer token
+2. pairing enabled and a valid unbound (shared-operator) paired bearer
+   token; a token bound to a roster user is refused
 
 Opting into remote admin while pairing is disabled is rejected rather than
 treated as anonymous remote reload access.

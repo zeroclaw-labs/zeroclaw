@@ -149,6 +149,21 @@ impl LiveConfigAuthority {
             .complete(revision, target, paths, applied);
     }
 
+    /// RPC calls this while holding the session and its agent when an explicit
+    /// binding wins. Use the queued revision, session generation and paths to
+    /// withdraw only that attempt, leaving newer or completed receipts intact.
+    #[doc(hidden)]
+    pub fn withdraw_pending_application(
+        &self,
+        revision: zeroclaw_config::live::ConfigRevision,
+        target: &ConfigApplicationTarget,
+        paths: &[Vec<String>],
+    ) {
+        self.application_results
+            .lock()
+            .withdraw_pending(revision, target, paths);
+    }
+
     /// The epoch of this authority's publication domain. Cloned
     /// authorities share it; a full replacement authority does not.
     pub fn config_epoch(&self) -> zeroclaw_config::live::ConfigEpoch {

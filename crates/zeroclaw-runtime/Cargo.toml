@@ -167,6 +167,7 @@ sandbox-bubblewrap = ["zeroclaw-kernel/sandbox-bubblewrap", "zeroclaw-security/s
 test-util = ["zeroclaw-kernel/test-util"]
 
 [dev-dependencies]
+zeroclaw-goal.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
