@@ -21,8 +21,9 @@
 
 use crate::rerank::{self, RerankConfig};
 use crate::traits::MemoryEntry;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use zeroclaw_infra::net_guard::{
     Nat64Prefix, PrivateNetworkAccess, ResolvedDestination, normalize_host, parse_nat64_prefixes,
@@ -391,9 +392,15 @@ impl ExternalRerankSettings {
         };
         let destination = ResolvedDestination::new(&host, port, addresses, access, nat64_prefixes)
             .map_err(|_| RerankFailure::Refused)?;
+        // With redirects off, an `http` endpoint never uses TLS, so it does not
+        // need the system's certificates.
+        let tls = url.scheme() != "http";
         let mut builder = reqwest::Client::builder()
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(reqwest::redirect::Policy::none())
+            .tls_built_in_root_certs(tls)
+            // Only the client's setup is reused, never a connection.
+            .pool_max_idle_per_host(0);
         if literal.is_none() {
             // The guard's spelling drops a trailing dot. A request that kept
             // `rank.example.` would miss the `rank.example` override below and
@@ -405,8 +412,52 @@ impl ExternalRerankSettings {
             }
             builder = builder.resolve_to_addrs(destination.host(), destination.addresses());
         }
-        builder.build().map_err(|_| RerankFailure::Transport)
+        let build = || builder.build().map_err(|_| RerankFailure::Transport);
+        if !tls {
+            return build();
+        }
+        let pinned_to = PinnedTo {
+            host: literal.is_none().then(|| destination.host().to_string()),
+            addresses: destination.addresses().iter().copied().collect(),
+        };
+        reuse_or_build(&LAST_HTTPS_CLIENT, pinned_to, build)
     }
+}
+
+/// What a client is pinned to. The guard still checks the addresses on every
+/// call; a client is reused only for exactly the addresses that passed.
+#[derive(PartialEq)]
+struct PinnedTo {
+    host: Option<String>,
+    addresses: BTreeSet<SocketAddr>,
+}
+
+type LastClient = Mutex<Option<(PinnedTo, reqwest::Client)>>;
+
+/// The last client built for an `https` endpoint. Building one loads the
+/// system's certificates, which takes more than 150 ms on macOS, out of the
+/// request's own timeout.
+static LAST_HTTPS_CLIENT: LastClient = Mutex::new(None);
+
+/// The last client if it is pinned to the same place, or a new one. The lock is
+/// not held while building, so a slow build never holds up another call.
+fn reuse_or_build(
+    last: &LastClient,
+    pinned_to: PinnedTo,
+    build: impl FnOnce() -> Result<reqwest::Client, RerankFailure>,
+) -> Result<reqwest::Client, RerankFailure> {
+    let lock = || {
+        last.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some((same, client)) = lock().as_ref()
+        && *same == pinned_to
+    {
+        return Ok(client.clone());
+    }
+    let client = build()?;
+    *lock() = Some((pinned_to, client.clone()));
+    Ok(client)
 }
 
 /// The endpoint's score for each kept entry it scored, by key. `head_keys`
@@ -690,6 +741,54 @@ mod tests {
             server.join().unwrap().as_deref(),
             Some(format!("localhost:{port}").as_str())
         );
+    }
+
+    #[test]
+    fn a_client_is_reused_only_for_the_same_checked_addresses() {
+        let last = LastClient::default();
+        let builds = std::cell::Cell::new(0);
+        let get = |host: Option<&str>, addresses: &[&str]| {
+            let pinned_to = PinnedTo {
+                host: host.map(str::to_string),
+                addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(),
+            };
+            reuse_or_build(&last, pinned_to, || {
+                // Building must not hold the lock.
+                assert!(last.try_lock().is_ok());
+                builds.set(builds.get() + 1);
+                Ok(reqwest::Client::builder()
+                    .tls_built_in_root_certs(false)
+                    .build()
+                    .unwrap())
+            })
+            .unwrap();
+            builds.get()
+        };
+        let (a, b) = ("192.0.2.1:443", "192.0.2.2:443");
+        assert_eq!(get(Some("rank.example"), &[a, b]), 1);
+        assert_eq!(
+            get(Some("rank.example"), &[b, a]),
+            1,
+            "order is not a change"
+        );
+        assert_eq!(get(Some("rank.example"), &[a]), 2, "other addresses");
+        assert_eq!(get(Some("other.example"), &[a]), 3, "another host");
+        assert_eq!(get(None, &[a]), 4, "an address instead of a host");
+        assert_eq!(get(None, &["192.0.2.1:8443"]), 5, "another port");
+    }
+
+    #[tokio::test]
+    async fn only_https_clients_are_kept() {
+        for (endpoint, kept) in [("http://127.0.0.1:9", false), ("https://127.0.0.1:9", true)] {
+            let mut settings = settings(endpoint);
+            settings.allow_private_endpoint = true;
+            guard(&settings).await.expect("the address is allowed");
+            assert_eq!(
+                LAST_HTTPS_CLIENT.lock().unwrap().is_some(),
+                kept,
+                "{endpoint}"
+            );
+        }
     }
 
     #[tokio::test]
