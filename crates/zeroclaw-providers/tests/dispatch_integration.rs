@@ -44,6 +44,7 @@ impl ModelProvider for EverythingFake {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 
@@ -102,6 +103,7 @@ impl ModelProvider for EverythingFake {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 

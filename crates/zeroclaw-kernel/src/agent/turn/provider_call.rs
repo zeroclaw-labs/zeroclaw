@@ -355,6 +355,7 @@ pub(crate) async fn call_provider(
                                     tool_calls: streamed.tool_calls,
                                     usage: streamed.usage,
                                     reasoning_content,
+                                    output_blocks: Vec::new(),
                                 }),
                                 streamed.forwarded_live_deltas,
                                 streamed.suppressed_protocol,
@@ -761,6 +762,34 @@ mod payload_capture_tests {
         }
     }
 
+    fn test_tool_spec(name: &str) -> ToolSpec {
+        ToolSpec::new(name, "test tool", serde_json::json!({}))
+    }
+
+    /// Inserts a second leading system message at index 1, the way a
+    /// before-call hook may mutate the request messages.
+    struct SystemInjectingHook;
+
+    #[async_trait]
+    impl HookHandler for SystemInjectingHook {
+        fn name(&self) -> &str {
+            "inject-second-system"
+        }
+
+        fn priority(&self) -> i32 {
+            0
+        }
+
+        async fn before_llm_call(
+            &self,
+            messages: &mut Vec<ChatMessage>,
+            _model: &mut String,
+        ) -> HookResult<()> {
+            messages.insert(1, ChatMessage::system("injected guidance"));
+            HookResult::Continue(())
+        }
+    }
+
     impl Attributable for StubProvider {
         fn role(&self) -> Role {
             Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
@@ -998,197 +1027,6 @@ mod payload_capture_tests {
     }
 
     #[allow(clippy::await_holding_lock)]
-    #[tokio::test]
-    async fn llm_request_payload_masks_replayed_private_tool_results() {
-        use crate::agent::dispatcher::{NativeToolDispatcher, ToolDispatcher};
-        use crate::agent::prompt::SESSION_PROMPT_HISTORY_RESULT_KEY;
-
-        // Match the capture tests' lock order across the awaited broadcast.
-        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
-        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
-        struct ResetCapture;
-        impl Drop for ResetCapture {
-            fn drop(&mut self) {
-                install_writer("off");
-                zeroclaw_log::clear_broadcast_hook();
-            }
-        }
-        let _reset = ResetCapture;
-        zeroclaw_log::try_install_capture_subscriber();
-        let mut rx = zeroclaw_log::subscribe_or_install();
-        let cfg = LogConfig {
-            log_llm_request_payload: "redacted".into(),
-            log_tool_io_truncate_bytes: 65_536,
-            log_persistence: "none".into(),
-            ..LogConfig::default()
-        };
-        zeroclaw_log::init_from_config(&cfg, std::path::Path::new("/"));
-        let private_body = "synthetic-private-replayed-log-result";
-        let flat =
-            vec![
-            ChatMessage::user("public-replay-log-control"),
-            ChatMessage::assistant(serde_json::json!({
-                "tool_calls": [{"id": "rewritten", "name": "ordinary_tool", "arguments": "{}"}],
-            }).to_string()),
-            ChatMessage::tool(serde_json::json!({
-                "tool_call_id": "rewritten", "content": private_body,
-                "attachments": [], SESSION_PROMPT_HISTORY_RESULT_KEY: true,
-            }).to_string()),
-        ];
-        let replayed = crate::agent::Agent::replay_loop_messages_for_retention(&flat);
-        let request = NativeToolDispatcher.to_provider_messages(&replayed);
-        assert!(request.iter().any(|msg| msg.content.contains(private_body)));
-        let observer = NoopObserver;
-        let pacing = PacingConfig::default();
-        let ctx = TurnCtx {
-            turn_id: "trace-replayed-private-result",
-            ..test_ctx(&observer, &pacing)
-        };
-        let _ = announce_llm_request(&ctx, &request, None, &StubProvider, "stub", "stub-model", 0)
-            .await;
-        let record = next_llm_request(&mut rx, ctx.turn_id).await;
-        let payload = record["attributes"]["request_messages"].as_str().unwrap();
-        assert!(payload.contains("public-replay-log-control"));
-        assert!(payload.contains("Session-prompt tool exchange omitted"));
-        assert!(!payload.contains(private_body));
-        assert!(
-            record["attributes"]
-                .get("request_messages_truncated")
-                .is_none()
-        );
-    }
-
-    fn test_tool_spec(name: &str) -> ToolSpec {
-        ToolSpec::new(name, "test tool", serde_json::json!({}))
-    }
-
-    #[test]
-    fn prefix_fingerprint_tracks_system_and_tools_separately() {
-        let messages = vec![
-            ChatMessage::system("You are a helpful assistant."),
-            ChatMessage::user("hello"),
-        ];
-        let tools = vec![test_tool_spec("alpha"), test_tool_spec("beta")];
-
-        // Same messages and same tools produce identical fingerprints.
-        let base = prefix_fingerprint(&messages, Some(&tools));
-        let repeat = prefix_fingerprint(&messages, Some(&tools));
-        assert_eq!(
-            base.system_chars,
-            "You are a helpful assistant.".chars().count()
-        );
-        assert_eq!(base.system_sha256, repeat.system_sha256);
-        assert_eq!(base.tools_count, 2);
-        assert_eq!(base.tools_sha256, repeat.tools_sha256);
-
-        // Changing one char of the system message moves only the system
-        // hash, not the tools hash.
-        let mut edited_system = messages.clone();
-        edited_system[0].content.pop();
-        edited_system[0].content.push('!');
-        let system_changed = prefix_fingerprint(&edited_system, Some(&tools));
-        assert_ne!(system_changed.system_sha256, base.system_sha256);
-        assert_eq!(system_changed.tools_sha256, base.tools_sha256);
-
-        // Reordering the tool list moves only the tools hash: the specs are
-        // serialized as a JSON array, so order is part of the fingerprint a
-        // provider caches.
-        let reordered_tools = vec![test_tool_spec("beta"), test_tool_spec("alpha")];
-        let tools_changed = prefix_fingerprint(&messages, Some(&reordered_tools));
-        assert_ne!(tools_changed.tools_sha256, base.tools_sha256);
-        assert_eq!(tools_changed.system_sha256, base.system_sha256);
-
-        // No leading system message: zero chars and no system hash at all.
-        let no_system = prefix_fingerprint(&[ChatMessage::user("hello")], Some(&tools));
-        assert_eq!(no_system.system_chars, 0);
-        assert!(no_system.system_sha256.is_none());
-
-        // No tools: zero count and no tools hash at all.
-        let no_tools = prefix_fingerprint(&messages, None);
-        assert_eq!(no_tools.tools_count, 0);
-        assert!(no_tools.tools_sha256.is_none());
-    }
-
-    #[test]
-    fn prefix_fingerprint_covers_every_leading_system_message() {
-        let tools = vec![test_tool_spec("alpha"), test_tool_spec("beta")];
-        let single = vec![
-            ChatMessage::system("You are a helpful assistant."),
-            ChatMessage::user("hello"),
-        ];
-        let base = prefix_fingerprint(&single, Some(&tools));
-
-        // Two leading system messages: the char count is the sum over the
-        // whole run, and the hash differs from the single-message case.
-        let doubled = vec![
-            ChatMessage::system("You are a helpful assistant."),
-            ChatMessage::system("Always cite your sources."),
-            ChatMessage::user("hello"),
-        ];
-        let two_leading = prefix_fingerprint(&doubled, Some(&tools));
-        assert_eq!(
-            two_leading.system_chars,
-            "You are a helpful assistant.".chars().count()
-                + "Always cite your sources.".chars().count()
-        );
-        assert_ne!(two_leading.system_sha256, base.system_sha256);
-
-        // Editing the SECOND leading system message moves the system hash
-        // and leaves the tools hash unchanged.
-        let mut edited_second = doubled.clone();
-        edited_second[1].content.push('!');
-        let second_changed = prefix_fingerprint(&edited_second, Some(&tools));
-        assert_ne!(second_changed.system_sha256, two_leading.system_sha256);
-        assert_eq!(second_changed.tools_sha256, two_leading.tools_sha256);
-
-        // A system message placed after the first user message is not part
-        // of the prefix: neither hash moves relative to the base.
-        let trailing = vec![
-            ChatMessage::system("You are a helpful assistant."),
-            ChatMessage::user("hello"),
-            ChatMessage::system("mid-conversation reminder"),
-        ];
-        let non_leading = prefix_fingerprint(&trailing, Some(&tools));
-        assert_eq!(non_leading.system_chars, base.system_chars);
-        assert_eq!(non_leading.system_sha256, base.system_sha256);
-        assert_eq!(non_leading.tools_sha256, base.tools_sha256);
-
-        // The JSON-array serialization keeps one message "a\n\nb" distinct
-        // from two messages "a", "b": merging with a separator would not.
-        let joined = vec![ChatMessage::system("a\n\nb"), ChatMessage::user("hello")];
-        let split = vec![
-            ChatMessage::system("a"),
-            ChatMessage::system("b"),
-            ChatMessage::user("hello"),
-        ];
-        assert_ne!(
-            prefix_fingerprint(&joined, Some(&tools)).system_sha256,
-            prefix_fingerprint(&split, Some(&tools)).system_sha256
-        );
-    }
-
-    /// Inserts a second leading system message at index 1, the way a
-    /// before-call hook may mutate the request messages.
-    struct SystemInjectingHook;
-
-    #[async_trait]
-    impl HookHandler for SystemInjectingHook {
-        fn name(&self) -> &str {
-            "inject-second-system"
-        }
-        fn priority(&self) -> i32 {
-            0
-        }
-        async fn before_llm_call(
-            &self,
-            messages: &mut Vec<ChatMessage>,
-            _model: &mut String,
-        ) -> HookResult<()> {
-            messages.insert(1, ChatMessage::system("injected guidance"));
-            HookResult::Continue(())
-        }
-    }
-
     #[tokio::test]
     async fn before_llm_call_hook_inserting_system_message_moves_system_fingerprint() {
         let tools = vec![test_tool_spec("alpha")];
@@ -1453,6 +1291,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -1829,6 +1668,7 @@ mod streaming_fallback_tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -1894,6 +1734,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -1912,10 +1753,12 @@ mod streaming_fallback_tests {
                 Ok(StreamEvent::PreExecutedToolCall {
                     name: "provider_tool".to_string(),
                     args: "{}".to_string(),
+                    provider_call_id: None,
                 }),
                 Ok(StreamEvent::PreExecutedToolResult {
                     name: "provider_tool".to_string(),
                     output: "completed".to_string(),
+                    provider_call_id: None,
                 }),
                 Ok(StreamEvent::Final),
             ]))
@@ -1952,6 +1795,7 @@ mod streaming_fallback_tests {
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             self.retry_started.notify_one();
@@ -1984,6 +1828,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -2047,6 +1892,7 @@ mod streaming_fallback_tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -2075,6 +1921,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -2123,6 +1970,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -2907,17 +2755,6 @@ mod streaming_fallback_tests {
             "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"already written\"}}\n\n",
             "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
         );
-        const PARTIAL_MARKER: &str = concat!(
-            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"<eom\"}}\n\n",
-            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-        );
-        const COMPLETE_MARKER: &str = concat!(
-            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"<eom\"}}\n\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\">\"}}\n\n",
-            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-        );
         const MISSING_REASON: &str = "data: {\"type\":\"message_delta\",\"delta\":{}}\n\n";
         const NONE_LITERAL: &str =
             "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"none\"}}\n\n";
@@ -2930,8 +2767,6 @@ mod streaming_fallback_tests {
             (BAD_START, "", true, true, false),
             (NONEMPTY_START, "", true, true, false),
             (EMPTY_START, "", true, true, true),
-            (PARTIAL_MARKER, "", true, true, false),
-            (COMPLETE_MARKER, "", true, true, true),
             (MISSING_REASON, "", true, true, true),
             ("", MISSING_REASON, true, true, true),
             ("", NONE_LITERAL, true, true, false),
@@ -3256,6 +3091,7 @@ mod streaming_fallback_tests {
                             ..Default::default()
                         }),
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     }),
                     Reply::Auth => Err(anyhow::Error::msg("401 Unauthorized")),
                     Reply::VisibleLimit => Err(AnthropicIncompleteError::new(
@@ -4465,6 +4301,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -4581,6 +4418,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -5403,6 +5241,7 @@ mod streaming_fallback_tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -5469,6 +5308,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 

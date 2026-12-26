@@ -4,7 +4,7 @@ pub mod matrix;
 #[cfg(feature = "channel-telegram")]
 pub mod telegram;
 pub mod session_backend {
-    pub use zeroclaw_infra::session_backend::*;
+    pub use zeroclaw_api::session_backend::*;
 }
 pub mod session_sqlite {
     pub use zeroclaw_infra::session_sqlite::*;

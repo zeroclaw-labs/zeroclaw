@@ -11,7 +11,7 @@ use zeroclaw::providers::ModelProviderRuntimeOptions;
 use zeroclaw::providers::auth::{AuthService, openai_oauth};
 use zeroclaw::providers::openai_codex::OpenAiCodexModelProvider;
 use zeroclaw::tools::scoped::ScopedToolRegistry;
-use zeroclaw_api::media::{MarkerKind, RenderedMarker};
+use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 
 // Synthetic 64x64 solid-color PNGs. Labels stay in the test oracle; the tool
@@ -44,7 +44,7 @@ const PALETTE: [(&str, &str); 6] = [
 ];
 
 struct SyntheticImages {
-    images: Vec<RenderedMarker>,
+    images: Vec<AttachmentReference>,
     calls: Arc<AtomicUsize>,
 }
 
@@ -105,8 +105,8 @@ async fn agent_reads_randomized_tool_images() -> Result<()> {
     let tool = SyntheticImages {
         images: selected
             .iter()
-            .map(|(_, png)| RenderedMarker {
-                kind: MarkerKind::Image,
+            .map(|(_, png)| AttachmentReference {
+                kind: AttachmentKind::Image,
                 target: format!("data:image/png;base64,{png}"),
             })
             .collect(),

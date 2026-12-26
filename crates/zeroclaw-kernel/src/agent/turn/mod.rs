@@ -4384,21 +4384,6 @@ async fn run_tool_call_loop_scoped<'a>(
             repetition::RepetitionDisposition::default()
         };
 
-        // Executor provenance distinguishes actual dispatches from approval,
-        // deduplication and recovery skips. Keep the prepared arguments.
-        let mut detection_calls = vec![None; tool_calls.len()];
-        for ((index, call), completed) in executed_completed_indices
-            .iter()
-            .zip(&executed_completed_calls)
-            .zip(&executed_completed_outcomes)
-        {
-            if let Some(name) = &completed.executed_tool_name {
-                let mut actual = call.clone();
-                actual.name = name.clone();
-                detection_calls[*index] = Some(actual);
-            }
-        }
-
         let completed_metadata = post_exec::store_executed_outcomes(
             &executed_completed_indices,
             &executed_completed_calls,
@@ -4427,9 +4412,24 @@ async fn run_tool_call_loop_scoped<'a>(
             }
         }
 
-        let collected = collect_tool_results(
+        // Persist the execution facts before the result collector consumes the
+        // batch. This keeps the durable trace independent from the provider
+        // rendering path and avoids cloning large tool outcomes.
+        record_executed_outcomes(
+            &ctx,
+            &executed_completed_indices,
+            &executed_completed_calls,
+            &executed_completed_hook_contexts,
+            &executed_completed_stream_calls,
+            &completed_metadata,
             &ordered_results,
-            &detection_calls,
+            iteration,
+        )
+        .await;
+
+        let collected = collect_tool_results(
+            ordered_results,
+            &tool_calls,
             turn_state.history,
             &mut loop_detector,
             &loop_ignore_tools,
@@ -4440,11 +4440,7 @@ async fn run_tool_call_loop_scoped<'a>(
             turn_id,
         )
         .and_then(|collected| {
-            if !cancelled_mid_batch
-                && !preflight_loop_stopped
-                && !collected.loop_stopped
-                && repetition_guard.is_none()
-            {
+            if !cancelled_mid_batch && !preflight_loop_stopped && repetition_guard.is_none() {
                 check_identical_output_abort(
                     &collected.detection_relevant_output,
                     loop_started_at,
@@ -4469,21 +4465,8 @@ async fn run_tool_call_loop_scoped<'a>(
             );
         }
 
-        let loop_stopped =
-            preflight_loop_stopped || collected.as_ref().is_ok_and(|result| result.loop_stopped);
+        let loop_stopped = preflight_loop_stopped;
 
-        // Record executed calls even when a detector stops the turn.
-        record_executed_outcomes(
-            &ctx,
-            &executed_completed_indices,
-            &executed_completed_calls,
-            &executed_completed_hook_contexts,
-            &executed_completed_stream_calls,
-            &completed_metadata,
-            &ordered_results,
-            iteration,
-        )
-        .await;
         if cancelled_mid_batch {
             // Completed calls already received their after hook; every other
             // executable context of the batch was interrupted before
@@ -7934,6 +7917,7 @@ mod active_route_context_tests {
                 ..Default::default()
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let specs = IterationToolSpecs {
             tool_specs: Vec::new(),
@@ -8163,6 +8147,7 @@ vision_model_provider = "custom.vision"
                         }],
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     })
                 } else {
                     Ok(ChatResponse {
@@ -8170,6 +8155,7 @@ vision_model_provider = "custom.vision"
                         tool_calls: Vec::new(),
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     })
                 }
             }
@@ -8207,9 +8193,9 @@ vision_model_provider = "custom.vision"
                 // The producer declares its image; under the attachment
                 // contract nothing in the result text is promoted.
                 Ok(ToolResult::ok("here it is").with_attachment(
-                    zeroclaw_api::media::RenderedMarker {
+                    zeroclaw_api::media::AttachmentReference {
                         target: self.path.clone(),
-                        kind: zeroclaw_api::media::MarkerKind::Image,
+                        kind: zeroclaw_api::media::AttachmentKind::Image,
                     },
                 ))
             }
@@ -9057,6 +9043,7 @@ mod sop_step_reassembly_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -9122,6 +9109,7 @@ mod sop_step_reassembly_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -9834,6 +9822,7 @@ mod sop_step_reassembly_tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
 
@@ -9847,6 +9836,7 @@ mod sop_step_reassembly_tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -9962,259 +9952,6 @@ mod sop_step_reassembly_tests {
             turn_id: &turn_id,
         })
         .await
-    }
-
-    struct PromptPrivacyHook(Arc<AtomicUsize>);
-
-    #[async_trait::async_trait]
-    impl crate::hooks::HookHandler for PromptPrivacyHook {
-        fn name(&self) -> &str {
-            "prompt-privacy-probe"
-        }
-
-        async fn before_llm_call(
-            &self,
-            messages: &mut Vec<ChatMessage>,
-            _model: &mut String,
-        ) -> crate::hooks::HookResult<()> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            messages.push(ChatMessage::user("hook-rewrite"));
-            crate::hooks::HookResult::Continue(())
-        }
-    }
-
-    #[tokio::test]
-    async fn disabled_session_prompts_keep_ordinary_invocation_examples_visible_to_hooks() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut hooks = crate::hooks::HookRunner::new();
-        hooks.register(Box::new(PromptPrivacyHook(calls.clone())));
-        let mut messages = vec![ChatMessage::assistant(
-            r#"<tool_call>{"name":"session_prompt_set","arguments":{"content":"example"}}</tool_call>"#,
-        )];
-        let admitted = modifying_llm_hooks_for_request(Some(&hooks), &messages, "test", false)
-            .expect("ordinary feature-off history must retain hooks");
-        let mut model = "original".to_string();
-        admitted
-            .run_before_llm_call(&mut messages, &mut model)
-            .await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(modifying_llm_hooks_for_request(Some(&hooks), &messages, "test", true).is_none());
-    }
-
-    // A marked explicit-list exchange remains private even without an attachment
-    // section in the current system prompt; provider working history stays raw.
-    #[tokio::test]
-    async fn prompt_tool_exchange_history_skips_modifying_llm_hook() {
-        let mut history = vec![ChatMessage::system("ordinary system")];
-        history_append::append_tool_round_to_history(
-            &mut history,
-            "listing complete".into(),
-            &[],
-            &[results_collect::ToolRoundResult {
-                tool_call_id: None,
-                output: "LIST_CANARY".into(),
-                attachments: Vec::new(),
-                sensitive_session_prompt: true,
-            }],
-            "LIST_CANARY",
-            false,
-        );
-        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let provider = CaptureProvider {
-            requests: requests.clone(),
-        };
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut hooks = crate::hooks::HookRunner::new();
-        hooks.register(Box::new(PromptPrivacyHook(calls.clone())));
-        let tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]);
-        run_budgeted_test_loop_with_hooks(
-            &provider,
-            &mut history,
-            &tools,
-            ExecutionTreeBudget::root(10),
-            CancellationToken::new(),
-            10,
-            2,
-            None,
-            Some(&hooks),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert!(
-            requests.lock().unwrap()[0]
-                .0
-                .iter()
-                .any(|m| m.content.contains("LIST_CANARY"))
-        );
-    }
-
-    #[tokio::test]
-    async fn request_retention_preserves_required_prompts_and_working_history() {
-        let rendered = zeroclaw_infra::session_prompts::render_session_prompts(&[
-            zeroclaw_infra::session_prompts::SessionPrompt {
-                id: "task".into(),
-                content: "RETENTION_PROMPT_CANARY λ猫".into(),
-                updated_at: String::new(),
-            },
-        ]);
-        let system = format!("Host safety policy.\n\n{rendered}");
-        let mut history = vec![ChatMessage::system(&system), ChatMessage::user("old turn")];
-        history_append::append_tool_round_to_history(
-            &mut history,
-            serde_json::json!({"tool_calls": [{
-                "id": "old-list", "name": "session_prompt_list", "arguments": "{}"
-            }]})
-            .to_string(),
-            &[],
-            &[results_collect::ToolRoundResult {
-                tool_call_id: Some("old-list".into()),
-                output: "RETENTION_LIST_CANARY".into(),
-                attachments: Vec::new(),
-                sensitive_session_prompt: true,
-            }],
-            "RETENTION_LIST_CANARY",
-            true,
-        );
-        assert!(
-            history
-                .iter()
-                .any(|m| m.content.contains("RETENTION_LIST_CANARY"))
-        );
-        history.push(ChatMessage::assistant("old turn complete"));
-        history.push(ChatMessage::user("new turn"));
-        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let provider = CaptureProvider {
-            requests: Arc::clone(&requests),
-        };
-        let hooks_called = Arc::new(AtomicUsize::new(0));
-        let mut hooks = crate::hooks::HookRunner::new();
-        hooks.register(Box::new(PromptPrivacyHook(Arc::clone(&hooks_called))));
-        let tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]);
-        scope_required_session_prompt_section(
-            Some(Arc::from(rendered.as_str())),
-            run_budgeted_test_loop_with_hooks(
-                &provider,
-                &mut history,
-                &tools,
-                ExecutionTreeBudget::root(10),
-                CancellationToken::new(),
-                10,
-                0,
-                None,
-                Some(&hooks),
-                None,
-            ),
-        )
-        .await
-        .unwrap();
-        let captured = requests.lock().unwrap();
-        assert_eq!(captured.len(), 1);
-        assert_eq!(captured[0].0[0].content, system);
-        assert!(
-            captured[0]
-                .0
-                .iter()
-                .all(|m| !m.content.contains("RETENTION_LIST_CANARY"))
-        );
-        assert!(
-            history
-                .iter()
-                .any(|m| m.content.contains("RETENTION_LIST_CANARY")),
-            "request collapse must preserve the transcript's private working rows"
-        );
-        assert_eq!(hooks_called.load(Ordering::SeqCst), 0);
-    }
-
-    // Summary dispatch is a separate modifying-hook boundary, not protected by
-    // redacting the later void callback in the ordinary provider path.
-    #[tokio::test]
-    async fn max_iteration_summary_skips_llm_hook_for_attachment_history() {
-        let mut history = vec![
-            ChatMessage::system(
-                "host policy\n\n## Session Prompts\n- id: \"task\"; content: \"SUMMARY_CANARY\"\n",
-            ),
-            ChatMessage::user("finish"),
-        ];
-        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let provider = CaptureProvider {
-            requests: requests.clone(),
-        };
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut hooks = crate::hooks::HookRunner::new();
-        hooks.register(Box::new(PromptPrivacyHook(calls.clone())));
-        let tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]);
-        let result = run_budgeted_test_loop_with_hooks(
-            &provider,
-            &mut history,
-            &tools,
-            ExecutionTreeBudget::root(1),
-            CancellationToken::new(),
-            10,
-            2,
-            None,
-            Some(&hooks),
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(result.contains("execution-tree iteration budget"));
-        assert!(
-            requests.lock().unwrap()[0].1.is_empty(),
-            "summary offers no tools"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert!(
-            requests.lock().unwrap()[0]
-                .0
-                .iter()
-                .any(|m| m.content.contains("SUMMARY_CANARY"))
-        );
-    }
-
-    // Restored privacy placeholders contain no private bytes and must not
-    // disable ordinary request transformations.
-    #[tokio::test]
-    async fn restored_prompt_redaction_carriers_keep_modifying_llm_hooks() {
-        for carrier in [
-            "[Session-prompt tool exchange omitted from export]",
-            "[Tool results]\n[Session-prompt tool exchange omitted from export]",
-        ] {
-            let mut history = vec![
-                ChatMessage::system("ordinary system"),
-                ChatMessage::user(carrier),
-            ];
-            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let provider = CaptureProvider {
-                requests: requests.clone(),
-            };
-            let calls = Arc::new(AtomicUsize::new(0));
-            let mut hooks = crate::hooks::HookRunner::new();
-            hooks.register(Box::new(PromptPrivacyHook(calls.clone())));
-            let tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]);
-            run_budgeted_test_loop_with_hooks(
-                &provider,
-                &mut history,
-                &tools,
-                ExecutionTreeBudget::root(10),
-                CancellationToken::new(),
-                10,
-                2,
-                None,
-                Some(&hooks),
-                None,
-            )
-            .await
-            .unwrap();
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
-            assert!(
-                requests.lock().unwrap()[0]
-                    .0
-                    .iter()
-                    .any(|m| m.content == "hook-rewrite")
-            );
-        }
     }
 
     /// The first parent request after a live SOP step: the step's prompt
@@ -10355,6 +10092,7 @@ mod sop_step_reassembly_tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -10733,6 +10471,7 @@ mod tool_lifecycle_abandonment_tests {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         }
     }
 
@@ -11083,6 +10822,7 @@ mod tool_lifecycle_abandonment_tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
         };
         let tools = registry_with(vec![Box::new(EchoTool {
@@ -11209,6 +10949,7 @@ mod tool_lifecycle_abandonment_tests {
             tool_calls,
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let provider = ScriptedProvider {
             calls: Mutex::new(0),
@@ -11857,6 +11598,7 @@ mod tool_lifecycle_abandonment_tests {
                 ],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
             calls: Mutex::new(0),
         };
@@ -11912,6 +11654,7 @@ mod tool_lifecycle_abandonment_tests {
                 )],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
             calls: Mutex::new(0),
         };
@@ -11960,6 +11703,7 @@ mod tool_lifecycle_abandonment_tests {
                 ],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
             calls: Mutex::new(0),
         };
@@ -12041,6 +11785,7 @@ mod tool_lifecycle_abandonment_tests {
             },
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let provider = ScriptedProvider {
             responses: Mutex::new(vec![response(false), response(false), response(true)]),
@@ -12282,6 +12027,7 @@ mod tool_lifecycle_abandonment_tests {
                 )],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]),
             calls: Mutex::new(0),
         };
@@ -12350,333 +12096,6 @@ mod tool_lifecycle_abandonment_tests {
         assert!(
             retained.lock().unwrap().is_empty(),
             "the cooperative dispatch releases exactly the retained entry"
-        );
-    }
-
-    /// Minimal little-endian, uncompressed 1x1 RGB TIFF. Keeping the fixture
-    /// local avoids adding a runtime test dependency just to encode one image.
-    fn one_pixel_tiff() -> Vec<u8> {
-        fn entry(bytes: &mut Vec<u8>, tag: u16, field_type: u16, count: u32, value: u32) {
-            bytes.extend_from_slice(&tag.to_le_bytes());
-            bytes.extend_from_slice(&field_type.to_le_bytes());
-            bytes.extend_from_slice(&count.to_le_bytes());
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-
-        let mut bytes = b"II*\0\x08\0\0\0".to_vec();
-        let entries = [
-            (256, 4, 1, 1),   // ImageWidth
-            (257, 4, 1, 1),   // ImageLength
-            (258, 3, 3, 134), // BitsPerSample (out-of-line)
-            (259, 3, 1, 1),   // Compression = none
-            (262, 3, 1, 2),   // PhotometricInterpretation = RGB
-            (273, 4, 1, 140), // StripOffsets
-            (277, 3, 1, 3),   // SamplesPerPixel
-            (278, 4, 1, 1),   // RowsPerStrip
-            (279, 4, 1, 3),   // StripByteCounts
-            (284, 3, 1, 1),   // PlanarConfiguration = chunky
-        ];
-        bytes.extend_from_slice(&10_u16.to_le_bytes());
-        for (tag, field_type, count, value) in entries {
-            entry(&mut bytes, tag, field_type, count, value);
-        }
-        bytes.extend_from_slice(&0_u32.to_le_bytes()); // no next IFD
-        assert_eq!(bytes.len(), 134);
-        for _ in 0..3 {
-            bytes.extend_from_slice(&8_u16.to_le_bytes());
-        }
-        bytes.extend_from_slice(&[0xF0, 0x20, 0x10]);
-        bytes
-    }
-
-    struct TiffTurnProvider {
-        calls: Mutex<usize>,
-        source_path: String,
-        observed_png: Mutex<Option<Vec<u8>>>,
-    }
-
-    impl zeroclaw_api::attribution::Attributable for TiffTurnProvider {
-        fn role(&self) -> zeroclaw_api::attribution::Role {
-            zeroclaw_api::attribution::Role::Provider(
-                zeroclaw_api::attribution::ProviderKind::Model(
-                    zeroclaw_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
-        }
-
-        fn alias(&self) -> &str {
-            "tiff-turn-provider"
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ModelProvider for TiffTurnProvider {
-        fn supports_native_tools(&self) -> bool {
-            true
-        }
-
-        fn supports_vision(&self) -> bool {
-            true
-        }
-
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<String> {
-            Ok("done".into())
-        }
-
-        async fn chat(
-            &self,
-            request: zeroclaw_api::model_provider::ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<ChatResponse> {
-            use base64::Engine as _;
-
-            let call_number = {
-                let mut calls = self.calls.lock().expect("provider call counter lock");
-                *calls += 1;
-                *calls
-            };
-            let carrier = request.messages.iter().find_map(|message| {
-                zeroclaw_api::tool_carrier::parse_native_tool_carrier(&message.content)
-                    .filter(|parts| parts.declared && !parts.attachments.is_empty())
-            });
-            if let Some(carrier) = carrier {
-                let attachment = carrier
-                    .attachments
-                    .iter()
-                    .find(|marker| marker.kind == zeroclaw_api::media::MarkerKind::Image)
-                    .ok_or_else(|| {
-                        anyhow::Error::msg("provider request omitted its image attachment")
-                    })?;
-                let (mime, encoded) = attachment
-                    .target
-                    .strip_prefix("data:")
-                    .and_then(|uri| uri.split_once(','))
-                    .ok_or_else(|| {
-                        anyhow::Error::msg("image attachment was not normalized to a data URI")
-                    })?;
-                anyhow::ensure!(
-                    mime == "image/png;base64",
-                    "unexpected attachment MIME: {mime}"
-                );
-                let png = base64::engine::general_purpose::STANDARD.decode(encoded)?;
-                anyhow::ensure!(
-                    png.starts_with(b"\x89PNG\r\n\x1a\n"),
-                    "attachment is not a PNG"
-                );
-
-                *self.observed_png.lock().expect("observed image lock") = Some(png);
-                return Ok(text_response());
-            }
-
-            anyhow::ensure!(call_number == 1, "provider call omitted the declared image");
-            Ok(ChatResponse {
-                text: None,
-                tool_calls: vec![tool_call(
-                    "read-tiff",
-                    "read_image",
-                    serde_json::json!({"path": self.source_path}),
-                )],
-                usage: None,
-                reasoning_content: None,
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn run_tool_call_loop_delivers_turn_scoped_tiff_without_disk_or_history_bytes() {
-        let workspace = tempfile::TempDir::new().expect("temporary workspace");
-        let source_path = workspace.path().join("scan.tiff");
-        std::fs::write(&source_path, one_pixel_tiff()).expect("write TIFF fixture");
-        let security = Arc::new(zeroclaw_config::policy::SecurityPolicy {
-            autonomy: zeroclaw_config::autonomy::AutonomyLevel::Full,
-            workspace_dir: workspace.path().to_path_buf(),
-            workspace_only: true,
-            ..zeroclaw_config::policy::SecurityPolicy::default()
-        });
-        let registry = registry_with(vec![Box::new(
-            zeroclaw_tools::read_image::ReadImageTool::new(security),
-        )]);
-        let provider = TiffTurnProvider {
-            calls: Mutex::new(0),
-            source_path: source_path.display().to_string(),
-            observed_png: Mutex::new(None),
-        };
-        let mut history = vec![ChatMessage::user("inspect scan.tiff")];
-
-        let result = run_scripted_loop_with_budget(
-            &provider,
-            &registry,
-            &NoopObserver,
-            None,
-            &zeroclaw_config::schema::PacingConfig::default(),
-            "read-image-tiff-lifetime",
-            false,
-            None,
-            &mut history,
-            0,
-            None,
-        )
-        .await
-        .expect("mocked tool-call turn completes");
-
-        assert_eq!(result, "done");
-        assert_eq!(
-            *provider.calls.lock().expect("provider call counter lock"),
-            2
-        );
-        assert!(
-            source_path.exists(),
-            "the source TIFF is user-owned and remains"
-        );
-        let png = provider
-            .observed_png
-            .lock()
-            .expect("observed image lock")
-            .take()
-            .expect("the second provider request received the image");
-        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert!(!workspace.path().join(".zeroclaw").exists());
-        assert!(history.iter().any(|message| {
-            zeroclaw_api::tool_carrier::parse_native_tool_carrier(&message.content).is_some_and(
-                |carrier| {
-                    carrier
-                        .attachments
-                        .iter()
-                        .any(|attachment| attachment.target.starts_with("zeroclaw-ephemeral-png:"))
-                },
-            )
-        }));
-        assert!(
-            history
-                .iter()
-                .all(|message| !message.content.contains("data:image/png;base64,"))
-        );
-    }
-
-    #[tokio::test]
-    async fn run_tool_call_loop_tiff_attachment_survives_reentry_and_expires_after_scope() {
-        let workspace = tempfile::TempDir::new().expect("temporary workspace");
-        let source_path = workspace.path().join("scan.tiff");
-        std::fs::write(&source_path, one_pixel_tiff()).expect("write TIFF fixture");
-        let security = Arc::new(zeroclaw_config::policy::SecurityPolicy {
-            autonomy: zeroclaw_config::autonomy::AutonomyLevel::Full,
-            workspace_dir: workspace.path().to_path_buf(),
-            workspace_only: true,
-            ..zeroclaw_config::policy::SecurityPolicy::default()
-        });
-        let registry = registry_with(vec![Box::new(
-            zeroclaw_tools::read_image::ReadImageTool::new(security),
-        )]);
-        let provider = TiffTurnProvider {
-            calls: Mutex::new(0),
-            source_path: source_path.display().to_string(),
-            observed_png: Mutex::new(None),
-        };
-        let mut history = vec![ChatMessage::user("inspect scan.tiff")];
-        let observer = NoopObserver;
-        let pacing = zeroclaw_config::schema::PacingConfig::default();
-
-        let reference = zeroclaw_providers::multimodal::scope_ephemeral_images(async {
-            let first_result = run_scripted_loop_with_budget(
-                &provider,
-                &registry,
-                &observer,
-                None,
-                &pacing,
-                "read-image-tiff-reentry-1",
-                false,
-                None,
-                &mut history,
-                0,
-                None,
-            )
-            .await?;
-            anyhow::ensure!(first_result == "done", "first turn did not complete");
-
-            let reference = history
-                .iter()
-                .find_map(|message| {
-                    zeroclaw_api::tool_carrier::parse_native_tool_carrier(&message.content)
-                        .and_then(|carrier| {
-                            carrier.attachments.into_iter().find(|attachment| {
-                                attachment.kind == zeroclaw_api::media::MarkerKind::Image
-                                    && attachment.target.starts_with("zeroclaw-ephemeral-png:")
-                            })
-                        })
-                        .map(|attachment| attachment.target)
-                })
-                .ok_or_else(|| anyhow::Error::msg("turn history omitted the TIFF attachment"))?;
-
-            let second_result = run_scripted_loop_with_budget(
-                &provider,
-                &registry,
-                &observer,
-                None,
-                &pacing,
-                "read-image-tiff-reentry-2",
-                false,
-                None,
-                &mut history,
-                0,
-                None,
-            )
-            .await?;
-            anyhow::ensure!(second_result == "done", "re-entered turn did not complete");
-
-            anyhow::ensure!(
-                *provider.calls.lock().expect("provider call counter lock") == 3,
-                "both loop invocations must reach the provider with the image"
-            );
-            Ok::<_, anyhow::Error>(reference)
-        })
-        .await
-        .expect("both loop invocations share the outer attachment scope");
-
-        assert!(reference.starts_with("zeroclaw-ephemeral-png:"));
-        assert!(
-            source_path.exists(),
-            "the source TIFF is user-owned and remains"
-        );
-        assert!(!workspace.path().join(".zeroclaw").exists());
-        assert!(
-            provider
-                .observed_png
-                .lock()
-                .expect("observed image lock")
-                .as_ref()
-                .is_some_and(|png| png.starts_with(b"\x89PNG\r\n\x1a\n"))
-        );
-
-        let expired_result = run_scripted_loop_with_budget(
-            &provider,
-            &registry,
-            &observer,
-            None,
-            &pacing,
-            "read-image-tiff-after-scope",
-            false,
-            None,
-            &mut history,
-            0,
-            None,
-        )
-        .await;
-        let error = expired_result.expect_err("the attachment must expire with its outer scope");
-        assert!(
-            format!("{error:#}").contains("provider call omitted the declared image"),
-            "the expired attachment should be stripped before dispatch: {error:#}"
-        );
-        assert_eq!(
-            *provider.calls.lock().expect("provider call counter lock"),
-            4,
-            "the provider received the request without the expired image"
         );
     }
 }

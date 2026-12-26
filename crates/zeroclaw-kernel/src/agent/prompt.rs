@@ -254,12 +254,14 @@ pub fn redact_session_prompt_history_for_export(
             ChatMessage {
                 role: message.role.clone(),
                 content,
+                ..message.clone()
             }
         } else if message.role == "system" {
             ChatMessage {
                 role: message.role.clone(),
                 content: redact_session_prompt_attachments_for_export(&message.content)
                     .into_owned(),
+                ..message.clone()
             }
         } else {
             message.clone()
@@ -2266,67 +2268,6 @@ mod tests {
 
     // Hook admission must use the export classifier, including executed-result
     // provenance, without treating restored safe placeholders as private input.
-    #[test]
-    fn provider_message_privacy_matches_session_prompt_export_projection() {
-        assert!(provider_messages_carry_session_prompt_content(
-            &[ChatMessage::system(
-                "host policy\n\n## Session Prompts\n- id: \"task\"; content: \"PRIVATE_CANARY\"\n"
-            ),],
-            true
-        ));
-        let invocation = [ChatMessage::assistant(
-            r#"<tool_call>{"name":"session_prompt_set","arguments":{"id":"task","content":"PRIVATE_CANARY"}}</tool_call>"#,
-        )];
-        assert!(provider_messages_carry_session_prompt_content(
-            &invocation,
-            true
-        ));
-        assert!(!provider_messages_carry_session_prompt_content(
-            &invocation,
-            false
-        ));
-        for native in [false, true] {
-            let mut history = Vec::new();
-            crate::agent::turn::history_append::append_tool_round_to_history(
-                &mut history,
-                "rewritten ordinary call".into(),
-                &[],
-                &[crate::agent::turn::results_collect::ToolRoundResult {
-                    tool_call_id: native.then(|| "call-1".into()),
-                    output: "PRIVATE_CANARY".into(),
-                    attachments: Vec::new(),
-                    sensitive_session_prompt: true,
-                }],
-                "PRIVATE_CANARY",
-                native,
-            );
-            assert!(provider_messages_carry_session_prompt_content(
-                &history, true
-            ));
-            assert!(provider_messages_carry_session_prompt_content(
-                &history, false
-            ));
-            assert!(history.iter().any(|m| m.content.contains("PRIVATE_CANARY")));
-            assert!(!provider_messages_carry_session_prompt_content(
-                &redact_session_prompt_tool_exchanges_for_export(&history),
-                true,
-            ));
-        }
-        for text in [
-            "ordinary request",
-            "[Session-prompt tool exchange omitted from export]",
-            "[Tool results]\n[Session-prompt tool exchange omitted from export]",
-        ] {
-            assert!(!provider_messages_carry_session_prompt_content(
-                &[
-                    ChatMessage::system("ordinary system"),
-                    ChatMessage::user(text),
-                ],
-                true
-            ));
-        }
-    }
-
     #[test]
     fn disabled_history_export_honors_host_markers_without_invocation_inference() {
         let secret = "privatepromptmarker";

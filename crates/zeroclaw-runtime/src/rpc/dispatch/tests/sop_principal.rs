@@ -31,6 +31,7 @@ impl zeroclaw_api::model_provider::ModelProvider for SopEntryProbe {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             });
         }
         // Request the forbidden name even when the registry does not advertise
@@ -45,6 +46,7 @@ impl zeroclaw_api::model_provider::ModelProvider for SopEntryProbe {
             }],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }
@@ -401,7 +403,7 @@ async fn principal_sop_workshop_refuses_direct_and_alias_effects() {
 struct SopWorkshopApplyProbe {
     calls: std::sync::atomic::AtomicUsize,
     proposals: [String; 2],
-    results: Arc<std::sync::Mutex<Vec<Value>>>,
+    results: Arc<std::sync::Mutex<Vec<(String, String)>>>,
 }
 
 impl zeroclaw_api::attribution::Attributable for SopWorkshopApplyProbe {
@@ -440,8 +442,12 @@ impl zeroclaw_api::model_provider::ModelProvider for SopWorkshopApplyProbe {
             *self.results.lock().unwrap() = request
                 .messages
                 .iter()
-                .filter(|message| message.role == "tool")
-                .map(|message| serde_json::from_str(&message.content).unwrap())
+                .filter_map(|message| {
+                    message
+                        .tool_result
+                        .as_ref()
+                        .map(|result| (result.tool_call_id.clone(), message.content.clone()))
+                })
                 .collect();
         }
         Ok(zeroclaw_providers::ChatResponse {
@@ -472,6 +478,7 @@ impl zeroclaw_api::model_provider::ModelProvider for SopWorkshopApplyProbe {
             },
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }
@@ -549,11 +556,11 @@ async fn principal_sop_workshop_queued_demotion_prevents_persistence() {
         for (index, name) in ["sop_workshop", "workshop__apply"].into_iter().enumerate() {
             let result = output
                 .iter()
-                .find(|row| row["tool_call_id"] == format!("workshop-{index}"))
+                .find(|(id, _)| id == &format!("workshop-{index}"))
                 .unwrap();
             if demote {
                 assert_eq!(
-                    result["content"],
+                    result.1,
                     format!("Unknown tool: {name}"),
                     "queued demotion must withhold {name}"
                 );
@@ -584,7 +591,7 @@ async fn principal_sop_workshop_queued_demotion_prevents_persistence() {
         assert!(
             output
                 .iter()
-                .any(|row| row["tool_call_id"] == "workshop-2" && row["content"] == "4"),
+                .any(|(id, content)| id == "workshop-2" && content == "4"),
             "ordinary tool remains executable: {output:?}"
         );
     }

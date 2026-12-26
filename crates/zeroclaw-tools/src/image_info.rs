@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::fmt::Write;
 use std::sync::Arc;
-use zeroclaw_api::media::{MarkerKind, RenderedMarker};
+use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 
@@ -282,9 +282,9 @@ impl Tool for ImageInfoTool {
             output: output.into(),
             error: None,
         }
-        .with_attachment(RenderedMarker {
+        .with_attachment(AttachmentReference {
             target: marker_path.into_owned(),
-            kind: MarkerKind::Image,
+            kind: AttachmentKind::Image,
         }))
     }
 }
@@ -643,9 +643,9 @@ mod tests {
         let marker_path = expected_marker_path(&png_path).await;
         assert_eq!(
             result.output.attachments(),
-            &[RenderedMarker {
+            &[AttachmentReference {
                 target: marker_path.clone(),
-                kind: MarkerKind::Image,
+                kind: AttachmentKind::Image,
             }],
             "expected exactly one absolute-path image attachment, got: {}",
             result.output
@@ -743,9 +743,9 @@ mod tests {
         let marker_path = expected_marker_path(&png_path).await;
         assert_eq!(
             result.output.attachments(),
-            &[RenderedMarker {
+            &[AttachmentReference {
                 target: marker_path.clone(),
-                kind: MarkerKind::Image,
+                kind: AttachmentKind::Image,
             }],
             "expected absolute-path image attachment, got: {}",
             result.output
@@ -864,9 +864,9 @@ mod tests {
         let marker_path = expected_marker_path(&png_path).await;
         assert_eq!(
             result.output.attachments(),
-            &[RenderedMarker {
+            &[AttachmentReference {
                 target: marker_path,
-                kind: MarkerKind::Image,
+                kind: AttachmentKind::Image,
             }],
             "expected absolute-path image attachment, got: {}",
             result.output

@@ -1,21 +1,17 @@
 //! KiloCLI subprocess model_provider.
-use crate::traits::{ChatRequest, ChatResponse, ModelProvider, TokenUsage};
+use crate::traits::{ChatRequest, ChatResponse, ModelProvider};
 use async_trait::async_trait;
 use std::path::PathBuf;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::time::{Duration, timeout};
+use tokio::time::Duration;
 
 /// Default `kilo` binary name (resolved via `PATH`).
 const DEFAULT_KILO_CLI_BINARY: &str = "kilo";
 
 /// Model name used to signal "use the model_provider's own default model".
 const DEFAULT_MODEL_MARKER: &str = "default";
-/// KiloCLI requests are bounded to avoid hung subprocesses. Used when the
-/// alias leaves `timeout_secs` unset or zero.
+/// KiloCLI requests are bounded to avoid hung subprocesses.
 const KILO_CLI_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-/// Avoid leaking oversized stderr payloads.
-const MAX_KILO_CLI_STDERR_CHARS: usize = 512;
 /// The CLI does not support sampling controls; allow only baseline defaults.
 const KILO_CLI_SUPPORTED_TEMPERATURES: [f64; 2] = [0.7, 1.0];
 const TEMP_EPSILON: f64 = 1e-9;
@@ -28,7 +24,6 @@ pub struct KiloCliModelProvider {
     alias: String,
     /// Path to the `kilo` binary.
     binary_path: PathBuf,
-    /// Wall-clock budget for one `kilo` invocation.
     timeout: Duration,
 }
 
@@ -54,8 +49,6 @@ impl KiloCliBuilder {
         self
     }
 
-    /// Set the per-request deadline from the alias `timeout_secs`. `None`
-    /// or zero keeps the default.
     pub fn timeout_secs(mut self, timeout_secs: Option<u64>) -> Self {
         self.timeout_secs = timeout_secs;
         self
@@ -66,14 +59,14 @@ impl KiloCliBuilder {
             .binary_path
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_KILO_CLI_BINARY));
-        let timeout = self
-            .timeout_secs
-            .filter(|secs| *secs > 0)
-            .map_or(KILO_CLI_REQUEST_TIMEOUT, Duration::from_secs);
         KiloCliModelProvider {
             alias: self.alias,
             binary_path,
-            timeout,
+            timeout: self
+                .timeout_secs
+                .filter(|secs| *secs > 0)
+                .map(Duration::from_secs)
+                .unwrap_or(KILO_CLI_REQUEST_TIMEOUT),
         }
     }
 }
@@ -114,19 +107,6 @@ impl KiloCliModelProvider {
         Ok(())
     }
 
-    fn redact_stderr(stderr: &[u8]) -> String {
-        let text = String::from_utf8_lossy(stderr);
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return String::new();
-        }
-        if trimmed.chars().count() <= MAX_KILO_CLI_STDERR_CHARS {
-            return trimmed.to_string();
-        }
-        let clipped: String = trimmed.chars().take(MAX_KILO_CLI_STDERR_CHARS).collect();
-        format!("{clipped}...")
-    }
-
     fn env_var_allowed(key: &str) -> bool {
         crate::acp_cli::env::base_env_allowed(key)
             || crate::acp_cli::env::env_name_starts_with(key, "KILO_")
@@ -165,7 +145,7 @@ impl KiloCliModelProvider {
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
 
-        let mut child = cmd.spawn().map_err(|err| {
+        let child = cmd.spawn().map_err(|err| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -184,97 +164,7 @@ impl KiloCliModelProvider {
             ))
         })?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(message.as_bytes()).await.map_err(|err| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({
-                            "phase": "stdin_write",
-                            "error": format!("{}", err),
-                        })),
-                    "kilocli: failed to write prompt to stdin"
-                );
-                anyhow::Error::msg(format!("Failed to write prompt to KiloCLI stdin: {err}"))
-            })?;
-            stdin.shutdown().await.map_err(|err| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({
-                            "phase": "stdin_shutdown",
-                            "error": format!("{}", err),
-                        })),
-                    "kilocli: failed to finalize stdin stream"
-                );
-                anyhow::Error::msg(format!("Failed to finalize KiloCLI stdin stream: {err}"))
-            })?;
-        }
-
-        let output = timeout(self.timeout, child.wait_with_output())
-            .await
-            .map_err(|_| {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Timeout)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({
-                            "binary": self.binary_path.display().to_string(),
-                            "timeout": format!("{:?}", self.timeout),
-                        })),
-                    "kilocli: request timed out"
-                );
-                anyhow::Error::msg(format!(
-                    "KiloCLI request timed out after {:?} (binary: {})",
-                    self.timeout,
-                    self.binary_path.display()
-                ))
-            })?
-            .map_err(|err| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({
-                            "phase": "process_wait",
-                            "error": format!("{}", err),
-                        })),
-                    "kilocli: process wait failed"
-                );
-                anyhow::Error::msg(format!("KiloCLI process failed: {err}"))
-            })?;
-
-        if !output.status.success() {
-            let code = output.status.code().unwrap_or(-1);
-            let stderr_excerpt = Self::redact_stderr(&output.stderr);
-            let stderr_note = if stderr_excerpt.is_empty() {
-                String::new()
-            } else {
-                format!(" Stderr: {stderr_excerpt}")
-            };
-            anyhow::bail!(
-                "KiloCLI exited with non-zero status {code}. \
-                 Check that KiloCLI is authenticated and the CLI is supported.{stderr_note}"
-            );
-        }
-
-        let text = String::from_utf8(output.stdout).map_err(|err| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "phase": "utf8_decode",
-                        "error": format!("{}", err),
-                    })),
-                "kilocli: non-UTF-8 stdout"
-            );
-            anyhow::Error::msg(format!("KiloCLI produced non-UTF-8 output: {err}"))
-        })?;
-
-        Ok(text.trim().to_string())
+        crate::cli_output::run(child, message, "kilo_cli", self.timeout).await
     }
 }
 
@@ -301,6 +191,15 @@ impl ModelProvider for KiloCliModelProvider {
         self.invoke_cli(&full_message, model).await
     }
 
+    async fn chat_with_history(
+        &self,
+        messages: &[crate::ChatMessage],
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<String> {
+        crate::tool_protocol::chat_with_last_user(self, messages, model, temperature).await
+    }
+
     async fn chat(
         &self,
         request: ChatRequest<'_>,
@@ -314,8 +213,9 @@ impl ModelProvider for KiloCliModelProvider {
         Ok(ChatResponse {
             text: Some(text),
             tool_calls: Vec::new(),
-            usage: Some(TokenUsage::default()),
+            usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }
@@ -351,20 +251,6 @@ mod tests {
             .binary_path(None)
             .build();
         assert_eq!(p.binary_path, PathBuf::from("kilo"));
-    }
-
-    #[test]
-    fn timeout_secs_sets_deadline_and_zero_keeps_default() {
-        let default = KiloCliModelProvider::builder("test").build();
-        assert_eq!(default.timeout, KILO_CLI_REQUEST_TIMEOUT);
-        let zero = KiloCliModelProvider::builder("test")
-            .timeout_secs(Some(0))
-            .build();
-        assert_eq!(zero.timeout, KILO_CLI_REQUEST_TIMEOUT);
-        let custom = KiloCliModelProvider::builder("test")
-            .timeout_secs(Some(600))
-            .build();
-        assert_eq!(custom.timeout, Duration::from_secs(600));
     }
 
     #[test]

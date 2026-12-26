@@ -96,7 +96,7 @@ mod tests {
     fn chat(role: &str, content: String) -> ConversationMessage {
         ConversationMessage::Chat(ChatMessage {
             role: role.to_string(),
-            content,
+            ..ChatMessage::user(content)
         })
     }
 
@@ -145,9 +145,9 @@ mod tests {
             "user",
             zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
                 body,
-                &[zeroclaw_api::media::RenderedMarker {
+                &[zeroclaw_api::media::AttachmentReference {
                     target: "/tmp/real.png".to_string(),
-                    kind: zeroclaw_api::media::MarkerKind::Image,
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
                 }],
             ),
         );

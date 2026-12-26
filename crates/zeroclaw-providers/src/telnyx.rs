@@ -372,6 +372,7 @@ impl ModelProvider for TelnyxModelProvider {
             .history_inner(&messages, model, temperature, Some(budget))
             .await?;
         let response = crate::traits::ChatResponse {
+            output_blocks: Vec::new(),
             text: Some(text),
             tool_calls: Vec::new(),
             usage: None,

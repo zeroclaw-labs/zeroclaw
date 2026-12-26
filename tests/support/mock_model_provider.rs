@@ -66,6 +66,7 @@ impl ModelProvider for MockModelProvider {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             });
         }
         Ok(guard.remove(0))
@@ -131,6 +132,7 @@ impl ModelProvider for RecordingModelProvider {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             });
         }
         Ok(guard.remove(0))
@@ -214,6 +216,7 @@ impl ModelProvider for TraceLlmModelProvider {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }),
             TraceResponse::ToolCalls {
                 tool_calls,
@@ -240,6 +243,7 @@ impl ModelProvider for TraceLlmModelProvider {
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }

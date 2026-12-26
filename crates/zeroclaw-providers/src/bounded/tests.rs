@@ -47,12 +47,6 @@ impl Reply {
             hold: false,
         }
     }
-    pub(crate) fn stream(body: &str) -> Self {
-        Self {
-            content_type: "text/event-stream",
-            ..Self::json(200, body)
-        }
-    }
     pub(crate) fn held(mut self) -> Self {
         self.hold = true;
         self
@@ -126,7 +120,6 @@ pub(crate) const RESPONSES_OK: &str =
 pub(crate) const ANTHROPIC_OK: &str = r#"{"id":"msg_fixture","type":"message","role":"assistant","model":"fixture","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
 pub(crate) const GEMINI_OK: &str =
     r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}]}"#;
-pub(crate) const BEDROCK_OK: &str = r#"{"output":{"message":{"role":"assistant","content":[{"text":"ok"}]}},"stopReason":"end_turn"}"#;
 pub(crate) const HAILO_OK: &str = r#"{"model":"qwen3:1.7b","message":{"role":"assistant","content":"ok"},"done":true,"prompt_eval_count":1,"eval_count":1}"#;
 
 pub(crate) async fn assert_two_requests(provider: &dyn ModelProvider, server: &Server) {
@@ -380,6 +373,7 @@ impl ModelProvider for EmptyCompletion {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }

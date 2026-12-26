@@ -191,7 +191,7 @@ pub(crate) async fn interpret_chat_response(
     ctx: &TurnCtx<'_>,
     _served_provider: &str,
     model: &str,
-    resp: ChatResponse,
+    mut resp: ChatResponse,
     _history: &[ChatMessage],
     specs: &IterationToolSpecs,
     streamed_protocol_suppressed: bool,
@@ -199,6 +199,14 @@ pub(crate) async fn interpret_chat_response(
     detect_protocol_without_tools: bool,
 ) -> InterpretedResponse {
     let resp_input_tokens = resp.usage.as_ref().and_then(|u| u.input_tokens);
+
+    // Provider capture already retained the original response. Assign missing
+    // execution identities once, before parsing, history or event dispatch.
+    for call in &mut resp.tool_calls {
+        if call.id.trim().is_empty() {
+            call.id = uuid::Uuid::new_v4().to_string();
+        }
+    }
 
     let response_text = strip_think_tags(resp.text_or_empty());
     // Strip trailing terminal markers (`<eom>`, `<|eom|>`) from non-streaming responses.
@@ -244,6 +252,13 @@ pub(crate) async fn interpret_chat_response(
     }
 
     for call in &mut calls {
+        if call
+            .tool_call_id
+            .as_ref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            call.tool_call_id = Some(uuid::Uuid::new_v4().to_string());
+        }
         if let Some(spec) = specs.tool_specs.iter().find(|spec| spec.name == call.name) {
             recover_structured_arguments(&mut call.arguments, &spec.parameters, 0);
         }
@@ -699,16 +714,18 @@ mod argument_preservation_tests {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }
         } else {
             ChatResponse {
                 text: Some(format!(
                     "<tool_call>{}</tool_call>",
-                    json!({"id": "call-test", "name": name, "arguments": arguments})
+                    json!({"name": name, "arguments": arguments})
                 )),
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }
         };
         interpret_chat_response(
@@ -825,6 +842,7 @@ mod argument_preservation_tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 &[],
                 &specs,
@@ -900,6 +918,46 @@ mod argument_preservation_tests {
             assert!(!response_logged.to_string().contains(marker));
         }
         zeroclaw_log::clear_broadcast_hook();
+    }
+
+    #[tokio::test]
+    async fn idless_text_call_reuses_admitted_identity_for_events_and_native_history() {
+        let spec = || ToolSpec::new("test_tool", "test", json!({"type":"object"}));
+        let interpreted = interpret(spec(), json!({}), false, true).await;
+        let next = interpret(spec(), json!({}), false, true).await;
+        let call = &interpreted.tool_calls[0];
+        let id = call.tool_call_id.as_deref().expect("admitted identity");
+        assert!(!id.is_empty());
+        assert_ne!(Some(id), next.tool_calls[0].tool_call_id.as_deref());
+        assert_eq!(crate::agent::turn::events::resolve_tool_call_id(call), id);
+        assert_eq!(crate::agent::turn::events::resolve_tool_call_id(call), id);
+        let history: Value = serde_json::from_str(&interpreted.assistant_history_content).unwrap();
+        assert_eq!(history["tool_calls"][0]["id"], id);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        crate::agent::turn::events::emit_tool_call_pair(
+            &tx,
+            call,
+            &crate::agent::tool_execution::ToolExecutionOutcome {
+                output: "result".into(),
+                attachments: Vec::new(),
+                success: true,
+                error_reason: None,
+                duration: std::time::Duration::ZERO,
+                receipt: None,
+                output_data: None,
+            },
+        )
+        .await;
+        for _ in 0..2 {
+            match rx.recv().await.expect("tool event") {
+                zeroclaw_api::agent::TurnEvent::ToolCall { id: observed, .. }
+                | zeroclaw_api::agent::TurnEvent::ToolResult { id: observed, .. } => {
+                    assert_eq!(observed, id);
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -1269,6 +1327,7 @@ mod cost_usd_regression_tests {
                 ..Default::default()
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
 
         // Capture the `llm_response` broadcast record. Hold the public
@@ -1423,6 +1482,7 @@ mod cost_usd_regression_tests {
             "openai.codex",
             "gpt-5.6",
             ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(text.to_string()),
                 tool_calls: vec![],
                 usage: None,
@@ -1599,6 +1659,7 @@ mod cost_usd_regression_tests {
             "openai.codex",
             "gpt-5.6",
             ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(leaked.to_string()),
                 tool_calls: vec![],
                 usage: None,
@@ -1638,6 +1699,7 @@ mod cost_usd_regression_tests {
             "openai.codex",
             "gpt-5.6",
             ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(leaked.to_string()),
                 tool_calls: vec![],
                 usage: None,
@@ -1718,6 +1780,7 @@ mod cost_usd_regression_tests {
                 tool_calls: vec![],
                 usage: Some(usage.clone()),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
             &[],
             &specs,

@@ -6063,6 +6063,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -6093,6 +6094,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
                 .collect();
             Self {
@@ -6115,6 +6117,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: Some(usage),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }];
             Self {
                 responses: Arc::new(Mutex::new(scripted.into())),
@@ -6138,12 +6141,14 @@ mod tests {
                     .collect(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             };
             let final_turn = ChatResponse {
                 text: Some(final_text.to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             };
             let capabilities = ProviderCapabilities {
                 native_tool_calling: true,
@@ -6250,6 +6255,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -6321,6 +6327,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -7976,6 +7983,7 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -9590,12 +9598,14 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 ChatResponse {
                     text: Some("done".to_string()),
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
             ]))),
             offered: Arc::clone(&offered),
@@ -9837,7 +9847,11 @@ mod tests {
         for (id, value) in [("call_a", "A"), ("call_b", "B"), ("call_c", "C")] {
             let msg = tool_messages
                 .iter()
-                .find(|m| m.content.contains(id))
+                .find(|m| {
+                    m.tool_result
+                        .as_ref()
+                        .is_some_and(|result| result.tool_call_id == id)
+                })
                 .unwrap_or_else(|| panic!("missing tool message for {id}: {tool_messages:?}"));
             assert!(
                 msg.content.contains(&format!("ok:{value}")),
@@ -11755,7 +11769,11 @@ mod tests {
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
         assert!(
             history.iter().any(|msg| {
-                msg.role == "tool" && msg.content.contains("\"tool_call_id\":\"call_abc\"")
+                msg.role == "tool"
+                    && msg
+                        .tool_result
+                        .as_ref()
+                        .is_some_and(|result| result.tool_call_id == "call_abc")
             }),
             "tool result should preserve parsed fallback tool_call_id in native mode"
         );
@@ -14005,12 +14023,14 @@ This is an example, not an invocation."#;
                     }],
                     usage: None,
                     reasoning_content: Some("provider reasoning".into()),
+                    output_blocks: Vec::new(),
                 },
                 ChatResponse {
                     text: Some("Final answer".into()),
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
             ]))),
             capabilities: ProviderCapabilities {
@@ -18584,6 +18604,7 @@ This is an example, not an invocation."#;
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]))),
             capabilities: ProviderCapabilities::default(),
         };
@@ -18699,6 +18720,7 @@ This is an example, not an invocation."#;
                 ..Default::default()
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let accepted = ChatResponse {
             text: Some("accepted response".to_string()),
@@ -18711,6 +18733,7 @@ This is an example, not an invocation."#;
                 ..Default::default()
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let provider = ReliableModelProvider::new(
             "reliable-test",
@@ -18919,6 +18942,7 @@ This is an example, not an invocation."#;
                 ..Default::default()
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let accepted = ChatResponse {
             text: Some("accepted response".to_string()),
@@ -18931,6 +18955,7 @@ This is an example, not an invocation."#;
                 ..Default::default()
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let provider = ReliableModelProvider::new(
             "reliable-test",
@@ -19434,6 +19459,7 @@ This is an example, not an invocation."#;
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]))),
             capabilities: ProviderCapabilities::default(),
         };
@@ -19527,6 +19553,7 @@ This is an example, not an invocation."#;
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]))),
             capabilities: ProviderCapabilities::default(),
         };
@@ -21713,6 +21740,7 @@ This is an example, not an invocation."#;
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -21921,6 +21949,7 @@ This is an example, not an invocation."#;
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -22323,6 +22352,7 @@ This is an example, not an invocation."#;
                         ..Default::default()
                     }),
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -22831,6 +22861,7 @@ This is an example, not an invocation."#;
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -23227,6 +23258,7 @@ This is an example, not an invocation."#;
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
 
@@ -25629,6 +25661,7 @@ mod capability_entry_point_tests {
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 assert_eq!(model, START_MODEL);
@@ -25650,6 +25683,7 @@ mod capability_entry_point_tests {
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }

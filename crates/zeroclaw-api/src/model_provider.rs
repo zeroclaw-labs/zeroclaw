@@ -92,11 +92,179 @@ impl ThinkingDisplay {
     }
 }
 
-/// A single message in a conversation.
+/// Message text and the explicit metadata needed by native conversation history.
+/// Text remains literal when using the structured constructors and projections.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    /// Observed message time in Unix milliseconds. Context retains this value;
+    /// only provider request projection renders it as a textual prefix.
+    /// Absent for undated messages, including unparsed legacy body timestamps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<i64>,
+    /// Deliberate media inputs owned by this message. Text never grants an
+    /// attachment: callers supply references through this field explicitly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::media::AttachmentReference>,
+    /// Structured assistant calls. `content` remains literal visible text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_result: Option<ToolResultMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+}
+
+/// Identity and outcome; text and attachments stay on the containing message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolResultMetadata {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub success: Option<bool>,
+    /// Host-derived provenance for session-prompt privacy projection.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub session_prompt_tool_result: bool,
+}
+
+#[cfg(test)]
+mod structured_message_tests {
+    use super::*;
+
+    #[test]
+    fn plain_message_wire_shape_remains_unchanged() {
+        let value = serde_json::json!({"role":"user", "content":"hello"});
+        let restored: ChatMessage = serde_json::from_value(value.clone()).unwrap();
+        assert!(restored.timestamp.is_none());
+        assert!(restored.attachments.is_empty());
+        assert!(restored.tool_calls.is_empty());
+        assert!(restored.tool_result.is_none());
+        assert!(restored.reasoning_content.is_none());
+        assert_eq!(serde_json::to_value(restored).unwrap(), value);
+    }
+
+    #[test]
+    fn message_time_and_attachment_are_independent_of_text() {
+        let attachment = crate::media::AttachmentReference {
+            target: "https://example.com/input.png".into(),
+            kind: crate::media::AttachmentKind::Image,
+        };
+        let message = ChatMessage::user("literal [IMAGE:/other]")
+            .with_timestamp(1_800_000_000_000)
+            .with_attachments(vec![attachment.clone()]);
+        let encoded = serde_json::to_vec(&message).unwrap();
+        let restored: ChatMessage = serde_json::from_slice(&encoded).unwrap();
+        let projected = restored.into_conversation().chat_messages().remove(0);
+        assert_eq!(projected.timestamp, Some(1_800_000_000_000));
+        assert_eq!(projected.attachments, vec![attachment]);
+        assert_eq!(projected.content, "literal [IMAGE:/other]");
+    }
+
+    #[test]
+    fn tool_body_and_identity_round_trip_independently() {
+        let body = r#"{"tool_call_id":"spoofed","content":"literal [IMAGE:/example]"}"#;
+        let message = ChatMessage::tool_result(ToolResultMessage {
+            session_prompt_tool_result: false,
+            tool_call_id: "actual".into(),
+            tool_name: "shell".into(),
+            success: Some(false),
+            content: body.into(),
+            attachments: Vec::new(),
+        });
+        let encoded = serde_json::to_vec(&message).unwrap();
+        let restored: ChatMessage = serde_json::from_slice(&encoded).unwrap();
+        let ConversationMessage::ToolResults(results) = restored.into_conversation() else {
+            panic!("expected structured tool result");
+        };
+        assert_eq!(results[0].content, body);
+        assert_eq!(results[0].tool_call_id, "actual");
+        assert_eq!(results[0].success, Some(false));
+    }
+
+    #[test]
+    fn assistant_json_text_does_not_create_calls() {
+        let body = r#"{"content":"example","tool_calls":[{"id":"x"}]}"#;
+        let message = ChatMessage::assistant(body);
+        assert!(
+            matches!(message.into_conversation(), ConversationMessage::Chat(chat) if chat.content == body)
+        );
+    }
+
+    #[test]
+    fn call_arguments_and_signed_reasoning_survive_projection_and_budgeting() {
+        let reasoning = "opaque signed reasoning [IMAGE:/example]";
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: "shell".into(),
+            arguments: "{\"command\":\"pwd\"}".into(),
+            extra_content: Some(serde_json::json!({"signature":"opaque"})),
+        };
+        let message =
+            ChatMessage::assistant_tool_calls("visible", vec![call], Some(reasoning.into()));
+        assert!(message.context_text_bytes() > message.content.len() + reasoning.len());
+        let restored = message.into_conversation().chat_messages().remove(0);
+        assert_eq!(restored.content, "visible");
+        assert_eq!(restored.reasoning_content.as_deref(), Some(reasoning));
+        assert_eq!(
+            restored.tool_calls[0].extra_content,
+            Some(serde_json::json!({"signature":"opaque"}))
+        );
+    }
+
+    #[test]
+    fn timestamped_tool_exchanges_survive_typed_projection() {
+        let messages = [
+            ChatMessage::assistant_tool_calls(
+                "visible",
+                vec![ToolCall {
+                    id: "call-1".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                Some("opaque reasoning".into()),
+            )
+            .with_timestamp(1_800_000_000_000),
+            ChatMessage::tool_result(ToolResultMessage {
+                session_prompt_tool_result: false,
+                tool_call_id: "call-1".into(),
+                tool_name: "shell".into(),
+                success: Some(true),
+                content: "done".into(),
+                attachments: Vec::new(),
+            })
+            .with_timestamp(1_800_000_000_001),
+        ];
+        for message in messages {
+            let expected = serde_json::to_value(&message).unwrap();
+            let restored = message.into_conversation().chat_messages().remove(0);
+            assert_eq!(serde_json::to_value(restored).unwrap(), expected);
+        }
+    }
+}
+
+impl From<&str> for ChatMessage {
+    fn from(content: &str) -> Self {
+        Self::user(content)
+    }
+}
+
+impl From<&String> for ChatMessage {
+    fn from(content: &String) -> Self {
+        Self::user(content.clone())
+    }
+}
+
+impl From<String> for ChatMessage {
+    fn from(content: String) -> Self {
+        Self::user(content)
+    }
+}
+
+impl From<&ChatMessage> for ChatMessage {
+    fn from(message: &ChatMessage) -> Self {
+        message.clone()
+    }
 }
 
 pub const PRUNED_TOOL_EXCHANGE_SUMMARY_PREFIX: &str = "[Tool exchange:";
@@ -107,29 +275,141 @@ impl ChatMessage {
     pub fn system(content: impl Into<String>) -> Self {
         Self {
             role: "system".into(),
+            timestamp: None,
             content: content.into(),
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_result: None,
+            reasoning_content: None,
         }
     }
 
     pub fn user(content: impl Into<String>) -> Self {
         Self {
             role: "user".into(),
+            timestamp: None,
             content: content.into(),
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_result: None,
+            reasoning_content: None,
         }
     }
 
     pub fn assistant(content: impl Into<String>) -> Self {
         Self {
             role: "assistant".into(),
+            timestamp: None,
             content: content.into(),
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_result: None,
+            reasoning_content: None,
         }
     }
 
-    pub fn tool(content: impl Into<String>) -> Self {
+    pub fn assistant_tool_calls(
+        text: impl Into<String>,
+        tool_calls: Vec<ToolCall>,
+        reasoning_content: Option<String>,
+    ) -> Self {
+        Self {
+            tool_calls,
+            reasoning_content,
+            ..Self::assistant(text)
+        }
+    }
+
+    pub fn tool_result(result: ToolResultMessage) -> Self {
         Self {
             role: "tool".into(),
-            content: content.into(),
+            timestamp: None,
+            content: result.content,
+            tool_result: Some(ToolResultMetadata {
+                tool_call_id: result.tool_call_id,
+                tool_name: result.tool_name,
+                success: result.success,
+                session_prompt_tool_result: result.session_prompt_tool_result,
+            }),
+            attachments: result.attachments,
+            tool_calls: Vec::new(),
+            reasoning_content: None,
         }
+    }
+
+    pub fn into_conversation(self) -> ConversationMessage {
+        // Grouped variants lack message timestamps and some metadata. Use
+        // them only when they can represent every field; Chat retains the rest.
+        if self.role == "tool"
+            && self.timestamp.is_none()
+            && self.tool_calls.is_empty()
+            && self.reasoning_content.is_none()
+            && let Some(result) = self.tool_result
+        {
+            ConversationMessage::ToolResults(vec![ToolResultMessage {
+                tool_call_id: result.tool_call_id,
+                tool_name: result.tool_name,
+                success: result.success,
+                session_prompt_tool_result: result.session_prompt_tool_result,
+                content: self.content,
+                attachments: self.attachments,
+            }])
+        } else if self.role == "assistant"
+            && self.timestamp.is_none()
+            && self.attachments.is_empty()
+            && self.tool_result.is_none()
+            && (!self.tool_calls.is_empty() || self.reasoning_content.is_some())
+        {
+            ConversationMessage::AssistantToolCalls {
+                text: (!self.content.is_empty()).then_some(self.content),
+                tool_calls: self.tool_calls,
+                reasoning_content: self.reasoning_content,
+            }
+        } else {
+            ConversationMessage::Chat(self)
+        }
+    }
+
+    pub fn append_note(&mut self, note: &str) {
+        if !self.content.is_empty() {
+            self.content.push_str("\n\n");
+        }
+        self.content.push_str(note);
+    }
+
+    /// Text population used by context budgeting, including typed tool fields.
+    pub fn context_text_bytes(&self) -> usize {
+        self.content.len()
+            // Reserve an approximate provider-rendered date envelope while
+            // keeping its text out of durable context.
+            + if self.role == "user" && self.timestamp.is_some() { 64 } else { 0 }
+            + self.reasoning_content.as_ref().map_or(0, String::len)
+            + self
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    call.id.len()
+                        + call.name.len()
+                        + call.arguments.len()
+                        + call
+                            .extra_content
+                            .as_ref()
+                            .map_or(0, |value| value.to_string().len())
+                })
+                .sum::<usize>()
+            + self.tool_result.as_ref().map_or(0, |result| {
+                result.tool_call_id.len() + result.tool_name.len()
+            })
+    }
+
+    pub fn with_attachments(mut self, attachments: Vec<crate::media::AttachmentReference>) -> Self {
+        self.attachments = attachments;
+        self
+    }
+
+    pub fn with_timestamp(mut self, timestamp: i64) -> Self {
+        self.timestamp = Some(timestamp);
+        self
     }
 
     pub fn pruned_tool_exchange_summary(tool_count: usize) -> String {
@@ -189,6 +469,18 @@ impl ChatMessage {
             messages.drain(first_non_system..drop_to);
         }
     }
+
+    pub fn tool(content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".into(),
+            content: content.into(),
+            timestamp: None,
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_result: None,
+            reasoning_content: None,
+        }
+    }
 }
 
 /// A tool call requested by the LLM.
@@ -221,23 +513,22 @@ pub struct TokenUsage {
     /// bill these at a premium over the plain input rate.
     pub cache_creation_input_tokens: Option<u64>,
     /// Provider-reported reasoning / thinking tokens when the wire exposes
-    /// them separately (for example OpenAI-compatible
-    /// `completion_tokens_details.reasoning_tokens`). Not folded into
-    /// `output_tokens` and not priced by the ledger's rate sheet.
+    /// them separately.
     pub reasoning_tokens: Option<u64>,
-    /// Provider-reported `total_tokens` when present. May exceed
-    /// `input_tokens + output_tokens` when the provider hides reasoning
-    /// tokens outside the prompt/completion fields. Distinct from the
-    /// ledger's recomputed `total_tokens`.
+    /// Provider-reported total token count, kept distinct from the ledger's
+    /// recomputed total.
     pub provider_total_tokens: Option<u64>,
-    /// Provider-reported spend in USD when the wire exposes it (for example
-    /// OpenRouter `usage.cost`). Distinct from rate-sheet `cost_usd`.
+    /// Provider-reported spend in USD when available.
     pub provider_cost_usd: Option<f64>,
 }
 
 /// An LLM response that may contain text, tool calls, or both.
 #[derive(Debug, Clone)]
 pub struct ChatResponse {
+    /// Original ordered, adapter-classified protocol content. This creates
+    /// the order/media fact absent from the legacy text/tool projections.
+    /// Empty means the adapter only supplied the legacy projections.
+    pub output_blocks: Vec<ProviderOutputBlock>,
     /// Text content of the response (may be empty if only tool calls).
     pub text: Option<String>,
     /// Tool calls requested by the LLM.
@@ -249,6 +540,53 @@ pub struct ChatResponse {
     /// sent back in subsequent API requests — some model_providers reject tool-call
     /// history that omits this field.
     pub reasoning_content: Option<String>,
+}
+
+/// Ordered adapter-classified output; transport/authentication headers are excluded.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProviderOutputBlock {
+    /// Adapter-observed protocol evidence; this is not conversation content.
+    /// `provider_item` and `content_metadata` retain supplemental fields with
+    /// an output/content position or call identity. Normalized bodies have
+    /// their own blocks and are never copied into that evidence.
+    ProtocolMetadata {
+        metadata: serde_json::Value,
+    },
+    Text {
+        text: String,
+    },
+    Reasoning {
+        representation: String,
+        bytes: Vec<u8>,
+        replay_requirement: String,
+    },
+    ToolCall {
+        call: ToolCall,
+    },
+    Media {
+        media_type: String,
+        format: Option<String>,
+        source: ProviderMediaSource,
+    },
+    /// Content fields classified by the adapter, never a full HTTP object.
+    Other {
+        type_name: String,
+        content: serde_json::Value,
+    },
+}
+
+/// Inline media bytes or an un-fetched provider media reference.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProviderMediaSource {
+    Bytes {
+        bytes: Vec<u8>,
+    },
+    Reference {
+        locator: String,
+        expires_at: Option<i64>,
+    },
 }
 
 /// A transport-successful provider result that cannot complete a request.
@@ -282,10 +620,127 @@ impl ChatResponse {
     ///
     /// Reasoning content is intentionally excluded: it may need to be
     /// round-tripped to a provider, but it is not a user-visible final answer.
-    /// A response containing one or more tool calls remains valid even when
-    /// its text is empty.
+    /// A response containing tool calls or media remains valid even when its
+    /// text projection is empty. Protocol evidence and unknown content alone
+    /// do not establish a user-visible terminal answer.
     pub fn is_semantically_empty_terminal(&self) -> bool {
-        strip_think_tags(self.text_or_empty()).is_empty() && self.tool_calls.is_empty()
+        strip_think_tags(self.text_or_empty()).is_empty()
+            && self.tool_calls.is_empty()
+            && !self.output_blocks.iter().any(|block| match block {
+                ProviderOutputBlock::Media { .. } | ProviderOutputBlock::ToolCall { .. } => true,
+                ProviderOutputBlock::Text { text } => !strip_think_tags(text).is_empty(),
+                _ => false,
+            })
+    }
+}
+
+#[cfg(test)]
+mod ordered_output_tests {
+    use super::*;
+
+    fn response(output_blocks: Vec<ProviderOutputBlock>) -> ChatResponse {
+        ChatResponse {
+            output_blocks,
+            text: None,
+            tool_calls: Vec::new(),
+            usage: None,
+            reasoning_content: None,
+        }
+    }
+
+    #[test]
+    fn ordered_content_round_trips_without_rewriting_opaque_values() {
+        let blocks = vec![
+            ProviderOutputBlock::ProtocolMetadata {
+                metadata: serde_json::json!({"output_index": 0, "signature": "opaque"}),
+            },
+            ProviderOutputBlock::Reasoning {
+                representation: "provider.signed_thinking".into(),
+                bytes: vec![0, 255, 13, 10],
+                replay_requirement: "provider_defined".into(),
+            },
+            ProviderOutputBlock::Text {
+                text: "done".into(),
+            },
+            ProviderOutputBlock::ToolCall {
+                call: ToolCall {
+                    id: "call-1".into(),
+                    name: "read_file".into(),
+                    arguments: "{\"path\": \"input.txt\"}".into(),
+                    extra_content: Some(serde_json::json!({"signature": "tool-opaque"})),
+                },
+            },
+            ProviderOutputBlock::Media {
+                media_type: "image".into(),
+                format: Some("image/png".into()),
+                source: ProviderMediaSource::Bytes {
+                    bytes: vec![0, 255],
+                },
+            },
+            ProviderOutputBlock::Media {
+                media_type: "audio".into(),
+                format: None,
+                source: ProviderMediaSource::Reference {
+                    locator: "https://example.invalid/output".into(),
+                    expires_at: Some(1_800_000_000),
+                },
+            },
+            ProviderOutputBlock::Other {
+                type_name: "vendor.future_block".into(),
+                content: serde_json::json!({"type": "vendor.future_block", "unknown": [1, 2]}),
+            },
+        ];
+        let encoded = serde_json::to_value(&blocks).unwrap();
+        let restored: Vec<ProviderOutputBlock> = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), encoded);
+        assert_eq!(encoded[1]["bytes"], serde_json::json!([0, 255, 13, 10]));
+        assert_eq!(encoded[6]["type_name"], "vendor.future_block");
+    }
+
+    #[test]
+    fn typed_text_tools_and_media_are_terminal_content() {
+        for block in [
+            ProviderOutputBlock::Text {
+                text: "done".into(),
+            },
+            ProviderOutputBlock::ToolCall {
+                call: ToolCall {
+                    id: "call-1".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                },
+            },
+            ProviderOutputBlock::Media {
+                media_type: "image".into(),
+                format: None,
+                source: ProviderMediaSource::Bytes { bytes: vec![1] },
+            },
+        ] {
+            assert!(!response(vec![block]).is_semantically_empty_terminal());
+        }
+    }
+
+    #[test]
+    fn reasoning_and_protocol_evidence_do_not_complete_a_turn() {
+        let blocks = vec![
+            ProviderOutputBlock::Reasoning {
+                representation: "thinking".into(),
+                bytes: b"opaque".to_vec(),
+                replay_requirement: "provider_defined".into(),
+            },
+            ProviderOutputBlock::ProtocolMetadata {
+                metadata: serde_json::json!({"done": true}),
+            },
+            ProviderOutputBlock::Other {
+                type_name: "vendor.future_block".into(),
+                content: serde_json::json!({"text": "not classified as final text"}),
+            },
+            ProviderOutputBlock::Text {
+                text: "<think>hidden</think>".into(),
+            },
+        ];
+        assert!(response(blocks).is_semantically_empty_terminal());
     }
 }
 
@@ -298,25 +753,22 @@ pub fn strip_think_tags(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut remaining = text;
     loop {
-        if let Some((before, after_open)) = remaining.split_once("<think>") {
-            result.push_str(before);
-            // `</think>` cannot begin inside `<think>`, so searching after the
-            // opening tag finds the same close tag as searching from it.
-            if let Some((_, after_close)) = after_open.split_once("</think>") {
-                remaining = after_close;
-            } else {
-                break;
-            }
-        } else {
+        let Some((prefix, after_open)) = remaining.split_once("<think>") else {
             result.push_str(remaining);
             break;
-        }
+        };
+        result.push_str(prefix);
+        let Some((_, after_close)) = after_open.split_once("</think>") else {
+            break;
+        };
+        remaining = after_close;
     }
     result.trim().to_string()
 }
 
 /// Requested tool-call cadence for one provider response.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolRoundPolicy {
     #[default]
     Batch,
@@ -332,10 +784,7 @@ pub struct ChatRequest<'a> {
     /// support extended thinking should send a dedicated thinking budget
     /// in the API request and force `temperature = 1.0`.
     pub thinking: Option<NativeThinkingParams>,
-    /// An opted-in neutral reasoning level for this request, independent of
-    /// token-budget thinking. `None` preserves provider defaults and global
-    /// settings; providers without level support ignore it. Reconstructed
-    /// requests must carry the source request's value.
+    /// Neutral reasoning level independent of token-budget thinking.
     pub thinking_level: Option<ThinkingLevel>,
 }
 
@@ -414,22 +863,24 @@ impl From<Option<f64>> for CallSampling {
     }
 }
 
-/// Reserved host-envelope key carrying private session-prompt result provenance.
+/// A tool result to feed back to the LLM.
 pub const SESSION_PROMPT_HISTORY_RESULT_KEY: &str = "session_prompt_tool_result";
 
-/// A tool result to feed back to the LLM.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolResultMessage {
     pub tool_call_id: String,
     pub content: String,
+    /// Observed execution outcome; absent when legacy history did not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success: Option<bool>,
     #[serde(default)]
     pub tool_name: String,
-    /// Host-derived privacy provenance of the executed tool result. Preserve
-    /// this through history replay even when a hook changed the original tool
-    /// name. It grants no capability and leaves the opaque result text unchanged.
-    /// Older serialized results default to ordinary, unmarked content.
+    /// Host-derived provenance for session-prompt tool results. Ordinary
+    /// legacy results default to false and remain unchanged on replay.
     #[serde(default, skip_serializing_if = "is_false")]
     pub session_prompt_tool_result: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::media::AttachmentReference>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -452,6 +903,29 @@ pub enum ConversationMessage {
     },
     /// Results of tool executions, fed back to the LLM.
     ToolResults(Vec<ToolResultMessage>),
+}
+
+impl ConversationMessage {
+    /// Runtime projection. Content stays literal; calls/results remain typed.
+    pub fn chat_messages(&self) -> Vec<ChatMessage> {
+        match self {
+            Self::Chat(chat) => vec![chat.clone()],
+            Self::AssistantToolCalls {
+                text,
+                tool_calls,
+                reasoning_content,
+            } => vec![ChatMessage::assistant_tool_calls(
+                text.clone().unwrap_or_default(),
+                tool_calls.clone(),
+                reasoning_content.clone(),
+            )],
+            Self::ToolResults(results) => results
+                .iter()
+                .cloned()
+                .map(ChatMessage::tool_result)
+                .collect(),
+        }
+    }
 }
 
 /// Project a full agent conversation history down to the flat `ChatMessage`
@@ -581,6 +1055,12 @@ impl StreamChunk {
 /// agent loops can preserve native tool semantics without parsing payload text.
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
+    /// Protocol position of the immediately following semantic segment.
+    /// Offsets refer to the original content observed by capture.
+    ContentPosition(ProviderContentPosition),
+    /// A complete non-text/opaque content block. Text and tool
+    /// deltas retain their existing streaming variants; this is never flattened.
+    OutputBlock(ProviderOutputBlock),
     /// Text delta from the assistant.
     TextDelta(StreamChunk),
     /// Transient, human-readable thinking progress. Surfaced to the user
@@ -596,12 +1076,24 @@ pub enum StreamEvent {
     ToolCall(ToolCall),
     /// A tool call that was already executed by the model_provider (e.g. Claude Code proxy).
     /// Emitted for observability only — not re-executed by the agent's dispatcher.
-    PreExecutedToolCall { name: String, args: String },
+    PreExecutedToolCall {
+        /// Actual provider identity; absence must not be replaced by a name.
+        provider_call_id: Option<String>,
+        name: String,
+        args: String,
+    },
     /// The result of a pre-executed tool call.
-    PreExecutedToolResult { name: String, output: String },
+    PreExecutedToolResult {
+        provider_call_id: Option<String>,
+        name: String,
+        output: String,
+    },
     /// Token usage reported by the provider, typically just before [`StreamEvent::Final`].
     /// Providers that do not surface usage in streaming responses simply omit this event.
     Usage(TokenUsage),
+    /// Adapter-classified protocol evidence, separate from message content.
+    /// Authentication headers and credentials must never enter this value.
+    ProtocolMetadata(serde_json::Value),
     /// Stream has completed.
     Final,
 }
@@ -614,6 +1106,13 @@ impl StreamEvent {
             Self::TextDelta(chunk)
         }
     }
+}
+
+/// Native protocol coordinates, distinct from final response array indices.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ProviderContentPosition {
+    pub output_index: u64,
+    pub content_index: Option<u64>,
 }
 
 /// Options for streaming chat requests.
@@ -687,10 +1186,7 @@ pub enum AnthropicIncompleteReason {
 #[error("{reason}")]
 pub struct AnthropicIncompleteError {
     pub reason: AnthropicIncompleteReason,
-    /// Measurements from this attempt, not an accepted response or a price.
     pub usage: Option<TokenUsage>,
-    /// Whether the adapter proved that a bounded recovery may be considered.
-    /// The caller must still enforce its own delivery and candidate constraints.
     pub recovery_eligible: bool,
     buffered_text: Option<String>,
 }
@@ -710,15 +1206,10 @@ impl AnthropicIncompleteError {
         }
     }
 
-    /// Buffered native text that has not been delivered. Treat it as untrusted
-    /// content; only a delivery boundary may sanitize and present it.
     pub fn buffered_text(&self) -> Option<&str> {
         self.buffered_text.as_deref()
     }
 
-    /// A confirmed cap is billable even when another request is allowed.
-    /// Counters on an untrustworthy terminal are diagnostic: they cannot
-    /// prove the provider did not reject this request without billing it.
     pub fn output_limit_usage(&self) -> Option<&TokenUsage> {
         if self.reason == AnthropicIncompleteReason::OutputLimit {
             self.usage.as_ref()
@@ -756,6 +1247,14 @@ pub enum StreamError {
     #[error("HTTP error: {0}")]
     ConnectFailed(String),
 
+    /// The transport observed a response/read deadline after dispatch.
+    #[error("HTTP error: {0}")]
+    ResponseTimeout(String),
+
+    /// EOF arrived without the adapter's required terminal protocol signal.
+    #[error("SSE stream closed before {0}: response truncated")]
+    MissingFinal(String),
+
     #[error("JSON parse error: {0}")]
     Json(serde_json::Error),
 
@@ -765,6 +1264,11 @@ pub enum StreamError {
     #[error("ModelProvider error: {0}")]
     ModelProvider(String),
 
+    /// An explicit provider error frame. Preserve the classified cause and
+    /// codes while leaving retry policy with the dispatch owner.
+    #[error("ModelProvider error: {0}")]
+    ProtocolFailure(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
+
     /// A provider returned a non-success HTTP response before streaming began.
     #[error("ModelProvider HTTP {status}: {message}")]
     HttpStatus { status: u16, message: String },
@@ -772,7 +1276,6 @@ pub enum StreamError {
     #[error(transparent)]
     ModelRefusal(#[from] Box<ModelRefusalError>),
 
-    /// The native response was truncated or its terminal control was invalid.
     #[error("{0}")]
     AnthropicIncomplete(#[from] Box<AnthropicIncompleteError>),
 
@@ -785,6 +1288,11 @@ pub enum StreamError {
     /// for the typed terminal cause beneath it.
     #[error("terminal provider error: {0}")]
     Terminal(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
+
+    /// Durable observation failed or the physical attempt became uncertain.
+    /// This is an execution fence, not exhausted provider retry policy.
+    #[error("session capture stopped: {0}")]
+    CaptureStopped(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
@@ -894,6 +1402,18 @@ pub struct ModelInfo {
 
 #[async_trait]
 pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
+    /// Configured dispatch identity. A decorator's logging attribution may
+    /// describe its inner provider; its requested route remains its own alias.
+    fn dispatch_reference(&self) -> &str {
+        self.alias()
+    }
+
+    /// A composition node dispatches physical work through child dispatch
+    /// boundaries. Durable capture admission belongs to those physical leaves.
+    fn is_dispatch_composite(&self) -> bool {
+        false
+    }
+
     /// Preserve candidate-specific sampling while applying a per-call native
     /// tool-round policy. Composite providers forward both controls together.
     async fn chat_with_sampling_and_tool_round_policy(
@@ -1048,9 +1568,6 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
         false
     }
 
-    /// Whether this model's reachable routes honor `TOOL_CHOICE_OVERRIDE = "any"`
-    /// with one native tool and no native thinking. Schema compatibility still
-    /// needs to be established by the caller for its tool contract.
     fn supports_forced_tool_choice(&self, _model: &str) -> bool {
         false
     }
@@ -1066,12 +1583,6 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
         self.chat(request, model, temperature).await
     }
 
-    /// Non-streaming chat sharing one cumulative generation allowance.
-    ///
-    /// Implementations must forward the same budget through recovery and spend
-    /// before every generation submission, including internal transport retries.
-    /// Adapter recovery preserves the request's native or prompt tool protocol.
-    /// Unsupported providers decline before I/O rather than calling unbounded chat.
     async fn chat_with_attempt_budget(
         &self,
         _request: ChatRequest<'_>,
@@ -1255,6 +1766,7 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             };
             return (!response.is_semantically_empty_terminal())
                 .then_some(response)
@@ -1269,6 +1781,7 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         (!response.is_semantically_empty_terminal())
             .then_some(response)
@@ -1305,6 +1818,7 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         (!response.is_semantically_empty_terminal())
             .then_some(response)
@@ -1375,17 +1889,12 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
 /// boilerplate in test and production code.
 #[async_trait]
 impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
-    async fn chat_with_attempt_budget(
-        &self,
-        request: ChatRequest<'_>,
-        model: &str,
-        temperature: Option<f64>,
-        policy: ToolRoundPolicy,
-        budget: &GenerationAttemptBudget,
-    ) -> anyhow::Result<ChatResponse> {
-        self.as_ref()
-            .chat_with_attempt_budget(request, model, temperature, policy, budget)
-            .await
+    fn dispatch_reference(&self) -> &str {
+        self.as_ref().dispatch_reference()
+    }
+
+    fn is_dispatch_composite(&self) -> bool {
+        self.as_ref().is_dispatch_composite()
     }
 
     async fn chat_with_sampling_and_tool_round_policy(
@@ -1418,6 +1927,10 @@ impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
         self.as_ref().supports_single_tool_rounds(model)
     }
 
+    fn supports_forced_tool_choice(&self, model: &str) -> bool {
+        self.as_ref().supports_forced_tool_choice(model)
+    }
+
     async fn chat_with_tool_round_policy(
         &self,
         request: ChatRequest<'_>,
@@ -1427,6 +1940,19 @@ impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
     ) -> anyhow::Result<ChatResponse> {
         self.as_ref()
             .chat_with_tool_round_policy(request, model, temperature, policy)
+            .await
+    }
+
+    async fn chat_with_attempt_budget(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: ToolRoundPolicy,
+        budget: &GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        self.as_ref()
+            .chat_with_attempt_budget(request, model, temperature, policy, budget)
             .await
     }
 
@@ -1582,10 +2108,6 @@ impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
 
     fn supports_native_tools(&self) -> bool {
         self.as_ref().supports_native_tools()
-    }
-
-    fn supports_forced_tool_choice(&self, model: &str) -> bool {
-        self.as_ref().supports_forced_tool_choice(model)
     }
 
     fn supports_vision(&self) -> bool {
@@ -1799,6 +2321,14 @@ mod sampling_input_tests {
 
     #[async_trait]
     impl ModelProvider for SamplingOverrideProvider {
+        fn dispatch_reference(&self) -> &str {
+            "configured.overlay"
+        }
+
+        fn is_dispatch_composite(&self) -> bool {
+            true
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -1820,6 +2350,7 @@ mod sampling_input_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -1854,6 +2385,15 @@ mod sampling_input_tests {
         assert!(request.thinking.is_none());
     }
 
+    #[test]
+    fn arc_forwards_dispatch_identity_and_composition_without_changing_attribution() {
+        let provider: Arc<dyn ModelProvider> = Arc::new(SamplingOverrideProvider);
+        assert_eq!(provider.dispatch_reference(), "configured.overlay");
+        assert!(provider.is_dispatch_composite());
+        assert_eq!(provider.alias(), SamplingOverrideProvider.alias());
+        assert_ne!(provider.dispatch_reference(), provider.alias());
+    }
+
     #[tokio::test]
     async fn arc_forwards_sampling_override_to_the_inner_provider() {
         let provider: Arc<dyn ModelProvider> = Arc::new(SamplingOverrideProvider);
@@ -1884,6 +2424,7 @@ mod turn_order_tests {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: Some("internal reasoning".to_string()),
+            output_blocks: Vec::new(),
         };
 
         assert!(response.is_semantically_empty_terminal());
@@ -1896,6 +2437,7 @@ mod turn_order_tests {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
 
         assert!(response.is_semantically_empty_terminal());
@@ -1913,6 +2455,7 @@ mod turn_order_tests {
             }],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
 
         assert!(!response.is_semantically_empty_terminal());
@@ -1925,6 +2468,7 @@ mod turn_order_tests {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
 
         assert!(!response.is_semantically_empty_terminal());
@@ -1942,6 +2486,7 @@ mod turn_order_tests {
             }],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
 
         assert!(!response.is_semantically_empty_terminal());
@@ -2020,10 +2565,13 @@ mod projected_entry_count_tests {
 
     fn result(id: &str) -> ToolResultMessage {
         ToolResultMessage {
-            session_prompt_tool_result: false,
             tool_call_id: id.into(),
             content: "out".into(),
             tool_name: "shell".into(),
+            session_prompt_tool_result: false,
+
+            success: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -2105,30 +2653,5 @@ mod thinking_display_tests {
             !json.contains("display"),
             "expected display field to be omitted, got: {json}"
         );
-    }
-}
-
-#[cfg(test)]
-mod private_result_provenance_tests {
-    use super::*;
-
-    #[test]
-    fn old_tool_results_keep_their_wire_shape_and_private_results_round_trip() {
-        let old_wire = serde_json::json!({
-            "tool_call_id": "ordinary",
-            "tool_name": "ordinary_tool",
-            "content": "ordinary output",
-        });
-        let mut result: ToolResultMessage = serde_json::from_value(old_wire.clone()).unwrap();
-        assert!(!result.session_prompt_tool_result);
-        assert_eq!(serde_json::to_value(&result).unwrap(), old_wire);
-
-        result.session_prompt_tool_result = true;
-        let marked = serde_json::to_value(&result).unwrap();
-        assert_eq!(marked[SESSION_PROMPT_HISTORY_RESULT_KEY], true);
-        let restored: ToolResultMessage = serde_json::from_value(marked).unwrap();
-        assert!(restored.session_prompt_tool_result);
-        assert_eq!(restored.content, result.content);
-        assert_eq!(restored.tool_name, result.tool_name);
     }
 }

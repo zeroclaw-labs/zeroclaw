@@ -2018,9 +2018,9 @@ impl WhatsAppWebChannel {
             }
             let target = path.display().to_string();
             markers.push(format!("[IMAGE:{target}]"));
-            attachment.marker = Some(zeroclaw_api::media::RenderedMarker {
+            attachment.marker = Some(zeroclaw_api::media::AttachmentReference {
                 target,
-                kind: zeroclaw_api::media::MarkerKind::Image,
+                kind: zeroclaw_api::media::AttachmentKind::Image,
             });
         }
         markers
@@ -9387,7 +9387,7 @@ mod tests {
         assert_eq!(markers, vec![format!("[IMAGE:{}]", expected.display())]);
         let marker = attachments[0].marker.as_ref().expect("image is marked");
         assert_eq!(marker.target, expected.display().to_string());
-        assert_eq!(marker.kind, zeroclaw_api::media::MarkerKind::Image);
+        assert_eq!(marker.kind, zeroclaw_api::media::AttachmentKind::Image);
         assert!(attachments[1].marker.is_none(), "video stays in memory");
         assert_eq!(
             std::fs::read_dir(workspace.path().join("whatsapp_files"))
