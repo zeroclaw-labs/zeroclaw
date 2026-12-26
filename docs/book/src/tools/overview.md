@@ -652,6 +652,85 @@ If you need finer-grained gating under Full autonomy, put sensitive tools in the
 
 See [Autonomy levels](../security/autonomy.md) for the full set of per-profile fields.
 
+## OpenAI-compatible image generation
+
+The optional `image_gen` tool uses its existing fal.ai configuration by default.
+To select an OpenAI-compatible Images API, reference a named image provider:
+
+```toml
+[image_gen]
+enabled = true
+provider = "openai.local"
+
+[providers.image_gen.openai.local]
+uri = "http://127.0.0.1:9000/v1"
+model = "example/image-model"
+api_key_file = "/run/secrets/image-api.key"
+
+# Optional provider-specific defaults, only when supported by this service:
+[providers.image_gen.openai.local.extra_body]
+seed = 42
+```
+
+Include `image_gen` in `[tools].optional`, or select `"*"`. Endpoint, image model,
+credentials, and optional request defaults belong to the image provider profile,
+separately from chat and speech providers. The URI is the API base; the client
+appends `/images/generations`. HTTPS or HTTP on a literal loopback IP is accepted
+by default. For a trusted self-hosted HTTP endpoint on another host, explicitly
+set `allow_insecure_http = true` in that named image provider profile. This
+permission applies only to its configured endpoint and sends its Bearer token
+without TLS; use a trusted network or an encrypted transport. It cannot be
+selected through tool arguments. Redirects remain refused, and credentials,
+query parameters and fragments remain forbidden in the provider URI.
+
+Use an absolute path to a regular key file of at most 16 KiB, including any
+trailing newline. The tool reads it on each request. If no file is configured,
+`api_key_env` names the token environment variable, defaulting to
+`OPENAI_API_KEY`. Credentials are not exposed as tool arguments. The endpoint
+and selected model must already be ready; this tool does not load models.
+
+By default the tool requests `response_format = "b64_json"` so services that
+normally return a download URL send the image inline. Set
+`omit_response_format = true` in the named provider profile only if the
+service rejects this field and already returns a base64 PNG. In that mode,
+leave `response_format` out of both profile and tool extras. If a service
+returns only a URL, the tool cannot save the image and does not automatically
+repeat the potentially billable request.
+
+The tool sends standard `model`, `prompt`, `size`, and `n = 1` fields. Omit `size`
+for `1024x1024`, or supply a string containing `WIDTHxHEIGHT`, `auto`, or an
+existing aspect-ratio preset. The provider validates supported dimensions.
+Optional tool `extra_body` parameters override
+provider-specific defaults, allowing settings such as seed, steps, guidance,
+or negative prompt when the service supports them. Extras cannot override
+model, prompt, size, count, streaming, endpoint, or authentication. If supplied,
+`response_format` must be `b64_json` and `output_format` must be `png`.
+
+The endpoint must return one static PNG in `data[0].b64_json`. The PNG file
+can contain at most 16,777,216 pixels and occupy at most 20 MiB after base64
+decoding. The tool bounds JSON before parsing and validates the PNG pixel data
+before saving the attachment under the workspace `images/` directory.
+URL responses, multiple images, edits, and streaming are not supported.
+
+Run `zeroclaw providers list --category image_gen` to list image profiles.
+For example, `zeroclaw providers rename image_gen openai local studio`
+renames the example profile to `openai.studio`.
+Renaming the selected profile through the CLI, gateway or RPC also updates
+`image_gen.provider`. To delete it, select another profile first or clear
+`image_gen.provider` to return to fal.ai. Clearing the setting changes where
+future image prompts are sent. After a live configuration reload, a running
+channel uses the selected endpoint, credential source, model, and request
+defaults together on its next generation. Requests already in progress keep
+their original settings.
+
+Malformed size or extra parameters and explicit endpoint request rejections
+return an unsuccessful tool result, allowing the agent to correct the request.
+Transport errors, request timeouts and uncertain server outcomes still propagate
+rather than automatically replaying a potentially accepted image generation.
+The tool reports actual dimensions from the returned PNG header; compatible
+providers may adjust requested sizes to their model's supported grid. Record
+provider-specific size limits and supported extras in local tool notes.
+
 ## See also
 
 - [MCP](./mcp.md)

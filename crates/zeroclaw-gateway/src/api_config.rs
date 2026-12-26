@@ -7666,6 +7666,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_provider_gateway_rename_and_delete_preserve_selected_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.image_gen.enabled = true;
+        config.image_gen.provider = Some("openai.local".into());
+        config.providers.image_gen.openai.insert(
+            "local".into(),
+            zeroclaw_config::schema::OpenAIImageProviderConfig {
+                model: "fixture".into(),
+                ..Default::default()
+            },
+        );
+        config.save().await.unwrap();
+        let path = "providers.image_gen.openai";
+        let check_disk = || {
+            let raw = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+            let saved: zeroclaw_config::schema::Config = toml::from_str(&raw).unwrap();
+            assert_eq!(saved.image_gen.provider.as_deref(), Some("openai.studio"));
+            assert!(!saved.providers.image_gen.openai.contains_key("local"));
+            assert_eq!(
+                saved.resolve_image_gen_provider().unwrap().unwrap().model,
+                "fixture"
+            );
+        };
+        let state = test_state(config);
+        let (status, result) = response_json(
+            handle_rename_map_key(
+                State(state.clone()),
+                None,
+                axum::Json(RenameMapKeyBody {
+                    path: path.into(),
+                    from: "local".into(),
+                    to: "studio".into(),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        check_disk();
+        let query = || {
+            Query(MapKeyQuery {
+                path: path.into(),
+                key: "studio".into(),
+            })
+        };
+        let (status, plan) =
+            response_json(handle_delete_plan(State(state.clone()), query()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(plan["allowed"], false);
+        assert_eq!(plan["blockers"][0]["path"], "image_gen.provider");
+        let (status, _) =
+            response_json(handle_delete_map_key(State(state), None, query()).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        check_disk();
+    }
+
+    #[tokio::test]
     async fn delete_map_key_handler_refuses_model_provider_hard_ref_without_mutation() {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = temp_config(&tmp);

@@ -5517,7 +5517,9 @@ impl DelegateTool {
         full_prompt: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ToolResult> {
-        self.execute_agentic_with_admission(
+        // Nested test calls carry large config fixtures and scoped futures.
+        // Keep the admission future off the test thread's limited stack.
+        Box::pin(self.execute_agentic_with_admission(
             agent_name,
             agent_config,
             provider_type,
@@ -5527,7 +5529,7 @@ impl DelegateTool {
             temperature,
             DelegateAdmission::Required,
             None,
-        )
+        ))
         .await
     }
 

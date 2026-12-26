@@ -537,5 +537,25 @@ tool-send-via-param-background-target =
 
 tool-send-via-param-background-body =
     Required non-empty message content to send immediately.
+# Configured image generation backend
+tool-image-gen = Generate an image from a text prompt using the configured image model. Saves the result to the workspace images directory and returns the file path.
+image-gen-model-description = Model identifier; omit to use the configured default image model.
+image-gen-size-description = Image size as WIDTHxHEIGHT (for example 512x512 or 1024x768), auto, or an existing aspect-ratio preset. The provider validates supported dimensions. Omitting size defaults to 1024x1024. Set size explicitly when a resolution or aspect ratio is requested; describing it in the prompt alone does not change dimensions.
+image-gen-extras-description = Optional provider-specific generation parameters such as seed or steps. Cannot override model, prompt, size, image count, streaming, endpoint, or authentication.
+image-gen-error-size = Image size must be a preset, auto, or positive WIDTHxHEIGHT dimensions
+image-gen-error-extras = Invalid image generation extra_body parameters
+image-gen-error-key-read = Failed to read image generation API key file
+image-gen-error-key-invalid = Image generation API key file contains an empty or invalid key
+image-gen-error-endpoint-request = Image endpoint request failed
+image-gen-error-endpoint-png = Image endpoint did not return PNG image bytes
+image-gen-error-endpoint-status = Image endpoint returned HTTP { $status }
+image-gen-error-endpoint-response = Image endpoint did not return a valid image-generation JSON response
+image-gen-error-single-image = Image endpoint must return exactly one image in data
+image-gen-error-base64 = Image endpoint must return valid base64 image data in data[0].b64_json; URL responses are not supported
+image-gen-error-json-limit = Image response exceeds the 20 MiB decoded image size limit
+
+image-gen-error-endpoint-rejected = Image endpoint rejected the request with HTTP { $status }. Check the configured provider's supported size, model, and extra_body options before retrying. This is a tool failure; continue the conversation or correct the request.
+
+image-gen-output-dimensions = Actual dimensions: { $width }x{ $height } pixels
 
 tool-http-credential-param-description = Operator-managed credential alias bound to this HTTPS origin. Supports Bearer tokens, X-API-Key, Authorization: Token, and HTTP Basic. Pass only the alias.

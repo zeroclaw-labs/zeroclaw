@@ -3243,13 +3243,12 @@ fn all_tools_with_runtime_on_thread(
     // Standalone image generation tool (config-gated)
     #[cfg(feature = "tools-external")]
     if root_config.image_gen.enabled && select_tool!("image_gen") {
-        match ImageGenTool::new_with_persistence(
+        match ImageGenTool::from_config(
             security.clone(),
             workspace_dir.to_path_buf(),
-            root_config.image_gen.default_model.clone(),
-            root_config.image_gen.api_key_env.clone(),
             persistent_writes,
-            root_config.security.nat64_prefixes.clone(),
+            root_config,
+            live_config.clone(),
         ) {
             Ok(tool) => tool_arcs.push(Arc::new(tool)),
             Err(e) => {

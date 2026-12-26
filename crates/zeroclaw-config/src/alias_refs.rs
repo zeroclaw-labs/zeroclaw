@@ -17,12 +17,21 @@ pub enum AliasKind {
 }
 
 /// Which typed provider section the alias lives in. Selects which referrer
-/// fields can point at it (model refs vs TTS vs transcription).
+/// fields can point at it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderCategory {
+    ImageGen,
     Models,
     Tts,
     Transcription,
+}
+
+impl ProviderCategory {
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Models, Self::Tts, Self::Transcription, Self::ImageGen]
+            .into_iter()
+            .find(|category| provider_section(*category) == name)
+    }
 }
 
 #[must_use]
@@ -36,12 +45,10 @@ pub fn alias_kind_for_map_path(path: &str) -> Option<AliasKind> {
         if family.is_empty() || family.contains('.') {
             return None;
         }
-        let category = match cat {
-            "models" => ProviderCategory::Models,
-            "tts" => ProviderCategory::Tts,
-            "transcription" => ProviderCategory::Transcription,
-            _ => return None,
-        };
+        let category = ProviderCategory::parse(cat)?;
+        if category == ProviderCategory::ImageGen && family != "openai" {
+            return None;
+        }
         return Some(AliasKind::Provider {
             category,
             family: family.to_string(),
@@ -338,7 +345,7 @@ fn delete_provider(
     let entry_path = format!("{section}.{alias}");
     let exists = match category {
         ProviderCategory::Models => cfg.providers.models.find(family, alias).is_some(),
-        ProviderCategory::Tts | ProviderCategory::Transcription => cfg
+        ProviderCategory::ImageGen | ProviderCategory::Tts | ProviderCategory::Transcription => cfg
             .get_map_keys(&section)
             .is_some_and(|keys| keys.iter().any(|k| k == alias)),
     };
@@ -366,6 +373,16 @@ fn delete_provider(
             scrub_model_provider_refs(cfg, &target);
             let removed = cfg.providers.models.remove_alias(family, alias);
             debug_assert!(removed, "existence was checked above");
+        }
+        ProviderCategory::ImageGen => {
+            // A selected profile is a hard reference. Clearing it would silently
+            // send future prompts to the default image service.
+            if !cfg
+                .delete_map_key(&section, alias)
+                .map_err(CascadeError::PostCondition)?
+            {
+                return Err(CascadeError::NotFound(entry_path));
+            }
         }
         ProviderCategory::Tts | ProviderCategory::Transcription => {
             if !cfg
@@ -630,6 +647,31 @@ pub fn create_map_key_checked(
     cfg.create_map_key(path, key).map_err(CreateError::Invalid)
 }
 
+/// Apply a map deletion and track the paths to persist. Model and image
+/// profiles require reference checks even for a single-key configuration edit.
+/// Agent lifecycle operations must be handled separately by the caller.
+pub fn delete_map_key_checked(cfg: &mut Config, path: &str, key: &str) -> Result<bool, String> {
+    if let Some(
+        kind @ AliasKind::Provider {
+            category: ProviderCategory::Models | ProviderCategory::ImageGen,
+            ..
+        },
+    ) = alias_kind_for_map_path(path)
+    {
+        let report = delete_with_cascade(cfg, &kind, key, CascadePolicy::RefuseOnHard)
+            .map_err(|error| error.to_string())?;
+        for dirty in report.dirty_paths() {
+            cfg.mark_dirty(&dirty);
+        }
+        return Ok(report.deleted_entry.is_some());
+    }
+    let deleted = cfg.delete_map_key(path, key)?;
+    if deleted {
+        cfg.mark_dirty(&format!("{path}.{key}"));
+    }
+    Ok(deleted)
+}
+
 /// Outcome of a successful [`rename_with_cascade`].
 #[derive(Debug, Clone)]
 pub struct RenameReport {
@@ -820,7 +862,7 @@ pub fn rename_with_cascade(
 
 /// The map-key section path for a kind — the `section_path` argument to
 /// `Config::rename_map_key` / `Config::delete_map_key`.
-fn section_path(kind: &AliasKind) -> String {
+pub fn section_path(kind: &AliasKind) -> String {
     match kind {
         AliasKind::Agent => "agents".to_string(),
         AliasKind::Provider { category, family } => {
@@ -832,6 +874,7 @@ fn section_path(kind: &AliasKind) -> String {
 
 fn provider_section(category: ProviderCategory) -> &'static str {
     match category {
+        ProviderCategory::ImageGen => "image_gen",
         ProviderCategory::Models => "models",
         ProviderCategory::Tts => "tts",
         ProviderCategory::Transcription => "transcription",
@@ -939,6 +982,14 @@ fn rewrite_provider_refs(
     new: &str,
 ) -> Vec<String> {
     match category {
+        ProviderCategory::ImageGen => {
+            if cfg.image_gen.provider.as_deref() == Some(&format!("{family}.{old}")) {
+                cfg.image_gen.provider = Some(format!("{family}.{new}"));
+                vec!["image_gen.provider".into()]
+            } else {
+                Vec::new()
+            }
+        }
         ProviderCategory::Models => rewrite_model_provider_refs(cfg, family, old, new),
         ProviderCategory::Tts => rewrite_tts_provider_refs(cfg, family, old, new),
         ProviderCategory::Transcription => {
@@ -1187,6 +1238,15 @@ fn collect_provider_refs(
 ) {
     let target = format!("{family}.{alias}");
     match category {
+        ProviderCategory::ImageGen => {
+            if cfg.image_gen.provider.as_deref() == Some(target.as_str()) {
+                sites.push(RefSite::hard(
+                    "image_gen.provider".into(),
+                    ScrubAction::Refuse,
+                    &target,
+                ));
+            }
+        }
         ProviderCategory::Models => {
             if cfg.goal.verifier.model_provider.trim() == target {
                 let site = if cfg.goal.enabled {

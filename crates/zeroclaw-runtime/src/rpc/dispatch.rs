@@ -13322,95 +13322,42 @@ impl RpcDispatcher {
             is_channel_generation_map_path(&req.path),
             &old_config,
         )?;
-        // Provider model alias deletions must participate in the same
-        // prepare-commit-apply transaction as provider profile field edits so
-        // that active sessions' provider box, resolver, and config-generation
-        // snapshot stay on one coherent generation.
-        let provider_model_alias_kind =
-            zeroclaw_config::alias_refs::alias_kind_for_map_path(&req.path).filter(|k| {
-                matches!(
-                    k,
-                    zeroclaw_config::alias_refs::AliasKind::Provider {
-                        category: zeroclaw_config::alias_refs::ProviderCategory::Models,
-                        ..
-                    }
-                )
-            });
-
-        let delete_plain = |config: &mut Config| -> Result<bool, JsonRpcError> {
-            let deleted = config
-                .delete_map_key(&req.path, &req.key)
-                .map_err(|e| rpc_err(INVALID_PARAMS, e))?;
-            if deleted {
-                config.mark_dirty(&format!("{}.{}", req.path, req.key));
-            }
-            Ok(deleted)
+        use zeroclaw_config::alias_refs::{
+            AliasKind, ProviderCategory, alias_kind_for_map_path, delete_map_key_checked,
         };
-
+        // Model aliases and routes share the live-session refresh transaction.
+        let refresh_routes = touches_model_routes(&req.path)
+            || matches!(
+                alias_kind_for_map_path(&req.path),
+                Some(AliasKind::Provider {
+                    category: ProviderCategory::Models,
+                    ..
+                })
+            );
         let effects = RpcConfigCommitEffects {
             channel_generation: channel_generation_revocation,
             ..RpcConfigCommitEffects::default()
         };
-        let mut revision = None;
-        let deleted = if touches_model_routes(&req.path) {
-            let mut working = self.ctx.config.read().clone();
-            let deleted = delete_plain(&mut working)?;
-            if deleted {
-                revision = Some(
-                    Box::pin(self.commit_config_with_live_session_refresh(
-                        working,
-                        config_commit,
-                        &LiveSessionRefreshScope::ModelRoutes,
-                        effects,
-                    ))
-                    .await?,
-                );
-            }
-            deleted
-        } else if let Some(kind) = provider_model_alias_kind {
-            // Use delete_with_cascade so referrer fields are scrubbed and hard
-            // references refuse the delete, then run the live-session rebuild
-            // transactionally so sessions observe one consistent generation.
-            let mut working = self.ctx.config.read().clone();
-            let cascade = zeroclaw_config::alias_refs::delete_with_cascade(
-                &mut working,
-                &kind,
-                &req.key,
-                zeroclaw_config::alias_refs::CascadePolicy::RefuseOnHard,
+        let mut working = old_config;
+        let deleted = delete_map_key_checked(&mut working, &req.path, &req.key)
+            .map_err(|e| rpc_err(INVALID_PARAMS, e))?;
+        let revision = if !deleted {
+            None
+        } else if refresh_routes {
+            Some(
+                Box::pin(self.commit_config_with_live_session_refresh(
+                    working,
+                    config_commit,
+                    &LiveSessionRefreshScope::ModelRoutes,
+                    effects,
+                ))
+                .await?,
             )
-            .map_err(|e| rpc_err(INVALID_PARAMS, e.to_string()))?;
-            let deleted = cascade.deleted_entry.is_some();
-            if deleted {
-                for path in cascade.dirty_paths() {
-                    working.mark_dirty(&path);
-                }
-                // Scope on the new (post-delete) provider ref is moot — the
-                // alias is gone, so resolve_provider_ref returns None for every
-                // session whose provider ref matched it. Use ModelRoutes as the
-                // widest safe scope: it refreshes every session regardless of
-                // their provider ref, ensuring the deleted alias is never
-                // consulted again.
-                revision = Some(
-                    Box::pin(self.commit_config_with_live_session_refresh(
-                        working,
-                        config_commit,
-                        &LiveSessionRefreshScope::ModelRoutes,
-                        effects,
-                    ))
-                    .await?,
-                );
-            }
-            deleted
         } else {
-            let mut working = old_config;
-            let deleted = delete_plain(&mut working)?;
-            if deleted {
-                revision = Some(
-                    self.save_and_publish_config(config_commit, working, effects)
-                        .await?,
-                );
-            }
-            deleted
+            Some(
+                self.save_and_publish_config(config_commit, working, effects)
+                    .await?,
+            )
         };
         to_result(ConfigMapKeyDeleteResult {
             path: req.path,
@@ -41880,6 +41827,72 @@ mod tests {
         config.peer_groups.insert("crew".to_string(), group);
 
         config
+    }
+
+    #[tokio::test]
+    async fn image_provider_rpc_rename_and_delete_preserve_selected_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            config_path: tmp.path().join("config.toml"),
+            data_dir: tmp.path().join("data"),
+            ..Default::default()
+        };
+        config.image_gen.enabled = true;
+        config.image_gen.provider = Some("openai.local".into());
+        config.providers.image_gen.openai.insert(
+            "local".into(),
+            zeroclaw_config::schema::OpenAIImageProviderConfig {
+                model: "fixture".into(),
+                ..Default::default()
+            },
+        );
+        config.providers.image_gen.openai.insert(
+            "unused".into(),
+            zeroclaw_config::schema::OpenAIImageProviderConfig {
+                model: "spare".into(),
+                ..Default::default()
+            },
+        );
+        config.save().await.unwrap();
+        let path = "providers.image_gen.openai";
+        let check_disk = |has_spare: bool| {
+            let raw = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+            let saved: zeroclaw_config::schema::Config = toml::from_str(&raw).unwrap();
+            assert_eq!(saved.image_gen.provider.as_deref(), Some("openai.studio"));
+            assert_eq!(
+                saved.providers.image_gen.openai.contains_key("unused"),
+                has_spare
+            );
+            assert!(!saved.providers.image_gen.openai.contains_key("local"));
+            assert_eq!(
+                saved.resolve_image_gen_provider().unwrap().unwrap().model,
+                "fixture"
+            );
+        };
+        let dispatcher = make_config_set_test_dispatcher(config);
+        dispatcher
+            .handle_config_map_key_rename(&json!({
+                "path": path, "from": "local", "to": "studio"
+            }))
+            .await
+            .unwrap();
+        check_disk(true);
+        let err = dispatcher
+            .handle_config_map_key_delete(&json!({
+                "path": path, "key": "studio"
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, INVALID_PARAMS);
+        check_disk(true);
+        let result = dispatcher
+            .handle_config_map_key_delete(&json!({
+                "path": path, "key": "unused"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(result["deleted"], true);
+        check_disk(false);
     }
 
     #[tokio::test]

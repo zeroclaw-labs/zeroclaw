@@ -15383,6 +15383,7 @@ dependencies = [
  "mail-parser",
  "nanohtml2text",
  "parking_lot",
+ "png",
  "probe-rs",
  "rand 0.10.4",
  "rcgen",
