@@ -7,6 +7,7 @@
 
 # Keep the DISMISSED status marker literal when translating the surrounding text.
 tool-ask-user-result-dismissed = DISMISSED: the question was closed without a choice.
+tool-ask-user-timeout-secs-argument = 'timeout_secs' must be a non-negative whole number of seconds
 # Keep the DISMISSED status marker literal when translating the surrounding text.
 tool-escalate-result-dismissed = DISMISSED: the escalation was closed without a reply.
 
@@ -87,6 +88,7 @@ tool-escalate-to-human-error-send-failed-alerts-failed = Failed to send escalati
 tool-escalate-to-human-error-no-reply-origin-failed = Channel '{ $channel }' could not take the escalation ({ $error }), so it was sent to `[escalation] alert_channels` instead, and { $alerted } accepted it. Those channels cannot return a reply to this turn, so `wait_for_response` cannot be honored. The escalation has been delivered; do not send it again.
 tool-escalate-to-human-error-no-reply-undeliverable-origin = Channel '{ $channel }' cannot deliver an escalation message, so it was sent to `[escalation] alert_channels` instead, and { $delivered } accepted it. Those channels cannot return a reply to this turn, so `wait_for_response` cannot be honored. The escalation has been delivered; do not send it again.
 tool-escalate-to-human-note-delivered-via-alerts = Channel '{ $channel }' could not take the escalation; it was delivered to the configured alert channels instead.
+tool-escalate-to-human-timeout-secs-argument = 'timeout_secs' must be a non-negative whole number of seconds
 tool-escalate-to-human-note-no-alert-accepted = No configured `[escalation] alert_channels` accepted this alert; only the origin channel received it.
 
 tool-file-edit = Edit a file by replacing an exact string match with new content
