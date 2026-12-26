@@ -1883,6 +1883,9 @@ fn conversation_history_key_in_scope(
     if msg.channel == "zulip" {
         return zulip_history_key(msg, channel_scope);
     }
+    if msg.channel == "bluesky" {
+        return bluesky_history_key(msg, channel_scope);
+    }
     let thread_scope = match msg.thread_ts.as_deref() {
         // Matrix thread_ts is a delivery anchor, not a topic boundary: root
         // and follow-ups share one sender+room session unless the alias opted
@@ -1974,6 +1977,34 @@ fn zulip_history_key(msg: &zeroclaw_api::channel::ChannelMessage, channel_scope:
     );
     let digest = hex::encode(Sha256::digest(identity.as_bytes()));
     sanitize_session_key(&format!("{channel_scope}_conv_{digest}"))
+}
+
+/// History key for a Bluesky conversation.
+///
+/// The reply target is `uri|cid`, or `uri|cid|root_uri|root_cid` for a post
+/// inside a thread. Joined into the default key shape, two AT URIs and two
+/// CIDs push the session filename past the usual 255-byte limit, and every
+/// post has its own URI, so no two posts would ever share history anyway.
+/// Key on the thread root instead (the post's own URI when it starts the
+/// thread) plus the sender, hashed like [`zulip_history_key`]; delivery keeps
+/// using the full `reply_target`.
+fn bluesky_history_key(msg: &zeroclaw_api::channel::ChannelMessage, channel_scope: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut parts = msg.reply_target.split('|');
+    let uri = parts.next().unwrap_or_default();
+    let root = parts.nth(1).filter(|root| !root.is_empty()).unwrap_or(uri);
+    let sender = match msg.conversation_scope {
+        zeroclaw_api::channel::ChannelConversationScope::Sender => msg.sender.as_str(),
+        zeroclaw_api::channel::ChannelConversationScope::ReplyTarget => "",
+    };
+    let identity = format!(
+        "{}:{channel_scope}:{}:{root}:{}:{sender}",
+        channel_scope.len(),
+        root.len(),
+        sender.len()
+    );
+    let digest = hex::encode(Sha256::digest(identity.as_bytes()));
+    sanitize_session_key(&format!("{channel_scope}_thread_{digest}"))
 }
 
 /// History key with every channel's default thread semantics. Runtime paths
@@ -50166,6 +50197,61 @@ api_key = "other-key"
         assert_ne!(key, conversation_history_key(&msg("deploy/v1", "11")));
         assert_eq!(key, conversation_history_key(&msg("deploy/v1", "10")));
         assert!(key.starts_with("zulip_work_conv_"), "{key}");
+    }
+
+    #[test]
+    fn bluesky_thread_replies_share_one_bounded_history_key() {
+        let post =
+            |rkey: &str| format!("at://did:plc:abcdefghijklmnopqrstuvwx/app.bsky.feed.post/{rkey}");
+        let cid = |tag: &str| format!("bafyrei{tag}{}", "a".repeat(52 - tag.len()));
+        let msg = |uri: String, reply_target: String, sender: &str| {
+            zeroclaw_api::channel::ChannelMessage {
+                id: "bluesky_1".into(),
+                sender: sender.into(),
+                reply_target,
+                content: "hi".into(),
+                channel: "bluesky".into(),
+                channel_alias: Some("main".into()),
+                timestamp: 1,
+                thread_ts: Some(uri),
+                ..Default::default()
+            }
+        };
+        let reply = |rkey: &str, root: &str, sender: &str| {
+            let target = format!("{}|{}|{}|{}", post(rkey), cid(rkey), post(root), cid(root));
+            msg(post(rkey), target, sender)
+        };
+        let handle = "someone-with-a-long-handle.bsky.social";
+
+        let top = msg(
+            post("3lroot0000000"),
+            format!("{}|{}", post("3lroot0000000"), cid("3lroot0000000")),
+            handle,
+        );
+        let first = reply("3lreply111111", "3lroot0000000", handle);
+        let second = reply("3lreply222222", "3lroot0000000", handle);
+
+        let key = conversation_history_key(&first);
+        assert_eq!(key, sanitize_session_key(&key));
+        assert!(
+            format!("{key}.jsonl").len() <= 255,
+            "{} bytes: {key}",
+            key.len()
+        );
+        assert_eq!(key, conversation_history_key(&second));
+        assert_eq!(key, conversation_history_key(&top));
+        assert_ne!(
+            key,
+            conversation_history_key(&reply(
+                "3lreply111111",
+                "3lroot0000000",
+                "other.bsky.social"
+            ))
+        );
+        assert_ne!(
+            key,
+            conversation_history_key(&reply("3lreply111111", "3lroot9999999", handle))
+        );
     }
 
     #[test]
