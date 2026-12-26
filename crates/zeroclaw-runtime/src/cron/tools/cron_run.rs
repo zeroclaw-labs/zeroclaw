@@ -662,11 +662,12 @@ mod tests {
             .await
             .unwrap();
         assert!(!rejected.success);
-        assert!(
-            rejected
-                .error
-                .unwrap()
-                .contains("Goal Mode permits only synchronous foreground child execution.")
+        assert_eq!(
+            rejected.error.as_deref(),
+            Some(
+                crate::i18n::get_required_tool_string("tool-pipeline-goal-parallel-unavailable")
+                    .as_str()
+            )
         );
         assert!(
             cron::list_runs(&config, &agent_job.id, 10)

@@ -31059,7 +31059,9 @@ api_key = "anthropic-key"
         let marker = ChatMessage::user(breadcrumb_text());
         let assistant = ChatMessage::assistant("question");
         let answer = ChatMessage::user("answer");
-        let closure = ChatMessage::assistant("[Session interrupted — not continuing this request]");
+        let closure = ChatMessage::assistant(zeroclaw_runtime::i18n::get_required_cli_string(
+            "channel-runtime-interrupted-request",
+        ));
         let capped_tail = vec![assistant.clone(); MAX_CHANNEL_HISTORY];
         let mut capped = vec![marker.clone()];
         capped.extend(capped_tail.clone());

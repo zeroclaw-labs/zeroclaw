@@ -1340,9 +1340,8 @@ mod tests {
         serde_json::json!({"tool": "memory_store", "args": {"key": key, "content": content}})
     }
 
-    /// Once the session is pinned, a memory step run by
-    /// the pipeline lands on the owner's private plane, sequentially and in
-    /// parallel, never on the shared plane its captured tool was built over.
+    /// Allowed pipeline steps in a pinned session write only to the owner's
+    /// private plane. A parallel Goal pipeline writes to neither plane.
     #[tokio::test]
     async fn memory_steps_of_a_pinned_session_land_on_the_owners_plane() {
         use zeroclaw_api::memory_traits::PrincipalScope;
@@ -1365,7 +1364,7 @@ mod tests {
         for (parallel, goal, key) in [
             (false, false, "seq"),
             (true, false, "par"),
-            (true, true, "goal-par"),
+            (false, true, "goal-seq"),
         ] {
             let mut context = ToolExecutionContext::default();
             if goal {
@@ -1392,6 +1391,31 @@ mod tests {
                 .unwrap_or_else(|| panic!("the owner's plane holds the {key} step's row"));
             assert_eq!(owned.content, "P-MARKER");
         }
+
+        let rejected = pipeline
+            .execute_with_context(
+                serde_json::json!({
+                    "steps": [store_step("goal-par", "P-MARKER")], "parallel": true
+                }),
+                &ToolExecutionContext::default().with_goal_foreground(),
+            )
+            .await
+            .unwrap();
+        assert!(!rejected.success);
+        assert_eq!(
+            rejected.error,
+            Some(crate::i18n::get_required_tool_string(
+                "tool-pipeline-goal-parallel-unavailable"
+            ))
+        );
+        assert!(shared.get("goal-par").await.unwrap().is_none());
+        assert!(
+            shared
+                .get_for_principal(&alice, "goal-par")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// An unowned session never pins the route, and its pipeline keeps the
@@ -1415,7 +1439,7 @@ mod tests {
         let result = pipeline
             .execute_with_context(
                 serde_json::json!({
-                    "steps": [store_step("goal-par", "shared-row")], "parallel": true
+                    "steps": [store_step("goal-seq", "shared-row")], "parallel": false
                 }),
                 &ToolExecutionContext::default().with_goal_foreground(),
             )
@@ -1423,9 +1447,27 @@ mod tests {
             .unwrap();
         assert!(result.success, "{result:?}");
         assert_eq!(
-            shared.get("goal-par").await.unwrap().unwrap().content,
+            shared.get("goal-seq").await.unwrap().unwrap().content,
             "shared-row"
         );
+
+        let rejected = pipeline
+            .execute_with_context(
+                serde_json::json!({
+                    "steps": [store_step("goal-par", "shared-row")], "parallel": true
+                }),
+                &ToolExecutionContext::default().with_goal_foreground(),
+            )
+            .await
+            .unwrap();
+        assert!(!rejected.success);
+        assert_eq!(
+            rejected.error,
+            Some(crate::i18n::get_required_tool_string(
+                "tool-pipeline-goal-parallel-unavailable"
+            ))
+        );
+        assert!(shared.get("goal-par").await.unwrap().is_none());
     }
 
     fn echo_pipeline() -> PipelineTool {
