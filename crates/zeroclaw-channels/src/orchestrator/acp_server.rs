@@ -2616,7 +2616,6 @@ impl AcpServer {
         {
             return None;
         }
-        let session_arc = holder.sessions.lock().await.get(session_id).cloned()?;
         {
             let sessions = self.sessions.lock().await;
             let loading = self.loading_sessions.lock().await;
@@ -2624,9 +2623,16 @@ impl AcpServer {
                 return None;
             }
         }
-        if !self.transfer_session_claim(session_id, holder.owner_id) {
-            return None;
-        }
+        // Serialize the handoff with release_connection using the holder's
+        // map, without waiting for the running prompt's gate or session lock.
+        let session_arc = {
+            let sessions = holder.sessions.lock().await;
+            let live = sessions.get(session_id)?;
+            if !self.transfer_session_claim(session_id, holder.owner_id) {
+                return None;
+            }
+            Arc::clone(live)
+        };
         self.sessions
             .lock()
             .await
@@ -3820,10 +3826,12 @@ impl AcpServer {
         for session_id in session_ids {
             let finalize_gate = self.session_gate(&session_id);
             let finalize_guard = finalize_gate.lock().await;
-            let adopted = self.session_owned_by_other(&session_id);
-            let session_arc = {
+            // Adoption transfers the claim before releasing this map lock.
+            // Once removed, the entry cannot be adopted from this connection.
+            let (session_arc, adopted) = {
                 let mut sessions = self.sessions.lock().await;
-                sessions.remove(&session_id)
+                let live = sessions.remove(&session_id);
+                (live, self.session_owned_by_other(&session_id))
             };
             if let Some(session_arc) = session_arc
                 && !adopted
@@ -11937,6 +11945,60 @@ mod tests {
             !owner.has_gateway_session(&session_id).await,
             "connection release must run after the accepted prompt finishes"
         );
+    }
+
+    #[tokio::test]
+    async fn reconnect_keeps_replacement_channel_during_disconnect() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let replacement = shared_lifecycle_server(make_test_config(cwd.path()), store, domain);
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        owner.mark_disconnected();
+
+        // Let cleanup snapshot its sessions, then park it behind the prompt gate.
+        let gate = owner.session_gate(&session_id);
+        let prompt = gate.lock().await;
+        let mut cleanup = std::pin::pin!(owner.release_connection());
+        assert!(futures_util::poll!(&mut cleanup).is_pending());
+
+        // Queue adoption first on the holder's map. Cleanup can now pass the
+        // gate, but cannot remove the entry until adoption has seen it.
+        let sessions = owner.sessions.lock().await;
+        let live = Arc::clone(&sessions[&session_id]);
+        let mut adopt =
+            std::pin::pin!(replacement.try_adopt_disconnected_session(&owner, &session_id));
+        assert!(futures_util::poll!(&mut adopt).is_pending());
+        drop(prompt);
+        assert!(futures_util::poll!(&mut cleanup).is_pending());
+        drop(sessions);
+
+        tokio::time::timeout(Duration::from_secs(5), adopt)
+            .await
+            .expect("adoption must not wait for the gate held by cleanup")
+            .expect("the reconnect wins the handoff");
+        let handles = live.session.lock().await.agent.channel_handles().clone();
+        let adopted = handles.get_channel("acp").expect("replacement channel");
+        cleanup.await;
+        let remaining = handles
+            .get_channel("acp")
+            .expect("cleanup removed the replacement channel");
+        assert!(Arc::ptr_eq(&adopted, &remaining));
     }
 
     #[tokio::test]
