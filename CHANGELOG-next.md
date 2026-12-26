@@ -29,7 +29,7 @@ Plus trusted Telegram groups and topics, Antigravity CLI, eight new model and se
 - **Tighter checks on tools and unattended work.**
   - Shell commands now apply the workspace path check to arguments containing `://` ([GHSA-c465-588p-7gpc](https://github.com/zeroclaw-labs/zeroclaw/security/advisories/GHSA-c465-588p-7gpc)).
   - Cron jobs, heartbeats and sub-agents follow the risk profile's approvals (#12809, closes #10968), MCP tool arguments go through the file policy (#12800, closes #12799), and `/webhook/gmail` refuses requests without its secret (#12792).
-  - WebAssembly plugins run on Wasmtime 48.0.11, which addresses 17 advisories, two of them critical (#13066).
+  - WebAssembly plugins run on Wasmtime 48.0.12, which addresses RUSTSEC-2026-0691, RUSTSEC-2026-0692, and RUSTSEC-2026-0693. The earlier 48.0.11 update covered 17 advisories, two of them critical (#13066).
 - **More sign-in options for OIDC deployments.**
   - `[oidc.<alias>]` can request extra scopes for people (`scopes`) and for services (`service_scopes`) (#12497).
   - Okta and Microsoft Entra ID deployments can configure custom claim names and accept untyped access tokens under strict audience rules (#12498). See [Known issues](#known-issues) for testing limits.
@@ -119,7 +119,8 @@ Plus trusted Telegram groups and topics, Antigravity CLI, eight new model and se
 
 - **Shell path checks now cover arguments containing `://`.** The shell tool applies workspace and forbidden-path checks to those arguments. See [GHSA-c465-588p-7gpc](https://github.com/zeroclaw-labs/zeroclaw/security/advisories/GHSA-c465-588p-7gpc).
 - **Dependency advisories**
-  - Wasmtime 48.0.11 addresses 17 advisories, including two critical ones (#13066). The earlier 48.0.9 and 48.0.10 updates covered RUSTSEC-2026-0566 through -0573 and RUSTSEC-2026-0587 (#12577, #12610). Rebuild precompiled `.cwasm` components for 48.0.11. The `.wasm` format is unchanged.
+  - Wasmtime 48.0.12 addresses RUSTSEC-2026-0691, RUSTSEC-2026-0692, and RUSTSEC-2026-0693. The earlier 48.0.11 update covered 17 advisories, including two critical ones (#13066). The 48.0.9 and 48.0.10 updates covered RUSTSEC-2026-0566 through -0573 and RUSTSEC-2026-0587 (#12577, #12610). Rebuild precompiled `.cwasm` components for 48.0.12. The `.wasm` format is unchanged.
+  - Matrix SDK 0.20.1 addresses RUSTSEC-2026-0699 through RUSTSEC-2026-0704.
   - `serde_json` 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650. The second let crafted JSON overflow the stack while parsing (#13126).
   - `lettre` 0.11.26 for RUSTSEC-2026-0665 to -0669, two of which allowed header and SMTP command injection in the email channel (#13237), after 0.11.24 for RUSTSEC-2026-0560 to -0565 (#12552, #12565).
   - `curve25519-dalek` 5.1.0 for RUSTSEC-2026-0620, used by Matrix and WhatsApp Web (#12811).
@@ -385,7 +386,7 @@ The config file still uses `schema_version = 4`. Review retired settings before 
   - Run `docker compose exec zeroclaw zeroclaw gateway get-paircode` and exchange the code at `/pair`.
 - **The Windows `setup.bat` verifies the release checksum and no longer falls back to a source build automatically** (#12166).
   - Keep `setup.bat` and `scripts/install_windows_prebuilt.ps1` together from the same checkout. Choose `--dist` explicitly to build from source.
-- **Runtime-only builds have stricter requirements for precompiled `.cwasm` plugins** (#12789, #13066). Components must match Wasmtime 48.0.11 and carry a signature from a trusted native builder. The config file cannot set those trust keys yet.
+- **Runtime-only builds have stricter requirements for precompiled `.cwasm` plugins** (#12789, #13066). Components must match Wasmtime 48.0.12 and carry a signature from a trusted native builder. The config file cannot set those trust keys yet.
   - Use a build with `plugins-wasm-cranelift` to run registry `.wasm` plugins. The 32-bit ARM and experimental Android archives omit that feature.
 - **`agent-browser` actions time out after 60 seconds by default** (#10210).
   - Increase `browser.timeout_secs` if an action legitimately takes longer.
