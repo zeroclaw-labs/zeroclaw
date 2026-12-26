@@ -42,7 +42,7 @@ impl EngineSession {
                 let previous=page.events.iter().find_map(|event|match &event.body.data {
                     EventData::FileUsed {representation_ref,..}=>Some(representation_ref),_=>None
                 }).ok_or_else(||SessionError::StoreUnhealthy("file receipt missing rendition".into()))?;
-                if previous.codec != file.representation.codec {
+                if previous.expected_codec != file.representation.expected_codec {
                     return Err(SessionError::InvalidAdmission("file rendition retry conflict".into()));
                 }
                 let PayloadRead::Present(recorded)=owner.store.read_payload(&previous.payload_id)? else {
@@ -608,6 +608,7 @@ impl EngineSession {
                 parts: vec![RecordedContentPart::Text {
                     text_ref: StoredPayloadRef::from(&leaf),
                 }],
+                reasoning_ref: None,
             },
         )?;
         let (control, mut payloads) = self.control_input(serde_json::json!({"command":"append_assistant", "content_ref":StoredPayloadRef::from(&content)}))?;

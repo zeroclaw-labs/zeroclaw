@@ -314,6 +314,8 @@ mod tests {
                 success: Some(true),
                 content: "/tmp/listed-image.png".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             ChatMessage::user(genuine.clone()),
         ];

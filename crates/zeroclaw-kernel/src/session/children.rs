@@ -1,4 +1,5 @@
-//! Child execution records form a family of independently serialized streams.
+//! Child execution records form a logical lineage of independently serialized
+//! streams.
 //! The existing child engine and TaskRegistry retain execution and task duties.
 use super::engine::{EngineSession, EngineSessionAuthority};
 use super::*;
@@ -140,7 +141,7 @@ impl SessionCoordinator {
             }
             let proof = verifier
                 .verify_stream_loss(&request.stream_id, &owner.store.head(&request.stream_id)?)?;
-            if proof.codec != "session.evidence/v1" {
+            if proof.expected_codec != "session.evidence/v1" {
                 return Err(SessionError::InvalidAdmission(
                     "child recovery requires ownership proof".into(),
                 ));

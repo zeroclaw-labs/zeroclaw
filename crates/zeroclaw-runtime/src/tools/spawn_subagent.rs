@@ -412,7 +412,7 @@ impl Tool for SpawnSubagentTool {
         let timeout_secs = resolve_subagent_timeout_secs(&config, &self.parent_alias);
         let engine = Box::pin(scope!(
             agent_alias: parent_alias,
-            session_key: run_id,
+            session_id: run_id,
             =>
             async {
                 match bound {

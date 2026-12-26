@@ -650,7 +650,7 @@ pub fn filter_by_allowed_tools(
 
 // Re-export from zeroclaw-types for backwards compatibility.
 pub use crate::agent::turn::elicitation::{TurnHintScope, prescan_inbound_for_elicitation};
-pub use zeroclaw_api::TOOL_LOOP_SESSION_KEY;
+pub use zeroclaw_api::TOOL_LOOP_SESSION_ID;
 pub use zeroclaw_api::TOOL_LOOP_THREAD_ID;
 
 // Re-export tool call parsing from the standalone parser crate.
@@ -673,20 +673,20 @@ where
     TOOL_LOOP_THREAD_ID.scope(thread_id, future).await
 }
 
-/// Run a future with the session key in task-local storage and log attribution.
+/// Run a future with the session ID in task-local storage and log attribution.
 /// The scope wraps the entire agent turn, so all tools invoked during
-/// the turn (including nested calls) see the same session key.
+/// the turn (including nested calls) see the same session ID.
 /// SessionsCurrentTool reads this to identify the active session.
-pub async fn scope_session_key<F>(session_key: Option<String>, future: F) -> F::Output
+pub async fn scope_session_id<F>(session_id: Option<String>, future: F) -> F::Output
 where
     F: std::future::Future,
 {
-    match session_key {
-        Some(key) => {
-            let future = ::zeroclaw_log::scope!(session_key: key.as_str() => future);
-            TOOL_LOOP_SESSION_KEY.scope(Some(key), future).await
+    match session_id {
+        Some(id) => {
+            let future = ::zeroclaw_log::scope!(session_id: id.as_str() => future);
+            TOOL_LOOP_SESSION_ID.scope(Some(id), future).await
         }
-        None => TOOL_LOOP_SESSION_KEY.scope(None, future).await,
+        None => TOOL_LOOP_SESSION_ID.scope(None, future).await,
     }
 }
 
@@ -5472,6 +5472,8 @@ mod tests {
                 success: Some(true),
                 content: big,
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             },
         )];
         let est = estimate_history_tokens(&history);
@@ -8068,7 +8070,8 @@ mod tests {
                         kind: zeroclaw_api::media::AttachmentKind::Image,
                         target: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".into(),
                     }],
-                },
+
+                    session_prompt_tool_result: false,},
             ),
         ];
         let tools_registry =
@@ -17540,6 +17543,8 @@ Let me check the result."#;
                     content: (format!("result {index}")).to_string(),
                     success: Some(true),
                     attachments: Vec::new(),
+
+                    session_prompt_tool_result: false,
                 },
             ));
         }
@@ -20477,6 +20482,8 @@ Let me check the result."#;
                 success: Some(true),
                 content: "ok".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ]
     }
@@ -21431,6 +21438,8 @@ Let me check the result."#;
                 success: Some(true),
                 content: "ok".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
 
@@ -22965,7 +22974,7 @@ Let me check the result."#;
             }
         }
 
-        async fn run_session(session_key: &str, turn_id: &str, hooks: &HookRunner) {
+        async fn run_session(session_id: &str, turn_id: &str, hooks: &HookRunner) {
             let invocations = Arc::new(AtomicUsize::new(0));
             let model_provider = ScriptedModelProvider::from_text_responses(vec![
                 r#"<tool_call>
@@ -22978,8 +22987,8 @@ Let me check the result."#;
                     CountingTool::new("count_tool", Arc::clone(&invocations)),
                 )]);
             let mut history = vec![ChatMessage::system("test"), ChatMessage::user("hello")];
-            let result = scope_session_key(
-                Some(session_key.to_string()),
+            let result = scope_session_id(
+                Some(session_id.to_string()),
                 run_tool_call_loop(ToolLoop {
                     parent_agent_alias: None,
                     served_route_sink: None,
@@ -23054,7 +23063,7 @@ Let me check the result."#;
                         .collect();
                     assert_eq!(events.len(), 2, "both iterations must emit {message}");
                     for event in events {
-                        assert_eq!(event["zeroclaw"]["session_key"].as_str(), Some(session));
+                        assert_eq!(event["zeroclaw"]["session_id"].as_str(), Some(session));
                     }
                 }
             }

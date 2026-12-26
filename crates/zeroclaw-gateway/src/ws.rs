@@ -699,8 +699,6 @@ async fn handle_socket(
 
     // Resolve session ID: use provided or generate a new UUID
     let session_id = session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    // Persistence, execution and cancellation use one canonical session id.
-    let session_key = session_id.clone();
     // Match the sanitized form persisted by memory backend migrations.
     let mut memory_session_id = zeroclaw_api::session_keys::sanitize_session_key(&session_id);
 
@@ -731,7 +729,7 @@ async fn handle_socket(
     if state.native_sessions.is_some() {
         let restored = async {
             if let Some(native) =
-                crate::session_history::query(&state, &session_key, auth_subject.as_deref()).await?
+                crate::session_history::query(&state, &session_id, auth_subject.as_deref()).await?
             {
                 let summary = native.query.summary(native.stream).await?;
                 message_count = summary.message_count;
@@ -925,7 +923,7 @@ async fn handle_socket(
         };
     let native = match crate::session_history::open(
         &state,
-        &session_key,
+        &session_id,
         &agent_alias,
         auth_subject.as_deref(),
     )
@@ -999,7 +997,7 @@ async fn handle_socket(
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
-                ::serde_json::json!({"channels": channel_names, "session": session_key})
+                ::serde_json::json!({"channels": channel_names, "session": session_id})
             ),
             "Seeded {} channel(s) into dashboard agent session",
         );
@@ -1046,7 +1044,7 @@ async fn handle_socket(
                         };
                         if let Some(_turn_lease) = turn_lease {
                             let acquired =
-                                match acquire_turn_permit(&state, &session_key, &mut session_watch)
+                                match acquire_turn_permit(&state, &session_id, &mut session_watch)
                                     .await
                                 {
                                     Ok(acquired) => acquired,
@@ -1097,7 +1095,6 @@ async fn handle_socket(
                                 &mut ping_interval,
                                 &ws_memory,
                                 &content,
-                                &session_key,
                                 &session_id,
                                 auth_subject.as_deref(),
                                 native.clone(),
@@ -1316,7 +1313,7 @@ async fn handle_socket(
 
                 // Acquire session lock to serialize concurrent turns
                 let acquired =
-                    match acquire_turn_permit(&state, &session_key, &mut session_watch).await {
+                    match acquire_turn_permit(&state, &session_id, &mut session_watch).await {
                         Ok(acquired) => acquired,
                         Err(code) => {
                             close_with(&mut sender, &mut receiver, code, "dashboard session ended")
@@ -1362,7 +1359,6 @@ async fn handle_socket(
                     &ws_memory,
 
                     &content,
-                    &session_key,
                     &session_id,
                     auth_subject.as_deref(),
                     native.clone(),
@@ -1455,7 +1451,7 @@ async fn handle_socket(
 /// code to close the socket with.
 async fn acquire_turn_permit(
     state: &AppState,
-    session_key: &str,
+    session_id: &str,
     session_watch: &mut Option<crate::dashboard_session::SessionWatch>,
 ) -> Result<Result<crate::session_queue::SessionGuard, crate::session_queue::SessionQueueError>, u16>
 {
@@ -1464,7 +1460,7 @@ async fn acquire_turn_permit(
         code = crate::dashboard_session::session_lost(&mut *session_watch, state) => {
             return Err(code);
         }
-        acquired = state.session_queue.acquire(session_key) => acquired,
+        acquired = state.session_queue.acquire(session_id) => acquired,
     };
     if acquired.is_ok() {
         crate::dashboard_session::session_admits_now(session_watch, state).await?;
@@ -1556,13 +1552,13 @@ fn classify_client_frame(frame: Option<Result<Message, axum::Error>>) -> ClientF
 /// oneshot: with nobody attached to answer, the approval channel resolves each
 /// as an unreachable-operator deny immediately instead of after the prompt
 /// timeout. The turn itself keeps running.
-fn detach_mid_turn(session_key: &str, turn_id: &str, pending_approvals: &PendingApprovals) {
+fn detach_mid_turn(session_id: &str, turn_id: &str, pending_approvals: &PendingApprovals) {
     let parked: Vec<_> = pending_approvals.lock().drain().collect();
     ::zeroclaw_log::record!(
         INFO,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
             ::serde_json::json!({
-                "session_id": session_key,
+                "session_id": session_id,
                 "trace_id": turn_id,
                 "parked_approvals": parked.len(),
             })
@@ -1774,7 +1770,6 @@ async fn process_chat_message(
     ping_interval: &mut Option<tokio::time::Interval>,
     ws_memory: &Option<Arc<dyn zeroclaw_memory::Memory>>,
     content: &zeroclaw_api::model_provider::ChatMessage,
-    session_key: &str,
     session_id: &str,
     // Transport-authenticated approval subject (paired-token hash), threaded so a
     // mid-turn SOP approval frame carries the same identity as the top-level path.
@@ -1788,7 +1783,7 @@ async fn process_chat_message(
 
     let native = match crate::session_history::open(
         state,
-        session_key,
+        session_id,
         &agent.attribution_fields().0,
         auth_subject,
     )
@@ -1810,7 +1805,7 @@ async fn process_chat_message(
     if let Some(port) = &native {
         if let Err(error) = crate::session_history::recover_pending(
             state,
-            session_key,
+            session_id,
             port,
             agent,
             &crate::session_history::IngressProof::Paired {
@@ -1869,7 +1864,7 @@ async fn process_chat_message(
         tokio::sync::mpsc::channel::<zeroclaw_runtime::agent::SteeringInput>(32);
 
     let content_owned = content.clone();
-    let session_key_owned = session_key.to_string();
+    let session_id_owned = session_id.to_string();
     // The shared Agent turn boundary owns safeguard attribution and returns it
     // alongside the undecorated transcript. This transport only renders the
     // typed result as a standalone WS frame.
@@ -1904,14 +1899,14 @@ async fn process_chat_message(
         let span = ::zeroclaw_log::info_span!(
             target: "zeroclaw_log_internal_scope",
             "zeroclaw_scope",
-            session_key = %session_key_owned,
+            session_id = %session_id_owned,
             agent_alias = %turn_alias,
             model_provider = %turn_provider,
             model = %turn_model,
             channel = WS_CHANNEL_KEY,
         );
-        zeroclaw_runtime::agent::loop_::scope_session_key(
-            Some(session_key_owned.clone()),
+        zeroclaw_runtime::agent::loop_::scope_session_id(
+            Some(session_id_owned.clone()),
             zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
                 turn_usage.clone(),
                 zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
@@ -2017,12 +2012,12 @@ async fn process_chat_message(
                 match send_unless_lost(&mut *sender, $message, &mut *session, state).await {
                     Sent::Delivered => {}
                     Sent::PeerGone => {
-                        detach_mid_turn(session_key, &turn_id, pending_approvals);
+                        detach_mid_turn(session_id, &turn_id, pending_approvals);
                         *session = None;
                         client_gone = true;
                     }
                     Sent::SessionLost(code) => {
-                        detach_mid_turn(session_key, &turn_id, pending_approvals);
+                        detach_mid_turn(session_id, &turn_id, pending_approvals);
                         *session = None;
                         close_with(
                             &mut *sender,
@@ -2053,7 +2048,7 @@ async fn process_chat_message(
                             // finishes, and is treated as a viewer that left. Ahead of
                             // the client arm so buffered input cannot win the race.
                             code = crate::dashboard_session::session_lost(&mut *session, state), if !client_gone => {
-                                detach_mid_turn(session_key, &turn_id, pending_approvals);
+                                detach_mid_turn(session_id, &turn_id, pending_approvals);
                                 *session = None;
                                 close_with(&mut *sender, &mut *receiver, code, "dashboard session ended").await;
                                 client_gone = true;
@@ -2067,7 +2062,7 @@ async fn process_chat_message(
                                     }
                                     ClientFrame::Ignore => continue,
                                     ClientFrame::Gone => {
-                                        detach_mid_turn(session_key, &turn_id, pending_approvals);
+                                        detach_mid_turn(session_id, &turn_id, pending_approvals);
                                         *session = None;
                                         client_gone = true;
                                         continue;
@@ -2076,7 +2071,7 @@ async fn process_chat_message(
                                 if let Err(code) =
                                     crate::dashboard_session::session_admits_now(&mut *session, state).await
                                 {
-                                    detach_mid_turn(session_key, &turn_id, pending_approvals);
+                                    detach_mid_turn(session_id, &turn_id, pending_approvals);
                                     *session = None;
                                     close_with(&mut *sender, &mut *receiver, code, "dashboard session ended").await;
                                     client_gone = true;
@@ -2141,7 +2136,7 @@ async fn process_chat_message(
                                                     "approval rejection audit failed"
                                                 );
                                                 cancel_token.cancel();
-                                                detach_mid_turn(session_key, &turn_id, pending_approvals);
+                                                detach_mid_turn(session_id, &turn_id, pending_approvals);
                                                 client_gone = true;
                                                 continue;
                                             }
@@ -2170,7 +2165,7 @@ async fn process_chat_message(
                                                 "approval rejection audit failed"
                                             );
                                             cancel_token.cancel();
-                                            detach_mid_turn(session_key, &turn_id, pending_approvals);
+                                            detach_mid_turn(session_id, &turn_id, pending_approvals);
                                             client_gone = true;
                                             continue;
                                         }
@@ -2344,8 +2339,7 @@ async fn process_chat_message(
         let aborted = serde_json::json!({ "type": "aborted" });
         if !client_gone {
             if let Err(error) =
-                send_terminal_ws_frame(sender, &aborted, native_delivery.as_ref(), session_key)
-                    .await
+                send_terminal_ws_frame(sender, &aborted, native_delivery.as_ref(), session_id).await
             {
                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                     .with_attrs(serde_json::json!({"error":zeroclaw_runtime::agent::Agent::session_execution_diagnostic(&error)})), "websocket_terminal_delivery_unresolved");
@@ -2375,7 +2369,7 @@ async fn process_chat_message(
                     "model_provider": &provider_label,
                     "model": cancel_model,
                     "provider_ref": cancel_provider_ref,
-                    "session_id": session_key,
+                    "session_id": session_id,
                     "reason": "interrupted by user",
                     "cancelled": true,
                     "trace_id": turn_id,
@@ -2515,7 +2509,7 @@ async fn process_chat_message(
                     break;
                 }
                 let sent =
-                    send_terminal_ws_frame(sender, &frame, native_delivery.as_ref(), session_key)
+                    send_terminal_ws_frame(sender, &frame, native_delivery.as_ref(), session_id)
                         .await;
                 if let Err(error) = sent {
                     ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -2542,7 +2536,7 @@ async fn process_chat_message(
                         "model_provider": &provider_label,
                         "model": effective_model,
                         "provider_ref": provider_ref_full,
-                        "session_id": session_key,
+                        "session_id": session_id,
                         "input_tokens": usage_fold.total_input_tokens,
                         "output_tokens": usage_fold.total_output_tokens,
                         "tokens_used": total_tokens,
@@ -2570,8 +2564,7 @@ async fn process_chat_message(
             );
             if !client_gone {
                 if let Err(error) =
-                    send_terminal_ws_frame(sender, &err, native_delivery.as_ref(), session_key)
-                        .await
+                    send_terminal_ws_frame(sender, &err, native_delivery.as_ref(), session_id).await
                 {
                     ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                         .with_attrs(serde_json::json!({"error":zeroclaw_runtime::agent::Agent::session_execution_diagnostic(&error)})), "websocket_terminal_delivery_unresolved");
@@ -2595,7 +2588,7 @@ async fn process_chat_message(
                     .with_attrs(::serde_json::json!({
                         "model_provider": provider_label,
                         "model": turn_model,
-                        "session_id": session_key,
+                        "session_id": session_id,
                         "error": zeroclaw_providers::sanitize_api_error(&e.error.to_string()),
                         "error_code": err["code"],
                         "trace_id": turn_id,
@@ -2641,7 +2634,7 @@ async fn send_terminal_ws_frame(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     frame: &serde_json::Value,
     delivery: Option<&crate::session_history::DeliveryCoordinate>,
-    session_key: &str,
+    session_id: &str,
 ) -> anyhow::Result<()> {
     let content = frame.to_string();
     let effect = async {
@@ -2653,7 +2646,7 @@ async fn send_terminal_ws_frame(
             delivery
                 .observe(
                     "websocket",
-                    session_key,
+                    session_id,
                     &content,
                     "local_websocket_write",
                     effect,
@@ -3591,24 +3584,23 @@ data: {\"type\":\"message_stop\"}\n\n",
 
         /// A live turn holds its abort token for the session for its whole
         /// duration; that is what `POST /api/sessions/{id}/abort` cancels.
-        fn has_live_turn(&self, session_key: &str) -> bool {
+        fn has_live_turn(&self, session_id: &str) -> bool {
             self.state
                 .cancel_tokens
                 .lock()
                 .expect("cancel_tokens lock")
-                .contains_key(session_key)
+                .contains_key(session_id)
         }
 
-        async fn transcript(&self, session_key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
+        async fn transcript(&self, session_id: &str) -> Vec<zeroclaw_providers::ChatMessage> {
             let subject = self
                 .state
                 .pairing
                 .authenticate_and_hash("zc_fixture_history_reader");
-            let native =
-                crate::session_history::query(&self.state, session_key, subject.as_deref())
-                    .await
-                    .expect("history")
-                    .expect("session");
+            let native = crate::session_history::query(&self.state, session_id, subject.as_deref())
+                .await
+                .expect("history")
+                .expect("session");
             native
                 .query
                 .messages(native.stream)
@@ -3626,15 +3618,14 @@ data: {\"type\":\"message_stop\"}\n\n",
                 })
                 .collect()
         }
-        async fn session_state(&self, session_key: &str) -> Option<String> {
+        async fn session_state(&self, session_id: &str) -> Option<String> {
             let subject = self
                 .state
                 .pairing
                 .authenticate_and_hash("zc_fixture_history_reader");
-            let native =
-                crate::session_history::query(&self.state, session_key, subject.as_deref())
-                    .await
-                    .expect("history")?;
+            let native = crate::session_history::query(&self.state, session_id, subject.as_deref())
+                .await
+                .expect("history")?;
             let summary = native.query.summary(native.stream).await.expect("summary");
             Some(if summary.running { "running" } else { "idle" }.into())
         }
@@ -3646,9 +3637,9 @@ data: {\"type\":\"message_stop\"}\n\n",
 
         /// Wait until the gateway has finished the turn: the abort token is
         /// gone and the persisted session state has settled back to `idle`.
-        async fn wait_for_turn_to_settle(&self, session_key: &str) {
+        async fn wait_for_turn_to_settle(&self, session_id: &str) {
             tokio::time::timeout(Duration::from_secs(10), async {
-                while self.has_live_turn(session_key) {
+                while self.has_live_turn(session_id) {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             })
@@ -4091,12 +4082,12 @@ data: {\"type\":\"message_stop\"}\n\n",
         let mut fixture = ParkedTurnFixture::spawn_signed_in(&idp.uri()).await;
         let (cookie, csrf) = fixture.sign_in(3600).await;
         let session_id = "signin-signout-mid-turn";
-        let session_key = session_id.to_owned();
+        let session_id = session_id.to_owned();
         let (mut client, _) = fixture.connect_signed_in(session_id, &cookie).await;
         fixture
             .start_parked_turn(&mut client, "hold this turn")
             .await;
-        assert!(fixture.has_live_turn(&session_key), "the turn is in flight");
+        assert!(fixture.has_live_turn(&session_id), "the turn is in flight");
 
         let status = crate::dashboard_session::test_support::sign_out_over_http(
             fixture.gateway_addr,
@@ -4128,11 +4119,11 @@ data: {\"type\":\"message_stop\"}\n\n",
             "the socket closes as soon as the session ends"
         );
         assert!(
-            fixture.has_live_turn(&session_key),
+            fixture.has_live_turn(&session_id),
             "closing the socket does not cancel the admitted turn"
         );
         fixture.release_next();
-        fixture.wait_for_turn_to_settle(&session_key).await;
+        fixture.wait_for_turn_to_settle(&session_id).await;
         let followed_up = fixture.request_seen.try_recv().is_ok();
         assert!(
             !followed_up,
@@ -4154,7 +4145,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         let mut fixture = ParkedTurnFixture::spawn_signed_in(&idp.uri()).await;
         let (cookie, _) = fixture.sign_in(2).await;
         let session_id = "signin-expiry-mid-turn";
-        let session_key = session_id.to_owned();
+        let session_id = session_id.to_owned();
         let (mut client, _) = fixture.connect_signed_in(session_id, &cookie).await;
         fixture
             .start_parked_turn(&mut client, "hold this turn")
@@ -4170,9 +4161,9 @@ data: {\"type\":\"message_stop\"}\n\n",
             Some(4401),
             "the socket closes when the session expires, mid-turn"
         );
-        assert!(fixture.has_live_turn(&session_key));
+        assert!(fixture.has_live_turn(&session_id));
         fixture.release_next();
-        fixture.wait_for_turn_to_settle(&session_key).await;
+        fixture.wait_for_turn_to_settle(&session_id).await;
         fixture.shutdown();
     }
 
@@ -4191,7 +4182,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         let mut fixture = ParkedTurnFixture::spawn_signed_in(&idp.uri()).await;
         let (cookie, _) = fixture.sign_in(3600).await;
         let session_id = "signin-admin-removed-mid-turn";
-        let session_key = session_id.to_owned();
+        let session_id = session_id.to_owned();
         let (mut client, _) = fixture.connect_signed_in(session_id, &cookie).await;
         fixture
             .start_parked_turn(&mut client, "hold this turn")
@@ -4214,7 +4205,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             "the socket closes once its account loses the access it needs"
         );
         fixture.release_next();
-        fixture.wait_for_turn_to_settle(&session_key).await;
+        fixture.wait_for_turn_to_settle(&session_id).await;
         let followed_up = fixture.request_seen.try_recv().is_ok();
         assert!(
             !followed_up,
@@ -4291,7 +4282,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         fixture.script_tool_call(1, "file_read", serde_json::json!({"path": "note.txt"}));
         let (cookie, csrf) = fixture.sign_in(3600).await;
         let session_id = "signin-approval-after-signout";
-        let session_key = session_id.to_owned();
+        let session_id = session_id.to_owned();
         let (mut client, _) = fixture.connect_signed_in(session_id, &cookie).await;
         fixture
             .start_parked_turn(&mut client, "read the note")
@@ -4332,7 +4323,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         );
 
         fixture
-            .assert_revoked_turn_settles(&session_key, "steer after sign-out")
+            .assert_revoked_turn_settles(&session_id, "steer after sign-out")
             .await;
         fixture.shutdown();
     }
@@ -4350,7 +4341,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         let mut fixture = ParkedTurnFixture::spawn_signed_in(&idp.uri()).await;
         let (cookie, csrf) = fixture.sign_in(3600).await;
         let session_id = "signin-permit-wait";
-        let session_key = session_id.to_owned();
+        let session_id = session_id.to_owned();
         // A first viewer's turn holds the session's permit and runs on after
         // the viewer leaves.
         let (mut first, _) = fixture.connect_signed_in(session_id, &cookie).await;
@@ -4381,7 +4372,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             "a socket waiting for the permit closes when the session ends"
         );
         fixture.release_next();
-        fixture.wait_for_turn_to_settle(&session_key).await;
+        fixture.wait_for_turn_to_settle(&session_id).await;
         let started = tokio::time::timeout(Duration::from_millis(500), fixture.request_seen.recv())
             .await
             .is_ok();
@@ -4480,7 +4471,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             SlowCheckEnd::Expiry => "signin-slow-check-expiry",
             SlowCheckEnd::GenerationStop => "signin-slow-check-stop",
         };
-        let session_key = session_id.to_owned();
+        let session_id = session_id.to_owned();
         let (mut client, _) = fixture.connect_signed_in(session_id, &cookie).await;
         fixture
             .start_parked_turn(&mut client, "read the note")
@@ -4532,7 +4523,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         );
 
         fixture
-            .assert_revoked_turn_settles(&session_key, "steer after the end")
+            .assert_revoked_turn_settles(&session_id, "steer after the end")
             .await;
         fixture.shutdown();
     }
@@ -4579,7 +4570,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         let dashboard = Arc::clone(&fixture.signed_in().dashboard);
         let baseline = Arc::strong_count(&dashboard);
         let session_id = "signin-release-watch";
-        let session_key = session_id.to_owned();
+        let session_id = session_id.to_owned();
         let (mut client, _) = fixture.connect_signed_in(session_id, &cookie).await;
         fixture
             .start_parked_turn(&mut client, "hold this turn")
@@ -4610,7 +4601,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         .await
         .is_ok();
         assert!(
-            fixture.has_live_turn(&session_key),
+            fixture.has_live_turn(&session_id),
             "the turn is still running unattended"
         );
         assert!(
@@ -4619,7 +4610,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             Arc::strong_count(&dashboard)
         );
         fixture.release_next();
-        fixture.wait_for_turn_to_settle(&session_key).await;
+        fixture.wait_for_turn_to_settle(&session_id).await;
         fixture.shutdown();
     }
 
@@ -4643,7 +4634,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         let dashboard = Arc::clone(&fixture.signed_in().dashboard);
         let baseline = Arc::strong_count(&dashboard);
         let session_id = "signin-stalled-viewer";
-        let session_key = session_id.to_owned();
+        let session_id = session_id.to_owned();
         let (mut client, _) = fixture.connect_signed_in(session_id, &cookie).await;
         fixture.start_parked_turn(&mut client, "write a lot").await;
         // From here on the viewer reads nothing.
@@ -4669,7 +4660,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         .await
         .is_ok();
         assert!(
-            fixture.has_live_turn(&session_key),
+            fixture.has_live_turn(&session_id),
             "the turn is still running"
         );
         assert!(
@@ -4895,19 +4886,19 @@ data: {\"type\":\"message_stop\"}\n\n",
     async fn native_websocket_disconnect_preserves_turn_and_reconnect_reuses_events_inner() {
         for backend in ["sqlite", "jsonl"] {
             let session_id = "native-disconnect";
-            let session_key = session_id.to_owned();
+            let session_id = session_id.to_owned();
             let mut fixture =
-                ParkedTurnFixture::spawn_with_native(Some((backend, &session_key))).await;
+                ParkedTurnFixture::spawn_with_native(Some((backend, &session_id))).await;
             let (mut client, greeting) = fixture.connect(session_id).await;
             assert_eq!(greeting["resumed"], false);
             fixture
                 .start_parked_turn(&mut client, "keep the canonical observation")
                 .await;
             disconnect_viewer(client).await;
-            assert!(fixture.has_live_turn(&session_key));
+            assert!(fixture.has_live_turn(&session_id));
             fixture.release_next();
-            fixture.wait_for_turn_to_settle(&session_key).await;
-            let native = crate::session_history::query(&fixture.state, &session_key, None)
+            fixture.wait_for_turn_to_settle(&session_id).await;
+            let native = crate::session_history::query(&fixture.state, &session_id, None)
                 .await
                 .expect("query")
                 .expect("family");
@@ -4963,8 +4954,8 @@ data: {\"type\":\"message_stop\"}\n\n",
             let mut fixture =
                 ParkedTurnFixture::spawn_with_context(Some((180_000, 100_000, 200_000))).await;
             let session_id = "terminal-context-trim";
-            let session_key = session_id.to_owned();
-            let port = crate::session_history::open(&fixture.state, &session_key, "web", None)
+            let session_id = session_id.to_owned();
+            let port = crate::session_history::open(&fixture.state, &session_id, "web", None)
                 .await
                 .expect("native history")
                 .expect("persistence enabled");
@@ -5025,7 +5016,7 @@ data: {\"type\":\"message_stop\"}\n\n",
                 )
                 .expect("write WS capture");
             }
-            fixture.wait_for_turn_to_settle(&session_key).await;
+            fixture.wait_for_turn_to_settle(&session_id).await;
 
             // A fresh turn on the same socket must not inherit the override.
             fixture
@@ -5045,7 +5036,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             assert_eq!(next_done["last_input_tokens"], 1);
             assert!(next_done.get("context_input_tokens").is_none());
             assert!(next_done.get("context_input_tokens_source").is_none());
-            fixture.wait_for_turn_to_settle(&session_key).await;
+            fixture.wait_for_turn_to_settle(&session_id).await;
             fixture.shutdown();
         });
     }
@@ -5065,33 +5056,33 @@ data: {\"type\":\"message_stop\"}\n\n",
         // on the same session resumes the completed transcript.
         let mut fixture = ParkedTurnFixture::spawn().await;
         let session_id = "detach-regression";
-        let session_key = session_id.to_owned();
+        let session_id = session_id.to_owned();
         let (mut client, session_start) = fixture.connect(session_id).await;
         assert_eq!(session_start["resumed"], false);
 
         let prompt = "keep working while I am away";
         fixture.start_parked_turn(&mut client, prompt).await;
         assert!(
-            fixture.has_live_turn(&session_key),
+            fixture.has_live_turn(&session_id),
             "an in-flight turn registers its abort token"
         );
 
         disconnect_viewer(client).await;
         assert!(
-            fixture.has_live_turn(&session_key),
+            fixture.has_live_turn(&session_id),
             "a client disconnect must not cancel the running turn"
         );
         assert_eq!(
-            fixture.session_state(&session_key).await.as_deref(),
+            fixture.session_state(&session_id).await.as_deref(),
             Some("running"),
             "the detached turn is still reported as running"
         );
 
         // Nobody is attached; let the provider finish the turn.
         fixture.release_next();
-        fixture.wait_for_turn_to_settle(&session_key).await;
+        fixture.wait_for_turn_to_settle(&session_id).await;
 
-        let transcript = fixture.transcript(&session_key).await;
+        let transcript = fixture.transcript(&session_id).await;
         let turns: Vec<(&str, &str)> = transcript
             .iter()
             .map(|message| (message.role.as_str(), message.content.as_str()))
@@ -5134,7 +5125,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         // run on the transcript the turn persisted, not on the stale snapshot.
         let mut fixture = ParkedTurnFixture::spawn().await;
         let session_id = "detach-reconnect";
-        let session_key = session_id.to_owned();
+        let session_id = session_id.to_owned();
         let first_prompt = "start the long task";
         let follow_up = "now continue from where that left off";
 
@@ -5146,7 +5137,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             "the first turn carries its own prompt: {first_messages:?}"
         );
         disconnect_viewer(first).await;
-        assert!(fixture.has_live_turn(&session_key));
+        assert!(fixture.has_live_turn(&session_id));
 
         // Accepted input is durable before provider completion; reconnect sees
         // that observation while the follow-up still waits for execution.
@@ -5159,7 +5150,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         send_chat(&mut second, follow_up).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(
-            fixture.has_live_turn(&session_key),
+            fixture.has_live_turn(&session_id),
             "the detached turn is still the live turn"
         );
         assert!(
@@ -5199,9 +5190,9 @@ data: {\"type\":\"message_stop\"}\n\n",
             }
         };
         assert_eq!(done["full_response"], PARKED_TURN_RESPONSE);
-        fixture.wait_for_turn_to_settle(&session_key).await;
+        fixture.wait_for_turn_to_settle(&session_id).await;
 
-        let transcript = fixture.transcript(&session_key).await;
+        let transcript = fixture.transcript(&session_id).await;
         let turns: Vec<(&str, &str)> = transcript
             .iter()
             .map(|message| (message.role.as_str(), message.content.as_str()))

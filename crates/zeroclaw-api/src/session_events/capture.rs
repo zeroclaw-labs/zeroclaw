@@ -310,10 +310,7 @@ impl ContextSnapshot {
 
 #[async_trait::async_trait]
 pub trait ContextTransformPort: Send + Sync {
-    async fn complete(&self, messages: Vec<ChatMessage>) -> anyhow::Result<()>;
-    async fn complete_snapshot(&self, context: ContextSnapshot) -> anyhow::Result<()> {
-        self.complete(context.chat_projection()).await
-    }
+    async fn complete_snapshot(&self, context: ContextSnapshot) -> anyhow::Result<()>;
     async fn complete_summary(
         &self,
         _context: ContextSnapshot,

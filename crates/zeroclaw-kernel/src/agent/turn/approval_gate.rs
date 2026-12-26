@@ -395,7 +395,7 @@ fn session_prompt_approval_summary(
     tool_name: &str,
     tool_args: &serde_json::Value,
 ) -> Result<String, &'static str> {
-    let session_id = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+    let session_id = zeroclaw_api::TOOL_LOOP_SESSION_ID
         .try_with(Clone::clone)
         .ok()
         .flatten()
@@ -1267,7 +1267,7 @@ mod tests {
                 ctx.session_prompt_approval_required = required;
                 // Same-agent SOP steps inherit the parent's session identity,
                 // but deliberately scope away its prompt-tool capability.
-                let outcome = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                let outcome = zeroclaw_api::TOOL_LOOP_SESSION_ID
                     .scope(
                         Some("parent-chat-session".into()),
                         zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(false, async {
@@ -1314,7 +1314,7 @@ mod tests {
             let outcome = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
                 .scope(
                     true,
-                    zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
+                    zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(
                         Some("approval-test-session".into()),
                         async {
                             gate_tool_approval(
@@ -1386,7 +1386,7 @@ mod tests {
                 let outcome = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
                     .scope(
                         true,
-                        zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
+                        zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(
                             Some("approval-test-session".into()),
                             async {
                                 gate_tool_approval(
@@ -1522,7 +1522,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_prompt_confirmation_binds_session_id_content_and_digest() {
-        let summary = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let summary = zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(
                 Some("matrix:room:thread".to_string()),
                 async {
@@ -1547,7 +1547,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_prompt_confirmation_escapes_control_characters() {
-        let summary = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let summary = zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(Some("session".to_string()), async {
                 session_prompt_approval_summary(
                     "session_prompt_set",
@@ -1563,7 +1563,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_prompt_confirmation_escapes_session_identifier_controls() {
-        let summary = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let summary = zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(Some("session\n\u{001b}[2J\u{202e}x".to_string()), async {
                 session_prompt_approval_summary(
                     "session_prompt_delete",
@@ -1725,7 +1725,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_prompt_confirmation_canonicalizes_attachment_ids() {
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let result = zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(Some("matrix:room:thread".to_string()), async {
                 session_prompt_approval_summary(
                     "session_prompt_delete",

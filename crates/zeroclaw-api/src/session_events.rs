@@ -434,7 +434,7 @@ impl EventBody {
         }
         for reference in self.data.stored_refs()? {
             validate_id(reference.payload_id.as_str())?;
-            if reference.codec.is_empty() {
+            if reference.expected_codec.is_empty() {
                 return Err(ContractError::InvalidPayload(
                     "invalid stored payload reference".to_owned(),
                 ));
@@ -807,6 +807,23 @@ impl AppendRequest {
                 return Err(ContractError::InvalidRequest(
                     "payload_id is duplicated in batch".to_owned(),
                 ));
+            }
+        }
+        let payload_codecs: std::collections::HashMap<_, _> = self
+            .payloads
+            .iter()
+            .map(|payload| (payload.payload_id.clone(), payload.codec.as_str()))
+            .collect();
+        for event in events {
+            for reference in event.body.data.stored_refs()? {
+                if let Some(actual_codec) = payload_codecs.get(&reference.payload_id)
+                    && *actual_codec != reference.expected_codec
+                {
+                    return Err(ContractError::InvalidPayload(format!(
+                        "payload {} codec does not match its event reference",
+                        reference.payload_id
+                    )));
+                }
             }
         }
         Ok(())
@@ -1245,6 +1262,41 @@ mod tests {
             assert!(value.get("body_digest").is_none());
             assert!(value.get("byte_len").is_none());
         }
+        assert_eq!(
+            serde_json::to_value(StoredPayloadRef::from(&payload)).expect("reference")["codec"],
+            "text"
+        );
+    }
+
+    #[test]
+    fn append_rejects_a_reference_codec_mismatch_without_changing_wire_shape() {
+        let stream = SessionStreamId::new();
+        let payload = PayloadRecord::json("session.text/v1", &"hello").expect("payload");
+        let event = SessionEvent::typed(
+            stream,
+            EventData::SessionMetadataChanged {
+                field: "title".into(),
+                new_value_ref: StoredPayloadRef {
+                    payload_id: payload.payload_id.clone(),
+                    expected_codec: "session.bytes/v1".into(),
+                },
+            },
+            EventActor::default(),
+        )
+        .expect("event");
+        let request = AppendRequest {
+            stream_id: stream,
+            expected_head: EventCursor::beginning(stream),
+            idempotency_key: "codec-mismatch".into(),
+            events: vec![event],
+            payloads: vec![payload],
+            erasure_reference_commitment: None,
+        };
+        assert!(matches!(
+            request.validate(),
+            Err(ContractError::InvalidPayload(message))
+                if message.contains("codec does not match")
+        ));
     }
 
     #[test]

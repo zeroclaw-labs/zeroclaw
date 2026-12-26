@@ -118,7 +118,6 @@ pub fn rejected_attempt_usage_from_error(error: &anyhow::Error) -> Option<&trait
             })
         })
 }
-mod request_payload;
 mod tool_protocol;
 
 #[cfg(test)]

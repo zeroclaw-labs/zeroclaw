@@ -5986,6 +5986,8 @@ mod reported_budget_tests {
                     success: Some(true),
                     content: output.clone(),
                     attachments: Vec::new(),
+
+                    session_prompt_tool_result: false,
                 },
             ));
             history.push(ChatMessage::assistant(format!("answer {n}")));
@@ -7618,9 +7620,9 @@ vision_model_provider = "custom.vision"
                 // The producer declares its image; under the attachment
                 // contract nothing in the result text is promoted.
                 Ok(ToolResult::ok("here it is").with_attachment(
-                    zeroclaw_api::media::AttachmentReference {
+                    zeroclaw_api::media::RenderedMarker {
                         target: self.path.clone(),
-                        kind: zeroclaw_api::media::AttachmentKind::Image,
+                        kind: zeroclaw_api::media::MarkerKind::Image,
                     },
                 ))
             }
@@ -9347,6 +9349,8 @@ mod sop_step_reassembly_tests {
             content: "echo: hi".into(),
             success: Some(true),
             attachments: vec![],
+
+            session_prompt_tool_result: false,
         });
         let step_prompt = "[SOP: Deploy (run r1) — Step 1 of 1]\n\nCurrent step: **report**\nWhen done, report your result.\n";
         let tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(

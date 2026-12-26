@@ -43,7 +43,7 @@ impl NativeTurnBinding {
                 .ok_or_else(|| anyhow::Error::msg("native_rpc_recovery_materializer_missing"))?;
             let accepted = input.clone();
             let cancel = request.cancel.clone();
-            let session_key = request.attribution.session_key.clone();
+            let session_id = request.attribution.session_id.clone();
             let cost_context = request.cost_context.clone();
             let admission = &mut request.admission;
             let engine = async {
@@ -62,8 +62,8 @@ impl NativeTurnBinding {
             };
             scope_session_execution(
                 self.session.clone(),
-                crate::agent::loop_::scope_session_key(
-                    session_key,
+                crate::agent::loop_::scope_session_id(
+                    session_id,
                     super::TOOL_LOOP_COST_TRACKING_CONTEXT
                         .scope(cost_context, self.session.execute(input, Box::pin(engine))),
                 ),

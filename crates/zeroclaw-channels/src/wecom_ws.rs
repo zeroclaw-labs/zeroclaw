@@ -873,7 +873,7 @@ impl WeComWsChannel {
                 .attachments
                 .into_iter()
                 .map(|reference| zeroclaw_api::media::MediaAttachment {
-                    reference: Some(reference),
+                    marker: Some(reference.into()),
                     ..Default::default()
                 })
                 .collect();

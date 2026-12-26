@@ -45,7 +45,7 @@ fn a_gap_does_not_publish_any_content_or_advance_the_prefix() {
         EventData::AssistantContentRecorded {
             content_ref: StoredPayloadRef {
                 payload_id: PayloadId::new(),
-                codec: "session.content/v1".into(),
+                expected_codec: "session.content/v1".into(),
             },
             provenance_refs: Vec::new(),
         },

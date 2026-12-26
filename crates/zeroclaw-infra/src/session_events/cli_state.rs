@@ -1,4 +1,4 @@
-//! Physical binding of a legacy CLI state path to its native event family.
+//! Physical binding of a legacy CLI state path to its native session.
 //! A temporary sidecar fences incomplete imports. After archival, the backup
 //! and events identify subsequent native opens without a permanent locator.
 use super::*;
@@ -84,7 +84,7 @@ impl CliStateGuard {
                     || binding.session_id.len() > 512
                 {
                     return Err(AppendError::Corrupt(
-                        "invalid CLI state family binding".into(),
+                        "invalid CLI state session binding".into(),
                     ));
                 }
                 Some(binding)
@@ -119,13 +119,13 @@ impl CliStateGuard {
             || binding.session_id.len() > 512
         {
             return Err(AppendError::InvalidReference(
-                "invalid CLI state family binding".into(),
+                "invalid CLI state session binding".into(),
             ));
         }
         if let Some(existing) = &self.binding {
             if existing != &binding {
                 return Err(AppendError::InvalidTransition(
-                    "CLI state family binding cannot change".into(),
+                    "CLI state session binding cannot change".into(),
                 ));
             }
             return Ok(());
@@ -160,7 +160,7 @@ impl CliStateGuard {
         Ok(())
     }
 
-    /// The caller has verified this path's family in the current event store.
+    /// The caller has verified this path's session in the current event store.
     /// Keep no permanent per-legacy-session routing record after archival.
     pub fn finish_archive(&self) -> Result<(), AppendError> {
         let backup = sibling(&self.path, ".backup")?;
@@ -211,7 +211,7 @@ mod tests {
         assert!(!sibling(&path, ".native-session").expect("marker").exists());
         drop(lease);
         let mut lease = CliStateGuard::acquire(&path).expect("native reopen");
-        lease.bind(binding).expect("verified family binding");
+        lease.bind(binding).expect("verified session binding");
         assert!(!sibling(&path, ".native-session").expect("marker").exists());
     }
 }

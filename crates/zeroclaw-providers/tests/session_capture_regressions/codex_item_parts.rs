@@ -296,10 +296,10 @@ async fn codex_later_item_parts_preserve_media_and_unknown_updates_both_backends
                         }
                         ResponseBlock::Other {
                             type_name,
-                            classified_body_ref,
+                            body_ref,
                         } => {
                             assert_eq!(type_name, "fixture.future_part");
-                            let value: Value = h.payload(classified_body_ref);
+                            let value: Value = h.payload(body_ref);
                             assert_eq!(value["token"], "fixture-secret");
                             projected.push(format!("unknown {}", value["value"].as_str().unwrap()));
                         }

@@ -108,7 +108,8 @@ fn validate_content(bytes: &[u8]) -> Result<(), AppendError> {
 fn validate_reply(bytes: &[u8]) -> Result<(), AppendError> {
     let reply: ApprovalReplyPayload = decode(bytes)?;
     if reply.replacement_ref.as_ref().is_some_and(|reference| {
-        reply.decision != ApprovalReplyDecision::Replace || reference.codec != "session.text/v1"
+        reply.decision != ApprovalReplyDecision::Replace
+            || reference.expected_codec != "session.text/v1"
     }) {
         return Err(AppendError::InvalidReference(
             "invalid approval replacement reference".into(),
@@ -180,6 +181,7 @@ mod tests {
                 parts: vec![RecordedContentPart::Text {
                     text_ref: reference.clone(),
                 }],
+                reasoning_ref: None,
             },
         )
         .expect("content");

@@ -21,7 +21,7 @@ fn origin() -> SessionEvent {
 fn reference(codec: &str) -> StoredPayloadRef {
     StoredPayloadRef {
         payload_id: PayloadId::new(),
-        codec: codec.into(),
+        expected_codec: codec.into(),
     }
 }
 

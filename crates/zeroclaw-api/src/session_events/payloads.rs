@@ -51,12 +51,12 @@ pub fn content_leaf(codec: &str) -> bool {
 }
 
 pub fn nested_refs(payload: &StoredPayload) -> Result<Vec<StoredPayloadRef>, AppendError> {
-    let validator = match codecs::lookup(&payload.reference.codec) {
+    let validator = match codecs::lookup(&payload.reference.expected_codec) {
         Some(codecs::Codec::ContentLeaf) => return Ok(Vec::new()),
         Some(codecs::Codec::Structure(validator)) => validator,
         None => {
             return Err(AppendError::UnresolvedReachability(
-                payload.reference.codec.clone(),
+                payload.reference.expected_codec.clone(),
             ));
         }
     };
@@ -314,7 +314,7 @@ impl PayloadIndex {
             .commit(delta.provider_observations);
         self.records
             .extend(delta.records.into_iter().map(|(id, mut row)| {
-                if content_leaf(&row.reference.codec) {
+                if content_leaf(&row.reference.expected_codec) {
                     row.body = None;
                 }
                 (id, row)
@@ -524,7 +524,7 @@ impl PayloadIndex {
             if matches!(event.body.data, EventData::ApprovalResolved { .. })
                 && let Some(reply) = event.causation_id.as_ref().and_then(|id| prior.get(id))
                 && let EventData::ControlInputRecorded { control_ref, .. } = &reply.body.data
-                && control_ref.codec == "session.approval-reply/v1"
+                && control_ref.expected_codec == "session.approval-reply/v1"
             {
                 // Adopting a reply requires its content to remain available,
                 // including every erasable replacement leaf in its graph.
@@ -611,7 +611,7 @@ impl PayloadIndex {
                         nested_refs(payload)?;
                     }
                     for target in targets {
-                        if !content_leaf(&target.codec) {
+                        if !content_leaf(&target.expected_codec) {
                             return Err(AppendError::InvalidReference(
                                 "cannot erase identity or reference skeleton".into(),
                             ));
@@ -691,7 +691,7 @@ fn validate_semantic_payloads(
         reference: &StoredPayloadRef,
         codec: &str,
     ) -> Result<T, AppendError> {
-        if reference.codec != codec {
+        if reference.expected_codec != codec {
             return Err(AppendError::InvalidReference(format!(
                 "expected codec {codec}"
             )));
@@ -715,7 +715,7 @@ fn validate_semantic_payloads(
                 let content = payloads.get(&reference.payload_id).ok_or_else(|| {
                     AppendError::InvalidReference("approval replacement absent".into())
                 })?;
-                if reference.codec != "session.text/v1"
+                if reference.expected_codec != "session.text/v1"
                     || content.reference != *reference
                     || content
                         .body
@@ -893,7 +893,7 @@ fn validate_semantic_payloads(
                             payload_ref,
                             item_index,
                         } => {
-                            if payload_ref.codec != "session.conversation/v1" {
+                            if payload_ref.expected_codec != "session.conversation/v1" {
                                 return Err(invalid("context conversation codec mismatch"));
                             }
                             if old_refs.iter().any(|old| old == item) {
@@ -1038,7 +1038,7 @@ fn validate_semantic_payloads(
             control_ref,
             expected_target_ref,
             ..
-        } if control_ref.codec == "session.approval-reply/v1" => {
+        } if control_ref.expected_codec == "session.approval-reply/v1" => {
             let reply: ApprovalReplyPayload =
                 decode(payloads, control_ref, "session.approval-reply/v1")?;
             validate_replacement(&reply, payloads)?;

@@ -1335,7 +1335,6 @@ async fn dispatch_sop_event_filtered(
         let span = zeroclaw_log::attribution_span!(run);
         let run_id = run.run_id.clone();
         let audit_result = zeroclaw_log::scope!(
-            session_key: run_id.as_str(),
             sop_run_id: run_id.as_str(),
             =>
             async {

@@ -1354,7 +1354,7 @@ impl AcpServer {
                     &zeroclaw_providers::sanitize_api_error(&e.to_string()),
                 );
                 ::zeroclaw_log::scope!(
-                    session_key: session_id.as_str(),
+                    session_id: session_id.as_str(),
                     agent_alias: agent_alias.as_str(),
                     model_provider: model_provider.as_str(),
                     model: model.as_str(),
@@ -2758,7 +2758,7 @@ impl AcpServer {
             agent_alias: agent_alias_s.as_str(),
             model_provider: model_provider_s.as_str(),
             model: model_s.as_str(),
-            session_key: session_id_s.as_str(),
+            session_id: session_id_s.as_str(),
             channel: "acp",
         => async move {
 
@@ -2829,13 +2829,13 @@ impl AcpServer {
                 let span = ::zeroclaw_log::info_span!(
                     target: "zeroclaw_log_internal_scope",
                     "zeroclaw_scope",
-                    session_key = %span_session,
+                    session_id = %span_session,
                     agent_alias = %turn_alias,
                     model_provider = %turn_provider,
                     model = %turn_model,
                     channel = "acp",
                 );
-                zeroclaw_runtime::agent::loop_::scope_session_key(
+                zeroclaw_runtime::agent::loop_::scope_session_id(
                     Some(session_id_for_task),
                     zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                         cost_context,
@@ -2989,7 +2989,7 @@ impl AcpServer {
                 continue;
             }
             // Emit attributable span logs for every tool call and result.
-            // Attribution (agent_alias, model_provider, session_key) flows
+            // Attribution (agent_alias, model_provider, session_id) flows
             // from the enclosing spans — not repeated here in attrs.
             match &event {
                 TurnEvent::ToolCall { id, name, args } => {
@@ -3801,7 +3801,7 @@ impl AcpServer {
             if let EngineInputPart::File(file) = part {
                 file.representation.validate()?;
                 anyhow::ensure!(
-                    file.representation.codec == "session.bytes/v1",
+                    file.representation.expected_codec == "session.bytes/v1",
                     "ACP file codec unsupported"
                 );
                 total = total.saturating_add(file.representation.body.len());
@@ -6006,7 +6006,7 @@ mod tests {
         assert_eq!(event["zeroclaw"]["model_provider"], "openrouter.default");
         assert_eq!(event["zeroclaw"]["model"], "test-model");
         assert!(
-            event["zeroclaw"]["session_key"]
+            event["zeroclaw"]["session_id"]
                 .as_str()
                 .is_some_and(|value| !value.is_empty()),
             "the generated session key must be harvested as attribution: {event}"
@@ -7007,7 +7007,7 @@ mod tests {
         let EngineInputPart::File(file) = &mut unsupported[1] else {
             panic!("file")
         };
-        file.representation.codec = "session.unsupported/v1".into();
+        file.representation.expected_codec = "session.unsupported/v1".into();
         assert!(
             AcpServer::materialize_history_parts(&unsupported, Some(directory.path())).is_err()
         );
@@ -7506,6 +7506,8 @@ mod tests {
             tool_call_id: "tc-replay".into(),
             content: " M acp_server.rs".into(),
             tool_name: "shell".into(),
+
+            session_prompt_tool_result: false,
         }]);
         let result_notes = history_notifications_for_message("sid", &result, &mut titles);
         assert_eq!(
@@ -8540,6 +8542,8 @@ mod tests {
                 tool_name: "image_info".into(),
                 content: "literal [IMAGE:/example]".into(),
                 attachments: vec![reference.clone()],
+
+                session_prompt_tool_result: false,
             }]),
         ] {
             let notifications =
@@ -8597,6 +8601,8 @@ mod tests {
                 tool_call_id: "toolu_ok".to_string(),
                 content: "done".to_string(),
                 tool_name: "shell".to_string(),
+
+                session_prompt_tool_result: false,
             }])),
         ];
         assert_eq!(AcpServer::repair_incomplete_tool_calls(&mut paired), 0);
@@ -8616,6 +8622,8 @@ mod tests {
                 tool_call_id: "toolu_ok".to_string(),
                 content: "done".to_string(),
                 tool_name: "shell".to_string(),
+
+                session_prompt_tool_result: false,
             },
         ])));
         assert_eq!(AcpServer::repair_incomplete_tool_calls(&mut partial), 1);

@@ -71,6 +71,8 @@ mod tests {
             success: Some(true),
             content: "{}".into(),
             attachments: Vec::new(),
+
+            session_prompt_tool_result: false,
         });
         assert_eq!(tool.role, "tool");
         assert_eq!(tool.tool_result.as_ref().unwrap().tool_call_id, "call_1");
@@ -154,6 +156,8 @@ mod tests {
             tool_call_id: "1".into(),
             content: "done".into(),
             tool_name: String::new(),
+
+            session_prompt_tool_result: false,
         }]);
         let json = serde_json::to_string(&tool_result).unwrap();
         assert!(json.contains("\"type\":\"ToolResults\""));

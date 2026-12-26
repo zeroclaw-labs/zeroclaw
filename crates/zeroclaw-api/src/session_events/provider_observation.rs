@@ -66,7 +66,7 @@ fn decode<T: serde::de::DeserializeOwned>(
     reference: &StoredPayloadRef,
     codec: &str,
 ) -> Result<T, AppendError> {
-    if reference.codec != codec {
+    if reference.expected_codec != codec {
         return Err(AppendError::InvalidReference(
             "provider observation codec mismatch".into(),
         ));
@@ -359,7 +359,7 @@ impl ObservationIndex {
                 ));
             }
             if let (Some(response), Some(count)) = (
-                response.filter(|reference| reference.codec == "session.response/v1"),
+                response.filter(|reference| reference.expected_codec == "session.response/v1"),
                 lengths.get(invocation),
             ) {
                 let response: ProviderResponsePayload =

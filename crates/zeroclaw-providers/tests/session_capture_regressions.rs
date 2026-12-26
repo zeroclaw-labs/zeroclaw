@@ -52,7 +52,7 @@ fn semantic_blocks<'a>(
     blocks.iter().filter(move |block| {
         let ResponseBlock::Other {
             type_name,
-            classified_body_ref,
+            body_ref,
         } = block
         else {
             return true;
@@ -61,7 +61,7 @@ fn semantic_blocks<'a>(
             return true;
         }
         let PayloadRead::Present(payload) = store
-            .read_payload(&classified_body_ref.payload_id)
+            .read_payload(&body_ref.payload_id)
             .expect("supplemental evidence")
         else {
             panic!("supplemental evidence must remain available");
@@ -100,6 +100,7 @@ impl Harness {
             &ContentPayload {
                 message_id: MessageId::new(),
                 parts: vec![],
+                reasoning_ref: None,
             },
         )
         .expect("content");
@@ -1781,10 +1782,8 @@ async fn codex_done_only_and_mixed_parts_preserve_order_both_backends() {
                     .filter_map(|block| match block {
                         ResponseBlock::Other {
                             type_name,
-                            classified_body_ref,
-                        } if type_name == "provider.content_metadata" => {
-                            Some(h.payload(classified_body_ref))
-                        }
+                            body_ref,
+                        } if type_name == "provider.content_metadata" => Some(h.payload(body_ref)),
                         _ => None,
                     })
                     .collect();
@@ -1830,10 +1829,10 @@ async fn codex_done_only_and_mixed_parts_preserve_order_both_backends() {
                         },
                         ResponseBlock::Other {
                             type_name,
-                            classified_body_ref,
+                            body_ref,
                         } if type_name == "future_part" => {
                             assert!(
-                                String::from_utf8(bytes(classified_body_ref))
+                                String::from_utf8(bytes(body_ref))
                                     .expect("unknown bytes")
                                     .contains("preserved")
                             );

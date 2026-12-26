@@ -3356,6 +3356,7 @@ mod tests {
                   reload_controls,
                   _tui_reg,
                   _auth,
+                  _gateway_sessions,
                   _ready| {
                 let released = released_for_gateway.clone();
                 Box::pin(async move {
@@ -3603,7 +3604,16 @@ mod tests {
             })
         }));
         registry.register_gateway(Box::new(
-            move |_host, _port, _config, _authority, _events, controls, _tui, inbound, _ready| {
+            move |_host,
+                  _port,
+                  _config,
+                  _authority,
+                  _events,
+                  controls,
+                  _tui,
+                  inbound,
+                  _gateway_sessions,
+                  _ready| {
                 let source = inbound
                     .expect("daemon authority")
                     .native_sessions
@@ -5026,6 +5036,7 @@ mod tests {
                   reload_controls,
                   tui_registry,
                   _pairing,
+                  _gateway_sessions,
                   _ready_tx| {
                 let seen_tx = seen_tx.clone();
                 Box::pin(async move {
@@ -5114,6 +5125,7 @@ mod tests {
                   reload_controls,
                   _tui_registry,
                   _pairing,
+                  _gateway_sessions,
                   _ready_tx| {
                 let signalled_tx = signalled_tx.clone();
                 Box::pin(async move {
@@ -5427,7 +5439,16 @@ mod tests {
             })
         }));
         registry.register_gateway(Box::new(
-            move |_host, _port, _config, _authority, _events, controls, _tui, _pairing, _ready| {
+            move |_host,
+                  _port,
+                  _config,
+                  _authority,
+                  _events,
+                  controls,
+                  _tui,
+                  _pairing,
+                  _gateway_sessions,
+                  _ready| {
                 let reload_sent = reload_sent.clone();
                 let session_ready = session_ready.clone();
                 Box::pin(async move {
@@ -5556,6 +5577,7 @@ mod tests {
                   reload_controls,
                   _tui_reg,
                   _pairing,
+                  _gateway_sessions,
                   _ready_tx| {
                 Box::pin(async move {
                     let reload_tx = reload_controls
@@ -7799,6 +7821,7 @@ mod tests {
                   reload_controls,
                   _tui_reg,
                   _pairing,
+                  _gateway_sessions,
                   _ready_tx| {
                 let accepted = accepted.clone();
                 Box::pin(async move {
@@ -8034,6 +8057,7 @@ mod tests {
                           _reload,
                           _tui,
                           _pairing,
+                          _gateway_sessions,
                           readiness| {
                         received.store(if readiness.is_some() { 2 } else { 1 }, Ordering::SeqCst);
                         Box::pin(std::future::pending::<Result<()>>())
@@ -8103,6 +8127,7 @@ mod tests {
                       _reload,
                       _tui,
                       authority,
+                      _gateway_sessions,
                       _ready| {
                     *handed.lock().unwrap() = authority.map(|_| _live_config_authority.clone());
                     Box::pin(std::future::pending::<Result<()>>())

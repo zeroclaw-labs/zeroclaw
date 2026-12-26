@@ -500,7 +500,7 @@ impl SessionEventStore for SqliteEventStore {
                     out.push(zeroclaw_api::session_events::payloads::StoredPayload {
                         reference: zeroclaw_api::session_events::StoredPayloadRef {
                             payload_id: PayloadId::from(id),
-                            codec,
+                            expected_codec: codec,
                         },
                         body,
                     });
@@ -764,7 +764,7 @@ impl SessionEventStore for SqliteEventStore {
             payloads.push(zeroclaw_api::session_events::payloads::StoredPayload {
                 reference: zeroclaw_api::session_events::StoredPayloadRef {
                     payload_id: id.into(),
-                    codec,
+                    expected_codec: codec,
                 },
                 body,
             });
@@ -1094,6 +1094,7 @@ mod tests {
                     &ContentPayload {
                         message_id: MessageId::new(),
                         parts: vec![],
+                        reasoning_ref: None,
                     },
                 )
                 .expect("content");
@@ -1771,7 +1772,7 @@ mod conformance {
             )
             .expect("payload");
             let mut reference = StoredPayloadRef::from(&payload);
-            reference.codec = "session.other/v1".into();
+            reference.expected_codec = "session.other/v1".into();
             let event = SessionEvent::typed(
                 stream,
                 EventData::SessionMetadataChanged {

@@ -114,7 +114,7 @@ impl JsonlEventStore {
             .iter()
             .map(|payload| PayloadMeta {
                 payload_id: payload.reference.payload_id.clone(),
-                codec: payload.reference.codec.clone(),
+                codec: payload.reference.expected_codec.clone(),
             })
             .collect::<Vec<_>>();
         for batch in &image.batches {
@@ -180,7 +180,7 @@ impl JsonlEventStore {
                 let event = snapshot
                     .history
                     .get_event(id)
-                    .ok_or_else(|| AppendError::Corrupt("family root absent".into()))?;
+                    .ok_or_else(|| AppendError::Corrupt("session root absent".into()))?;
                 self.verify_events(&snapshot, std::iter::once(event))?;
                 if matches!(
                     event.body.data,
@@ -237,7 +237,7 @@ impl JsonlEventStore {
             payloads.push(NativePayload {
                 reference: zeroclaw_api::session_events::StoredPayloadRef {
                     payload_id: meta.payload_id.clone(),
-                    codec: meta.codec.clone(),
+                    expected_codec: meta.codec.clone(),
                 },
                 body,
             });
@@ -250,7 +250,9 @@ impl JsonlEventStore {
             root,
         )?;
         for payload in &mut selected.payloads {
-            if zeroclaw_api::session_events::payloads::content_leaf(&payload.reference.codec) {
+            if zeroclaw_api::session_events::payloads::content_leaf(
+                &payload.reference.expected_codec,
+            ) {
                 payload.body =
                     match filesystem::read(&self.payload_path(&payload.reference.payload_id)?) {
                         Ok(body) => Some(body),
@@ -400,8 +402,8 @@ impl JsonlEventStore {
                 "migration has payloads without new batches".into(),
             ));
         }
-        // All family batches appear through one root publication, never a
-        // partly imported family. A crash leaves only unreachable orphans.
+        // All session batches appear through one root publication, never a
+        // partly imported session. A crash leaves only unreachable orphans.
         self.publish_root(&Root { version: 1, tip })?;
         drop(snapshot);
         drop(self.snapshot()?);
@@ -704,7 +706,7 @@ impl JsonlEventStore {
                 committed_payloads.push(zeroclaw_api::session_events::payloads::StoredPayload {
                     reference: zeroclaw_api::session_events::StoredPayloadRef {
                         payload_id: payload.payload_id.clone(),
-                        codec: payload.codec.clone(),
+                        expected_codec: payload.codec.clone(),
                     },
                     body,
                 });
@@ -1116,7 +1118,7 @@ impl SessionEventStore for JsonlEventStore {
             payloads.push(zeroclaw_api::session_events::payloads::StoredPayload {
                 reference: zeroclaw_api::session_events::StoredPayloadRef {
                     payload_id: meta.payload_id.clone(),
-                    codec: meta.codec.clone(),
+                    expected_codec: meta.codec.clone(),
                 },
                 body,
             });

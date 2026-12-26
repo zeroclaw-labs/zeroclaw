@@ -1,9 +1,8 @@
 use async_trait::async_trait;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::json;
 use std::sync::Arc;
 use zeroclaw_api::media::{
-    AttachmentKind, AttachmentReference, image_mime_from_magic, is_provider_image_mime,
+    MarkerKind, RenderedMarker, image_mime_from_magic, is_provider_image_mime,
     provider_loadable_image_mime_for,
 };
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
@@ -456,7 +455,23 @@ impl Tool for ReadImageTool {
                     });
                 }
                 let size = png.len() as u64;
-                let marker = format!("data:image/png;base64,{}", STANDARD.encode(png));
+                let marker = match zeroclaw_providers::multimodal::register_ephemeral_png(png) {
+                    Ok(marker) => marker,
+                    Err(error) => {
+                        return Ok(ToolResult {
+                            success: false,
+                            output: ToolOutput::default(),
+                            error: Some(get_required_tool_string_with_args(
+                                "tool-read-image-error-transcode",
+                                &[
+                                    ("path", path_str),
+                                    ("format", source_format),
+                                    ("error", &error.to_string()),
+                                ],
+                            )),
+                        });
+                    }
+                };
                 (marker, "image/png", size, Some(source_format))
             }
         };
@@ -487,9 +502,9 @@ impl Tool for ReadImageTool {
             output: output.into(),
             error: None,
         }
-        .with_attachment(AttachmentReference {
+        .with_attachment(RenderedMarker {
             target: attach_path,
-            kind: AttachmentKind::Image,
+            kind: MarkerKind::Image,
         }))
     }
 }
@@ -635,9 +650,9 @@ mod tests {
         let marker_path = expected_marker_path(&png_path).await;
         assert_eq!(
             result.output.attachments(),
-            &[AttachmentReference {
+            &[RenderedMarker {
                 target: marker_path.clone(),
-                kind: AttachmentKind::Image,
+                kind: MarkerKind::Image,
             }]
         );
         assert!(result.output.contains(&marker_path));
@@ -680,9 +695,9 @@ mod tests {
         );
         assert_eq!(
             result.output.attachments(),
-            &[AttachmentReference {
+            &[RenderedMarker {
                 target: expected_marker_path(&path).await,
-                kind: AttachmentKind::Image,
+                kind: MarkerKind::Image,
             }]
         );
 
@@ -728,7 +743,7 @@ mod tests {
                 .unwrap();
             assert!(result.success, "{name}: {:?}", result.error);
             assert_eq!(result.output.attachments().len(), 1, "{name}");
-            assert_eq!(result.output.attachments()[0].kind, AttachmentKind::Image);
+            assert_eq!(result.output.attachments()[0].kind, MarkerKind::Image);
         }
     }
 
@@ -930,15 +945,18 @@ mod tests {
             result.output
         );
         let attached = &result.output.attachments()[0];
-        assert_eq!(attached.kind, AttachmentKind::Image);
+        assert_eq!(attached.kind, MarkerKind::Image);
         assert_ne!(attached.target, marker_path);
-        assert!(attached.target.starts_with("data:image/png;base64,"));
+        assert!(attached.target.starts_with("zeroclaw-ephemeral-png:"));
         assert!(!dir.path().join(".zeroclaw").exists());
     }
 
     #[tokio::test]
     async fn execute_transcodes_tiff_to_png_attachment() {
-        assert_transcoded("scan.tiff", &encode(image::ImageFormat::Tiff), "image/tiff").await;
+        zeroclaw_providers::multimodal::scope_ephemeral_images(async {
+            assert_transcoded("scan.tiff", &encode(image::ImageFormat::Tiff), "image/tiff").await;
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -952,11 +970,14 @@ mod tests {
         assert!((png.len() as u64) < MAX_ATTACHMENT_BYTES);
         image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
 
-        assert_transcoded("large-source.tiff", &bytes, "image/tiff").await;
+        zeroclaw_providers::multimodal::scope_ephemeral_images(async {
+            assert_transcoded("large-source.tiff", &bytes, "image/tiff").await;
+        })
+        .await;
     }
 
     #[tokio::test]
-    async fn tiff_succeeds_without_turn_scope() {
+    async fn tiff_without_scope_fails_closed_without_writing() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("scan.tiff");
         tokio::fs::write(&path, encode(image::ImageFormat::Tiff))
@@ -967,8 +988,8 @@ mod tests {
             .execute(json!({"path": path.to_string_lossy()}))
             .await
             .unwrap();
-        assert!(result.success, "{:?}", result.error);
-        assert_eq!(result.output.attachments().len(), 1);
+        assert!(!result.success);
+        assert!(result.output.attachments().is_empty());
         assert!(!dir.path().join(".zeroclaw").exists());
     }
 
@@ -985,10 +1006,11 @@ mod tests {
             workspace_only: true,
             ..SecurityPolicy::default()
         }));
-        let result = tool
-            .execute(json!({"path": path.to_string_lossy()}))
-            .await
-            .unwrap();
+        let result = zeroclaw_providers::multimodal::scope_ephemeral_images(
+            tool.execute(json!({"path": path.to_string_lossy()})),
+        )
+        .await
+        .unwrap();
         assert!(result.success, "{:?}", result.error);
         assert!(!dir.path().join(".zeroclaw").exists());
     }

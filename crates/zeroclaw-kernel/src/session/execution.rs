@@ -537,6 +537,7 @@ impl SessionCoordinator {
                 &ContentPayload {
                     message_id: command.message_id.clone(),
                     parts,
+                 reasoning_ref: None,
                  },
             )
             .map_err(AppendError::from)?;
@@ -847,6 +848,7 @@ impl SessionCoordinator {
                         } else {
                         let mut parts = Vec::new();
                         let mut provenance_refs = Vec::new();
+                        let mut reasoning_ref = None;
                         if let Some(source) = last_provider_result {
                             let EventData::ProviderAttemptCompleted {response_ref, ..} = source.body.data else {
                                 return Err(SessionError::StoreUnhealthy("provider result kind mismatch".into()));
@@ -857,6 +859,13 @@ impl SessionCoordinator {
                             let response: zeroclaw_api::session_events::ProviderResponsePayload = serde_json::from_slice(&response.body)
                                 .map_err(|error| ReadError::Corrupt(error.to_string()))?;
                             for (block_index, block) in response.blocks.into_iter().enumerate() {
+                                if let zeroclaw_api::session_events::ResponseBlock::Reasoning {
+                                    payload_ref,
+                                    ..
+                                } = &block
+                                {
+                                    reasoning_ref = Some(payload_ref.clone());
+                                }
                                 if let zeroclaw_api::session_events::ResponseBlock::Text {text_ref} = &block {
                                     parts.push(RecordedContentPart::Text {text_ref: text_ref.clone()});
                                 }
@@ -878,6 +887,7 @@ impl SessionCoordinator {
                             &ContentPayload {
                                 message_id: MessageId::new(),
                                 parts,
+                                reasoning_ref,
                              },
                         )
                         .map_err(AppendError::from)?;

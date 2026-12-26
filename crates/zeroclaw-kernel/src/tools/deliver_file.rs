@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
+use zeroclaw_api::media::RenderedMarker;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_tools::embedded_resource::{content_hash_name, materialize_bytes};
 
@@ -341,11 +342,11 @@ impl Tool for DeliverFileTool {
             "mimeType": mime_type,
             "bytes": bytes,
         });
+        let attachment: RenderedMarker = materialized.reference.into();
 
         Ok(ToolResult {
             success: true,
-            output: ToolOutput::json_with_text(data, summary)
-                .with_attachment(materialized.reference),
+            output: ToolOutput::json_with_text(data, summary).with_attachment(attachment),
             error: None,
         })
     }

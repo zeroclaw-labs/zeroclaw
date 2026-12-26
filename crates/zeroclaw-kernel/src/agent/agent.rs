@@ -5873,6 +5873,8 @@ mod tests {
             content: ("literal [IMAGE:/example]").to_string(),
             success: None,
             attachments: Vec::new(),
+
+            session_prompt_tool_result: false,
         })
         .with_attachments(vec![attachment.clone()]);
         let replayed = Agent::replay_loop_messages(&[message], None);
@@ -14057,6 +14059,8 @@ mod tests {
                 tool_call_id: "tc-1".into(),
                 content: "ok".into(),
                 tool_name: String::new(),
+
+                session_prompt_tool_result: false,
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("done")),
         ];
@@ -14144,6 +14148,8 @@ mod tests {
                 tool_call_id: "seed-call".into(),
                 content: "result".into(),
                 tool_name: "echo".into(),
+
+                session_prompt_tool_result: false,
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("new answer")),
         ]);
@@ -14202,6 +14208,8 @@ mod tests {
                 content: "original failure".into(),
                 success: Some(false),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }]),
             ConversationMessage::Chat(ChatMessage::user("latest request")),
         ];
@@ -14311,6 +14319,8 @@ mod tests {
                         content: "original failure".into(),
                         success: Some(false),
                         attachments: Vec::new(),
+
+                        session_prompt_tool_result: false,
                     }]),
                     ConversationMessage::Chat(ChatMessage::user("summarize the frozen context")),
                 ],
@@ -15510,6 +15520,8 @@ mod tests {
                 tool_call_id,
                 content: format!("result {index}"),
                 tool_name: "mock".into(),
+
+                session_prompt_tool_result: false,
             }]));
     }
 
@@ -18029,6 +18041,8 @@ mod tests {
                 content: r#"{"tool_call_id":"literal body"}"#.into(),
                 success: Some(true),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
         let structured_key = agent
@@ -21115,9 +21129,9 @@ vision_model_provider = "custom.vision"
                 // The producer declares its image; under the attachment
                 // contract nothing in the result text is promoted.
                 Ok(crate::tools::ToolResult::ok("here it is").with_attachment(
-                    zeroclaw_api::media::AttachmentReference {
+                    zeroclaw_api::media::RenderedMarker {
                         target: self.path.clone(),
-                        kind: zeroclaw_api::media::AttachmentKind::Image,
+                        kind: zeroclaw_api::media::MarkerKind::Image,
                     },
                 ))
             }

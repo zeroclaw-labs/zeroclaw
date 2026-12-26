@@ -430,7 +430,7 @@ impl Role {
             Self::Skill => Some("skill_bundle"),
             Self::Mcp => Some("mcp_bundle"),
             Self::Sop => Some("sop_name"),
-            Self::Session => Some("session_key"),
+            Self::Session => Some("session_id"),
             Self::System => Some("system_alias"),
             _ => None,
         }

@@ -10,7 +10,7 @@ use std::time::Duration;
 use uuid::Uuid;
 use zeroclaw_api::channel::ChannelMessage;
 use zeroclaw_api::media::{
-    AttachmentKind, AttachmentReference, MediaAttachment, image_mime_from_magic,
+    AttachmentKind, MarkerKind, MediaAttachment, RenderedMarker, image_mime_from_magic,
 };
 use zeroclaw_config::live::LiveConfigHandle;
 use zeroclaw_config::schema::Config;
@@ -264,9 +264,14 @@ impl AttachmentCache {
             !target.contains(['[', ']', '\r', '\n']),
             "unrepresentable Mattermost marker"
         );
-        file.marker = Some(AttachmentReference {
+        file.marker = Some(RenderedMarker {
             target: target.to_owned(),
-            kind,
+            kind: match kind {
+                AttachmentKind::Image => MarkerKind::Image,
+                AttachmentKind::Document => MarkerKind::Document,
+                AttachmentKind::Audio => MarkerKind::Audio,
+                AttachmentKind::Video => MarkerKind::Video,
+            },
         });
         let marker = format!("[{label}:{target}]");
         let cache = self.clone();
@@ -420,7 +425,7 @@ mod tests {
         );
         assert_eq!(message.attachments[0].data, png);
         let marker = message.attachments[0].marker.as_ref().unwrap();
-        assert_eq!(marker.kind, zeroclaw_api::media::AttachmentKind::Image);
+        assert_eq!(marker.kind, zeroclaw_api::media::MarkerKind::Image);
         assert_eq!(
             message.content,
             format!("read this\n[IMAGE:{}]", marker.target)

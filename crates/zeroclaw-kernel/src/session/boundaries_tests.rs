@@ -368,6 +368,7 @@ async fn erased_middle_part_preserves_other_text_without_inventing_search_terms(
                         text_ref: StoredPayloadRef::from(record),
                     })
                     .collect(),
+                reasoning_ref: None,
             },
         )
         .expect("content");

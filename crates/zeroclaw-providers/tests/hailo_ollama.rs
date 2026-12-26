@@ -26,6 +26,8 @@ fn structured_tool_result(content: impl Into<String>) -> ChatMessage {
         success: Some(true),
         content: content.into(),
         attachments: Vec::new(),
+
+        session_prompt_tool_result: false,
     })
 }
 
@@ -2181,6 +2183,8 @@ async fn native_hailo_preserves_prompt_tool_rounds_without_message_cap() {
                 content: (format!("result {round}")).to_string(),
                 success: None,
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             },
         ));
     }
@@ -2233,6 +2237,8 @@ async fn native_hailo_rejects_prompt_tool_rounds_over_context_budget() {
                 content: ("x".repeat(900)).to_string(),
                 success: None,
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             },
         ));
     }
@@ -2889,6 +2895,8 @@ async fn native_hailo_rejects_image_marker_residue_in_tool_result_history_before
             content: ("generated").to_string(),
             success: None,
             attachments: Vec::new(),
+
+            session_prompt_tool_result: false,
         })
         .with_attachments(vec![zeroclaw_api::media::AttachmentReference {
             kind: zeroclaw_api::media::AttachmentKind::Image,

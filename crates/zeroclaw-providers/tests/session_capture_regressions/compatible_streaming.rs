@@ -69,10 +69,10 @@ fn assert_preserved_content(store: &dyn SessionEventStore, blocks: &[ResponseBlo
             }
             ResponseBlock::Other {
                 type_name,
-                classified_body_ref,
+                body_ref,
             } => {
                 let value: serde_json::Value =
-                    serde_json::from_slice(&payload_bytes(store, classified_body_ref)).unwrap();
+                    serde_json::from_slice(&payload_bytes(store, body_ref)).unwrap();
                 match type_name.as_str() {
                     "fixture.future_part" => {
                         assert_eq!(value["opaque"], "retained part");

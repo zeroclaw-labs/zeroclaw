@@ -478,6 +478,8 @@ mod tests {
             success: Some(true),
             content: content.into(),
             attachments: Vec::new(),
+
+            session_prompt_tool_result: false,
         })
     }
 

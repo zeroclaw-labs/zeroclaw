@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::fmt::Write;
 use std::sync::Arc;
-use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
+use zeroclaw_api::media::{MarkerKind, RenderedMarker};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 
@@ -282,9 +282,9 @@ impl Tool for ImageInfoTool {
             output: output.into(),
             error: None,
         }
-        .with_attachment(AttachmentReference {
+        .with_attachment(RenderedMarker {
             target: marker_path.into_owned(),
-            kind: AttachmentKind::Image,
+            kind: MarkerKind::Image,
         }))
     }
 }
@@ -380,7 +380,7 @@ mod tests {
         let schema = tool.parameters_schema();
         assert!(schema["properties"]["path"].is_object());
         // `include_base64` was removed: the image now reaches vision models via
-        // a structured attachment reference, not a bare base64 blob
+        // an inline `[IMAGE:]` marker, not a bare base64 blob
         assert!(schema["properties"]["include_base64"].is_null());
         let required = schema["required"].as_array().unwrap();
         assert!(required.contains(&json!("path")));
@@ -643,9 +643,9 @@ mod tests {
         let marker_path = expected_marker_path(&png_path).await;
         assert_eq!(
             result.output.attachments(),
-            &[AttachmentReference {
+            &[RenderedMarker {
                 target: marker_path.clone(),
-                kind: AttachmentKind::Image,
+                kind: MarkerKind::Image,
             }],
             "expected exactly one absolute-path image attachment, got: {}",
             result.output
@@ -743,9 +743,9 @@ mod tests {
         let marker_path = expected_marker_path(&png_path).await;
         assert_eq!(
             result.output.attachments(),
-            &[AttachmentReference {
+            &[RenderedMarker {
                 target: marker_path.clone(),
-                kind: AttachmentKind::Image,
+                kind: MarkerKind::Image,
             }],
             "expected absolute-path image attachment, got: {}",
             result.output
@@ -864,9 +864,9 @@ mod tests {
         let marker_path = expected_marker_path(&png_path).await;
         assert_eq!(
             result.output.attachments(),
-            &[AttachmentReference {
+            &[RenderedMarker {
                 target: marker_path,
-                kind: AttachmentKind::Image,
+                kind: MarkerKind::Image,
             }],
             "expected absolute-path image attachment, got: {}",
             result.output

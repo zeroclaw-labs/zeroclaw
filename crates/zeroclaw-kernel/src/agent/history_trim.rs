@@ -633,10 +633,15 @@ mod tests {
     fn asst(c: &str) -> ChatMessage {
         ChatMessage::assistant(c)
     }
-    fn tool(c: impl Into<ChatMessage>) -> ChatMessage {
-        let mut message = c.into();
-        message.role = "tool".into();
-        message
+    fn tool(c: impl Into<String>) -> ChatMessage {
+        ChatMessage::tool_result(ToolResultMessage {
+            tool_call_id: "test-call".into(),
+            tool_name: "test-tool".into(),
+            success: None,
+            content: c.into(),
+            attachments: Vec::new(),
+            session_prompt_tool_result: false,
+        })
     }
 
     /// A structured tool result owning one image reference.
@@ -647,6 +652,8 @@ mod tests {
             content: ("").to_string(),
             success: None,
             attachments: Vec::new(),
+
+            session_prompt_tool_result: false,
         })
         .with_attachments(vec![zeroclaw_api::media::AttachmentReference {
             target: target.to_string(),
@@ -684,6 +691,8 @@ mod tests {
             tool_call_id: id,
             content: format!("result {index}"),
             tool_name: "shell".into(),
+
+            session_prompt_tool_result: false,
         }]));
     }
 
@@ -1240,6 +1249,8 @@ mod tests {
                 success: Some(true),
                 content: "ok".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             })
         };
         let h = vec![
@@ -1274,6 +1285,8 @@ mod tests {
             success: Some(true),
             content: "raw tool output".into(),
             attachments: Vec::new(),
+
+            session_prompt_tool_result: false,
         });
         let h = vec![
             sys("system"),
@@ -1825,6 +1838,8 @@ mod collapse_tests {
             success: Some(true),
             content: content.into(),
             attachments: vec![],
+
+            session_prompt_tool_result: false,
         })
     }
     /// A runtime-issued carrier: every call names the `shell` tool the loop

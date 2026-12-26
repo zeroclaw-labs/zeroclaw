@@ -25,7 +25,7 @@ struct CliSession {
     branch: BranchId,
 }
 
-/// Create one native family for an unpersisted CLI conversation. Creation is
+/// Create one native session for an unpersisted CLI conversation. Creation is
 /// fenced before publication; no legacy message writer is enabled for it.
 pub async fn new_cli_session(
     data_dir: &Path,
@@ -60,15 +60,27 @@ pub async fn open_cli_session(
         std::fs::create_dir_all(&data_dir)?;
         let data_dir = std::fs::canonicalize(&data_dir)?;
         let mut lease = state_file.as_deref().map(CliStateGuard::acquire).transpose()?;
-        let identity = if let Some(lease) = &lease {
-            format!("cli-state-{}", Digest::from_bytes(&zeroclaw_api::session_events::canonical_json(
-                &serde_json::json!({"path":lease.path(),"agent":alias}),
-            )?).as_str())
-        } else { SessionStreamId::new().to_string() };
-        let family = format!("cli-{alias}-{identity}");
-        let stream = SessionStreamId::from_key(family.clone())?;
+        let session_id = if let Some(lease) = &lease {
+            if let Some(binding) = lease.binding() {
+                anyhow::ensure!(
+                    binding.data_dir == data_dir,
+                    "CLI state is bound to a different data directory"
+                );
+                zeroclaw_api::session_events::SessionId::parse(binding.session_id.clone())?
+            } else {
+                zeroclaw_api::session_events::SessionId::parse(format!(
+                    "session-{}",
+                    Digest::from_bytes(&zeroclaw_api::session_events::canonical_json(
+                        &serde_json::json!({"path":lease.path(),"agent":alias}),
+                    )?)
+                    .as_str()
+                ))?
+            }
+        } else {
+            zeroclaw_api::session_events::SessionId::new()
+        };
+        let stream = SessionStreamId::for_session(&session_id)?;
         let branch = BranchId::parse(format!("branch-{stream}"))?;
-        let session_id = zeroclaw_api::session_events::SessionId::parse(family.clone())?;
         zeroclaw_infra::session_events::upgrade::upgrade_installation(&data_dir, backend, |channel| {
             zeroclaw_session_host::legacy_session_owner(&capability.config_handle().read(), channel)
         })?;
@@ -81,14 +93,14 @@ pub async fn open_cli_session(
             }
         };
         if let Some(lease) = &mut lease {
-            anyhow::ensure!(published || !lease.has_backup()?, "CLI backup has no matching family in this installation");
-            lease.bind(CliStateBinding {version:1, data_dir:data_dir.clone(), session_id:family.clone()})?;
+            anyhow::ensure!(published || !lease.has_backup()?, "CLI backup has no matching session in this installation");
+            lease.bind(CliStateBinding {version:1, data_dir:data_dir.clone(), session_id:session_id.to_string()})?;
         }
         let legacy = !published && lease.as_ref().is_some_and(|lease| lease.path().exists());
         if legacy {
             let state_path = lease.as_ref().ok_or_else(|| anyhow::Error::msg("CLI legacy import lease missing"))?.path().to_owned();
             let imported = import_legacy_snapshot(&data_dir, LegacyImport {
-                family:&family, creation_source:"cli", owning_agent:&alias, target:backend, stream, branch:branch.clone(),
+                source_key:session_id.as_str(), creation_source:"cli", owning_agent:&alias, target:backend, stream, branch:branch.clone(),
                 session:session_id.clone(), source_kind:"cli-state-json",
             }, || {
                 let mut options = std::fs::OpenOptions::new();
@@ -111,7 +123,7 @@ pub async fn open_cli_session(
             let installation = InstallationGuard::acquire(&data_dir.join("sessions"))?;
             anyhow::ensure!(installation.active()?.0 == backend, "CLI session backend changed");
             let store = open_event_store(&data_dir, match backend {NativeBackend::Sqlite=>"sqlite", NativeBackend::Jsonl=>"jsonl"})?;
-            let key = format!("native-family-create:{stream}");
+            let key = format!("native-session-create:{stream}");
             if store.lookup_receipt(&stream, &key)?.is_none() {
                 let mut root = SessionEvent::typed(stream, EventData::SessionStarted {
                     session_id:session_id.clone(),
@@ -139,8 +151,8 @@ pub async fn open_cli_session(
             lease.finish_archive()?;
         }
         let store: Arc<dyn SessionEventStore> = match lease {
-            Some(lease) => Arc::new(ScopedEventStore::open_with_cli_lease(&data_dir, &family, Arc::new(lease))?),
-            None => Arc::new(ScopedEventStore::open_with_execution_lease(&data_dir, &family, Arc::new(zeroclaw_infra::session_events::ownership::SessionExecutionLease::acquire(&data_dir,&family)?))?),
+            Some(lease) => Arc::new(ScopedEventStore::open_with_cli_lease(&data_dir, session_id.as_str(), Arc::new(lease))?),
+            None => Arc::new(ScopedEventStore::open_with_execution_lease(&data_dir, session_id.as_str(), Arc::new(zeroclaw_infra::session_events::ownership::SessionExecutionLease::acquire(&data_dir,session_id.as_str())?))?),
         };
         let page=store.read_page(&stream,&EventCursor::beginning(stream),None,4)?;
         anyhow::ensure!(matches!(page.events.first().map(|event|&event.body.data),Some(EventData::SessionStarted {owning_agent,..}) if owning_agent.as_str()==alias.as_str()),"CLI persisted owning agent differs");

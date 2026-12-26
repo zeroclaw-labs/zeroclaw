@@ -1401,7 +1401,7 @@ async fn drained_family_migration_preserves_derived_streams_and_receipts_in_both
             )
             .expect("child");
         let root_receipt = source
-            .lookup_receipt(&stream, &format!("native-family-create:{stream}"))
+            .lookup_receipt(&stream, &format!("native-session-create:{stream}"))
             .expect("receipt");
         let child_start = child.events.first().expect("derived start");
         let hub = NativeSessionHub::new(live.handle());
@@ -1445,7 +1445,7 @@ async fn drained_family_migration_preserves_derived_streams_and_receipts_in_both
         assert_eq!(
             root_receipt,
             migrated
-                .lookup_receipt(&stream, &format!("native-family-create:{stream}"))
+                .lookup_receipt(&stream, &format!("native-session-create:{stream}"))
                 .expect("target receipt")
         );
     }

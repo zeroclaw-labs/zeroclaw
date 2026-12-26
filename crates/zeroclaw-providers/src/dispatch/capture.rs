@@ -108,13 +108,15 @@ pub(crate) async fn observe_adapter_response(
 
 fn metadata_codec(metadata: &serde_json::Value) -> &'static str {
     // Protocol values are received content, never storage graph structure.
-    // Even a wire field named payload_id must remain ordinary provider data.
-    if is_content_metadata(metadata)
-        || (metadata.get("kind").and_then(serde_json::Value::as_str) == Some("partial_content")
-            && metadata
-                .get("component")
-                .and_then(serde_json::Value::as_str)
-                == Some("reasoning"))
+    // Only a reasoning delta is a reasoning leaf; provider item metadata and
+    // all other protocol evidence are opaque bytes even when they describe
+    // content. This keeps codec names truthful and avoids classifying future
+    // provider fields as model thinking.
+    if metadata.get("kind").and_then(serde_json::Value::as_str) == Some("partial_content")
+        && metadata
+            .get("component")
+            .and_then(serde_json::Value::as_str)
+            == Some("reasoning")
     {
         "session.reasoning/v1"
     } else {
@@ -135,7 +137,7 @@ fn content_metadata_block(
 ) -> Option<ResponseBlock> {
     is_content_metadata(metadata).then(|| ResponseBlock::Other {
         type_name: "provider.content_metadata".into(),
-        classified_body_ref: StoredPayloadRef::from(record),
+        body_ref: StoredPayloadRef::from(record),
     })
 }
 
@@ -354,9 +356,7 @@ impl Recorder {
             payloads,
         )?;
         let opaque = match &call.extra_content {
-            Some(value) => {
-                Some(self.leaf("session.reasoning/v1", canonical_json(value)?, payloads)?)
-            }
+            Some(value) => Some(self.leaf("session.bytes/v1", canonical_json(value)?, payloads)?),
             None => None,
         };
         let record = PayloadRecord::json(
@@ -524,8 +524,8 @@ impl Recorder {
             }
             ProviderOutputBlock::Other { type_name, content } => ResponseBlock::Other {
                 type_name: type_name.clone(),
-                classified_body_ref: self.leaf(
-                    "session.reasoning/v1",
+                body_ref: self.leaf(
+                    "session.bytes/v1",
                     canonical_json(&content.clone())?,
                     payloads,
                 )?,
@@ -978,7 +978,7 @@ impl Recorder {
                     });
                     blocks.push(ResponseBlock::Other {
                         type_name: "provider_tool_activity".into(),
-                        classified_body_ref: StoredPayloadRef::from(&record),
+                        body_ref: StoredPayloadRef::from(&record),
                     });
                 } else {
                     if let Some(block) = content_metadata_block(metadata, &record) {
@@ -1001,7 +1001,7 @@ impl Recorder {
                         } else {
                             blocks.push(ResponseBlock::Other {
                                 type_name: type_name.into(),
-                                classified_body_ref: StoredPayloadRef::from(&record),
+                                body_ref: StoredPayloadRef::from(&record),
                             });
                         }
                     }
@@ -1076,7 +1076,7 @@ impl Recorder {
                 });
                 blocks.push(ResponseBlock::Other {
                     type_name: "provider_tool_call".into(),
-                    classified_body_ref: StoredPayloadRef::from(&record),
+                    body_ref: StoredPayloadRef::from(&record),
                 });
                 payloads.push(record);
             }
@@ -1100,7 +1100,7 @@ impl Recorder {
                 });
                 blocks.push(ResponseBlock::Other {
                     type_name: "provider_tool_result".into(),
-                    classified_body_ref: StoredPayloadRef::from(&record),
+                    body_ref: StoredPayloadRef::from(&record),
                 });
                 payloads.push(record);
             }
@@ -1162,10 +1162,7 @@ impl Recorder {
                         },
                     ..
                 } => Some(("media", representation_ref)),
-                ResponseBlock::Other {
-                    classified_body_ref,
-                    ..
-                } => Some(("opaque", classified_body_ref)),
+                ResponseBlock::Other { body_ref, .. } => Some(("opaque", body_ref)),
                 _ => None,
             };
             if let Some((component, bytes_ref)) = component {

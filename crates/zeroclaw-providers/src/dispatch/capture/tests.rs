@@ -26,7 +26,7 @@ impl ProviderAdmissionPort for FixtureAdmission {
         &self,
         intent: ProviderDispatchIntent,
     ) -> anyhow::Result<Arc<dyn ProviderObservationPort>> {
-        let messages = PayloadRecord::json("session.reasoning/v1", &intent.messages)?;
+        let messages = PayloadRecord::json("session.conversation/v1", &intent.messages)?;
         let tools = PayloadRecord::json("session.bytes/v1", &intent.tools)?;
         let request = PayloadRecord::json(
             "session.request/v1",
@@ -329,13 +329,9 @@ async fn acp_exchange_captures_native_activity_and_settles_writes_before_deadlin
                         assert_eq!(value["content"]["opaque"], "signature\n");
                         evidence.push_str(&value.to_string());
                     }
-                    ResponseBlock::Other {
-                        classified_body_ref,
-                        ..
-                    } => evidence.push_str(
-                        &h.payload::<serde_json::Value>(classified_body_ref)
-                            .to_string(),
-                    ),
+                    ResponseBlock::Other { body_ref, .. } => {
+                        evidence.push_str(&h.payload::<serde_json::Value>(body_ref).to_string())
+                    }
                     ResponseBlock::Media {
                         received: MediaReceived::Captured { representation_ref },
                         ..
@@ -619,13 +615,9 @@ async fn bedrock_wire_capture_retains_signed_content_and_cache_usage() {
                     ResponseBlock::Reasoning { payload_ref, .. } => {
                         reasoning.push(h.payload::<serde_json::Value>(payload_ref))
                     }
-                    ResponseBlock::Other {
-                        classified_body_ref,
-                        ..
-                    } => metadata.push_str(
-                        &h.payload::<serde_json::Value>(classified_body_ref)
-                            .to_string(),
-                    ),
+                    ResponseBlock::Other { body_ref, .. } => {
+                        metadata.push_str(&h.payload::<serde_json::Value>(body_ref).to_string())
+                    }
                     ResponseBlock::ToolCall { tool_call_ref } => {
                         tools += 1;
                         let call: serde_json::Value = h.payload(tool_call_ref);
@@ -914,11 +906,8 @@ async fn ollama_wire_history_retains_thinking_and_original_tool_arguments() {
                         ResponseBlock::Reasoning { payload_ref, .. } => {
                             thoughts.push(h.bytes(payload_ref))
                         }
-                        ResponseBlock::Other {
-                            classified_body_ref,
-                            ..
-                        } => {
-                            let value: serde_json::Value = h.payload(classified_body_ref);
+                        ResponseBlock::Other { body_ref, .. } => {
+                            let value: serde_json::Value = h.payload(body_ref);
                             saw_response_extra |= value["type_name"] == "ollama.response"
                                 && value["fields"]["future_response"] == 7;
                         }
@@ -1247,10 +1236,9 @@ async fn chat_completions_wire_output_retains_content_usage_and_service_failures
                         .blocks
                         .iter()
                         .filter_map(|block| match block {
-                            ResponseBlock::Other {
-                                classified_body_ref,
-                                ..
-                            } => Some(h.payload::<serde_json::Value>(classified_body_ref)),
+                            ResponseBlock::Other { body_ref, .. } => {
+                                Some(h.payload::<serde_json::Value>(body_ref))
+                            }
                             _ => None,
                         })
                         .collect::<Vec<_>>();
@@ -1536,10 +1524,10 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
                     }
                     ResponseBlock::Other {
                         type_name,
-                        classified_body_ref,
+                        body_ref,
                         ..
                     } => {
-                        let value: serde_json::Value = h.payload(classified_body_ref);
+                        let value: serde_json::Value = h.payload(body_ref);
                         if type_name == "assistant.future_field" {
                             assert_eq!(value["retained"], true);
                             future_field = true;
@@ -1824,17 +1812,10 @@ async fn gemini_wire_decoder_captures_full_content_before_text_projection() {
                 panic!("media")
             };
             assert_eq!(h.bytes(representation_ref), [0, 1, 2]);
-            let ResponseBlock::Other {
-                classified_body_ref,
-                ..
-            } = &stored.blocks[3]
-            else {
+            let ResponseBlock::Other { body_ref, .. } = &stored.blocks[3] else {
                 panic!("future part")
             };
-            assert_eq!(
-                h.payload::<serde_json::Value>(classified_body_ref),
-                parts[3]
-            );
+            assert_eq!(h.payload::<serde_json::Value>(body_ref), parts[3]);
             let usage: serde_json::Value = h.payload(stored.usage_ref.as_ref().expect("usage"));
             assert_eq!(usage["input_tokens"], 123);
             assert_eq!(usage["output_tokens"], 49);
@@ -2199,6 +2180,7 @@ impl Harness {
             &ContentPayload {
                 message_id: MessageId::new(),
                 parts: vec![],
+                reasoning_ref: None,
             },
         )
         .expect("content");
@@ -3597,10 +3579,8 @@ async fn provider_content_metadata_survives_complete_and_interrupted_capture() {
                 .filter_map(|block| match block {
                     ResponseBlock::Other {
                         type_name,
-                        classified_body_ref,
-                    } if type_name == "provider.content_metadata" => {
-                        Some(h.payload(classified_body_ref))
-                    }
+                        body_ref,
+                    } if type_name == "provider.content_metadata" => Some(h.payload(body_ref)),
                     _ => None,
                 })
                 .collect();
@@ -3796,7 +3776,7 @@ async fn native_codex_buffered_api_checkpoints_wire_reasoning_and_never_retries_
                     .collect::<String>();
                 assert!(reasoning.contains("thinking fixture"));
                 if mode != "json" {
-                    assert!(response.blocks.iter().any(|block| matches!(block, ResponseBlock::Other {type_name,classified_body_ref} if type_name == "response.output_audio.delta" && String::from_utf8(h.bytes(classified_body_ref)).expect("media evidence").contains("AAEC"))), "unsupported media delta remains observable");
+                    assert!(response.blocks.iter().any(|block| matches!(block, ResponseBlock::Other {type_name,body_ref} if type_name == "response.output_audio.delta" && String::from_utf8(h.bytes(body_ref)).expect("media evidence").contains("AAEC"))), "unsupported media delta remains observable");
                 }
                 if matches!(mode, "completed" | "json") {
                     assert!(

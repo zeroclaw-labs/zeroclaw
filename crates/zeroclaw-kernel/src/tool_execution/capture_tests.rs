@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::{Arc, Mutex};
 use zeroclaw_api::{
-    media::{AttachmentKind, AttachmentReference},
+    media::{MarkerKind, RenderedMarker},
     session_events::{
         AppendReceipt, EventCursor, EventData, EventId, PayloadRecord, SessionStreamId,
         capture::{self, ToolObservationPort},
@@ -57,8 +57,8 @@ impl ToolObservationPort for Observation {
 async fn raw_result_is_observed_before_presentation_with_declared_media() {
     for success in [true, false] {
         let port = Observation::new(false, false);
-        let attachment = AttachmentReference {
-            kind: AttachmentKind::Image,
+        let attachment = RenderedMarker {
+            kind: MarkerKind::Image,
             target: "declared.png".into(),
         };
         let body = "literal [IMAGE:body.png] api_key=synthetic-value";

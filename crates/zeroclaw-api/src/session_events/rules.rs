@@ -354,7 +354,7 @@ impl HistoryIndex {
                 }
                 match &event.body.data {
                     EventData::ControlInputRecorded { control_ref, .. }
-                        if control_ref.codec == "session.approval-reply/v1"
+                        if control_ref.expected_codec == "session.approval-reply/v1"
                             && event
                                 .turn_id
                                 .as_ref()

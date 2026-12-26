@@ -35,17 +35,8 @@ fn extract_sop_started_run_id(content: &str) -> Option<String> {
 
 fn sop_started_run_id_from_history(history: &[ChatMessage]) -> Option<String> {
     history.iter().find_map(|msg| {
-        if let Some(content) = msg.content.strip_prefix("[Tool results]\n")
-            && let Some(run_id) = extract_sop_started_run_id(content)
-        {
-            return Some(run_id);
-        }
-
-        if msg.role == "tool"
-            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&msg.content)
-            && let Some(content) = value.get("content").and_then(|content| content.as_str())
-        {
-            return extract_sop_started_run_id(content);
+        if msg.tool_result.is_some() {
+            return extract_sop_started_run_id(&msg.content);
         }
 
         extract_sop_started_run_id(&msg.content)

@@ -69,7 +69,7 @@ impl SqliteEventStore {
                 payloads.push(NativePayload {
                     reference: StoredPayloadRef {
                         payload_id: PayloadId::parse(id)?,
-                        codec,
+                        expected_codec: codec,
                     },
                     body,
                 });
@@ -77,7 +77,9 @@ impl SqliteEventStore {
         }
         let mut selected = select_family(NativeImage { batches, payloads }, root)?;
         for payload in &mut selected.payloads {
-            if zeroclaw_api::session_events::payloads::content_leaf(&payload.reference.codec) {
+            if zeroclaw_api::session_events::payloads::content_leaf(
+                &payload.reference.expected_codec,
+            ) {
                 payload.body = tx
                     .query_row(
                         "SELECT body FROM event_payloads WHERE payload_id=?1",

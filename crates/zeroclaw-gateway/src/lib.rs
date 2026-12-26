@@ -5142,7 +5142,7 @@ async fn dispatch_gateway_turn_streaming_with_agent(
             zeroclaw_runtime::agent::cost::TurnUsage::default(),
         ))
     });
-    let (response, _) = Box::pin(zeroclaw_runtime::agent::loop_::scope_session_key(
+    let (response, _) = Box::pin(zeroclaw_runtime::agent::loop_::scope_session_id(
         Some(session_id_for_scope.to_owned()),
         zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
             turn_usage,
@@ -5274,7 +5274,7 @@ async fn run_native_gateway_turn(
         port: port.clone(),
         turn: input.turn_id.clone(),
     };
-    let response = zeroclaw_runtime::agent::loop_::scope_session_key(
+    let response = zeroclaw_runtime::agent::loop_::scope_session_id(
         Some(session_id.into()),
         zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
             usage,

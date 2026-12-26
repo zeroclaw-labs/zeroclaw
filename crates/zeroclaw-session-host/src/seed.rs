@@ -97,7 +97,7 @@ impl SessionSeed<'_> {
         store.append_batch(AppendRequest {
             stream_id: *stream,
             expected_head: EventCursor::beginning(*stream),
-            idempotency_key: format!("native-family-create:{stream}"),
+            idempotency_key: format!("native-session-create:{stream}"),
             events,
             payloads,
             erasure_reference_commitment: None,

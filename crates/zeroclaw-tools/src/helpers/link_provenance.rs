@@ -326,7 +326,7 @@ pub fn record_inbound_message(store: &LinkProvenance, text: &str, principal: boo
 /// is dropped.
 const MAX_CONVERSATIONS: usize = 128;
 
-/// One store per conversation, keyed by the turn's session key, so later
+/// One store per conversation, keyed by the turn's session ID, so later
 /// turns see links from earlier ones. The stores record two facts that exist
 /// nowhere else: links that reached the conversation from outside the model,
 /// and hosts the trusted principal named. They live in memory only: after a
@@ -340,10 +340,10 @@ struct Registry {
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 
-/// The store for `session_key`, created on first use. A turn without a
-/// session key gets a store of its own.
-fn for_session(session_key: Option<&str>) -> Arc<LinkProvenance> {
-    let Some(key) = session_key.filter(|k| !k.is_empty()) else {
+/// The store for `session_id`, created on first use. A turn without a
+/// session ID gets a store of its own.
+fn for_session(session_id: Option<&str>) -> Arc<LinkProvenance> {
+    let Some(key) = session_id.filter(|k| !k.is_empty()) else {
         return Arc::new(LinkProvenance::new());
     };
     let mut registry = REGISTRY
@@ -405,15 +405,15 @@ fn record_turn_input(store: &LinkProvenance, ingress: &IngressContext, text: &st
 
 /// The store to scope over a turn. A nested loop, or a later round of the
 /// same turn, gets the store already scoped; otherwise the store is the
-/// conversation's, found by the turn's session key or, for an entry point
-/// that scopes no session key, by the `conversation` it names.
+/// conversation's, found by the turn's session ID or, for an entry point
+/// that scopes no session ID, by the `conversation` it names.
 pub fn store_for_turn(conversation: Option<&str>) -> Arc<LinkProvenance> {
     LinkProvenance::current().unwrap_or_else(|| {
-        let session_key = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let session_id = zeroclaw_api::TOOL_LOOP_SESSION_ID
             .try_with(Clone::clone)
             .ok()
             .flatten();
-        for_session(session_key.as_deref().or(conversation))
+        for_session(session_id.as_deref().or(conversation))
     })
 }
 
@@ -693,7 +693,7 @@ mod tests {
             &store_for_turn(Some("link-prov-test-named"))
         ));
         assert!(!Arc::ptr_eq(&named, &store_for_turn(None)));
-        zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(Some("link-prov-test-keyed".to_string()), async {
                 let keyed = store_for_turn(Some("link-prov-test-named"));
                 assert!(!Arc::ptr_eq(&named, &keyed));

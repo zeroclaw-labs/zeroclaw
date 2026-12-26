@@ -322,7 +322,7 @@ async fn replacement_replies_retain_all_original_content_and_selected_identity_a
             })
             .expect("resolution graph")
             .iter()
-            .all(|reference| reference.codec != "session.text/v1")
+            .all(|reference| reference.expected_codec != "session.text/v1")
         );
 
         let stream = h.stream;

@@ -1053,7 +1053,7 @@ async fn safety_net_task_locals_probe_per_entry_path() {
             let thread = zeroclaw_api::TOOL_LOOP_THREAD_ID
                 .try_with(|v| v.is_some())
                 .unwrap_or(false);
-            let session = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            let session = zeroclaw_api::TOOL_LOOP_SESSION_ID
                 .try_with(|v| v.is_some())
                 .unwrap_or(false);
             let choice = zeroclaw_api::TOOL_CHOICE_OVERRIDE
@@ -1117,7 +1117,7 @@ async fn safety_net_task_locals_probe_per_entry_path() {
     let turn_id = uuid::Uuid::new_v4().to_string();
     crate::agent::loop_::scope_thread_id(
         Some("thread-1".into()),
-        crate::agent::loop_::scope_session_key(Some("session-1".into()), async {
+        crate::agent::loop_::scope_session_id(Some("session-1".into()), async {
             crate::agent::loop_::run_tool_call_loop(crate::agent::loop_::ToolLoop {
                 parent_agent_alias: None,
                 served_route_sink: None,

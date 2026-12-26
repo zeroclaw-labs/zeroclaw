@@ -12,7 +12,9 @@ pub struct TimestampedMessage {
 }
 
 pub struct LegacyImport<'a> {
-    pub family: &'a str,
+    /// The original legacy storage key. It is used only to bind a resumable
+    /// import to the exact source row and never becomes the native session ID.
+    pub source_key: &'a str,
     pub creation_source: &'a str,
     pub owning_agent: &'a str,
     pub target: NativeBackend,
@@ -109,7 +111,7 @@ pub(super) fn import_snapshot(
                 != Some(&command.branch)
             || value["source_digest"] != serde_json::json!(source_digest)
             || value["source_kind"] != command.source_kind
-            || value["source_key"] != command.family
+            || value["source_key"] != command.source_key
             || value["message_times_digest"] != serde_json::json!(message_times_digest)
         {
             return Err(AppendError::Corrupt(
@@ -145,7 +147,7 @@ pub(super) fn import_snapshot(
             "session.evidence/v1",
             &serde_json::json!({
                 "source_kind": command.source_kind, "source_digest": source_digest,
-                "source_key": command.family,
+                "source_key": command.source_key,
                 "source_message_count": messages.len(), "capture_mode": "legacy_message_only",
                 "message_times_digest": message_times_digest,
             }),
@@ -240,6 +242,7 @@ pub(super) fn import_snapshot(
             canonical_json(&ContentPayload {
                 message_id: MessageId::parse(format!("legacy-message-{}-{index}", command.stream))?,
                 parts,
+                reasoning_ref: None,
             })?,
         )?;
         bytes += content.body.len();

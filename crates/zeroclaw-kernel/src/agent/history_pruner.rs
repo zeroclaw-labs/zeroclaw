@@ -417,6 +417,8 @@ mod tests {
                 success: None,
                 content: "result".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
         let stripped = strip_orphaned_tool_calls_from_assistants(&mut messages);
@@ -453,6 +455,8 @@ mod tests {
                 success: None,
                 content: "result".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
         let stripped = strip_orphaned_tool_calls_from_assistants(&mut messages);
@@ -519,6 +523,8 @@ mod tests {
                 success: None,
                 content: "file listing".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
                 tool_call_id: "toolu_01AQP25qUz".into(),
@@ -526,6 +532,8 @@ mod tests {
                 success: None,
                 content: "another result".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             msg("user", "thanks"),
             msg("assistant", "done"),
@@ -560,6 +568,8 @@ mod tests {
                 success: None,
                 content: "ok".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             msg("assistant", "done"),
         ];
@@ -604,6 +614,8 @@ mod tests {
                 success: None,
                 content: "r1".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
                 tool_call_id: "toolu_bbb".into(),
@@ -611,6 +623,8 @@ mod tests {
                 success: None,
                 content: "r2".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
                 tool_call_id: "toolu_ccc".into(),
@@ -618,6 +632,8 @@ mod tests {
                 success: None,
                 content: "r3".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             msg("assistant", "all done"),
         ];
@@ -648,6 +664,8 @@ mod tests {
                 success: None,
                 content: "ok".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
                 tool_call_id: "toolu_GONE".into(),
@@ -655,6 +673,8 @@ mod tests {
                 success: None,
                 content: "stale".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             msg("assistant", "done"),
         ];
@@ -685,6 +705,8 @@ mod tests {
                 success: None,
                 content: "leftover".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             msg("user", "next"),
             msg("assistant", "ok"),
@@ -722,6 +744,8 @@ mod tests {
                 success: None,
                 content: "ok".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             msg("assistant", "Here are the results."),
         ];
@@ -765,6 +789,8 @@ mod tests {
                 success: None,
                 content: "ok".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             msg("assistant", "summary"),
         ];
@@ -817,6 +843,8 @@ mod tests {
                 success: None,
                 content: "stale".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             msg("user", "new question"),
         ];
@@ -841,6 +869,8 @@ mod tests {
                 success: None,
                 content: "search results".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             msg("assistant", "Here are the search results"),
             msg("user", "Thanks, now summarize them"),

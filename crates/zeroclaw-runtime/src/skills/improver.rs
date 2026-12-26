@@ -593,6 +593,8 @@ mod tests {
                 success: Some(false),
                 content: "Error: command not found".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
         let executions = extract_skill_executions_from_history(&history);
@@ -609,6 +611,8 @@ mod tests {
                 success: Some(true),
                 content: "Done. Wrote 3 files.".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
         let executions = extract_skill_executions_from_history(&history);
@@ -626,6 +630,8 @@ mod tests {
                 success: Some(false),
                 content: "Error: connection refused".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
         let executions = extract_skill_executions_from_history(&history);

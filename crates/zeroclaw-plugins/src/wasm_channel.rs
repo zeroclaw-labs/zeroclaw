@@ -783,7 +783,7 @@ fn from_wit_media(a: WitMediaAttachment) -> MediaAttachment {
         mime_type: a.mime_type,
         // The plugin ABI owns bytes and MIME metadata. The host derives a
         // provider reference from these fields when preparing the attachment.
-        reference: None,
+        marker: None,
     }
 }
 
@@ -1700,7 +1700,7 @@ mod tests {
             file_name: "photo.jpg".into(),
             data: vec![0xFF, 0xD8, 0xFF],
             mime_type: Some("image/jpeg".into()),
-            reference: None,
+            marker: None,
         };
         let back = from_wit_media(to_wit_media(&ma));
         assert_eq!(back.file_name, "photo.jpg");

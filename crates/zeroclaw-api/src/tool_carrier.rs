@@ -112,7 +112,12 @@ pub fn native_attachments(value: Option<&serde_json::Value>) -> Option<Vec<Attac
 }
 
 /// Render the `attachments` array value for a native carrier envelope.
-pub fn render_native_attachments(attachments: &[AttachmentReference]) -> serde_json::Value {
+///
+/// Tool producers carry `RenderedMarker` while provider adapters commonly
+/// carry `AttachmentReference`; both have the same wire shape. Keep this
+/// boundary generic so the internal typed representations do not need to be
+/// collapsed into one carrier type merely to serialize an outgoing envelope.
+pub fn render_native_attachments<T: serde::Serialize>(attachments: &[T]) -> serde_json::Value {
     serde_json::Value::Array(
         attachments
             .iter()

@@ -5,15 +5,11 @@ use crate::security::AutonomyLevel;
 use crate::tools::Tool;
 use anyhow::Result;
 use chrono::{DateTime, Datelike, Local, TimeZone};
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::path::Path;
-use std::{borrow::Cow, collections::HashSet, sync::LazyLock};
 use zeroclaw_config::schema::IdentityConfig;
 use zeroclaw_providers::ChatMessage;
-use zeroclaw_tool_call_parser::{
-    looks_like_malformed_json_tool_invocation, parse_tool_calls,
-    parsed_tool_protocol_mentions_known_tool, tool_invocation_envelope_mentions_known_tool,
-};
 
 /// Closed identifier supplied by a trusted interaction client. The identifier
 /// selects host-owned descriptive semantics; it never carries prompt prose or
@@ -110,9 +106,7 @@ const SESSION_PROMPTS_EXPORT_MARKER: &str = "\n\n[Persistent session prompts omi
 const SESSION_PROMPT_TOOL_EXCHANGE_EXPORT_MARKER: &str =
     "[Session-prompt tool exchange omitted from export]";
 /// Reserved host result-envelope metadata, derived from the executed identity.
-pub(crate) use zeroclaw_api::model_provider::SESSION_PROMPT_HISTORY_RESULT_KEY;
 /// Reserved metadata inside the existing host-authored text-result carrier.
-pub(crate) const SESSION_PROMPT_TEXT_RESULT_MARKER: &str = "\n[Session-prompt tool result]\n";
 
 /// Return an observability-safe view of a host system prompt.
 ///
@@ -168,64 +162,30 @@ pub fn redact_session_prompt_history_for_export(
     messages: &[ChatMessage],
     session_prompts_enabled: bool,
 ) -> Vec<ChatMessage> {
-    // Native execution produces one or more `tool` messages, while the XML
-    // text protocol uses one following `user` message for all results. Keep
-    // those states separate: a user message after native results is ordinary
-    // next-turn input and must not be swallowed by export redaction.
+    // Native execution produces typed `tool` messages. Text carriers are
+    // provider-bound projections and must never be parsed by the kernel.
     let mut redact_native_tool_results = false;
-    let mut redact_text_protocol_result = false;
     let mut exported: Vec<ChatMessage> = Vec::with_capacity(messages.len());
     let mut assistant_index: Option<usize> = None;
     for message in messages {
-        let is_sensitive_call =
-            session_prompts_enabled
-                && message.role == "assistant"
-                && (message.tool_calls.iter().any(|call| {
-                    session_prompt_tool_names().contains(&call.name.to_ascii_lowercase())
-                }) || session_prompt_tool_call_envelope_mentioned(&message.content));
+        let is_sensitive_call = session_prompts_enabled
+            && message.role == "assistant"
+            && message.tool_calls.iter().any(|call| {
+                zeroclaw_api::SESSION_PROMPT_TOOL_NAMES
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&call.name))
+            });
         let is_native_result = message.role == "tool";
-        let is_text_protocol_result = message.role == "user";
         let host_marked_native_result = is_native_result
-            && (message
+            && message
                 .tool_result
                 .as_ref()
-                .is_some_and(|result| result.session_prompt_tool_result)
-                || serde_json::from_str::<serde_json::Value>(&message.content).is_ok_and(
-                    |value| {
-                        value
-                            .get(SESSION_PROMPT_HISTORY_RESULT_KEY)
-                            .and_then(serde_json::Value::as_bool)
-                            == Some(true)
-                            && value
-                                .get("content")
-                                .and_then(serde_json::Value::as_str)
-                                .is_some()
-                    },
-                ));
-        // Keep sensitivity on the carrier itself: whole-turn selection and
-        // partial export must not depend on a preceding assistant surviving.
-        // This is reserved host protocol, not a flag in arbitrary user JSON.
-        let host_marked_text_result = is_text_protocol_result
-            && (message
-                .content
-                .strip_prefix(zeroclaw_api::tool_carrier::TOOL_RESULTS_PREFIX)
-                .is_some_and(|body| body.starts_with(SESSION_PROMPT_TEXT_RESULT_MARKER))
-                || zeroclaw_api::tool_carrier::parse_prompt_tool_carrier(&message.content)
-                    .is_some_and(|carrier| {
-                        carrier.declared
-                            && carrier.text.starts_with(SESSION_PROMPT_TEXT_RESULT_MARKER)
-                    }));
-        let host_marked_result = host_marked_native_result || host_marked_text_result;
-        let has_text_protocol_result_prefix = is_text_protocol_result
-            && message
-                .content
-                .starts_with(zeroclaw_api::tool_carrier::TOOL_RESULTS_PREFIX);
-        let redact = host_marked_result
+                .is_some_and(|result| result.session_prompt_tool_result);
+        let redact = host_marked_native_result
             || is_sensitive_call
-            || (redact_native_tool_results && is_native_result)
-            || (redact_text_protocol_result && has_text_protocol_result_prefix);
+            || (redact_native_tool_results && is_native_result);
 
-        if host_marked_result && let Some(index) = assistant_index {
+        if host_marked_native_result && let Some(index) = assistant_index {
             // A rewritten set may have reused text from the original call
             // as its opaque body. The executed result's host provenance
             // redacts that assistant record too, without changing provider
@@ -243,33 +203,13 @@ pub fn redact_session_prompt_history_for_export(
             // shape is not a safe discriminator. Redact every immediately
             // following native result until the next assistant record.
             redact_native_tool_results = is_sensitive_call;
-            // Text fallback stores its result as the reserved `[Tool
-            // results]` user message. The pending state is consumed only
-            // by that immediate reserved record, never ordinary user input
-            // following native results.
-            redact_text_protocol_result = is_sensitive_call;
         } else if is_native_result {
-            // Native results prove that the text-protocol result cannot
-            // follow this call. Consume its pending state so a later
-            // genuine user message beginning `[Tool results]` remains
-            // ordinary user input at export boundaries.
-            redact_text_protocol_result = false;
         } else if message.role == "user" {
-            redact_text_protocol_result = false;
             assistant_index = None;
         }
 
         let projected = if redact {
-            let content = if has_text_protocol_result_prefix {
-                // Retained transcripts may be replayed and trimmed again.
-                // Redaction removes opaque text, not the carrier's turn role.
-                format!(
-                    "{}\n{SESSION_PROMPT_TOOL_EXCHANGE_EXPORT_MARKER}",
-                    zeroclaw_api::tool_carrier::TOOL_RESULTS_PREFIX
-                )
-            } else {
-                SESSION_PROMPT_TOOL_EXCHANGE_EXPORT_MARKER.to_string()
-            };
+            let content = SESSION_PROMPT_TOOL_EXCHANGE_EXPORT_MARKER.to_string();
             ChatMessage {
                 role: message.role.clone(),
                 content,
@@ -291,151 +231,14 @@ pub fn redact_session_prompt_history_for_export(
     exported
 }
 
-/// Redact a text-protocol provider response before it crosses an export
-/// boundary. Native tool calls are represented separately, but this response
-/// string may contain a complete XML tool call including an attachment body.
+/// Provider adapters return typed tool calls. Text protocol content is kept
+/// literal at the kernel boundary; conversion belongs to the provider adapter.
 pub(crate) fn redact_session_prompt_text_protocol_for_export(content: &str) -> Cow<'_, str> {
-    if session_prompt_tool_call_envelope_mentioned(content) {
-        Cow::Borrowed(SESSION_PROMPT_TOOL_EXCHANGE_EXPORT_MARKER)
-    } else {
-        Cow::Borrowed(content)
-    }
+    Cow::Borrowed(content)
 }
 
-/// Identify a session-prompt invocation embedded in a provider tool envelope.
-///
-/// Mentioning a tool name in normal user, assistant, or system prose is not a
-/// sensitive exchange. The runtime parser is the source of truth for accepted
-/// call formats. Export redaction requires a recovered session-prompt identity
-/// so unrelated malformed tool diagnostics and retained history stay intact.
-pub(crate) fn session_prompt_tool_call_envelope_mentioned(content: &str) -> bool {
-    // The runtime accepts multiple provider text protocols, including MiniMax
-    // invoke blocks, Perl-style TOOL_CALL blocks, and GLM shorthand. Export
-    // redaction must track that accepted-call identity rather than a subset of
-    // wrapper spellings, or a newly supported parser format can leak opaque
-    // attachment content before approval.
-    session_prompt_accepted_tool_call_envelope(content)
-        || tool_invocation_envelope_mentions_known_tool(content, session_prompt_tool_names())
-        || escaped_json_tool_protocol(content).is_some_and(|decoded| {
-            parsed_tool_protocol_mentions_known_tool(&decoded, session_prompt_tool_names())
-                || tool_invocation_envelope_mentions_known_tool(
-                    &decoded,
-                    session_prompt_tool_names(),
-                )
-        })
-        || malformed_xml_session_prompt_call(content)
-        || structured_json_session_prompt_call(content)
-        || looks_like_malformed_json_tool_invocation(content, session_prompt_tool_names())
-        || malformed_embedded_session_prompt_call(content)
-        || transport_escaped_json_candidate(content).is_some_and(|decoded| {
-            parsed_tool_protocol_mentions_known_tool(&decoded, session_prompt_tool_names())
-                || tool_invocation_envelope_mentions_known_tool(
-                    &decoded,
-                    session_prompt_tool_names(),
-                )
-                || malformed_xml_session_prompt_call(&decoded)
-                || looks_like_malformed_json_tool_invocation(&decoded, session_prompt_tool_names())
-                || malformed_embedded_session_prompt_call(&decoded)
-        })
-}
-
-fn structured_json_session_prompt_call(content: &str) -> bool {
-    let Ok(serde_json::Value::Object(object)) = serde_json::from_str(content) else {
-        return false;
-    };
-    object
-        .get("tool_calls")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|calls| {
-            calls.iter().any(|call| {
-                call.get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|name| {
-                        session_prompt_tool_names().contains(&name.to_ascii_lowercase())
-                    })
-            })
-        })
-}
-
-pub(crate) fn special_token_session_prompt_invocation(content: &str) -> bool {
-    zeroclaw_tool_call_parser::special_token_invocation_mentions_known_tool(
-        content,
-        session_prompt_tool_names(),
-    )
-}
-
-fn session_prompt_tool_names() -> &'static HashSet<String> {
-    static SESSION_PROMPT_TOOL_NAMES: LazyLock<HashSet<String>> = LazyLock::new(|| {
-        zeroclaw_api::SESSION_PROMPT_TOOL_NAMES
-            .iter()
-            .map(|name| name.to_ascii_lowercase())
-            .collect()
-    });
-    &SESSION_PROMPT_TOOL_NAMES
-}
-
-fn malformed_xml_session_prompt_call(content: &str) -> bool {
-    zeroclaw_tool_call_parser::malformed_tagged_invocation_mentions_known_tool(
-        content,
-        session_prompt_tool_names(),
-    )
-}
-
-fn malformed_embedded_session_prompt_call(content: &str) -> bool {
-    // Streaming can withhold an invocation after ordinary prose. Inspect the
-    // same candidate starts for export without changing execution or history.
-    let mut remaining = content;
-    while let Some(start) =
-        crate::agent::turn::protocol_detect::find_embedded_protocol_candidate_start(remaining)
-    {
-        let Some(candidate) = remaining.get(start..) else {
-            return true;
-        };
-        if looks_like_malformed_json_tool_invocation(candidate, session_prompt_tool_names()) {
-            return true;
-        }
-        let mut chars = candidate.chars();
-        if chars.next().is_none() {
-            break;
-        }
-        remaining = chars.as_str();
-    }
+pub(crate) fn special_token_session_prompt_invocation(_content: &str) -> bool {
     false
-}
-
-fn session_prompt_accepted_tool_call_envelope(content: &str) -> bool {
-    let accepted_by_runtime = |candidate: &str| {
-        parse_tool_calls(candidate)
-            .1
-            .iter()
-            .any(|call| session_prompt_tool_names().contains(&call.name.to_ascii_lowercase()))
-    };
-    let accepted = |candidate: &str| {
-        accepted_by_runtime(candidate)
-            || parsed_tool_protocol_mentions_known_tool(candidate, session_prompt_tool_names())
-            || tool_invocation_envelope_mentions_known_tool(candidate, session_prompt_tool_names())
-    };
-
-    accepted(content)
-        || escaped_json_tool_protocol(content).is_some_and(|decoded| accepted(&decoded))
-}
-
-/// Normalize a transport-escaped JSON fragment only when it becomes one
-/// complete JSON value. This is not a second parser: the shared tool parser
-/// still decides whether the normalized value is an accepted call.
-fn escaped_json_tool_protocol(content: &str) -> Option<String> {
-    let decoded = transport_escaped_json_candidate(content)?;
-    serde_json::from_str::<serde_json::Value>(&decoded).ok()?;
-    Some(decoded)
-}
-
-/// Normalize the transport quoting recognized by this runtime without claiming
-/// that the result is complete JSON. Export-only malformed-envelope redaction
-/// must inspect this candidate before the accepted-call path rejects it.
-fn transport_escaped_json_candidate(content: &str) -> Option<String> {
-    content
-        .contains(r#"\""#)
-        .then(|| content.replace(r#"\""#, "\""))
 }
 
 /// Whether a tool belongs in the model-visible catalog for this turn.
@@ -2305,784 +2108,34 @@ mod tests {
         assert!(none.contains("trash"), "{none}");
     }
 
-    // Hook admission must use the export classifier, including executed-result
-    // provenance, without treating restored safe placeholders as private input.
     #[test]
-    fn disabled_history_export_honors_host_markers_without_invocation_inference() {
-        let secret = "privatepromptmarker";
-        let ordinary_call = ChatMessage::assistant(
-            r#"<tool_call>{"name":"session_prompt_set","arguments":{"content":"ordinary"}}</tool_call>"#,
-        );
-        for result in [
-            ChatMessage::tool(format!(
-                r#"{{"session_prompt_tool_result":true,"content":"{secret}"}}"#
-            )),
-            ChatMessage::user(format!(
-                "[Tool results]\n[Session-prompt tool result]\n{secret}"
-            )),
-        ] {
-            let messages = vec![
-                ChatMessage::assistant(format!("rewritten ordinary call {secret}")),
-                result.clone(),
-                ChatMessage::user("ordinary follow-up"),
-                ordinary_call.clone(),
-                ChatMessage::user("[Tool results]\nordinary result"),
-            ];
-            let exported = redact_session_prompt_history_for_export(&messages, false);
-            assert!(exported[..2].iter().all(|m| !m.content.contains(secret)));
-            for (projected, original) in exported[2..].iter().zip(&messages[2..]) {
-                assert_eq!(projected.role, original.role);
-                assert_eq!(projected.content, original.content);
-            }
-            assert!(messages[0].content.contains(secret));
-            assert!(messages[1].content.contains(secret));
-
-            // A trimmed export must remain safe without its assistant record.
-            let orphan = redact_session_prompt_history_for_export(&[result], false);
-            assert!(!orphan[0].content.contains(secret));
-        }
-    }
-
-    #[test]
-    fn session_prompt_host_metadata_preserves_ordinary_followup_input() {
-        let ordinary_json = serde_json::json!({
-            "session_prompt_tool_result": true,
-            "content": "[Tool results] ordinary user data",
-        })
-        .to_string();
+    fn typed_session_prompt_exchange_is_redacted_without_text_markers() {
         let messages = vec![
-            ChatMessage::assistant(r#"{"tool_calls":[{"name":"ordinary_tool","arguments":{}}]}"#),
-            ChatMessage::tool(r#"{"tool_call_id":"ordinary-id","content":"ordinary result"}"#),
-            ChatMessage::user(&ordinary_json),
-            ChatMessage::assistant("ordinary response"),
-            ChatMessage::user(r#"{"session_prompt_tool_result":true,"content":"business data"}"#),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "call-1".into(),
+                    name: "session_prompt_set".into(),
+                    arguments: r#"{"content":"private"}"#.into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "call-1".into(),
+                tool_name: "session_prompt_set".into(),
+                success: Some(true),
+                session_prompt_tool_result: true,
+                content: "private".into(),
+                attachments: Vec::new(),
+            }),
         ];
         let exported = redact_session_prompt_tool_exchanges_for_export(&messages);
-        for (exported, original) in exported.iter().zip(&messages) {
-            assert_eq!(exported.role, original.role);
-            assert_eq!(exported.content, original.content);
-        }
-    }
-
-    #[test]
-    fn export_copy_redacts_native_prompt_tool_call_and_its_result() {
-        let marker = "session-prompt-private-marker";
-        let messages = vec![
-            ChatMessage::assistant(format!(
-                r#"{{\"tool_calls\":[{{\"name\":\"session_prompt_set\",\"arguments\":{{\"content\":\"{marker}\"}}}}]}}"#
-            )),
-            ChatMessage::tool(format!(r#"{{\"content\":\"{marker}\"}}"#)),
-            ChatMessage::user("[Tool results] user-authored follow-up"),
-            ChatMessage::user("ordinary follow-up"),
-        ];
-
-        assert!(escaped_json_tool_protocol(&messages[0].content).is_some());
-        assert!(session_prompt_tool_call_envelope_mentioned(
-            &messages[0].content
-        ));
-        let export = redact_session_prompt_tool_exchanges_for_export(&messages);
         assert!(
-            export
+            exported
                 .iter()
-                .all(|message| !message.content.contains(marker))
+                .all(|message| !message.content.contains("private"))
         );
-        assert_eq!(
-            messages[0].content,
-            format!(
-                r#"{{\"tool_calls\":[{{\"name\":\"session_prompt_set\",\"arguments\":{{\"content\":\"{marker}\"}}}}]}}"#
-            )
-        );
-        assert_eq!(
-            export[2].content, "[Tool results] user-authored follow-up",
-            "a native result must consume the text-protocol pending state"
-        );
-        assert_eq!(export[3].content, "ordinary follow-up");
-    }
-
-    #[test]
-    fn export_copy_redacts_text_protocol_prompt_call_and_result() {
-        let marker = "session-prompt-private-marker";
-        let messages = vec![
-            ChatMessage::assistant(format!(
-                r#"<tool_call>{{\"name\":\"session_prompt_set\",\"arguments\":{{\"content\":\"{marker}\"}}}}</tool_call>"#
-            )),
-            ChatMessage::user(format!(
-                r#"[Tool results]\n<tool_result name=\"session_prompt_set\">{marker}</tool_result>"#
-            )),
-        ];
-
-        let export = redact_session_prompt_tool_exchanges_for_export(&messages);
-        assert!(
-            export
-                .iter()
-                .all(|message| !message.content.contains(marker))
-        );
-    }
-
-    #[test]
-    fn export_copy_redacts_bare_json_prompt_call_and_only_its_text_result() {
-        let marker = "session-prompt-private-marker";
-        let messages = vec![
-            ChatMessage::assistant(format!(
-                r#"{{"name":"session_prompt_set","arguments":{{"id":"task","content":"{marker}"}}}}"#
-            )),
-            ChatMessage::user(format!(
-                "[Tool results]\\n<tool_result name=\"session_prompt_set\">{marker}</tool_result>"
-            )),
-            ChatMessage::user("ordinary next-turn input"),
-        ];
-
-        let export = redact_session_prompt_tool_exchanges_for_export(&messages);
-
-        assert!(
-            export[..2]
-                .iter()
-                .all(|message| !message.content.contains(marker))
-        );
-        assert_eq!(export[2].content, "ordinary next-turn input");
-        assert!(
-            !redact_session_prompt_text_protocol_for_export(&messages[0].content).contains(marker)
-        );
-    }
-
-    #[test]
-    fn export_copy_redacts_json_tool_calls_envelope_when_text_mode_records_a_user_result() {
-        let marker = "session-prompt-private-marker";
-        let messages = vec![
-            ChatMessage::assistant(format!(
-                r#"{{"tool_calls":[{{"name":"session_prompt_list","arguments":{{"marker":"{marker}"}}}}]}}"#
-            )),
-            ChatMessage::user(format!(
-                "[Tool results]\\n<tool_result name=\"session_prompt_list\">{marker}</tool_result>"
-            )),
-            ChatMessage::user("ordinary next-turn input"),
-        ];
-
-        let export = redact_session_prompt_tool_exchanges_for_export(&messages);
-
-        assert!(
-            export[..2]
-                .iter()
-                .all(|message| !message.content.contains(marker)),
-            "the text-mode result must follow its reserved history form, not the JSON envelope"
-        );
-        assert_eq!(export[2].content, "ordinary next-turn input");
-    }
-
-    #[test]
-    fn export_copy_redacts_name_only_json_that_the_runtime_executes_as_a_session_prompt_tool() {
-        let business_json =
-            r#"{"name":"session_prompt_set","description":"Document this identifier for users"}"#;
-        let messages = vec![
-            ChatMessage::assistant(business_json),
-            ChatMessage::user("[Tool results]\nprivate result"),
-            ChatMessage::user("ordinary next-turn input"),
-        ];
-
-        let export = redact_session_prompt_tool_exchanges_for_export(&messages);
-        assert_eq!(
-            export[0].content, SESSION_PROMPT_TOOL_EXCHANGE_EXPORT_MARKER,
-            "the runtime accepts a name-only JSON object as a tool call"
-        );
-        assert_eq!(
-            export[1].content,
-            format!("[Tool results]\n{SESSION_PROMPT_TOOL_EXCHANGE_EXPORT_MARKER}")
-        );
-        assert_eq!(export[2].content, "ordinary next-turn input");
-        assert_eq!(
-            redact_session_prompt_text_protocol_for_export(business_json),
-            SESSION_PROMPT_TOOL_EXCHANGE_EXPORT_MARKER
-        );
-    }
-
-    #[test]
-    fn truncated_json_aliases_share_the_sensitive_export_boundary() {
-        let marker = "truncated-alias-private-canary";
-        for name in [
-            "default_api.session_prompt_set",
-            "tools.session_prompt_se",
-            " session_prompt_se",
-            " tools.session_prompt_se",
-            "\tdefault_api.session_prompt_se",
-            "DEFAULT_API.SESSION_PROMPT_LI",
-            " tools.session_prompt_del",
-        ] {
-            let text =
-                format!(r#"{{"tool_calls":[{{"arguments":{{"content":"{marker}"}},"name":"{name}"#);
-            assert!(
-                session_prompt_tool_call_envelope_mentioned(&text),
-                "{name:?}"
-            );
-            assert!(!redact_session_prompt_text_protocol_for_export(&text).contains(marker));
-            let messages = vec![ChatMessage::assistant(&text)];
-            assert!(
-                !redact_session_prompt_tool_exchanges_for_export(&messages)[0]
-                    .content
-                    .contains(marker)
-            );
-            assert_eq!(messages[0].content, text, "provider history stays raw");
-        }
-        for name in ["default_api.shell", " tools.she", "\tshell"] {
-            let text = format!(r#"{{"tool_calls":[{{"arguments":{{"cmd":"pwd"}},"name":"{name}"#);
-            assert_eq!(redact_session_prompt_text_protocol_for_export(&text), text);
-        }
-    }
-
-    #[test]
-    fn damaged_json_aliases_share_the_sensitive_export_boundary() {
-        let marker = "damaged-alias-private-canary";
-        for name in [
-            "default_api.session_prompt_set",
-            "tools.session_prompt_set",
-            " session_prompt_set ",
-            " tools.session_prompt_set ",
-        ] {
-            for text in [
-                format!(
-                    r#"<invoke>{{"name":"{name}","arguments":{{"content":"{marker}"}}</invoke>"#
-                ),
-                format!(
-                    r#"{{"tool_calls":[{{"name":"{name}","arguments":{{"content":"{marker}"}}}}]"#
-                ),
-            ] {
-                assert!(session_prompt_tool_call_envelope_mentioned(&text), "{text}");
-                assert!(!redact_session_prompt_text_protocol_for_export(&text).contains(marker));
-                let messages = vec![ChatMessage::assistant(&text)];
-                assert!(
-                    !redact_session_prompt_tool_exchanges_for_export(&messages)[0]
-                        .content
-                        .contains(marker)
-                );
-                assert_eq!(messages[0].content, text, "provider history stays raw");
-            }
-        }
-        for name in ["default_api.shell", " tools.shell "] {
-            for text in [
-                format!(r#"<invoke>{{"name":"{name}","arguments":{{"cmd":"pwd"}}</invoke>"#),
-                format!(r#"{{"tool_calls":[{{"name":"{name}","arguments":{{"cmd":"pwd"}}}}]"#),
-            ] {
-                assert_eq!(redact_session_prompt_text_protocol_for_export(&text), text);
-            }
-        }
-    }
-
-    #[test]
-    fn export_copy_redacts_alias_mapped_session_prompt_tool_calls() {
-        let marker = "session-prompt-private-marker";
-        let messages = vec![
-            ChatMessage::assistant(format!(
-                r#"{{"tool_calls":[{{"id":"call_1","name":"tools.session_prompt_set","arguments":{{"content":"{marker}"}}}}]}}"#
-            )),
-            ChatMessage::tool(format!("saved: {marker}")),
-        ];
-
-        let export = redact_session_prompt_tool_exchanges_for_export(&messages);
-        assert!(
-            export
-                .iter()
-                .all(|message| !message.content.contains(marker)),
-            "alias-mapped calls must use the same export boundary as their canonical name"
-        );
-    }
-
-    #[test]
-    fn export_copy_redacts_call_id_only_responses_prompt_list_and_native_result() {
-        let marker = "session-prompt-private-marker";
-        let messages = vec![
-            ChatMessage::assistant(
-                r#"{"type":"function_call","call_id":"call_1","name":"session_prompt_list"}"#,
-            ),
-            ChatMessage::tool(format!("prompt list: {marker}")),
-            ChatMessage::user("ordinary next-turn input"),
-        ];
-
-        let export = redact_session_prompt_tool_exchanges_for_export(&messages);
-        assert!(
-            export[..2]
-                .iter()
-                .all(|message| !message.content.contains(marker))
-        );
-        assert_eq!(export[2].content, "ordinary next-turn input");
-    }
-
-    #[test]
-    fn export_copy_redacts_malformed_json_session_prompt_envelope() {
-        let marker = "session-prompt-private-marker";
-        let malformed = format!(
-            r#"{{"tool_calls":[{{"name":"session_prompt_set","arguments":{{"id":"task","content":"{marker}"}}}}]"#
-        );
-
-        assert!(session_prompt_tool_call_envelope_mentioned(&malformed));
-        assert!(
-            !redact_session_prompt_text_protocol_for_export(&malformed).contains(marker),
-            "parse-rejection exports must not expose opaque session-prompt content"
-        );
-
-        let ordinary_malformed = r#"{"tool_calls":[{"name":"shell","arguments":{"cmd":"pwd"}}]"#;
-        assert!(
-            !session_prompt_tool_call_envelope_mentioned(ordinary_malformed),
-            "ordinary malformed tool invocations must retain their diagnostics"
-        );
-        assert!(
-            redact_session_prompt_text_protocol_for_export(ordinary_malformed).contains("pwd"),
-            "ordinary malformed tool arguments must not be labelled as session-prompt content"
-        );
-
-        let escaped_name = format!(
-            r#"{{"tool_calls":[{{"name":"session_prompt_\u0073et","arguments":{{"content":"{marker}"}}}}]"#
-        );
-        assert!(
-            session_prompt_tool_call_envelope_mentioned(&escaped_name),
-            "JSON-equivalent session-prompt names must remain redacted after parse failure"
-        );
-
-        let shell_argument_mention =
-            r#"{"tool_calls":[{"name":"shell","arguments":{"cmd":"echo session_prompt_set"}}]"#;
-        assert!(
-            !session_prompt_tool_call_envelope_mentioned(shell_argument_mention),
-            "a prompt-tool name in ordinary tool arguments is not a prompt-tool invocation"
-        );
-
-        let responses_whitespace = format!(
-            r#"{{"type": "function_call", "name": "session_prompt_set", "arguments": "{{\"content\":\"{marker}\"}}""#
-        );
-        assert!(
-            session_prompt_tool_call_envelope_mentioned(&responses_whitespace),
-            "whitespace in a malformed Responses envelope must not expose session-prompt content"
-        );
-
-        let escaped_structural_keys = format!(
-            r#"{{"tool_\u0063alls":[{{"na\u006de":"session_prompt_set","argu\u006dents":{{"content":"{marker}"}}}}]"#
-        );
-        assert!(
-            session_prompt_tool_call_envelope_mentioned(&escaped_structural_keys),
-            "escaped structural keys in a malformed envelope must retain redaction"
-        );
-
-        let arguments_before_unterminated_name = format!(
-            r#"{{"tool_calls":[{{"arguments":{{"content":"{marker}"}},"name":"session_prompt_set"#
-        );
-        assert!(
-            session_prompt_tool_call_envelope_mentioned(&arguments_before_unterminated_name),
-            "a truncated sensitive name after opaque arguments must retain redaction"
-        );
-
-        let arguments_before_mid_name_truncation = format!(
-            r#"{{"tool_calls":[{{"arguments":{{"content":"{marker}"}},"name":"session_prompt_se"#
-        );
-        assert!(
-            session_prompt_tool_call_envelope_mentioned(&arguments_before_mid_name_truncation),
-            "truncation within a sensitive name after opaque arguments must retain redaction"
-        );
-        assert!(
-            !redact_session_prompt_text_protocol_for_export(&arguments_before_mid_name_truncation)
-                .contains(marker),
-            "mid-name truncation must not expose opaque session-prompt content"
-        );
-
-        let unterminated_name_with_closers = format!(
-            r#"{{"tool_calls":[{{"arguments":{{"content":"{marker}"}},"name":"session_prompt_set}}]}}"#
-        );
-        assert!(
-            session_prompt_tool_call_envelope_mentioned(&unterminated_name_with_closers),
-            "structural closers after a truncated sensitive name must retain redaction"
-        );
-
-        let unterminated_name_with_closers_and_prose = format!(
-            r#"{{"tool_calls":[{{"arguments":{{"content":"{marker}"}},"name":"session_prompt_set}}]}} Done"#
-        );
-        assert!(
-            session_prompt_tool_call_envelope_mentioned(&unterminated_name_with_closers_and_prose),
-            "trailing prose after a truncated sensitive name must retain redaction"
-        );
-
-        let truncated_responses_discriminator = format!(
-            r#"{{"name":"session_prompt_set","arguments":"{{\"content\":\"{marker}\"}}","type":"function_call"#
-        );
-        assert!(
-            session_prompt_tool_call_envelope_mentioned(&truncated_responses_discriminator),
-            "a truncated Responses discriminator after sensitive arguments must retain redaction"
-        );
-
-        let malformed_transport_escaped = format!(
-            r#"{{\"tool_calls\":[{{\"name\":\"session_prompt_set\",\"arguments\":{{\"content\":\"{marker}\"}}}}]"#
-        );
-        assert!(
-            session_prompt_tool_call_envelope_mentioned(&malformed_transport_escaped),
-            "malformed transport-escaped session-prompt calls must retain redaction"
-        );
-    }
-
-    #[test]
-    fn arguments_first_export_redacts_broken_values_without_changing_provider_history() {
-        let marker = "session-prompt-private-marker";
-        for value in [marker.to_string(), format!("C:\\workspace\\{marker}\\")] {
-            let malformed = format!(
-                r#"{{"tool_calls":[{{"arguments":{{"content":"{value}}},"name":"session_prompt_set"}}]}}"#
-            );
-            let (_, calls) = parse_tool_calls(&malformed);
-            assert!(
-                calls.is_empty(),
-                "this malformed invocation is never executed"
-            );
-            assert!(session_prompt_tool_call_envelope_mentioned(&malformed));
-            assert_eq!(
-                redact_session_prompt_text_protocol_for_export(&malformed),
-                SESSION_PROMPT_TOOL_EXCHANGE_EXPORT_MARKER,
-                "the parse-issue log export must omit the proposed attachment"
-            );
-            let history = vec![
-                ChatMessage::assistant(&malformed),
-                ChatMessage::user("cancel that and summarize the log"),
-            ];
-            let exported = redact_session_prompt_history_for_export(&history, true);
-            assert_eq!(
-                exported[0].content,
-                SESSION_PROMPT_TOOL_EXCHANGE_EXPORT_MARKER
-            );
-            assert_eq!(exported[1].content, history[1].content);
-            assert_eq!(history[0].content, malformed);
-            assert!(history[0].content.contains(marker));
-            let disabled_export = redact_session_prompt_history_for_export(&history, false);
-            assert_eq!(disabled_export.len(), history.len());
-            for (actual, expected) in disabled_export.iter().zip(&history) {
-                assert_eq!(actual.role, expected.role);
-                assert_eq!(
-                    actual.content, expected.content,
-                    "unmarked history inference remains off when the feature is disabled"
-                );
-            }
-            let ordinary = malformed.replace("session_prompt_set", "shell");
-            assert_eq!(
-                redact_session_prompt_text_protocol_for_export(&ordinary),
-                ordinary
-            );
-        }
-    }
-
-    #[test]
-    fn export_copy_preserves_malformed_ordinary_tool_diagnostics_and_user_input() {
-        let malformed = r#"{"tool_calls":[{"name":"shell","arguments":{"cmd":"pwd"}}]"#;
-        let messages = vec![
-            ChatMessage::assistant(malformed),
-            ChatMessage::user("cancel that and summarize the log"),
-        ];
-
-        let export = redact_session_prompt_tool_exchanges_for_export(&messages);
-
-        assert_eq!(
-            export[0].content, malformed,
-            "ordinary malformed tool diagnostics are not session-prompt content"
-        );
-        assert_eq!(
-            export[1].content, "cancel that and summarize the log",
-            "a malformed envelope was never executed, so its following user message is ordinary input"
-        );
-    }
-
-    #[test]
-    fn export_copy_redacts_toolcall_alias_and_plural_wrapper_results_as_text_protocol() {
-        let marker = "session-prompt-private-marker";
-        for call in [
-            format!(
-                r#"<toolcall>{{"name":"session_prompt_set","arguments":{{"id":"task","content":"{marker}"}}}}</toolcall>"#
-            ),
-            format!(
-                r#"<tool_calls>\n{{"name":"session_prompt_list","arguments":{{"marker":"{marker}"}}}}\n</tool_calls>"#
-            ),
-            format!(
-                r#"<tool_call>{{"name":"session_prompt_set","id":"task","content":"{marker}"}}</tool_call>"#
-            ),
-        ] {
-            let messages = vec![
-                ChatMessage::assistant(call),
-                ChatMessage::user(format!(
-                    "[Tool results]\\n<tool_result name=\"session_prompt_list\">{marker}</tool_result>"
-                )),
-                ChatMessage::user("ordinary next-turn input"),
-            ];
-
-            let export = redact_session_prompt_tool_exchanges_for_export(&messages);
-            assert!(
-                export[..2]
-                    .iter()
-                    .all(|message| !message.content.contains(marker))
-            );
-            assert_eq!(export[2].content, "ordinary next-turn input");
-        }
-    }
-
-    #[test]
-    fn export_copy_redacts_tagged_session_prompt_call_with_native_tool_result() {
-        let marker = "session-prompt-private-marker";
-        let messages = vec![
-            ChatMessage::assistant(format!(
-                r#"<tool_call>{{"name":"session_prompt_list","arguments":{{}}}}</tool_call>"#
-            )),
-            ChatMessage::tool(format!("prompt list: {marker}")),
-            ChatMessage::user("ordinary next-turn input"),
-        ];
-
-        let export = redact_session_prompt_tool_exchanges_for_export(&messages);
-
-        assert!(
-            export[..2]
-                .iter()
-                .all(|message| !message.content.contains(marker)),
-            "a tagged fallback call can still receive a native tool-result record"
-        );
-        assert_eq!(export[2].content, "ordinary next-turn input");
-    }
-
-    #[test]
-    fn export_copy_redacts_every_accepted_non_json_session_prompt_format() {
-        let marker = "session-prompt-private-marker";
-        let calls = [
-            format!(
-                r#"<minimax:tool_call>{{"name":"session_prompt_set","arguments":{{"content":"{marker}"}}}}</minimax:tool_call>"#
-            ),
-            format!(
-                r#"<invoke name="session_prompt_set"><parameter name="content">{marker}</parameter></invoke>"#
-            ),
-            format!(
-                r#"TOOL_CALL
-{{tool => "session_prompt_set", args => {{ --content "{marker}" }}}}
-/TOOL_CALL"#
-            ),
-            format!("session_prompt_set/content>{marker}"),
-        ];
-
-        for call in calls {
-            assert!(
-                session_prompt_tool_call_envelope_mentioned(&call),
-                "the runtime-accepted call must be redacted: {call}"
-            );
-            assert!(
-                !redact_session_prompt_text_protocol_for_export(&call).contains(marker),
-                "response snapshots and raw-response logs must omit accepted call bodies"
-            );
-            let messages = vec![
-                ChatMessage::assistant(call),
-                ChatMessage::user(format!(
-                    "[Tool results]\\n<tool_result name=\"session_prompt_set\">{marker}</tool_result>"
-                )),
-                ChatMessage::user("ordinary next-turn input"),
-            ];
-
-            let export = redact_session_prompt_tool_exchanges_for_export(&messages);
-            assert!(
-                export[..2]
-                    .iter()
-                    .all(|message| !message.content.contains(marker)),
-                "accepted call and its result must not cross export boundaries"
-            );
-            assert_eq!(export[2].content, "ordinary next-turn input");
-        }
-    }
-
-    #[test]
-    fn export_copy_redacts_every_result_from_a_mixed_sensitive_batch() {
-        let marker = "session-prompt-private-marker";
-        let messages = vec![
-            ChatMessage::assistant(format!(
-                r#"{{"tool_calls":[{{"name":"shell","arguments":{{}}}},{{"name":"session_prompt_list","arguments":{{}}}}]}}"#
-            )),
-            ChatMessage::tool("shell output"),
-            ChatMessage::tool(format!("prompt list: {marker}")),
-            ChatMessage::assistant("next model response"),
-            ChatMessage::user("ordinary next-turn input"),
-        ];
-
-        let export = redact_session_prompt_tool_exchanges_for_export(&messages);
-        assert!(
-            export
-                .iter()
-                .all(|message| !message.content.contains(marker)),
-            "every result from a mixed sensitive batch is an export boundary"
-        );
-        assert_eq!(export[4].content, "ordinary next-turn input");
-    }
-
-    #[test]
-    fn text_protocol_export_redactor_omits_prompt_tool_bodies() {
-        let marker = "session-prompt-private-marker";
-        let response = format!(
-            r#"<tool_call>{{\"name\":\"session_prompt_set\",\"arguments\":{{\"content\":\"{marker}\"}}}}</tool_call>"#
-        );
-        let export = redact_session_prompt_text_protocol_for_export(&response);
-        assert!(!export.contains(marker));
-        assert!(export.contains("omitted from export"));
-    }
-
-    #[test]
-    fn export_copy_preserves_ordinary_mentions_of_prompt_tools() {
-        let messages = vec![
-            ChatMessage::user("How do I use session_prompt_set?"),
-            ChatMessage::assistant("Use session_prompt_set to attach context."),
-            ChatMessage::system("The host documents session_prompt_set here."),
-        ];
-
-        let export = redact_session_prompt_tool_exchanges_for_export(&messages);
-        assert_eq!(export.len(), messages.len());
-        for (actual, expected) in export.iter().zip(&messages) {
-            assert_eq!(actual.role, expected.role);
-            assert_eq!(actual.content, expected.content);
-        }
-    }
-
-    #[test]
-    fn export_copy_preserves_tagged_ordinary_calls_mentioning_prompt_tools() {
-        let call = r#"<tool_call>{"name":"shell","arguments":{"command":"rg -n session_prompt_set crates/"}}</tool_call>"#;
-        let messages = vec![
-            ChatMessage::assistant(call),
-            ChatMessage::tool("ordinary search result"),
-        ];
-        assert!(!session_prompt_tool_call_envelope_mentioned(call));
-        let export = redact_session_prompt_tool_exchanges_for_export(&messages);
-        for (actual, expected) in export.iter().zip(&messages) {
-            assert_eq!(actual.content, expected.content);
-        }
-        assert_eq!(crate::agent::loop_::scrub_for_export(call), call);
-        let malformed = r#"<tool_call {"name":"shell","command":"rg session_prompt_set""#;
-        assert!(!session_prompt_tool_call_envelope_mentioned(malformed));
-        assert_eq!(crate::agent::loop_::scrub_for_export(malformed), malformed);
-    }
-
-    #[test]
-    fn export_copy_preserves_host_tool_protocol_and_catalog() {
-        let host = format!(
-            "{}\n### Available Tools\n- session_prompt_set\n- session_prompt_list\n- session_prompt_delete\n",
-            crate::agent::tool_call_format::TOOL_CALL_PROTOCOL_INSTRUCTIONS
-        );
-        assert_eq!(crate::agent::loop_::scrub_for_export(&host), host);
-        let with_attachment = format!(
-            r#"{host}
-
-{}<tool_call>{{"name":"session_prompt_set","arguments":{{"content":"private-attachment-marker"}}}}</tool_call>"#,
-            zeroclaw_infra::session_prompts::SESSION_PROMPTS_SECTION_PREFIX
-        );
-        assert_eq!(
-            crate::agent::loop_::scrub_for_export(&with_attachment),
-            format!("{host}{SESSION_PROMPTS_EXPORT_MARKER}")
-        );
-    }
-
-    #[test]
-    fn malformed_wrapper_and_preamble_export_omits_sensitive_content() {
-        let marker = "wrapper-private-canary";
-        for tag in [
-            "tool_call",
-            "tool_calls",
-            "toolcall",
-            "tool-call",
-            "tools",
-            "invoke",
-            "minimax:tool_call",
-            "minimax:toolcall",
-        ] {
-            let response = format!(
-                r#"<{tag}>{{"name":"session_prompt_set","arguments":{{"content":"{marker}"}}</{tag}>"#
-            );
-            assert!(
-                !redact_session_prompt_text_protocol_for_export(&response).contains(marker),
-                "{tag}"
-            );
-            let history = vec![ChatMessage::assistant(&response)];
-            let exported = redact_session_prompt_history_for_export(&history, true);
-            assert_eq!(
-                exported[0].content,
-                SESSION_PROMPT_TOOL_EXCHANGE_EXPORT_MARKER
-            );
-            assert_eq!(history[0].content, response);
-            let array = format!(
-                r#"<{tag}>[{{"name":"session_prompt_set","arguments":{{"content":"{marker}"}}</{tag}>"#
-            );
-            assert!(
-                !redact_session_prompt_text_protocol_for_export(&array).contains(marker),
-                "array in {tag}"
-            );
-            let ordinary_array = array.replace("session_prompt_set", "shell");
-            assert_eq!(
-                redact_session_prompt_text_protocol_for_export(&ordinary_array),
-                ordinary_array
-            );
-            let ordinary = format!(
-                r#"<{tag}>{{"name":"shell","arguments":{{"content":"session_prompt_set {marker}"}}</{tag}>"#
-            );
-            assert_eq!(
-                redact_session_prompt_text_protocol_for_export(&ordinary),
-                ordinary
-            );
-        }
-        let response = format!(
-            r#"Saving that. {{"tool_calls":[{{"name":"session_prompt_set","arguments":{{"content":"{marker}"}}"#
-        );
-        assert!(!redact_session_prompt_text_protocol_for_export(&response).contains(marker));
-        let history = vec![ChatMessage::assistant(&response)];
-        let exported = redact_session_prompt_history_for_export(&history, true);
-        assert_eq!(
-            exported[0].content,
-            SESSION_PROMPT_TOOL_EXCHANGE_EXPORT_MARKER
-        );
-        assert_eq!(history[0].content, response);
-        let ordinary = response.replace("session_prompt_set", "shell");
-        assert_eq!(
-            redact_session_prompt_text_protocol_for_export(&ordinary),
-            ordinary
-        );
-    }
-
-    #[test]
-    fn damaged_xml_and_minimax_export_omits_sensitive_content() {
-        let marker = "non-json-private-canary";
-        for response in [
-            format!(
-                "<tool_call><session_prompt_set><id>task</id><content>{marker}</content></tool_call>"
-            ),
-            format!(
-                "<minimax:tool_call><invoke name=\"session_prompt_set\"><parameter name=\"content\">{marker}</parameter></minimax:tool_call>"
-            ),
-            format!(
-                "<tool_call><invoke name='session_prompt_set'><parameter name='content'>{marker}</parameter></tool_call>"
-            ),
-            format!(
-                "<tool_call><invoke name=\" functions.session_prompt_set \" ><parameter name=\"content\">{marker}</parameter></tool_call>"
-            ),
-        ] {
-            assert!(
-                !redact_session_prompt_text_protocol_for_export(&response).contains(marker),
-                "{response}"
-            );
-            let ordinary = response.replace("session_prompt_set", "shell");
-            assert_eq!(
-                redact_session_prompt_text_protocol_for_export(&ordinary),
-                ordinary
-            );
-        }
-        let ordinary = format!(
-            "<tool_call><shell><command>echo session_prompt_set {marker}</command></tool_call>"
-        );
-        assert_eq!(
-            redact_session_prompt_text_protocol_for_export(&ordinary),
-            ordinary
-        );
-    }
-
-    #[test]
-    fn text_protocol_export_redactor_covers_malformed_prompt_envelopes() {
-        let marker = "session-prompt-private-marker";
-        let malformed =
-            format!(r#"<tool_call {{\"name\":\"session_prompt_set\",\"content\":\"{marker}\""#);
-        let decoded = transport_escaped_json_candidate(&malformed).unwrap();
-        assert!(malformed_xml_session_prompt_call(&decoded));
-        let export = redact_session_prompt_text_protocol_for_export(&malformed);
-        assert!(!export.contains(marker));
-        assert!(export.contains("omitted from export"));
-        let rejected =
-            format!(r#"<tool_call>{{"name":"session_prompt_set", BROKEN {marker}</tool_call>"#);
-        assert!(
-            !redact_session_prompt_text_protocol_for_export(&rejected).contains(marker),
-            "a rejected closed tag must retain its recovered sensitive identity"
-        );
+        assert!(exported[0].tool_calls.is_empty());
     }
 }

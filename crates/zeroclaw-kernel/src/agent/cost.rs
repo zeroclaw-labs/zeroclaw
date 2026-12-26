@@ -573,7 +573,7 @@ fn record_tool_loop_cost_usage_inner_with_live(
     }
 
     // Resolve the actual session from the current turn scope.
-    let session_id = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+    let session_id = zeroclaw_api::TOOL_LOOP_SESSION_ID
         .try_with(Clone::clone)
         .ok()
         .flatten();
@@ -1704,7 +1704,7 @@ mod tests {
             let ctx = ctx.clone();
             let usage = usage.clone();
             let session = session.to_string();
-            runtime.block_on(zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
+            runtime.block_on(zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(
                 Some(session),
                 TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(ctx), async {
                     record_tool_loop_cost_usage("deepseek", "deepseek-chat", &usage)

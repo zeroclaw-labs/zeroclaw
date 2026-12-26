@@ -83,6 +83,8 @@ mod tests {
                 success: None,
                 content: "[IMAGE:/example]".into(),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             })
             .with_attachments(vec![attachment()]),
         );
@@ -108,6 +110,8 @@ mod tests {
             tool_name: "screenshot".into(),
             content: "saved".into(),
             attachments: vec![attachment()],
+
+            session_prompt_tool_result: false,
         }]);
         assert_eq!(degrade_media_in_message(&mut message), 1);
         assert_eq!(degrade_media_in_message(&mut message), 0);

@@ -193,7 +193,7 @@ impl SessionCoordinator {
             let binding = if let Some(turn) = &turn {
                 owner.turn_execution_binding(&stream, &branch, turn)?
             } else if let Some(binding) = execution_binding {
-                if binding.codec != "session.execution-binding/v1" {
+                if binding.expected_codec != "session.execution-binding/v1" {
                     return Err(SessionError::InvalidAdmission("maintenance binding codec mismatch".into()));
                 }
                 let reference = StoredPayloadRef::from(&binding);
@@ -376,16 +376,6 @@ impl Transform {
 }
 #[async_trait::async_trait]
 impl ContextTransformPort for Transform {
-    async fn complete(&self, messages: Vec<ChatMessage>) -> anyhow::Result<()> {
-        self.complete_snapshot(ContextSnapshot {
-            messages: messages
-                .into_iter()
-                .map(zeroclaw_api::model_provider::ConversationMessage::Chat)
-                .collect(),
-            history_has_trim_breadcrumb: None,
-        })
-        .await
-    }
     async fn complete_snapshot(&self, snapshot: ContextSnapshot) -> anyhow::Result<()> {
         let result: anyhow::Result<()> = async {
         let owner = self.owner.clone();

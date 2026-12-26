@@ -49,7 +49,7 @@ fn verify_reply(
         anyhow::bail!("approval_reply_event_kind_mismatch");
     };
     anyhow::ensure!(
-        control_ref.codec == "session.approval-reply/v1",
+        control_ref.expected_codec == "session.approval-reply/v1",
         "approval_reply_payload_codec_mismatch"
     );
     let reply: ApprovalReplyPayload = serde_json::from_slice(&scope.payload(control_ref)?)?;
@@ -64,7 +64,7 @@ fn verify_reply(
                 .as_ref()
                 .ok_or_else(|| anyhow::Error::msg("approval_replacement_content_unavailable"))?;
             anyhow::ensure!(
-                reference.codec == "session.text/v1",
+                reference.expected_codec == "session.text/v1",
                 "approval_replacement_payload_codec_mismatch"
             );
             anyhow::ensure!(
@@ -102,7 +102,7 @@ fn has_prior_reply(scope: &ToolScope, requested: &SessionEvent) -> anyhow::Resul
         let next_sequence = last.sequence;
         if page.events.iter().any(|event| {
             event.causation_id.as_ref() == Some(&requested.event_id)
-                && matches!(&event.body.data, EventData::ControlInputRecorded { control_ref, .. } if control_ref.codec == "session.approval-reply/v1")
+                && matches!(&event.body.data, EventData::ControlInputRecorded { control_ref, .. } if control_ref.expected_codec == "session.approval-reply/v1")
         }) {
             return Ok(true);
         }

@@ -5,7 +5,7 @@
 use base64::Engine;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
+use zeroclaw_api::media::{AttachmentKind, AttachmentReference, MarkerKind, RenderedMarker};
 
 /// Per-file decoded size limit for embedded blobs (matches RPC attach / ACP).
 pub const MAX_EMBEDDED_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -568,7 +568,7 @@ fn structured_copy_of_text(text: &str, structured: &serde_json::Value) -> bool {
 pub(crate) fn format_mcp_tool_result_for_model(
     mut result: serde_json::Value,
     workspace_dir: &Path,
-) -> Result<(String, Vec<AttachmentReference>), EmbeddedResourceError> {
+) -> Result<(String, Vec<RenderedMarker>), EmbeddedResourceError> {
     // An all-text result needs none of the machinery below: no content item can
     // hold binary data, and the envelope around the text is proven redundant.
     // An all-text result has no binary item, so it can declare no attachment.
@@ -639,7 +639,7 @@ pub(crate) fn format_mcp_tool_result_for_model(
         let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string());
         return Ok((text, Vec::new()));
     };
-    let mut attachments: Vec<AttachmentReference> = Vec::new();
+    let mut attachments: Vec<RenderedMarker> = Vec::new();
     for item in items.iter_mut() {
         let typ = item
             .get("type")
@@ -688,7 +688,7 @@ pub(crate) fn format_mcp_tool_result_for_model(
                                 &materialized.abs_path.to_string_lossy(),
                             )
                             .into_owned();
-                            attachments.push(materialized.reference.clone());
+                            attachments.push(RenderedMarker::from(&materialized.reference));
                             abs_display
                         }
                         Err(e) => format!("[attachment unavailable: {e}]"),
@@ -726,9 +726,9 @@ pub(crate) fn format_mcp_tool_result_for_model(
                                 &materialized.abs_path.to_string_lossy(),
                             )
                             .into_owned();
-                            attachments.push(AttachmentReference {
+                            attachments.push(RenderedMarker {
                                 target: abs_display.clone(),
-                                kind: AttachmentKind::Image,
+                                kind: MarkerKind::Image,
                             });
                             // The image rides the attachment list; the text
                             // item carries the saved path, never marker
@@ -1089,7 +1089,7 @@ mod tests {
         assert_eq!(attachments.len(), 1);
         assert_eq!(
             attachments[0].kind,
-            zeroclaw_api::media::AttachmentKind::Document
+            zeroclaw_api::media::MarkerKind::Document
         );
         assert!(out.contains(&json_escaped(&attachments[0].target)));
         assert!(
@@ -1124,10 +1124,7 @@ mod tests {
             1,
             "an image-mime resource blob must be declared as an attachment"
         );
-        assert_eq!(
-            attachments[0].kind,
-            zeroclaw_api::media::AttachmentKind::Image
-        );
+        assert_eq!(attachments[0].kind, zeroclaw_api::media::MarkerKind::Image);
         assert!(
             out.contains(json_escaped(&attachments[0].target).as_str()),
             "the materialized field must reference the saved path: {out}"
@@ -1258,10 +1255,7 @@ mod tests {
             2,
             "the document and image must both be declared as attachments"
         );
-        assert_eq!(
-            attachments[1].kind,
-            zeroclaw_api::media::AttachmentKind::Image
-        );
+        assert_eq!(attachments[1].kind, zeroclaw_api::media::MarkerKind::Image);
         assert!(
             attachments[1].target.contains("uploads"),
             "attachment target must point at the materialized file: {:?}",
@@ -1552,10 +1546,7 @@ mod tests {
             1,
             "the image item must be declared as exactly one attachment"
         );
-        assert_eq!(
-            attachments[0].kind,
-            zeroclaw_api::media::AttachmentKind::Image
-        );
+        assert_eq!(attachments[0].kind, zeroclaw_api::media::MarkerKind::Image);
         assert!(
             attachments[0].target.contains("uploads"),
             "attachment target must point at the materialized file: {:?}",
@@ -1653,10 +1644,7 @@ mod tests {
         let (out, attachments) = format_mcp_tool_result_for_model(result, dir.path()).unwrap();
         assert_eq!(attachments.len(), 2);
         for attachment in &attachments {
-            assert_eq!(
-                attachment.kind,
-                zeroclaw_api::media::AttachmentKind::Document
-            );
+            assert_eq!(attachment.kind, zeroclaw_api::media::MarkerKind::Document);
             assert!(out.contains(&json_escaped(&attachment.target)));
         }
         assert!(dir.path().join("uploads").exists());

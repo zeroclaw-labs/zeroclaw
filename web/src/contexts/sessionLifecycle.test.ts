@@ -522,20 +522,20 @@ for (const scenario of ['unknown', 'disabled'] as const) {
   });
 }
 
-test('picker labels prefer a name, then a generated title, then the id', async () => {
+test('picker labels prefer a title, then the id', async () => {
   listedSessions = [
     {
-      session_id: 'A', session_key: 'gw_A', message_count: 2,
+      session_id: 'A', message_count: 2,
       last_activity: '2026-08-05T00:00:00Z', created_at: '2026-08-05T00:00:00Z',
       agent_alias: 'ops', channel_id: null,
     },
     {
-      session_id: 'B', session_key: 'gw_B', title: 'Postgres migration', message_count: 4,
+      session_id: 'B', title: 'Postgres migration', message_count: 4,
       last_activity: '2026-08-04T00:00:00Z', created_at: '2026-08-04T00:00:00Z',
       agent_alias: 'ops', channel_id: null,
     },
     {
-      session_id: 'C', session_key: 'gw_C', name: 'Billing DB', title: 'Database work',
+      session_id: 'C', title: 'Database work',
       message_count: 6, last_activity: '2026-08-03T00:00:00Z',
       created_at: '2026-08-03T00:00:00Z', agent_alias: 'ops', channel_id: null,
     },
@@ -1357,7 +1357,7 @@ test('a scoped account chats without model switching, upload or the workspace li
 test('a paired browser still keeps terminal sessions out of the picker', async () => {
   listedSessions = [
     {
-      session_id: 'R1', session_key: 'rpc_R1', name: 'Terminal chat', message_count: 2,
+      session_id: 'R1', title: 'Terminal chat', message_count: 2,
       last_activity: '2026-10-19T00:00:00Z', created_at: '2026-10-19T00:00:00Z',
       agent_alias: 'ops', channel_id: null,
     },

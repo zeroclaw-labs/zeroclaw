@@ -2040,12 +2040,10 @@ impl Chat {
             return;
         };
         for entry in list.sessions {
-            // Gateway rows can have the same stripped ID as an RPC chat.
             if entry.channel_id.is_none()
-                && entry.session_key.strip_prefix("rpc_") == Some(entry.session_id.as_str())
                 && let Some(state) = self.state_for_session_mut(&entry.session_id)
             {
-                state.session_name = entry.name;
+                state.session_name = entry.title;
             }
         }
     }
@@ -5712,8 +5710,8 @@ impl Chat {
         // The active state is borrowed throughout the request. Only publish
         // the confirmed name for this exact session.
         match rpc.session_rename(&state.session_id, name).await {
-            Ok(reply) if reply.session_id == state.session_id && reply.name == name => {
-                state.session_name = Some(reply.name);
+            Ok(reply) if reply.session_id == state.session_id && reply.title == name => {
+                state.session_name = Some(reply.title);
                 state.mark_dirty_full();
                 state.set_info_notice(crate::i18n::t("zc-chat-rename-done"));
             }
@@ -27214,7 +27212,7 @@ mod tests {
         assert_eq!(request["method"], "session/rename");
         assert_eq!(
             request["params"],
-            serde_json::json!({"session_id":"session-a","name":"Release audit"})
+            serde_json::json!({"session_id":"session-a","title":"Release audit"})
         );
         respond_ok(&rpc, &request, request["params"].clone());
         let mut chat = task.await.unwrap();
@@ -27292,12 +27290,9 @@ mod tests {
             }
             let list = next_rpc_request(&mut rx, "reload both names").await;
             assert_eq!(list["method"], method::SESSION_LIST);
-            let mut a = listed_session("session-a", Some("Release audit"), None);
-            a["session_key"] = serde_json::json!("rpc_session-a");
-            let mut b = listed_session("session-b", Some("Second"), None);
-            b["session_key"] = serde_json::json!("rpc_session-b");
-            let mut other = listed_session("session-a", Some("Unrelated"), None);
-            other["session_key"] = serde_json::json!("gw_session-a");
+            let a = listed_session("session-a", Some("Release audit"), None);
+            let b = listed_session("session-b", Some("Second"), None);
+            let other = listed_session("session-a", Some("Unrelated"), None);
             respond_ok(&rpc, &list, serde_json::json!({"sessions":[b,a,other]}));
             let mut rebuilt = task.await.unwrap();
             assert_eq!(
@@ -27342,7 +27337,7 @@ mod tests {
                 respond_ok(
                     &rpc,
                     &request,
-                    serde_json::json!({"session_id":"session-b","name":"New"}),
+                    serde_json::json!({"session_id":"session-b","title":"New"}),
                 );
             }
             state = task.await.unwrap();

@@ -3904,11 +3904,11 @@ impl RpcClient {
     pub async fn session_rename(
         &self,
         session_id: &str,
-        name: &str,
+        title: &str,
     ) -> Result<SessionRenameResult> {
         self.call(
             method::SESSION_RENAME,
-            serde_json::json!({ "session_id": session_id, "name": name }),
+            serde_json::json!({ "session_id": session_id, "title": title }),
         )
         .await
     }
@@ -5631,7 +5631,7 @@ pub struct SessionEntry {
 #[derive(Debug, serde::Deserialize)]
 pub struct SessionRenameResult {
     pub session_id: String,
-    pub name: String,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

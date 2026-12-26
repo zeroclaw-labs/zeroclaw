@@ -5,7 +5,7 @@ use super::filesystem::storage;
 use super::import::{LegacyImport, LegacySnapshot, TimestampedMessage, import_snapshot};
 use super::installation::{FormatPhase, InstallationGuard, NativeBackend};
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use zeroclaw_api::session_events::{BranchId, SessionStreamId};
 mod acp;
 #[cfg(any(test, feature = "test-util"))]
@@ -14,6 +14,7 @@ pub mod fixtures;
 pub(crate) mod legacy_acp;
 pub mod legacy_cli;
 pub(super) mod legacy_media;
+pub mod ownership;
 pub(crate) mod readers;
 
 pub fn upgrade_installation(
@@ -40,8 +41,16 @@ pub fn upgrade_installation(
     };
     let store = open_event_store(data_dir, target.name())?;
     let mut existing = installation::root_streams(data_dir, target)?;
-    let imported_gateway_keys = readers::imported_gateway_keys(&directory).map_err(storage)?;
-    let mut sqlite_keys = BTreeSet::new();
+    let imported_gateway_keys: BTreeSet<String> = readers::imported_gateway_keys(&directory)
+        .map_err(storage)?
+        .into_iter()
+        .map(|key| legacy_identity(&key).0.to_owned())
+        .collect();
+    // Keep the raw SQLite key for reading rows, but compare overlaps by the
+    // canonical ID that migration will publish. Master could have persisted
+    // the same conversation as `gw_x` in SQLite and `x.jsonl` later; treating
+    // those as different families would duplicate the imported history.
+    let mut sqlite_keys = BTreeMap::new();
     if directory
         .join("sessions.db")
         .try_exists()
@@ -51,8 +60,15 @@ pub fn upgrade_installation(
             filesystem::reader(&directory.join("sessions.db")).map_err(filesystem::storage)?;
         let source = LegacySqliteReader::open(&directory).map_err(storage)?;
         for family in source.upgrade_keys().map_err(storage)? {
-            sqlite_keys.insert(family.clone());
-            if imported_gateway_keys.contains(&family) {
+            let canonical = legacy_identity(&family).0.to_owned();
+            if let Some(previous) = sqlite_keys.insert(canonical, family.clone())
+                && previous != family
+            {
+                return Err(AppendError::Corrupt(
+                    "conflicting SQLite legacy keys normalize to one session ID".into(),
+                ));
+            }
+            if imported_gateway_keys.contains(legacy_identity(&family).0) {
                 continue;
             }
             let metadata = source.upgrade_metadata(&family).map_err(storage)?;
@@ -125,7 +141,7 @@ pub fn upgrade_installation(
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| AppendError::Corrupt("non-UTF-8 trim source key".into()))?;
             if !existing.contains_key(&stream_id(family)?.to_string())
-                && !imported_gateway_keys.contains(family)
+                && !imported_gateway_keys.contains(legacy_identity(family).0)
             {
                 return Err(AppendError::Corrupt(
                     "trim source has no completed history import".into(),
@@ -166,11 +182,11 @@ pub fn upgrade_installation(
             ));
         }
         let messages = read_jsonl(source_file).map_err(storage)?;
-        if sqlite_keys.contains(family) {
+        if let Some(sqlite_family) = sqlite_keys.get(legacy_identity(family).0) {
             let source = LegacySqliteReader::open(&directory).map_err(storage)?;
             if zeroclaw_api::session_events::canonical_json(
                 &source
-                    .upgrade_messages(family)
+                    .upgrade_messages(sqlite_family)
                     .map_err(storage)?
                     .into_iter()
                     .map(|record| record.message)
@@ -181,7 +197,7 @@ pub fn upgrade_installation(
                     "divergent SQLite and JSONL legacy history".into(),
                 ));
             }
-        } else if !imported_gateway_keys.contains(family) {
+        } else if !imported_gateway_keys.contains(legacy_identity(family).0) {
             import_one(
                 store.as_ref(),
                 family,
@@ -258,7 +274,7 @@ fn import_one(
     import_snapshot(
         store,
         LegacyImport {
-            family,
+            source_key: family,
             creation_source: &source,
             owning_agent: alias,
             target,

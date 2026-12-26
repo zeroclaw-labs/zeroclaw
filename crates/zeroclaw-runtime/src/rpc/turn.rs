@@ -104,11 +104,13 @@ impl TurnError {
 /// All fields appear on every `record!()` emitted inside the turn.
 #[derive(Clone, Default)]
 pub struct TurnAttribution {
-    pub session_key: Option<String>,
+    pub session_id: Option<String>,
     pub agent_alias: String,
     pub model_provider: String,
     pub model: String,
     pub channel: &'static str,
+    /// Private local RPC capability for transient file-diff delivery.
+    pub local_file_diffs: bool,
 }
 
 /// The entrance-owned command transferred to the turn task. These fields are
@@ -177,8 +179,6 @@ where
     let (event_tx, mut event_rx) = mpsc::channel::<TurnEvent>(64);
     let cancel = request.cancel.clone();
     let cancel_clone = cancel.clone();
-    let session_key = request.attribution.session_key.clone();
-
     let turn_handle = zeroclaw_spawn::spawn!(async move {
         // Held inside the task body so the connection stays counted until this
         // task's future is actually dropped. An abort requested by the caller
@@ -206,8 +206,9 @@ where
             mut admission,
             ..
         } = request;
-        let sk = attribution.session_key.clone();
-        let engine = crate::agent::loop_::scope_session_key(attribution.session_key, async move {
+        let session_id = attribution.session_id.clone();
+        let local_file_diffs = attribution.local_file_diffs;
+        let engine = crate::agent::loop_::scope_session_id(session_id.clone(), async move {
             // Native durable admission may wait too. Judge on the Agent guard
             // when the admitted engine is actually polled, after that wait.
             if let Some(admit) = admission.as_mut()
@@ -223,7 +224,7 @@ where
             let span = ::zeroclaw_log::info_span!(
                 target: "zeroclaw_log_internal_scope",
                 "zeroclaw_scope",
-                session_key = %sk.as_deref().unwrap_or(""),
+                session_id = %session_id.as_deref().unwrap_or(""),
                 agent_alias = %attribution.agent_alias,
                 model_provider = %attribution.model_provider,
                 model = %attribution.model,
@@ -237,10 +238,13 @@ where
                     steering_rx.as_mut(),
                 )
                 .instrument(span);
-            zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+            zeroclaw_api::local_file_diff::LOCAL_FILE_DIFFS_ALLOWED
                 .scope(
-                    session_prompt_tools_allowed,
-                    TOOL_LOOP_COST_TRACKING_CONTEXT.scope(cost_context, turn),
+                    local_file_diffs,
+                    zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(
+                        session_prompt_tools_allowed,
+                        TOOL_LOOP_COST_TRACKING_CONTEXT.scope(cost_context, turn),
+                    ),
                 )
                 .await
         });
@@ -257,8 +261,6 @@ where
     let drain =
         drain_until_done_or_cancelled(&mut event_rx, &cancel, &mut accumulated_text, &on_event)
             .await;
-    let _ = session_key; // consumed above
-
     match drain {
         DrainOutcome::Completed => {
             let joined = {
@@ -1368,7 +1370,7 @@ mod tests {
             TurnRequest {
                 prompt: ChatMessage::user("hello"),
                 attribution: TurnAttribution {
-                    session_key: Some("s1".into()),
+                    session_id: Some("s1".into()),
                     agent_alias: "rpc-agent".into(),
                     model_provider: "mock-provider".into(),
                     model: "test-model".into(),
@@ -1478,17 +1480,15 @@ mod tests {
                     true,
                     execute_turn(
                         Arc::new(Mutex::new(agent)),
-                        "write note".into(),
-                        CancellationToken::new(),
-                        TurnAttribution {
-                            local_file_diffs,
-                            ..TurnAttribution::default()
+                        TurnRequest {
+                            prompt: ChatMessage::user("write note"),
+                            attribution: TurnAttribution {
+                                local_file_diffs,
+                                ..TurnAttribution::default()
+                            },
+                            cancel: CancellationToken::new(),
+                            ..Default::default()
                         },
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
                         move |event| {
                             received.lock().unwrap().push(event);
                             std::future::ready(())
@@ -1646,7 +1646,7 @@ mod tests {
             TurnRequest {
                 prompt: ChatMessage::user("hello"),
                 attribution: TurnAttribution {
-                    session_key: Some("drain-test".into()),
+                    session_id: Some("drain-test".into()),
                     agent_alias: "rpc-agent".into(),
                     model_provider: "openai.default".into(),
                     model: "test-model".into(),
@@ -1821,7 +1821,7 @@ mod tests {
                 TurnRequest {
                     prompt: ChatMessage::user("matrix"),
                     attribution: TurnAttribution {
-                        session_key: Some("drain-matrix-test".into()),
+                        session_id: Some("drain-matrix-test".into()),
                         agent_alias: "rpc-matrix".into(),
                         model_provider: cell.provider_ref.into(),
                         model: "matrix-model".into(),
@@ -2087,7 +2087,7 @@ mod tests {
             TurnRequest {
                 prompt: ChatMessage::user("w1"),
                 attribution: TurnAttribution {
-                    session_key: Some("w1-test".into()),
+                    session_id: Some("w1-test".into()),
                     agent_alias: "rpc-w1".into(),
                     model_provider: "openai.default".into(),
                     model: "w1-model".into(),
@@ -2365,7 +2365,7 @@ mod tests {
                     prompt: ChatMessage::user("hold"),
                     cancel: turn_cancel,
                     attribution: TurnAttribution {
-                        session_key: Some("forced-drop".into()),
+                        session_id: Some("forced-drop".into()),
                         agent_alias: "rpc-agent".into(),
                         model_provider: "held-provider".into(),
                         model: "test-model".into(),

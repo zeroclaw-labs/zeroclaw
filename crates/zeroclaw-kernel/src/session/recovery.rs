@@ -27,21 +27,22 @@ pub trait ExecutionLossVerifier: Send + Sync {
 }
 
 impl SessionCoordinator {
-    /// Recover a whole session family without replaying any external effect.
+    /// Recover all streams belonging to one logical session without replaying
+    /// any external effect.
     pub async fn recover_session(
         self: &Arc<Self>,
         stream: SessionStreamId,
         verifier: Arc<dyn StreamExecutionLossVerifier>,
     ) -> Result<(), SessionError> {
-        let recovery_key = format!("family-owner-{}", EventId::new());
+        let recovery_key = format!("session-owner-{}", EventId::new());
         let mut streams = vec![stream];
         let mut pending = vec![stream];
         let mut visited = std::collections::HashSet::from([stream]);
         while let Some(parent) = pending.pop() {
             let proof = verifier.verify_stream_loss(&parent, &self.head(&parent)?)?;
-            if proof.codec != "session.evidence/v1" {
+            if proof.expected_codec != "session.evidence/v1" {
                 return Err(SessionError::InvalidAdmission(
-                    "family recovery requires ownership proof".into(),
+                    "session recovery requires ownership proof".into(),
                 ));
             }
             self.resume_pending_erasures(parent).await?;
@@ -130,7 +131,7 @@ impl SessionCoordinator {
             }
             let through = owner.store.head(&stream)?;
             let evidence = verifier.verify_stream_loss(&stream, &through)?;
-            if evidence.codec != "session.evidence/v1" {
+            if evidence.expected_codec != "session.evidence/v1" {
                 return Err(SessionError::InvalidAdmission(
                     "recovery requires typed ownership evidence".into(),
                 ));

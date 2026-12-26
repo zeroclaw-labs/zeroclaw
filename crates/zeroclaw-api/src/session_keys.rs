@@ -24,26 +24,6 @@ pub fn sanitize_session_key(key: &str) -> String {
         .collect()
 }
 
-/// Return `true` if `key` is already in canonical form: non-empty and
-/// containing only `[A-Za-z0-9_-]` (plus Unicode alphanumerics, matching
-/// `sanitize_session_key`). Equivalent to `sanitize_session_key(key) == key`
-/// but allocation-free.
-///
-/// Client-facing entry points (persistent RPC Chat and the gateway
-/// WebSocket handshake) reject noncanonical keys instead of silently
-/// folding them: because `sanitize_session_key` maps every disallowed
-/// character to `_`, distinct raw keys such as `alpha.beta` and `alpha/beta`
-/// would otherwise collapse to the same persistence key (`gw_alpha_beta`)
-/// while the client sees two different session IDs — sharing one transcript,
-/// ownership record, and memory scope. Restricting inputs to canonical keys
-/// makes the `gw_`-prefixed persistence key injective.
-pub fn is_canonical_session_key(key: &str) -> bool {
-    !key.is_empty()
-        && key
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-}
-
 /// Canonical memory-session identifier for a client session ID.
 ///
 /// Every entry point must pass this same identifier to
@@ -110,49 +90,5 @@ mod tests {
         // UUID-based IDs are unaffected.
         let uuid = "550e8400-e29b-41d4-a716-446655440000";
         assert_eq!(canonical_memory_id(uuid), uuid);
-    }
-
-    #[test]
-    fn is_canonical_accepts_canonical_keys() {
-        assert!(is_canonical_session_key("abc-DEF_123"));
-        assert!(is_canonical_session_key(
-            "550e8400-e29b-41d4-a716-446655440000"
-        ));
-        assert!(is_canonical_session_key("user_Алиса"));
-    }
-
-    #[test]
-    fn is_canonical_rejects_noncanonical_keys() {
-        // Distinct raw keys that would collapse under sanitize_session_key.
-        assert!(!is_canonical_session_key("alpha.beta"));
-        assert!(!is_canonical_session_key("alpha/beta"));
-        assert!(!is_canonical_session_key("alpha beta"));
-        assert!(!is_canonical_session_key("alpha:beta"));
-        assert!(!is_canonical_session_key("alpha@beta"));
-    }
-
-    #[test]
-    fn is_canonical_rejects_empty() {
-        assert!(!is_canonical_session_key(""));
-    }
-
-    #[test]
-    fn is_canonical_agrees_with_sanitize_fixpoint() {
-        // is_canonical_session_key(x) must equal (sanitize_session_key(x) == x)
-        // for non-empty inputs.
-        for k in [
-            "abc-DEF_123",
-            "alpha.beta",
-            "alpha/beta",
-            "user_Алиса",
-            "550e8400-e29b-41d4",
-            "has space",
-        ] {
-            assert_eq!(
-                is_canonical_session_key(k),
-                sanitize_session_key(k) == k,
-                "mismatch for {k:?}"
-            );
-        }
     }
 }

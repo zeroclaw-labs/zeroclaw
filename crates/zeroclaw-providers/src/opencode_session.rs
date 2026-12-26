@@ -24,15 +24,13 @@
 //! unambiguously safe as an HTTP header value, and non-reversible.
 //!
 //! The digest is taken over the ambient conversation scope
-//! ([`zeroclaw_api::TOOL_LOOP_SESSION_ID`], falling back to
-//! [`zeroclaw_api::TOOL_LOOP_SESSION_KEY`]) rather than over a cached random
+//! ([`zeroclaw_api::TOOL_LOOP_SESSION_ID`]) rather than over a cached random
 //! token, so the value is resolved from the canonical source at use time and
-//! this module holds no per-session lookup table. Prefer the caller-visible ID
-//! so introducing a storage-domain prefix does not change an existing token.
+//! this module holds no per-session lookup table.
 //!
 //! # Why the scope is hashed rather than sent
 //!
-//! Session keys embed channel and user identifiers — `sanitize_session_key`
+//! Session IDs can embed channel and user identifiers — `sanitize_session_key`
 //! covers inputs shaped like `whatsapp_123@g.us_alice` and
 //! `slack_C123_1.2_user one`. Forwarding one verbatim would hand a third-party
 //! relay a cross-service-linkable per-user identifier, which the privacy
@@ -195,12 +193,6 @@ pub fn session_token(base_url: &str) -> Option<String> {
         .try_with(Clone::clone)
         .ok()
         .flatten()
-        .or_else(|| {
-            zeroclaw_api::TOOL_LOOP_SESSION_KEY
-                .try_with(Clone::clone)
-                .ok()
-                .flatten()
-        })
         .filter(|key| !key.trim().is_empty());
     Some(match scope {
         Some(key) => digest_scope(&key),
@@ -293,9 +285,9 @@ mod tests {
 
     #[tokio::test]
     async fn token_is_stable_per_scope_and_distinct_across_scopes() {
-        async fn token_for(session_key: &str) -> String {
-            zeroclaw_api::TOOL_LOOP_SESSION_KEY
-                .scope(Some(session_key.to_string()), async {
+        async fn token_for(session_id: &str) -> String {
+            zeroclaw_api::TOOL_LOOP_SESSION_ID
+                .scope(Some(session_id.to_string()), async {
                     session_token("https://opencode.ai/zen/v1").expect("token")
                 })
                 .await
@@ -313,39 +305,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn token_preserves_caller_id_over_namespaced_storage_key() {
-        for caller_id in ["chat-session-a", "rpc_alpha"] {
+    async fn token_uses_the_single_canonical_session_id() {
+        for session_id in ["chat-session-a", "rpc_alpha"] {
             let token = zeroclaw_api::TOOL_LOOP_SESSION_ID
-                .scope(Some(caller_id.to_owned()), async {
-                    zeroclaw_api::TOOL_LOOP_SESSION_KEY
-                        .scope(Some(format!("rpc_{caller_id}")), async {
-                            session_token("https://opencode.ai/zen/v1").expect("token")
-                        })
-                        .await
+                .scope(Some(session_id.to_owned()), async {
+                    session_token("https://opencode.ai/zen/v1").expect("token")
                 })
                 .await;
-            assert_eq!(token, digest_scope(caller_id));
-            assert_ne!(token, digest_scope(&format!("rpc_{caller_id}")));
+            assert_eq!(token, digest_scope(session_id));
         }
     }
 
     #[tokio::test]
-    async fn token_never_contains_the_session_key() {
-        // The identifiers inside a session key must not leave the process.
-        let session_key = "whatsapp_123@g.us_alice";
-        let token = zeroclaw_api::TOOL_LOOP_SESSION_KEY
-            .scope(Some(session_key.to_string()), async {
+    async fn token_never_contains_the_session_id() {
+        // The identifier must not leave the process.
+        let session_id = "whatsapp_123@g.us_alice";
+        let token = zeroclaw_api::TOOL_LOOP_SESSION_ID
+            .scope(Some(session_id.to_string()), async {
                 session_token("https://opencode.ai/zen/v1").expect("token")
             })
             .await;
         assert!(!token.contains("alice"));
         assert!(!token.contains("123"));
-        assert!(!token.contains(session_key));
+        assert!(!token.contains(session_id));
     }
 
     #[tokio::test]
     async fn blank_scope_falls_back_to_the_process_token() {
-        let blank = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let blank = zeroclaw_api::TOOL_LOOP_SESSION_ID
             .scope(Some("   ".to_string()), async {
                 session_token("https://opencode.ai/zen/v1").expect("token")
             })
@@ -364,7 +351,7 @@ mod tests {
             F: FnOnce() -> Fut,
             Fut: std::future::Future<Output = String>,
         {
-            zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            zeroclaw_api::TOOL_LOOP_SESSION_ID
                 .scope(Some("telegram_1001_alice".to_string()), f())
                 .await
         }

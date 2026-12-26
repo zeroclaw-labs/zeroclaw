@@ -131,9 +131,9 @@ async fn audit(backend: &str, adapter: &str, field: &str, reasoning: &str) {
             }
             ResponseBlock::Other {
                 type_name,
-                classified_body_ref,
+                body_ref,
             } => {
-                let bytes = payload_bytes(&h, classified_body_ref);
+                let bytes = payload_bytes(&h, body_ref);
                 let value: Value = serde_json::from_slice(&bytes).expect("unknown content");
                 assert_eq!(value["token"], "fixture-token");
                 match type_name.as_str() {
@@ -147,8 +147,8 @@ async fn audit(backend: &str, adapter: &str, field: &str, reasoning: &str) {
                     }
                     other => panic!("unexpected unknown block: {other}"),
                 }
-                assert_eq!(classified_body_ref.codec, "session.reasoning/v1");
-                unknown_refs.push(classified_body_ref);
+                assert_eq!(body_ref.expected_codec, "session.bytes/v1");
+                unknown_refs.push(body_ref);
             }
             ResponseBlock::Text { text_ref } => {
                 assert_eq!(payload_bytes(&h, text_ref), b"answer");

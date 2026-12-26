@@ -3,16 +3,22 @@ use super::*;
 use std::marker::PhantomData;
 
 /// A frozen content/structure reference. The backend verifies all metadata.
+///
+/// `expected_codec` is the codec the event writer declared for this reference.
+/// It is serialized as the historical `codec` wire key so existing native
+/// records remain readable. The payload record keeps its own `codec` field;
+/// backends must verify that the two values agree before committing a batch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredPayloadRef {
     pub payload_id: PayloadId,
-    pub codec: String,
+    #[serde(rename = "codec")]
+    pub expected_codec: String,
 }
 impl From<&PayloadRecord> for StoredPayloadRef {
     fn from(record: &PayloadRecord) -> Self {
         Self {
             payload_id: record.payload_id.clone(),
-            codec: record.codec.clone(),
+            expected_codec: record.codec.clone(),
         }
     }
 }
@@ -277,6 +283,11 @@ pub enum ContextMessageSource {
 pub struct ContentPayload {
     pub message_id: MessageId,
     pub parts: Vec<RecordedContentPart>,
+    /// Provider thinking is a first-class message field.  It is kept as a
+    /// separate leaf so context restoration never has to reconstruct it from
+    /// provider wire text or a special marker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_ref: Option<StoredPayloadRef>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -316,7 +327,7 @@ pub enum ResponseBlock {
     Other {
         type_name: String,
         /// Historical wire name; content is retained unchanged, without credential filtering.
-        classified_body_ref: StoredPayloadRef,
+        body_ref: StoredPayloadRef,
     },
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -373,10 +384,7 @@ impl ResponseBlock {
                 } => ("media", representation_ref),
                 MediaReceived::ReferenceOnly { locator_ref, .. } => ("locator", locator_ref),
             },
-            Self::Other {
-                classified_body_ref,
-                ..
-            } => ("opaque", classified_body_ref),
+            Self::Other { body_ref, .. } => ("opaque", body_ref),
         }
     }
 }

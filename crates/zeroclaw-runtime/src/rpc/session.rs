@@ -208,7 +208,7 @@ pub struct RpcSession {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DurableSession {
     /// A standard session under its exact ID, independent of protocol source.
-    Chat { key: String },
+    Chat { session_id: String },
     /// A session using ACP metadata in the standard session repository.
     Acp,
 }

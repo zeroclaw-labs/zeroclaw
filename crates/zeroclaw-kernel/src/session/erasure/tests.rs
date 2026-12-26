@@ -55,6 +55,7 @@ fn fixture(backend: &str) -> Fixture {
             parts: vec![RecordedContentPart::Text {
                 text_ref: target.clone(),
             }],
+            reasoning_ref: None,
         },
     )
     .expect("content");

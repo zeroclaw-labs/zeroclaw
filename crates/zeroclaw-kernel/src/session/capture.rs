@@ -158,7 +158,7 @@ impl ProviderAdmissionPort for ProviderCaptureScope {
     ) -> anyhow::Result<Arc<dyn ProviderObservationPort>> {
         // Requests contain complete replay history, including signed thinking
         // and opaque continuation. Ordinary messages have their own read view.
-        let messages = PayloadRecord::json("session.reasoning/v1", &intent.messages)?;
+        let messages = PayloadRecord::json("session.conversation/v1", &intent.messages)?;
         let tools = PayloadRecord::json("session.bytes/v1", &intent.tools)?;
         let request = PayloadRecord::json(
             "session.request/v1",

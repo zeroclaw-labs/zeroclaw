@@ -255,7 +255,7 @@ impl LinqChannel {
             attachments: attachments
                 .into_iter()
                 .map(|reference| zeroclaw_api::media::MediaAttachment {
-                    reference: Some(reference),
+                    marker: Some(reference.into()),
                     ..Default::default()
                 })
                 .collect(),
@@ -753,7 +753,7 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].content.is_empty());
         assert_eq!(
-            msgs[0].attachments[0].reference_target(),
+            msgs[0].attachments[0].marker_target(),
             Some("https://example.com/image.jpg")
         );
     }
@@ -787,9 +787,9 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].content.is_empty());
         assert_eq!(
-            msgs[0].attachments[0].reference.as_ref(),
-            Some(&zeroclaw_api::media::AttachmentReference {
-                kind: zeroclaw_api::media::AttachmentKind::Audio,
+            msgs[0].attachments[0].marker.as_ref(),
+            Some(&zeroclaw_api::media::RenderedMarker {
+                kind: zeroclaw_api::media::MarkerKind::Audio,
                 target: "https://example.com/sound.mp3".into(),
             })
         );
@@ -1198,7 +1198,7 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].content.is_empty());
         assert_eq!(
-            msgs[0].attachments[0].reference_target(),
+            msgs[0].attachments[0].marker_target(),
             Some("https://example.com/photo.png")
         );
     }
@@ -1233,7 +1233,7 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].content, "Check this out");
         assert_eq!(
-            msgs[0].attachments[0].reference_target(),
+            msgs[0].attachments[0].marker_target(),
             Some("https://example.com/img.jpg")
         );
     }

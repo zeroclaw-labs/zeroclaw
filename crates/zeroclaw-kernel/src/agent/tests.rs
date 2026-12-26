@@ -1425,6 +1425,8 @@ fn conversation_message_serialization_roundtrip() {
             tool_call_id: "tc1".into(),
             content: "ok".into(),
             tool_name: String::new(),
+
+            session_prompt_tool_result: false,
         }]),
         ConversationMessage::Chat(ChatMessage::assistant("done")),
     ];
@@ -1488,6 +1490,8 @@ fn xml_dispatcher_converts_history_to_provider_messages() {
             tool_call_id: "tc1".into(),
             content: "ok".into(),
             tool_name: String::new(),
+
+            session_prompt_tool_result: false,
         }]),
         ConversationMessage::Chat(ChatMessage::assistant("done")),
     ];
@@ -1518,6 +1522,8 @@ fn native_dispatcher_converts_tool_results_to_tool_messages() {
             tool_call_id: "tc1".into(),
             content: format!("Saved image to {}", image_path.display().to_string()),
             tool_name: String::new(),
+
+            session_prompt_tool_result: false,
         },
         ToolResultMessage {
             success: None,
@@ -1525,6 +1531,8 @@ fn native_dispatcher_converts_tool_results_to_tool_messages() {
             tool_call_id: "tc2".into(),
             content: "output2".into(),
             tool_name: String::new(),
+
+            session_prompt_tool_result: false,
         },
     ])];
 

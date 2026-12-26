@@ -153,7 +153,7 @@ impl Default for ServiceDescriptor {
 pub const ATTRIBUTION_FIELDS: &[&str] = &[
     "agent_alias",
     "tool",
-    "session_key",
+    "session_id",
     "cron_job_id",
     "risk_profile",
     "runtime_profile",

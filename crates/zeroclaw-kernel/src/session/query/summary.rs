@@ -106,7 +106,9 @@ impl SessionQuery {
                 PayloadRead::Present(record) => serde_json::from_slice(&record.body)
                     .map_err(|error| ReadError::Corrupt(error.to_string()))?,
                 PayloadRead::ErasurePending | PayloadRead::Redacted
-                    if zeroclaw_api::session_events::payloads::content_leaf(&reference.codec) =>
+                    if zeroclaw_api::session_events::payloads::content_leaf(
+                        &reference.expected_codec,
+                    ) =>
                 {
                     serde_json::Value::Null
                 }

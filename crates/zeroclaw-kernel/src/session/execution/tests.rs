@@ -67,26 +67,41 @@ impl TurnExecutorPort for ContextExecutor {
             .await?
             .expect("native transform");
         first
-            .complete(vec![zeroclaw_api::model_provider::ChatMessage::user(
-                "retained",
-            )])
+            .complete_snapshot(zeroclaw_api::session_events::capture::ContextSnapshot {
+                messages: vec![zeroclaw_api::model_provider::ConversationMessage::Chat(
+                    zeroclaw_api::model_provider::ChatMessage::user("retained"),
+                )],
+                history_has_trim_breadcrumb: None,
+            })
             .await?;
         first
-            .complete(vec![zeroclaw_api::model_provider::ChatMessage::user(
-                "retained",
-            )])
+            .complete_snapshot(zeroclaw_api::session_events::capture::ContextSnapshot {
+                messages: vec![zeroclaw_api::model_provider::ConversationMessage::Chat(
+                    zeroclaw_api::model_provider::ChatMessage::user("retained"),
+                )],
+                history_has_trim_breadcrumb: None,
+            })
             .await?;
         assert!(
             first
-                .complete(vec![zeroclaw_api::model_provider::ChatMessage::user(
-                    "changed"
-                )])
+                .complete_snapshot(zeroclaw_api::session_events::capture::ContextSnapshot {
+                    messages: vec![zeroclaw_api::model_provider::ConversationMessage::Chat(
+                        zeroclaw_api::model_provider::ChatMessage::user("changed"),
+                    )],
+                    history_has_trim_breadcrumb: None,
+                })
                 .await
                 .is_err(),
             "a retry cannot change an installed projection"
         );
         assert!(
-            stale.complete(vec![]).await.is_err(),
+            stale
+                .complete_snapshot(zeroclaw_api::session_events::capture::ContextSnapshot {
+                    messages: vec![],
+                    history_has_trim_breadcrumb: None
+                })
+                .await
+                .is_err(),
             "stale installation must not replace a newer projection"
         );
         stale

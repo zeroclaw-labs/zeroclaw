@@ -100,7 +100,7 @@ fn recovery_prompt(
             EngineInputPart::File(file) => {
                 anyhow::ensure!(
                     file.registration["source"] == "gateway_attachment"
-                        && file.representation.codec == "session.attachment-reference/v1",
+                        && file.representation.expected_codec == "session.attachment-reference/v1",
                     "gateway_recovery_file_unsupported"
                 );
                 attachments.push(serde_json::from_slice(&file.representation.body)?);
@@ -137,7 +137,7 @@ pub(crate) fn with_attachments(
 /// durable input, then refresh context before the newly arrived request.
 pub(crate) async fn recover_pending(
     state: &AppState,
-    family: &str,
+    session_id: &str,
     port: &Arc<dyn SessionExecutionPort>,
     agent: &mut zeroclaw_runtime::agent::Agent,
     proof: &IngressProof,
@@ -174,8 +174,8 @@ pub(crate) async fn recover_pending(
             }
         };
         let turn = input.turn_id.clone();
-        let result = zeroclaw_runtime::agent::loop_::scope_session_key(
-            Some(family.into()),
+        let result = zeroclaw_runtime::agent::loop_::scope_session_id(
+            Some(session_id.into()),
             zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                 tracking,
                 zeroclaw_api::session_events::capture::scope_session_execution(
@@ -186,7 +186,7 @@ pub(crate) async fn recover_pending(
         )
         .await;
         if let Err(error) = result {
-            // HTTP and WebSocket can share a family while retaining distinct
+            // HTTP and WebSocket can share one session while retaining distinct
             // admission actors. Only a still-queued input conflict is safe to
             // reject; a conflict after execution must retain its failure.
             let key = format!("engine-input:{turn}");
@@ -398,7 +398,7 @@ impl EngineSessionAuthority for IngressAuthority {
 }
 pub(crate) async fn open_ingress(
     state: &AppState,
-    family: &str,
+    session_id: &str,
     alias: &str,
     proof: IngressProof,
 ) -> anyhow::Result<Arc<dyn SessionExecutionPort>> {
@@ -426,7 +426,7 @@ pub(crate) async fn open_ingress(
             actor: EventActor::System {
                 component: component.into(),
             },
-            stream: zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())?,
+            stream: zeroclaw_api::session_events::SessionStreamId::from_key(session_id.to_owned())?,
             origin,
             parent_alias: None,
         }),
@@ -439,7 +439,7 @@ pub(crate) async fn open_ingress(
     authority.current()?;
     source
         .open_system(
-            family.into(),
+            session_id.into(),
             "gateway",
             alias.into(),
             component.into(),
@@ -483,7 +483,7 @@ impl GatewayAuthority {
             .map_err(|error| SessionError::InvalidAdmission(error.to_string()))?;
         value["authentication"] = serde_json::to_value(observation)
             .map_err(|error| SessionError::InvalidAdmission(error.to_string()))?;
-        Ok(PayloadRecord::json(&binding.codec, &value).map_err(AppendError::from)?)
+        Ok(PayloadRecord::json(&binding.expected_codec, &value).map_err(AppendError::from)?)
     }
 }
 
@@ -668,7 +668,7 @@ pub(crate) fn header_subject(
 }
 pub(crate) async fn open(
     state: &AppState,
-    family: &str,
+    session_id: &str,
     alias: &str,
     subject: Option<&str>,
 ) -> anyhow::Result<Option<Arc<dyn SessionExecutionPort>>> {
@@ -677,14 +677,14 @@ pub(crate) async fn open(
     };
     let authority = authority(
         state,
-        zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())?,
+        zeroclaw_api::session_events::SessionStreamId::from_key(session_id.to_owned())?,
         alias,
         subject,
     )?;
     Ok(Some(
         source
             .open(
-                family.into(),
+                session_id.into(),
                 "gateway",
                 alias.into(),
                 history_principal()?,
@@ -699,18 +699,18 @@ pub(crate) async fn open(
 }
 pub(crate) async fn query(
     state: &AppState,
-    family: &str,
+    session_id: &str,
     subject: Option<&str>,
 ) -> anyhow::Result<Option<zeroclaw_kernel::session::engine::SessionReadHandle>> {
     let Some(source) = &state.native_sessions else {
         return Ok(None);
     };
-    let Some(descriptor) = source.describe(family.into()).await? else {
+    let Some(descriptor) = source.describe(session_id.into()).await? else {
         return Ok(None);
     };
     let authority = authority(state, descriptor.stream, &descriptor.owning_agent, subject)?;
     source
-        .query(family.into(), history_principal()?, authority)
+        .query(session_id.into(), history_principal()?, authority)
         .await
 }
 pub(crate) fn input(
@@ -759,7 +759,7 @@ pub(crate) async fn restore(
 
 pub(crate) async fn command(
     state: &AppState,
-    family: &str,
+    session_id: &str,
     subject: Option<&str>,
 ) -> anyhow::Result<Arc<dyn SessionExecutionPort>> {
     let source = state
@@ -767,7 +767,7 @@ pub(crate) async fn command(
         .as_ref()
         .ok_or_else(|| anyhow::Error::msg("native_session_source_missing"))?;
     let descriptor = source
-        .describe(family.into())
+        .describe(session_id.into())
         .await?
         .ok_or_else(|| anyhow::Error::msg("session_not_found"))?;
     // Commands address the exact history selected by the caller. Only a new
@@ -775,7 +775,7 @@ pub(crate) async fn command(
     let authority = authority(state, descriptor.stream, &descriptor.owning_agent, subject)?;
     source
         .open(
-            family.into(),
+            session_id.into(),
             "gateway",
             descriptor.owning_agent,
             history_principal()?,
@@ -1035,27 +1035,31 @@ pub(crate) mod tests {
     }
 
     // Test composition uses the real coordinator and both physical stores.
-    // Only application family routing is reduced to one fixture family.
+    // Only application session routing is reduced to one fixture session.
     pub(crate) struct Source {
         pub owner: Arc<SessionCoordinator>,
         pub stream: SessionStreamId,
         branch: BranchId,
-        family: String,
+        session_id: String,
         query_calls: std::sync::atomic::AtomicUsize,
     }
     impl Source {
-        pub(crate) fn new(directory: &std::path::Path, backend: &str, family: &str) -> Arc<Self> {
+        pub(crate) fn new(
+            directory: &std::path::Path,
+            backend: &str,
+            session_id: &str,
+        ) -> Arc<Self> {
             let owner = Arc::new(SessionCoordinator::new(
                 zeroclaw_infra::session_events::open_event_store(directory, backend)
                     .expect("store"),
             ));
             let stream =
-                SessionStreamId::from_key(family.to_owned()).expect("canonical session id");
+                SessionStreamId::from_key(session_id.to_owned()).expect("canonical session id");
             let branch = BranchId::new();
             let mut root = SessionEvent::typed(
                 stream,
                 EventData::SessionStarted {
-                    session_id: zeroclaw_api::session_events::SessionId::from(family),
+                    session_id: zeroclaw_api::session_events::SessionId::from(session_id),
                     owning_agent: "web".into(),
                     capture_mode: CaptureMode::Native,
                     owner_principal_id: None,
@@ -1101,7 +1105,7 @@ pub(crate) mod tests {
                 owner,
                 stream,
                 branch,
-                family: family.into(),
+                session_id: session_id.into(),
                 query_calls: std::sync::atomic::AtomicUsize::new(0),
             })
         }
@@ -1129,10 +1133,10 @@ pub(crate) mod tests {
             Ok(vec![summary])
         }
         async fn sessions(&self) -> anyhow::Result<Vec<String>> {
-            Ok(vec![self.family.clone()])
+            Ok(vec![self.session_id.clone()])
         }
-        async fn describe(&self, family: String) -> anyhow::Result<Option<SessionDescriptor>> {
-            Ok((family == self.family).then(|| SessionDescriptor {
+        async fn describe(&self, session_id: String) -> anyhow::Result<Option<SessionDescriptor>> {
+            Ok((session_id == self.session_id).then(|| SessionDescriptor {
                 stream: self.stream,
                 owning_agent: "web".into(),
                 owner: Some(PrincipalId::shared_operator().0),
@@ -1140,7 +1144,7 @@ pub(crate) mod tests {
         }
         async fn open(
             &self,
-            family: String,
+            session_id: String,
             _creation_source: &str,
             alias: String,
             principal: PrincipalId,
@@ -1148,7 +1152,7 @@ pub(crate) mod tests {
             _initial: ContextSnapshot,
         ) -> anyhow::Result<Arc<dyn SessionExecutionPort>> {
             anyhow::ensure!(
-                family == self.family && alias == "web",
+                session_id == self.session_id && alias == "web",
                 "fixture_scope_mismatch"
             );
             Ok(Arc::new(EngineSession::new(
@@ -1161,7 +1165,7 @@ pub(crate) mod tests {
         }
         async fn open_system(
             &self,
-            family: String,
+            session_id: String,
             _creation_source: &str,
             alias: String,
             component: String,
@@ -1169,7 +1173,7 @@ pub(crate) mod tests {
             _initial: ContextSnapshot,
         ) -> anyhow::Result<Arc<dyn SessionExecutionPort>> {
             anyhow::ensure!(
-                family == self.family && alias == "web",
+                session_id == self.session_id && alias == "web",
                 "fixture_scope_mismatch"
             );
             Ok(Arc::new(EngineSession::with_actor(
@@ -1182,13 +1186,13 @@ pub(crate) mod tests {
         }
         async fn query(
             &self,
-            family: String,
+            session_id: String,
             principal: PrincipalId,
             policy: Arc<dyn SessionAccessPolicy>,
         ) -> anyhow::Result<Option<SessionReadHandle>> {
             self.query_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if family != self.family {
+            if session_id != self.session_id {
                 return Ok(None);
             }
             policy.authorize(&principal, &self.stream, SessionAccess::Read)?;
@@ -1406,7 +1410,7 @@ pub(crate) mod tests {
         };
         use tokio_util::sync::CancellationToken;
         for backend in ["sqlite", "jsonl"] {
-            for family in ["team_alpha", "team.alpha"] {
+            for session_id in ["team_alpha", "team.alpha"] {
                 let directory = tempfile::tempdir().expect("directory");
                 let mut config = zeroclaw_config::schema::Config {
                     data_dir: directory.path().into(),
@@ -1423,16 +1427,16 @@ pub(crate) mod tests {
                     },
                 );
                 let mut state = crate::api::tests::test_state(config);
-                let source = Source::new(directory.path(), backend, family);
+                let source = Source::new(directory.path(), backend, session_id);
                 state.native_sessions = Some(source.clone());
-                let port = open(&state, family, "web", None)
+                let port = open(&state, session_id, "web", None)
                     .await
                     .expect("open")
                     .expect("port");
                 port.append_assistant("original").await.expect("seed");
-                let display = family;
+                let display = session_id;
                 let mut rx = state.event_tx.subscribe();
-                for id in [display, family] {
+                for id in [display, session_id] {
                     let response = crate::api::handle_api_session_message_post(
                         State(state.clone()),
                         HeaderMap::new(),
@@ -1493,8 +1497,8 @@ pub(crate) mod tests {
                 let other = CancellationToken::new();
                 {
                     let mut tokens = state.cancel_tokens.lock().expect("tokens");
-                    tokens.insert(family.into(), Arc::new(active.clone()));
-                    tokens.insert(format!("{family}-other"), Arc::new(other.clone()));
+                    tokens.insert(session_id.into(), Arc::new(active.clone()));
+                    tokens.insert(format!("{session_id}-other"), Arc::new(other.clone()));
                 }
                 let deletion = crate::api::handle_api_session_delete(
                     State(state.clone()),

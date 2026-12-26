@@ -1,7 +1,8 @@
-/// Request-local view of structured tool history. Explicit fields own the
-/// identity, reasoning and attachments; visible content is never decoded when
-/// those fields are present. The existing flat producer fallback remains here
-/// until the runtime producers switch to structured history in the next layer.
+/// Request-local view of structured tool history at the provider boundary.
+/// Explicit fields own the identity, reasoning and attachments; visible
+/// content is never decoded when those fields are present. The fallback only
+/// accepts legacy flat messages supplied by an external/provider-edge caller;
+/// native session storage and the runtime pipeline use typed fields.
 pub(crate) fn tool_message_value(message: &crate::ChatMessage) -> Option<serde_json::Value> {
     if message.role == "tool" {
         if let Some(result) = &message.tool_result {
@@ -30,7 +31,8 @@ pub(crate) fn tool_message_value(message: &crate::ChatMessage) -> Option<serde_j
         return None;
     }
 
-    // Transitional provider-edge reader for the still-active flat runtime.
+    // Provider-edge compatibility for legacy flat callers. This does not
+    // participate in native session persistence or runtime context assembly.
     serde_json::from_str(&message.content).ok()
 }
 

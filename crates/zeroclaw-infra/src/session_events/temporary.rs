@@ -350,6 +350,8 @@ mod tests {
                 .expect("catalog")
                 .expect("native");
             assert!(catalog.store().head(&id).expect("live head").sequence > 0);
+            // The source session remains discoverable; the temporary session
+            // itself is filtered from the user-visible discovery index.
             assert_eq!(catalog.query().index_records().expect("list").len(), 1);
             drop(catalog);
             child

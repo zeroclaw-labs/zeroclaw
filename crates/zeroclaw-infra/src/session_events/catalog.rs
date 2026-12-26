@@ -305,11 +305,16 @@ impl SessionQuery<'_> {
                                     ReadError::Corrupt("copy source coordinate missing".into())
                                 })?;
                         parent_stream_id = Some(source.cursor.stream_id);
+                        // Pass a copy of the recursion path. A single copied
+                        // session may contain more than one seed reference to
+                        // the same source coordinate; keeping one global set
+                        // would mistake that legitimate reuse for a cycle.
+                        let mut source_visited = visited.clone();
                         if let Some(source) = self.index_record_at(
                             &source.cursor.stream_id,
                             Some(&source.cursor),
                             Some(&source.branch_id),
-                            visited,
+                            &mut source_visited,
                         )? {
                             inherited_message_count = source.message_count;
                             if first_user_message_id.is_none() {
@@ -838,7 +843,9 @@ impl SessionQuery<'_> {
                 return Err(ReadError::Corrupt("metadata reference mismatch".into()));
             }
             PayloadRead::ErasurePending | PayloadRead::Redacted
-                if zeroclaw_api::session_events::payloads::content_leaf(&reference.codec) =>
+                if zeroclaw_api::session_events::payloads::content_leaf(
+                    &reference.expected_codec,
+                ) =>
             {
                 return Ok(serde_json::Value::Null);
             }
@@ -1044,12 +1051,12 @@ impl SessionCommand<'_> {
 
     pub fn create(
         &self,
-        family: &str,
+        session_id: &str,
         source: &str,
         alias: &str,
         fields: Vec<(&str, serde_json::Value)>,
     ) -> Result<(), AppendError> {
-        let stream = SessionStreamId::from_key(family.to_owned())?;
+        let stream = SessionStreamId::from_key(session_id.to_owned())?;
         let body = PayloadRecord::json(
             "session.context/v1",
             &serde_json::json!({"message_refs":[],"history_has_trim_breadcrumb":false}),
@@ -1069,7 +1076,7 @@ impl SessionCommand<'_> {
             EventActor::default(),
         )?;
         context.branch_id = Some(BranchId::parse(format!("branch-{stream}"))?);
-        self.create_with_context(family, source, alias, fields, (context, body))
+        self.create_with_context(session_id, source, alias, fields, (context, body))
     }
 
     fn create_with_context(
@@ -1141,7 +1148,7 @@ impl SessionCommand<'_> {
             )
         }) {
             return Err(AppendError::InvalidReference(
-                "session lifetime is immutable".into(),
+                "immutable session identity cannot be written".into(),
             ));
         }
         let mut events = Vec::new();

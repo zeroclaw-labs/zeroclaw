@@ -8,8 +8,8 @@ use zeroclaw_api::session_events::{Digest, EventData};
 mod tests;
 
 impl SessionCoordinator {
-    /// Explicit maintenance entry point, called after admission and at family
-    /// startup. Reads never perform cleanup. The backend owns physical deletion
+    /// Explicit maintenance entry point, called after admission and at logical
+    /// session startup. Reads never perform cleanup. The backend owns physical deletion
     /// and durability; failures preserve the intent for the next retry.
     pub async fn resume_pending_erasures(
         self: &Arc<Self>,

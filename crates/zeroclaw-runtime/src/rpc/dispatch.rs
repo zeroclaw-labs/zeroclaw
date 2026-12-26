@@ -1479,7 +1479,7 @@ impl PromptAdmission {
                             file.representation
                                 .validate()
                                 .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
-                            if file.representation.codec != "session.bytes/v1" {
+                            if file.representation.expected_codec != "session.bytes/v1" {
                                 return Err(rpc_err(
                                     INTERNAL_ERROR,
                                     "RPC recovered file codec unsupported",
@@ -2769,6 +2769,66 @@ impl RpcDispatcher {
         std::collections::HashMap::new()
     }
 
+    /// Local file diffs are a private local-operator capability.  Keep the
+    /// decision tied to the live connection authority rather than to the
+    /// session's source label: a remote or in-process relay must not inherit
+    /// the local editor stream.
+    fn local_file_diffs_allowed(&self, agent_alias: &str) -> bool {
+        let lease = self.ctx.auth.hold_authority();
+        self.local_file_diffs_allowed_under(&lease, agent_alias)
+    }
+
+    fn local_file_diffs_allowed_under(
+        &self,
+        lease: &crate::rpc::auth::AuthorityLease<'_>,
+        agent_alias: &str,
+    ) -> bool {
+        use zeroclaw_api::grants::{Resource, Verb};
+        if self.transport_kind != crate::rpc::transport::TransportKind::Local
+            || self.access_policy != RpcAccessPolicy::TrustedLocal
+            || self.connection_cancel.is_cancelled()
+        {
+            return false;
+        }
+        let Some(auth) = self.auth.as_ref() else {
+            return false;
+        };
+        current_authority_under(lease, auth, Method::SessionPrompt).is_ok_and(|grants| {
+            grants.admin
+                || (grants.permits(Resource::Files, Verb::Read)
+                    && grants.permits(Resource::Sessions, Verb::Read)
+                    && grants.may_use_agent(agent_alias))
+        })
+    }
+
+    async fn forward_local_file_diff(
+        &self,
+        session_id: &str,
+        agent_alias: &str,
+        event: &TurnEvent,
+    ) {
+        let TurnEvent::LocalFileDiff { id, diff } = event else {
+            return;
+        };
+        let params = serde_json::json!({
+            "type": "local_file_diff",
+            "session_id": session_id,
+            "tool_call_id": id,
+            "previous": diff.previous(),
+            "written": diff.written(),
+        });
+        let notification = JsonRpcNotification::new(notification::SESSION_UPDATE, params);
+        if let Ok(serialized) = serde_json::to_string(&notification) {
+            // Recheck immediately before enqueueing.  A revoked connection
+            // must not receive a private diff that was waiting in the turn's
+            // event channel.
+            let lease = self.ctx.auth.hold_authority();
+            if self.local_file_diffs_allowed_under(&lease, agent_alias) {
+                let _ = self.rpc.try_send_raw(serialized);
+            }
+        }
+    }
+
     /// A caller that is not this host's local IPC: the WSS listener, or the
     /// in-process seam, which relays a remote browser. Local-only behaviour
     /// that keys on the peer keys on this, never on the peer label alone.
@@ -3058,7 +3118,8 @@ impl RpcDispatcher {
     ///
     /// Resolve the one canonical native row for an id and compare it with
     /// live and test-only compatibility records. The caller's current protocol
-    /// selects its adapter; creation metadata never selects identity or routing.
+    /// selects only its wire behavior; creation metadata never selects identity
+    /// or storage routing.
     /// Conflicting owners are refused rather than authorizing one record and
     /// reading another. Store failures are errors, never absence.
     ///
@@ -3096,7 +3157,7 @@ impl RpcDispatcher {
                 has_acp = true;
             } else {
                 chat_durable = Some(DurableSession::Chat {
-                    key: session_id.to_owned(),
+                    session_id: session_id.to_owned(),
                 });
             }
         }
@@ -5824,16 +5885,18 @@ impl RpcDispatcher {
                         "Native session requires authenticated admission",
                     )
                 })?;
-            let family = admitted_record
+            let native_session_id = admitted_record
                 .as_ref()
                 .and_then(|record| match &record.durable {
-                    Some(DurableSession::Chat { key }) => Some(key.clone()),
+                    Some(DurableSession::Chat { session_id }) => Some(session_id.clone()),
                     Some(DurableSession::Acp) => Some(session_id.to_owned()),
                     _ => None,
                 })
                 .unwrap_or_else(|| session_id.to_owned());
-            let stream = zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
-                .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
+            let stream = zeroclaw_api::session_events::SessionStreamId::from_key(
+                native_session_id.to_owned(),
+            )
+            .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
             let authority = Arc::new(RpcHistoryAuthority {
                 admission: PromptAdmission {
                     dispatcher: self.spawn_handle(),
@@ -5842,7 +5905,7 @@ impl RpcDispatcher {
                         live_generation: expected_generation,
                         durable: Some(match chat_mode {
                             ChatMode::Chat => DurableSession::Chat {
-                                key: family.clone(),
+                                session_id: native_session_id.clone(),
                             },
                             ChatMode::Acp => DurableSession::Acp,
                         }),
@@ -5860,7 +5923,8 @@ impl RpcDispatcher {
             Some(
                     source
                         .open(
-                            family, "rpc",
+                            native_session_id,
+                            "rpc",
                             req.agent_alias.clone(),
                             principal,
                             authority,
@@ -6244,7 +6308,7 @@ impl RpcDispatcher {
                 let span = ::zeroclaw_log::info_span!(
                     target: "zeroclaw_log_internal_scope",
                     "zeroclaw_scope",
-                    session_key = %session_id,
+                    session_id = %session_id,
                     agent_alias = %req.agent_alias,
                     channel = "rpc",
                 );
@@ -6436,7 +6500,7 @@ impl RpcDispatcher {
             let span = ::zeroclaw_log::info_span!(
                 target: "zeroclaw_log_internal_scope",
                 "zeroclaw_scope",
-                session_key = %req.session_id,
+                session_id = %req.session_id,
                 agent_alias = %agent_alias,
                 channel = "rpc",
             );
@@ -6474,7 +6538,7 @@ impl RpcDispatcher {
             let span = ::zeroclaw_log::info_span!(
                 target: "zeroclaw_log_internal_scope",
                 "zeroclaw_scope",
-                session_key = %req.session_id,
+                session_id = %req.session_id,
                 channel = "rpc",
             );
             let _guard = span.enter();
@@ -6607,7 +6671,7 @@ impl RpcDispatcher {
         let span = ::zeroclaw_log::info_span!(
             target: "zeroclaw_log_internal_scope",
             "zeroclaw_scope",
-            session_key = %sid,
+            session_id = %sid,
             agent_alias = %agent_alias,
             channel = "rpc",
         );
@@ -6982,7 +7046,7 @@ impl RpcDispatcher {
                         "Native session requires authenticated admission",
                     )
                 })?;
-            let family = sid.to_owned();
+            let native_session_id = sid.to_owned();
             let authority = Arc::new(RpcHistoryAuthority {
                 admission: PromptAdmission {
                     dispatcher: self.spawn_handle(),
@@ -6999,13 +7063,15 @@ impl RpcDispatcher {
                 method: Method::SessionPrompt,
                 target_agent: None,
                 principal: principal.clone(),
-                stream: zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
-                    .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?,
+                stream: zeroclaw_api::session_events::SessionStreamId::from_key(
+                    native_session_id.to_owned(),
+                )
+                .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?,
             });
             Some(
                 source
                     .open(
-                        family,
+                        native_session_id,
                         "rpc",
                         data.agent_alias.clone(),
                         principal,
@@ -7846,10 +7912,10 @@ impl RpcDispatcher {
             workspace: workspace.clone(),
             has_environment,
         };
-        let session_key = admitted
+        let session_id = admitted
             .as_ref()
             .and_then(|record| match record.durable.as_ref() {
-                Some(DurableSession::Chat { key }) => Some(key.clone()),
+                Some(DurableSession::Chat { session_id }) => Some(session_id.clone()),
                 Some(DurableSession::Acp) => Some(sid.to_owned()),
                 _ => None,
             })
@@ -7866,7 +7932,7 @@ impl RpcDispatcher {
                     )
                 })?;
             let stream =
-                zeroclaw_api::session_events::SessionStreamId::from_key(session_key.to_owned())
+                zeroclaw_api::session_events::SessionStreamId::from_key(session_id.to_owned())
                     .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
             let authority = Arc::new(RpcHistoryAuthority {
                 admission: admission.duplicate(),
@@ -7884,7 +7950,7 @@ impl RpcDispatcher {
             };
             let session = source
                 .open(
-                    session_key.clone(),
+                    session_id.clone(),
                     "rpc",
                     agent_alias.clone(),
                     principal,
@@ -7929,6 +7995,9 @@ impl RpcDispatcher {
         // deliberately NOT carried over: the route-aware contract resolves
         // capacity from the serving provider/model at call time.)
         let agent_alias = agent_alias.clone();
+        let local_file_diffs = self.local_file_diffs_allowed(&agent_alias);
+        let local_diff_agent_alias = agent_alias.clone();
+        let local_diff_delivery = Arc::new(self.spawn_handle());
 
         let rpc = self.rpc.clone();
         let sid_owned = sid.to_string();
@@ -8017,11 +8086,12 @@ impl RpcDispatcher {
                 prompt: ChatMessage::user(prompt.clone()).with_attachments(prompt_attachments),
                 cancel: cancel.clone(),
                 attribution: TurnAttribution {
-                    session_key: Some(sid.to_string()),
+                    session_id: Some(sid.to_string()),
                     agent_alias,
                     model_provider,
                     model,
                     channel: "rpc",
+                    local_file_diffs,
                 },
                 cost_context,
                 connection_activity: self.connection_activity.clone(),
@@ -8048,8 +8118,16 @@ impl RpcDispatcher {
                 let sessions_for_plan = sessions_for_plan.clone();
                 let metadata_error = Arc::clone(&metadata_error_for_events);
                 let metadata_cancel = metadata_cancel.clone();
+                let local_diff_delivery = Arc::clone(&local_diff_delivery);
+                let local_diff_agent_alias = local_diff_agent_alias.clone();
                 usage_fold_for_events.lock().apply(&event);
                 async move {
+                    if matches!(&event, TurnEvent::LocalFileDiff { .. }) {
+                        local_diff_delivery
+                            .forward_local_file_diff(&sid, &local_diff_agent_alias, &event)
+                            .await;
+                        return;
+                    }
                     if let Some(port) = &metadata_port
                         && let Some(value) = zeroclaw_api::session_events::capture::SessionMetadataObservation::from_turn_event(&event)
                         && let Err(error) = port.observe_metadata(value).await
@@ -8192,7 +8270,7 @@ impl RpcDispatcher {
                 let span = ::zeroclaw_log::info_span!(
                     target: "zeroclaw_log_internal_scope",
                     "zeroclaw_scope",
-                    session_key = %span_session,
+                    session_id = %span_session,
                     agent_alias = %span_alias,
                     model_provider = %span_provider,
                     model = %span_model,
@@ -8220,42 +8298,6 @@ impl RpcDispatcher {
                 .instrument(span)
                 .await;
             });
-        }
-
-        let session_generation = self.ctx.sessions.get_generation(sid).await;
-        match chat_mode {
-            crate::rpc::types::ChatMode::Acp => {
-                // Native ACP turns always own a checkpoint. Their terminal
-                // projection is committed above; falling back to a wholesale
-                // transcript replacement here would erase the append-only
-                // journal frontier and resurrect trimmed data.
-            }
-            crate::rpc::types::ChatMode::Chat => {
-                // A refused turn never touched the Agent, so there is nothing
-                // of it to persist.
-                if !matches!(outcome, Err(crate::rpc::turn::TurnError::Refused(_)))
-                    && self.ctx.sessions.get_generation(sid).await == session_generation
-                    && let Some(ref backend) = self.ctx.session_backend
-                    && let Some(agent) = self.ctx.sessions.get_agent(sid).await
-                {
-                    let key = format!("rpc_{sid}");
-                    // Replace the durable transcript and breadcrumb flag with
-                    // the agent's own authoritative post-turn history, as one
-                    // state, rather than appending this turn's prompt/response
-                    // delta on top of a transcript the agent's loop may have
-                    // already trimmed underneath it.
-                    let agent = agent.lock().await;
-                    let durable = zeroclaw_providers::durable_chat_messages(agent.history());
-                    replace_rpc_chat_conversation_state(
-                        backend.as_ref(),
-                        sid,
-                        &key,
-                        &durable,
-                        agent.history_has_trim_breadcrumb(),
-                        session_prompts_enabled,
-                    );
-                }
-            }
         }
 
         // The stream has joined, including after cancellation, and its history
@@ -8685,7 +8727,7 @@ impl RpcDispatcher {
         let native_key = authorized
             .as_ref()
             .and_then(|record| match record.durable.as_ref() {
-                Some(DurableSession::Chat { key }) => Some(key.clone()),
+                Some(DurableSession::Chat { session_id }) => Some(session_id.clone()),
                 Some(DurableSession::Acp) => Some(req.session_id.clone()),
                 _ => None,
             })
@@ -8921,7 +8963,7 @@ impl RpcDispatcher {
             .await?;
         let key = record
             .and_then(|record| match record.durable.as_ref() {
-                Some(DurableSession::Chat { key }) => Some(key.clone()),
+                Some(DurableSession::Chat { session_id }) => Some(session_id.clone()),
                 _ => None,
             })
             .unwrap_or_else(|| sid.to_owned());
@@ -8963,7 +9005,7 @@ impl RpcDispatcher {
                 let span = ::zeroclaw_log::info_span!(
                     target: "zeroclaw_log_internal_scope",
                     "zeroclaw_scope",
-                    session_key = %req.session_id,
+                    session_id = %req.session_id,
                     agent_alias = %agent_alias,
                     model_provider = %model_provider,
                     model = %model,
@@ -9345,7 +9387,7 @@ impl RpcDispatcher {
     }
 
     /// The durable chat key a rename writes, from a resolved session record.
-    /// Only the name column changes, which no turn rewrites, so any chat row
+    /// Only the title field changes, which no turn rewrites, so any chat row
     /// the caller owns can be renamed. ACP sessions have no display names and
     /// are refused. (Append is stricter; see `rpc_chat_writer_key`.)
     fn durable_chat_key(
@@ -9353,7 +9395,7 @@ impl RpcDispatcher {
         method: Method,
     ) -> Result<String, JsonRpcError> {
         match record.and_then(|rec| rec.durable) {
-            Some(DurableSession::Chat { key }) => Ok(key),
+            Some(DurableSession::Chat { session_id }) => Ok(session_id),
             Some(DurableSession::Acp) => Err(rpc_err(
                 INVALID_PARAMS,
                 format!("{} is not supported for ACP sessions", method.wire_name()),
@@ -9362,36 +9404,28 @@ impl RpcDispatcher {
         }
     }
 
-    /// The durable key `session/append` may write for `session_id`: only an
-    /// RPC chat session addressed by its own id, whose durable row is
-    /// `rpc_<id>`. This handler serializes on the session's RPC queue and
-    /// updates the RPC session store's live Agent, so it can only keep a
-    /// session whose writer is that store. Anything else the resolver
-    /// accepts is refused rather than written:
+    /// The durable key `session/append` may write for `session_id`: only a
+    /// standard chat session addressed by its own exact id. This handler
+    /// serializes on the session's RPC queue and updates the live Agent, so it
+    /// can only keep a session whose writer is this RPC surface. Anything else
+    /// the resolver accepts is refused rather than written:
     ///
-    /// - a prefixed alias of an RPC session (`rpc_s` for session `s`): it
-    ///   finds `s`'s row but would lock queue `rpc_s` and miss Agent `s`, and
-    ///   `s`'s next turn would replace the row and erase the append;
-    /// - a gateway session (`gw_<id>`) or a channel session (raw key): their
-    ///   own surfaces run their turns and write their transcripts, so an RPC
-    ///   append can race a running turn there and be lost the same way;
+    /// - a gateway or channel session: its own surface runs turns and writes
+    ///   the transcript, so an RPC append could race a running turn there and
+    ///   be lost the same way;
     /// - an ACP session, whose store replays structured turns.
     fn rpc_chat_writer_key(
         &self,
-        session_id: &str,
+        requested_session_id: &str,
         record: Option<crate::rpc::session::SessionRecord>,
     ) -> Result<String, JsonRpcError> {
         match record.and_then(|rec| rec.durable) {
-            Some(DurableSession::Chat { key })
-                if key == session_id && self.ctx.native_sessions.is_some() =>
+            Some(DurableSession::Chat {
+                session_id: stored_session_id,
+            }) if self.ctx.native_sessions.is_some()
+                && requested_session_id == stored_session_id =>
             {
-                Ok(key)
-            }
-            #[cfg(test)]
-            Some(DurableSession::Chat { key })
-                if self.ctx.native_sessions.is_none() && key == format!("rpc_{session_id}") =>
-            {
-                Ok(key)
+                Ok(requested_session_id.to_owned())
             }
             Some(DurableSession::Chat { .. }) => Err(rpc_err(
                 INVALID_PARAMS,
@@ -9531,7 +9565,7 @@ impl RpcDispatcher {
         // Installing context additionally requires update, not only provider execution.
         self.recheck_authority_after_admission(Method::SessionAppend)?;
         let key = match admitted.as_ref().and_then(|record| record.durable.as_ref()) {
-            Some(DurableSession::Chat { key }) if key == sid => key.clone(),
+            Some(DurableSession::Chat { session_id }) if session_id == sid => session_id.clone(),
             Some(DurableSession::Acp) => sid.to_owned(),
             _ => {
                 return Err(rpc_err(
@@ -9743,8 +9777,8 @@ impl RpcDispatcher {
         })
     }
 
-    // Kept exclusively for fixtures exercising pre-upgrade transcript semantics.
-
+    // The RPC entrance delegates to the same catalog used by every other
+    // session surface; it does not maintain a second session-list format.
     async fn handle_session_list(&self, params: &Value) -> RpcResult {
         self.list_sessions(params, Method::SessionList).await
     }
@@ -9775,8 +9809,21 @@ impl RpcDispatcher {
             dispatcher: self.spawn_handle(),
             method,
         });
+        // Search must inspect the complete authorized index before applying
+        // the page limit; truncating at the source first can hide a later
+        // matching session. The non-search path can keep the requested page
+        // bound at the storage boundary.
+        let discovery_limit = if req
+            .query
+            .as_deref()
+            .is_some_and(|query| !query.trim().is_empty())
+        {
+            usize::MAX
+        } else {
+            req.limit.unwrap_or(usize::MAX)
+        };
         let summaries = source
-            .list(actor.clone(), policy.clone(), usize::MAX)
+            .list(actor.clone(), policy.clone(), discovery_limit)
             .await
             .map_err(native_history_read_error)?;
         let mut sessions = Vec::new();
@@ -9887,7 +9934,7 @@ impl RpcDispatcher {
 
     async fn native_history_query(
         &self,
-        family: &str,
+        session_id: &str,
         record: Option<&crate::rpc::session::SessionRecord>,
         method: Method,
     ) -> Result<Option<zeroclaw_kernel::session::engine::SessionReadHandle>, JsonRpcError> {
@@ -9904,7 +9951,7 @@ impl RpcDispatcher {
                 )
             })?;
         let Some(descriptor) = source
-            .describe(family.into())
+            .describe(session_id.into())
             .await
             .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?
         else {
@@ -9919,7 +9966,7 @@ impl RpcDispatcher {
             agent_alias: descriptor.owning_agent,
         });
         source
-            .query(family.into(), principal, policy)
+            .query(session_id.into(), principal, policy)
             .await
             .map_err(native_history_read_error)
     }
@@ -10343,7 +10390,7 @@ impl RpcDispatcher {
         }
         let native_key = match durable {
             Some(DurableSession::Acp) => Some(req.session_id.as_str()),
-            Some(DurableSession::Chat { key }) => Some(key.as_str()),
+            Some(DurableSession::Chat { session_id }) => Some(session_id.as_str()),
             None => None,
         };
         if let Some(key) = native_key
@@ -10472,7 +10519,7 @@ impl RpcDispatcher {
         let native_key = record
             .as_ref()
             .and_then(|record| match record.durable.as_ref() {
-                Some(DurableSession::Chat { key }) => Some(key.clone()),
+                Some(DurableSession::Chat { session_id }) => Some(session_id.clone()),
                 Some(DurableSession::Acp) => Some(req.session_id.clone()),
                 None => None,
             });
@@ -10649,7 +10696,7 @@ impl RpcDispatcher {
             .as_ref()
             .and_then(|record| record.durable.as_ref())
             .map(|durable| match durable {
-                DurableSession::Chat { key } => key.clone(),
+                DurableSession::Chat { session_id } => session_id.clone(),
                 DurableSession::Acp => req.session_id.clone(),
             });
         let native_deleted =
@@ -10663,7 +10710,7 @@ impl RpcDispatcher {
                     let native = self
                         .native_history_query(key, record.as_ref(), Method::SessionDelete)
                         .await?
-                        .ok_or_else(|| rpc_err(INTERNAL_ERROR, "Native family missing"))?;
+                        .ok_or_else(|| rpc_err(INTERNAL_ERROR, "Native session missing"))?;
                     let summary = native
                         .query
                         .summary(native.stream)
@@ -10717,8 +10764,7 @@ impl RpcDispatcher {
                         rpc_err(INTERNAL_ERROR, format!("Failed to delete ACP session: {e}"))
                     })?
                 }
-                Some(DurableSession::Chat { key }) => {
-                    let _ = key;
+                Some(DurableSession::Chat { .. }) => {
                     return Err(rpc_err(
                         INTERNAL_ERROR,
                         "Native session history is unavailable",
@@ -10808,7 +10854,7 @@ impl RpcDispatcher {
             Err(error) => return Err(error),
         };
         let key = match record.as_ref().and_then(|record| record.durable.as_ref()) {
-            Some(DurableSession::Chat { key }) => key.clone(),
+            Some(DurableSession::Chat { session_id }) => session_id.clone(),
             Some(DurableSession::Acp) => session_id.to_owned(),
             None => session_id.to_owned(),
         };
@@ -14195,7 +14241,7 @@ impl RpcDispatcher {
                 .await?;
             let key = match record.as_ref().and_then(|record| record.durable.as_ref()) {
                 Some(DurableSession::Acp) => target.session_id.clone(),
-                Some(DurableSession::Chat { key }) => key.clone(),
+                Some(DurableSession::Chat { session_id }) => session_id.clone(),
                 None => target.session_id.clone(),
             };
             if let Some(port) = self
@@ -14862,7 +14908,7 @@ impl RpcDispatcher {
         let span = ::zeroclaw_log::info_span!(
             target: "zeroclaw_log_internal_scope",
             "zeroclaw_scope",
-            session_key = %req.run_id,
+            session_id = %req.run_id,
             agent_alias = %agent_alias,
             channel = "rpc",
         );
@@ -31784,7 +31830,7 @@ mod tests {
 
     async fn assert_session_data_tools_withheld(
         agent: &Arc<tokio::sync::Mutex<crate::agent::agent::Agent>>,
-        foreign_session_key: &str,
+        foreign_session_id: &str,
     ) {
         let agent = agent.lock().await;
         for name in crate::tools::SESSION_DATA_TOOL_NAMES {
@@ -32390,6 +32436,8 @@ mod tests {
                     tool_call_id: "shared".into(),
                     content: "/tmp".into(),
                     tool_name: "shell".into(),
+
+                    session_prompt_tool_result: false,
                 },
                 ToolResultMessage {
                     attachments: Vec::new(),
@@ -32398,6 +32446,8 @@ mod tests {
                     tool_call_id: "shared".into(),
                     content: "duplicate result".into(),
                     tool_name: "shell".into(),
+
+                    session_prompt_tool_result: false,
                 },
             ]),
             ConversationMessage::AssistantToolCalls {
@@ -32423,6 +32473,8 @@ mod tests {
                     tool_call_id: "solo".into(),
                     content: "contents".into(),
                     tool_name: "read".into(),
+
+                    session_prompt_tool_result: false,
                 },
                 ToolResultMessage {
                     attachments: Vec::new(),
@@ -32431,6 +32483,8 @@ mod tests {
                     tool_call_id: "shared".into(),
                     content: "second fold".into(),
                     tool_name: "shell".into(),
+
+                    session_prompt_tool_result: false,
                 },
                 ToolResultMessage {
                     attachments: Vec::new(),
@@ -32439,6 +32493,8 @@ mod tests {
                     tool_call_id: "orphan".into(),
                     content: "late result".into(),
                     tool_name: "shell".into(),
+
+                    session_prompt_tool_result: false,
                 },
             ]),
         ]
@@ -32861,6 +32917,8 @@ mod tests {
                     tool_call_id: "call-2".into(),
                     content: "contents".into(),
                     tool_name: "read".into(),
+
+                    session_prompt_tool_result: false,
                 },
                 ToolResultMessage {
                     attachments: Vec::new(),
@@ -32869,6 +32927,8 @@ mod tests {
                     tool_call_id: "call-1".into(),
                     content: "/tmp".into(),
                     tool_name: "shell".into(),
+
+                    session_prompt_tool_result: false,
                 },
                 ToolResultMessage {
                     attachments: Vec::new(),
@@ -32877,6 +32937,8 @@ mod tests {
                     tool_call_id: "orphan".into(),
                     content: "late result".into(),
                     tool_name: "shell".into(),
+
+                    session_prompt_tool_result: false,
                 },
             ]),
         ]);
@@ -32941,6 +33003,8 @@ mod tests {
                     tool_call_id: "duplicate".into(),
                     content: "first result".into(),
                     tool_name: "first".into(),
+
+                    session_prompt_tool_result: false,
                 },
                 ToolResultMessage {
                     attachments: Vec::new(),
@@ -32949,6 +33013,8 @@ mod tests {
                     tool_call_id: "duplicate".into(),
                     content: "second result".into(),
                     tool_name: "second".into(),
+
+                    session_prompt_tool_result: false,
                 },
             ]),
         ]);
@@ -32983,6 +33049,8 @@ mod tests {
                 tool_call_id: "old-call".into(),
                 content: "/tmp".into(),
                 tool_name: "shell".into(),
+
+                session_prompt_tool_result: false,
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("old answer")),
             ConversationMessage::Chat(ChatMessage::user("new question")),
@@ -41055,6 +41123,8 @@ mod tests {
                     content: "retained result".into(),
                     success: Some(true),
                     attachments: vec![],
+
+                    session_prompt_tool_result: false,
                 }]),
             ];
             port.replace_context(

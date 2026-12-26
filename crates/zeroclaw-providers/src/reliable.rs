@@ -12127,6 +12127,8 @@ mod tests {
             success: Some(true),
             content: format!("result for {id}"),
             attachments: Vec::new(),
+
+            session_prompt_tool_result: false,
         })
     }
 
@@ -12217,6 +12219,8 @@ mod tests {
                 content: ("ok").to_string(),
                 success: None,
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             ChatMessage::assistant("tool summary"),
             ChatMessage::user("current question"),

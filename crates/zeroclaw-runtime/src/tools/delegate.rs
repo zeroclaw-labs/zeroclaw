@@ -6,7 +6,7 @@ use crate::agent::dispatcher::{ToolDispatcher, XmlToolDispatcher};
 use crate::agent::execution_tree_budget::ExecutionTreeBudget;
 use crate::agent::loop_::{
     LoopKnobs, ResolvedAgentExecution, ResolvedIo, ResolvedModelAccess, ResolvedRuntimeKnobs,
-    TOOL_LOOP_SESSION_KEY, TOOL_LOOP_THREAD_ID, ToolLoop, apply_text_tool_prompt_policy,
+    TOOL_LOOP_SESSION_ID, TOOL_LOOP_THREAD_ID, ToolLoop, apply_text_tool_prompt_policy,
     run_tool_call_loop,
 };
 use crate::agent::prompt::{PromptContext, SystemPromptBuilder};
@@ -37,8 +37,8 @@ use zeroclaw_log::Instrument as _;
 use zeroclaw_memory::Memory;
 use zeroclaw_providers::{self, ChatMessage, ModelProvider, ProviderDispatch};
 
-fn current_tool_loop_session_key() -> Option<String> {
-    TOOL_LOOP_SESSION_KEY.try_with(Clone::clone).ok().flatten()
+fn current_tool_loop_session_id() -> Option<String> {
+    TOOL_LOOP_SESSION_ID.try_with(Clone::clone).ok().flatten()
 }
 
 fn invalid_semantic_completion_error(agent_name: &str) -> String {
@@ -126,11 +126,11 @@ where
     observed.ok_or_else(|| anyhow::Error::msg("child engine result missing"))?
 }
 
-async fn scope_delegate_session_key<F>(session_key: Option<String>, future: F) -> F::Output
+async fn scope_delegate_session_id<F>(session_id: Option<String>, future: F) -> F::Output
 where
     F: std::future::Future,
 {
-    TOOL_LOOP_SESSION_KEY.scope(session_key, future).await
+    TOOL_LOOP_SESSION_ID.scope(session_id, future).await
 }
 
 /// Run `inner` under the delegate target's cost-tracking task-locals so the
@@ -3902,7 +3902,7 @@ impl DelegateTool {
                 idem_key: None,
                 // Forensic record of the launching tool-loop session; the
                 // owner check above consults aliases only, never this.
-                principal_id: current_tool_loop_session_key(),
+                principal_id: current_tool_loop_session_id(),
                 started_at: started_at.clone(),
                 finished_at: None,
             })
@@ -4021,7 +4021,7 @@ impl DelegateTool {
         let memory = self.memory.clone();
         let principal_scope = Arc::clone(&self.principal_scope);
         let unrestricted_tools = self.unrestricted_tools.for_child();
-        let parent_session_key = current_tool_loop_session_key();
+        let parent_session_id = current_tool_loop_session_id();
         // Receipt continuity for detached work: capture the launching turn's
         // generator so the background sub-loop signs with the same key. The
         // wrapper below pairs it with a fresh collector, never the parent's
@@ -4075,8 +4075,8 @@ impl DelegateTool {
         let worker = zeroclaw_spawn::spawn!(
             TOOL_LOOP_THREAD_ID.scope(
                 parent_thread_id,
-                scope_delegate_session_key(
-                    parent_session_key,
+                scope_delegate_session_id(
+                    parent_session_id,
                     crate::sop::active_scope::with_inherited_headless_step_scope(
                         parent_step_scope,
                         // Detached receipt scope: the launching turn's generator with a
@@ -4385,7 +4385,7 @@ impl DelegateTool {
             .try_with(Clone::clone)
             .ok()
             .flatten();
-        let parent_session_key = current_tool_loop_session_key();
+        let parent_session_id = current_tool_loop_session_id();
         let parent_budget = ExecutionTreeBudget::current();
         // Captured once here and restored inside every worker: each fan-out
         // target runs on its own spawned task, which does not inherit the SOP
@@ -4448,7 +4448,7 @@ impl DelegateTool {
             // tool, so the rebuilt inner tool carries the outer chain
             // verbatim rather than extending it.
             let originator_chain = self.originator_chain.clone();
-            let session_key = parent_session_key.clone();
+            let session_id = parent_session_id.clone();
             let inherited_budget = parent_budget.clone();
             let thread_scope = parent_thread_id.clone();
             let step_scope = parent_step_scope.clone();
@@ -4534,7 +4534,7 @@ impl DelegateTool {
                             thread_scope,
                             crate::sop::active_scope::with_inherited_headless_step_scope(
                                 step_scope,
-                                scope_delegate_session_key(session_key, async move {
+                                scope_delegate_session_id(session_id, async move {
                                     crate::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT
                                         .scope(receipt_scope, async move {
                                             let worker: std::pin::Pin<
@@ -15037,15 +15037,13 @@ target = "memory_recall"
     }
 
     #[tokio::test]
-    async fn delegate_spawn_helper_forwards_session_key() {
-        let seen = TOOL_LOOP_SESSION_KEY
+    async fn delegate_spawn_helper_forwards_session_id() {
+        let seen = TOOL_LOOP_SESSION_ID
             .scope(Some("channel_session".to_string()), async {
-                let session_key = current_tool_loop_session_key();
+                let session_id = current_tool_loop_session_id();
                 zeroclaw_spawn::spawn!(async move {
-                    scope_delegate_session_key(session_key, async {
-                        current_tool_loop_session_key()
-                    })
-                    .await
+                    scope_delegate_session_id(session_id, async { current_tool_loop_session_id() })
+                        .await
                 })
                 .await
                 .unwrap()
@@ -17436,7 +17434,7 @@ target = "memory_recall"
     }
 
     #[tokio::test]
-    async fn background_task_records_the_session_key_as_principal() {
+    async fn background_task_records_the_session_id_as_principal() {
         let workspace = std::env::temp_dir().join(format!(
             "zeroclaw_delegate_principal_{}",
             uuid::Uuid::new_v4()
@@ -17449,7 +17447,7 @@ target = "memory_recall"
             .with_caller_alias("caller")
             .with_task_control_plane(task_control_plane(Arc::clone(&store)));
 
-        let task_id = TOOL_LOOP_SESSION_KEY
+        let task_id = TOOL_LOOP_SESSION_ID
             .scope(Some("session-a".to_string()), async {
                 let result = tool
                     .execute(json!({
@@ -17490,7 +17488,7 @@ target = "memory_recall"
             .with_workspace_dir(workspace.clone())
             .with_caller_alias("caller")
             .with_task_control_plane(task_control_plane(Arc::clone(&store)));
-        let visible = TOOL_LOOP_SESSION_KEY
+        let visible = TOOL_LOOP_SESSION_ID
             .scope(Some("session-b".to_string()), async {
                 same_alias_other_session
                     .read_background_view(&task_id, true)

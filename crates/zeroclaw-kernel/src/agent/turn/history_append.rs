@@ -24,6 +24,8 @@ pub(crate) fn append_tool_round_to_history(
                 success: Some(result.success),
                 content: result.output.clone(),
                 attachments: result.attachments.clone(),
+
+                session_prompt_tool_result: false,
             },
         ));
     }

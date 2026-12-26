@@ -30,7 +30,7 @@ impl NativeImage {
         // of the original per-stream batches, bytes and receipt commitments.
         use sha2::{Digest as _, Sha256};
         // Serialize borrowed fields in canonical key order directly into the
-        // hash. A family transfer must not clone every attachment or build a
+        // hash. A session transfer must not clone every attachment or build a
         // second JSON tree merely to compute its commitment.
         #[derive(Serialize)]
         struct Reference<'a> {
@@ -73,7 +73,7 @@ impl NativeImage {
                 .map(|p| Payload {
                     body: &p.body,
                     reference: Reference {
-                        codec: &p.reference.codec,
+                        codec: &p.reference.expected_codec,
                         payload_id: &p.reference.payload_id,
                     },
                 })
@@ -200,7 +200,9 @@ pub(super) fn select_family(
                 && matches!(event.body.data, EventData::SessionStarted { .. })
         })
     }) {
-        return Err(AppendError::Corrupt("migration family root missing".into()));
+        return Err(AppendError::Corrupt(
+            "migration session root missing".into(),
+        ));
     }
     let by_id: BTreeMap<_, _> = events
         .iter()
@@ -227,9 +229,9 @@ pub(super) fn select_family(
             break;
         }
     }
-    // Payload rows are shared by the physical backend.  A family transfer
-    // must not move a payload that is still referenced by an unrelated family:
-    // doing so would make the source family and the target family disagree on
+    // Payload rows are shared by the physical backend.  A session transfer
+    // must not move a payload that is still referenced by an unrelated session:
+    // doing so would make the source session and the target session disagree on
     // the same payload identity.  Require the caller to migrate the complete
     // reference component instead.
     let mut payload_streams: BTreeMap<PayloadId, BTreeSet<SessionStreamId>> = BTreeMap::new();
@@ -281,7 +283,7 @@ pub(super) fn select_family(
             && owners.iter().any(|stream| !streams.contains(stream))
     }) {
         return Err(AppendError::InvalidReference(
-            "migration payload is shared with another family".into(),
+            "migration payload is shared with another session".into(),
         ));
     }
     image
@@ -384,8 +386,8 @@ pub(super) fn select_family(
         ));
     }
     let events = image.events()?;
-    // References to another live family cannot silently acquire ownership in
-    // this migration. All child lineage remains inside the frozen family.
+    // References to another live session cannot silently acquire ownership in
+    // this migration. All child lineage remains inside the frozen session.
     for event in &events {
         if event
             .causation_id
@@ -394,7 +396,7 @@ pub(super) fn select_family(
             .is_some_and(|cause| !streams.contains(&cause.stream_id))
         {
             return Err(AppendError::InvalidReference(
-                "migration references another family".into(),
+                "migration references another session".into(),
             ));
         }
     }
@@ -425,7 +427,7 @@ pub(super) fn select_family(
             return Err(AppendError::Corrupt("migration reference mismatch".into()));
         }
         if let Some(body) = &payload.body
-            && !zeroclaw_api::session_events::payloads::content_leaf(&reference.codec)
+            && !zeroclaw_api::session_events::payloads::content_leaf(&reference.expected_codec)
             && let Ok(value) = serde_json::from_slice(body)
         {
             raw_payload_refs(&value, &mut pending)?;
@@ -448,7 +450,7 @@ pub(super) fn export(
 }
 
 /// Must run after the host drains all coordinators and escaped observations.
-/// Exclusive family leases prove that no other executor remains active.
+/// Exclusive session leases prove that no other executor remains active.
 /// Interrupted transfer resumes from the durable format manifest; writers stay
 /// closed until the exact source image is verified in the target.
 pub fn migrate_installation(data_dir: &Path, target: NativeBackend) -> Result<(), AppendError> {
@@ -503,10 +505,10 @@ pub(super) fn migrate_locked(
         .map_err(|error| AppendError::StorageUnavailable(error.to_string()))?
         .read_records()
         .map_err(|error| AppendError::StorageUnavailable(error.to_string()))?;
-    let families = installation::root_streams(data_dir, source)?;
-    let _leases = families
+    let sessions = installation::root_streams(data_dir, source)?;
+    let _leases = sessions
         .keys()
-        .map(|family| ownership::SessionExecutionLease::acquire(data_dir, family))
+        .map(|session_id| ownership::SessionExecutionLease::acquire(data_dir, session_id))
         .collect::<Result<Vec<_>, _>>()?;
     let digest = image.digest()?;
     if let Some(expected) = expected {

@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -168,71 +168,8 @@ impl CostLedger {
         Ok(())
     }
 
-    /// Return the creation source recorded by the canonical native session
-    /// stream. Legacy cost rows may carry a protocol wrapper (`gw_`/`rpc_`),
-    /// but that wrapper is removed only when the upgraded session exists and
-    /// its source agrees with the wrapper. User-chosen IDs that merely happen
-    /// to start with the same text therefore remain lossless.
-    fn canonical_session_sources(&self) -> Result<HashMap<String, String>> {
-        let workspace = self.workspace_dir()?;
-        let backend = match self.backend {
-            Backend::Sqlite => crate::session_events::installation::NativeBackend::Sqlite,
-            Backend::Jsonl => crate::session_events::installation::NativeBackend::Jsonl,
-        };
-        let streams = crate::session_events::installation::streams(workspace, backend)
-            .map_err(|error| anyhow::Error::msg(error.to_string()))?;
-        let store: std::sync::Arc<dyn zeroclaw_api::session_events::SessionEventStore> =
-            match backend {
-                crate::session_events::installation::NativeBackend::Sqlite => std::sync::Arc::new(
-                    crate::session_events::SqliteEventStore::open(workspace)
-                        .map_err(|error| anyhow::Error::msg(error.to_string()))?,
-                ),
-                crate::session_events::installation::NativeBackend::Jsonl => std::sync::Arc::new(
-                    crate::session_events::JsonlEventStore::open(workspace)
-                        .map_err(|error| anyhow::Error::msg(error.to_string()))?,
-                ),
-            };
-        let mut sources = HashMap::new();
-        for stream in streams {
-            let page = store
-                .read_page(
-                    &stream,
-                    &zeroclaw_api::session_events::EventCursor::beginning(stream),
-                    None,
-                    256,
-                )
-                .map_err(|error| anyhow::Error::msg(error.to_string()))?;
-            for event in page.events {
-                let zeroclaw_api::session_events::EventData::SessionMetadataChanged {
-                    field,
-                    new_value_ref,
-                } = event.body.data
-                else {
-                    continue;
-                };
-                if field != "creation_source" {
-                    continue;
-                }
-                let zeroclaw_api::session_events::PayloadRead::Present(payload) = store
-                    .read_payload(&new_value_ref.payload_id)
-                    .map_err(|error| anyhow::Error::msg(error.to_string()))?
-                else {
-                    continue;
-                };
-                if let Ok(source) = serde_json::from_slice::<String>(&payload.body) {
-                    let session = store
-                        .session_id(&stream)
-                        .map_err(|error| anyhow::Error::msg(error.to_string()))?;
-                    sources.insert(session.to_string(), source);
-                }
-            }
-        }
-        Ok(sources)
-    }
-
-    /// Run under the installation upgrade fence, after all legacy session
-    /// sources have been imported. Opening a ledger before lazy session-host
-    /// initialization must not archive costs without that identity evidence.
+    /// Run under the installation upgrade fence after legacy session sources
+    /// have been imported, so the session and cost backups share one cutover.
     pub(crate) fn migrate_legacy(&self) -> Result<()> {
         let workspace = self.workspace_dir()?;
         let candidates = [
@@ -245,7 +182,6 @@ impl CostLedger {
         {
             return Ok(());
         }
-        let canonical_sources = self.canonical_session_sources()?;
         for source in candidates {
             if !source.exists() || source == self.path {
                 continue;
@@ -278,23 +214,7 @@ impl CostLedger {
                                     serde_json::Value::String(id) => {
                                         let stripped =
                                             crate::session_events::upgrade::session_id(&id)?;
-                                        let expected_source = if id.starts_with("gw_") {
-                                            Some("gateway")
-                                        } else if id.starts_with("rpc_") {
-                                            Some("rpc")
-                                        } else {
-                                            None
-                                        };
-                                        let resolved = expected_source
-                                            .filter(|source| {
-                                                !canonical_sources.contains_key(&id)
-                                                    && canonical_sources
-                                                        .get(stripped.as_str())
-                                                        .is_some_and(|actual| actual == source)
-                                            })
-                                            .map(|_| stripped.to_string())
-                                            .unwrap_or(id);
-                                        serde_json::Value::String(resolved)
+                                        serde_json::Value::String(stripped.to_string())
                                     }
                                     serde_json::Value::Null => serde_json::Value::Null,
                                     _ => {
@@ -662,7 +582,7 @@ mod tests {
                 for (value, expected) in
                     values
                         .iter()
-                        .zip(["session", "abc", "def", "rpc_project", "gw_missing"])
+                        .zip(["session", "abc", "def", "rpc_project", "missing"])
                 {
                     assert_eq!(value["session_id"], expected);
                 }
@@ -714,7 +634,7 @@ mod tests {
             // idempotent import keeps its original canonical session ID.
             assert_eq!(values[0]["session_id"], "session");
             assert_eq!(values[1]["id"], "b");
-            assert_eq!(values[1]["session_id"], "rpc_session");
+            assert_eq!(values[1]["session_id"], "session");
             assert_eq!(values[2]["id"], "c");
             assert!(values[2].get("session_id").is_none());
             assert!(!legacy.exists());
@@ -932,7 +852,7 @@ mod tests {
             for (raw, expected) in
                 records
                     .iter()
-                    .zip(["gw_opaque", "abc", "def", "rpc_literal", "rpc_debug"])
+                    .zip(["gw_opaque", "abc", "def", "rpc_literal", "debug"])
             {
                 let value: serde_json::Value = serde_json::from_slice(raw).unwrap();
                 assert_eq!(value["session_id"], expected);

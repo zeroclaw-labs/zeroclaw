@@ -122,8 +122,8 @@ fn contents(
             }
             ResponseBlock::Other {
                 type_name,
-                classified_body_ref,
-            } => (type_name.clone(), bytes(store, classified_body_ref)),
+                body_ref,
+            } => (type_name.clone(), bytes(store, body_ref)),
             ResponseBlock::Media {
                 received: MediaReceived::Captured { representation_ref },
                 ..

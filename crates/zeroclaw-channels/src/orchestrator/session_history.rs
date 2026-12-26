@@ -216,7 +216,7 @@ impl EngineSessionAuthority for ChannelAuthority {
 pub(super) async fn open(
     ctx: Arc<ChannelRuntimeContext>,
     msg: &ChannelMessage,
-    family: &str,
+    session_id: &str,
 ) -> anyhow::Result<Option<Arc<dyn SessionExecutionPort>>> {
     let Some(source) = &ctx.native_sessions else {
         return Ok(None);
@@ -224,7 +224,7 @@ pub(super) async fn open(
     let authority = Arc::new(ChannelAuthority {
         ctx: ctx.clone(),
         message: msg.clone(),
-        stream: zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())?,
+        stream: zeroclaw_api::session_events::SessionStreamId::from_key(session_id.to_owned())?,
         agent: ctx.agent_alias.to_string(),
         child: false,
     });
@@ -235,7 +235,7 @@ pub(super) async fn open(
     Ok(Some(
         source
             .open_system(
-                family.into(),
+                session_id.into(),
                 &msg.channel,
                 ctx.agent_alias.to_string(),
                 "channel_ingress".into(),
@@ -295,7 +295,10 @@ pub(super) fn input(
                 source: "channel_ingress_registration".into(),
                 filename: file.file_name.clone(),
                 mime_type: file.mime_type.clone(),
-                reference: file.reference.clone(),
+                reference: file
+                    .marker
+                    .as_ref()
+                    .map(zeroclaw_api::media::AttachmentReference::from),
             })?,
             representation,
             policy_evidence:serde_json::json!({"source":"admitted_channel_lane","channel":msg.channel,"alias":msg.channel_alias}),
@@ -337,7 +340,7 @@ pub(super) fn input(
 pub(super) fn recover_message(
     ctx: &ChannelRuntimeContext,
     input: &EngineTurnInput,
-    family: &str,
+    session_id: &str,
 ) -> anyhow::Result<ChannelMessage> {
     anyhow::ensure!(
         input.agent_alias.as_deref() == Some(ctx.agent_alias.as_str()),
@@ -389,8 +392,8 @@ pub(super) fn recover_message(
         "channel_recovery_identity_mismatch"
     );
     anyhow::ensure!(
-        runtime_conversation_history_key(ctx, &message) == family,
-        "channel_recovery_family_mismatch"
+        runtime_conversation_history_key(ctx, &message) == session_id,
+        "channel_recovery_session_mismatch"
     );
     anyhow::ensure!(
         input.turn_id == format!("channel-turn-{}", message_identity(&message)?.as_str()),
@@ -413,7 +416,9 @@ pub(super) fn recover_message(
                         file_name: registration.filename,
                         data: file.representation.body.clone(),
                         mime_type: registration.mime_type,
-                        reference: registration.reference,
+                        marker: registration
+                            .reference
+                            .map(zeroclaw_api::media::RenderedMarker::from),
                     });
             }
             EngineInputPart::Opaque { .. } => {}

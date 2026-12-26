@@ -671,7 +671,7 @@ impl SessionQuery {
         else {
             return Ok(None);
         };
-        let typed = representation_ref.codec == "session.attachment-reference/v1";
+        let typed = representation_ref.expected_codec == "session.attachment-reference/v1";
         let reference = if typed {
             representation_ref
         } else {
@@ -836,7 +836,12 @@ impl SessionQuery {
                         );
                     }
                     messages.push(HistoricalMessage {
-                        created_at: None,
+                        // Seed conversations already carry the observed
+                        // message time as a structured field. Preserve it in
+                        // the history view; provider formatting may render
+                        // it later, but it must not be reintroduced into text
+                        // here.
+                        created_at: chat.timestamp,
                         message_id,
                         role: chat.role.clone(),
                         text: chat.content.clone(),
@@ -1047,7 +1052,7 @@ impl SessionQuery {
                         ReadError::AccessDenied("selector is outside authorized references".into())
                     })?;
                     if matches!(
-                        reference.codec.as_str(),
+                        reference.expected_codec.as_str(),
                         "session.reasoning/v1" | "session.conversation/v1"
                     ) {
                         reasoning = true;

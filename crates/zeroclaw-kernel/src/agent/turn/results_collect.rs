@@ -7,7 +7,6 @@ use crate::agent::loop_detector::LoopDetector;
 use crate::agent::tool_execution::ToolExecutionOutcome;
 use anyhow::Result;
 use std::collections::HashSet;
-use std::fmt::Write;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use zeroclaw_api::media::AttachmentReference;
@@ -35,11 +34,8 @@ pub(crate) struct ToolRoundResult {
 /// One round's collected tool results.
 pub(crate) struct CollectedResults {
     /// Per-call results so native-mode history can emit one `role=tool`
-    /// message per call with the correct ID, and prompt-mode history can
-    /// aggregate the round's attachments into one count header.
+    /// message per call with the correct ID.
     pub(crate) individual_results: Vec<ToolRoundResult>,
-    /// XML `<tool_result>` blocks for prompt-mode history.
-    pub(crate) tool_results: String,
     /// Concatenated non-ignored outputs feeding the identical-output hash.
     pub(crate) detection_relevant_output: String,
     pub(crate) loop_stopped: bool,
@@ -63,7 +59,6 @@ pub(crate) fn collect_tool_results(
     iteration: usize,
     turn_id: &str,
 ) -> Result<CollectedResults> {
-    let mut tool_results = String::new();
     let mut individual_results: Vec<ToolRoundResult> = Vec::new();
     let mut detection_relevant_output = String::new();
     let mut loop_stopped = false;
@@ -191,16 +186,10 @@ pub(crate) fn collect_tool_results(
             sensitive_session_prompt:
                 crate::agent::tool_execution::is_sensitive_session_prompt_tool(tool_name),
         });
-        let _ = writeln!(
-            tool_results,
-            "<tool_result name=\"{}\">\n{}\n</tool_result>",
-            tool_name, result_output
-        );
     }
 
     Ok(CollectedResults {
         individual_results,
-        tool_results,
         detection_relevant_output,
         loop_stopped,
     })
@@ -514,9 +503,7 @@ mod tests {
         );
         assert_eq!(result.output, output, "the tool text stays verbatim");
         assert!(
-            collected
-                .tool_results
-                .contains(&image.display().to_string()),
+            result.output.contains(&image.display().to_string()),
             "the path stays visible to the model as text"
         );
     }
@@ -553,7 +540,12 @@ mod tests {
         let collected = err.expect("completed tool outcomes must be retained");
         assert!(collected.loop_stopped);
         assert_eq!(collected.individual_results.len(), 6);
-        assert!(collected.tool_results.contains("same"));
+        assert!(
+            collected
+                .individual_results
+                .iter()
+                .all(|result| result.output == "same")
+        );
     }
 
     #[test]

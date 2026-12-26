@@ -26,12 +26,12 @@ impl EventStorePool {
     pub fn open_session(
         &self,
         data_dir: &Path,
-        family: &str,
+        session_id: &str,
         lease: Option<Arc<super::ownership::SessionExecutionLease>>,
     ) -> Result<ScopedEventStore, AppendError> {
         if lease
             .as_ref()
-            .is_some_and(|lease| !lease.matches(data_dir, family))
+            .is_some_and(|lease| !lease.matches(data_dir, session_id))
         {
             return Err(AppendError::InvalidReference(
                 "execution lease scope mismatch".into(),
@@ -44,7 +44,7 @@ impl EventStorePool {
         // A session ID selects one deterministic event stream. The source
         // marker is metadata on the root event; it is never consulted for
         // routing or enumeration.
-        let stream_id = SessionStreamId::from_key(family.to_owned())
+        let stream_id = SessionStreamId::from_key(session_id.to_owned())
             .map_err(|error| AppendError::InvalidReference(error.to_string()))?;
         let head = store.head(&stream_id).map_err(super::filesystem::storage)?;
         if head.sequence == 0 {
@@ -99,22 +99,22 @@ impl ScopedEventStore {
     pub fn stream_id(&self) -> &SessionStreamId {
         &self.stream_id
     }
-    pub fn open(data_dir: &Path, family: &str) -> Result<Self, AppendError> {
-        EventStorePool::default().open_session(data_dir, family, None)
+    pub fn open(data_dir: &Path, session_id: &str) -> Result<Self, AppendError> {
+        EventStorePool::default().open_session(data_dir, session_id, None)
     }
     /// Lease lives as long as the store, including outstanding commit workers
     /// and bound observations after the host drops its execution coordinator.
     pub fn open_with_execution_lease(
         data_dir: &Path,
-        family: &str,
+        session_id: &str,
         lease: Arc<super::ownership::SessionExecutionLease>,
     ) -> Result<Self, AppendError> {
-        if !lease.matches(data_dir, family) {
+        if !lease.matches(data_dir, session_id) {
             return Err(AppendError::InvalidReference(
                 "execution lease scope mismatch".into(),
             ));
         }
-        let mut store = Self::open(data_dir, family)?;
+        let mut store = Self::open(data_dir, session_id)?;
         store.execution_lease = Some(lease);
         Ok(store)
     }
@@ -122,21 +122,21 @@ impl ScopedEventStore {
     /// blocking commit worker and escaped bound observer's full lifetime.
     pub fn open_with_cli_lease(
         data_dir: &Path,
-        family: &str,
+        session_id: &str,
         lease: Arc<super::cli_state::CliStateGuard>,
     ) -> Result<Self, AppendError> {
-        let mut store = Self::open(data_dir, family)?;
+        let mut store = Self::open(data_dir, session_id)?;
         let binding = lease.binding().ok_or_else(|| {
             AppendError::InvalidReference("CLI path has no native binding".into())
         })?;
-        if binding.session_id != family || binding.data_dir != data_dir {
+        if binding.session_id != session_id || binding.data_dir != data_dir {
             return Err(AppendError::InvalidReference(
                 "CLI path lease belongs to another installation/source".into(),
             ));
         }
         store.cli_state_lease = Some(lease);
         store.execution_lease = Some(Arc::new(super::ownership::SessionExecutionLease::acquire(
-            data_dir, family,
+            data_dir, session_id,
         )?));
         Ok(store)
     }

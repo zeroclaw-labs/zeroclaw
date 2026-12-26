@@ -126,7 +126,7 @@ use zeroclaw_runtime::agent::loop_::{
     LoopKnobs, ResolvedAgentExecution, ResolvedIo, ResolvedModelAccess, ResolvedRuntimeKnobs,
     ToolLoop, append_pinned_mcp_section, apply_text_tool_prompt_policy,
     build_tool_instructions_from_specs, is_model_switch_requested, run_tool_call_loop,
-    scope_session_key, scope_thread_id, scrub_credentials,
+    scope_session_id, scope_thread_id, scrub_credentials,
 };
 use zeroclaw_runtime::agent::system_prompt::build_skills_prompt_with_effective_tools;
 use zeroclaw_runtime::approval::ApprovalManager;
@@ -2631,32 +2631,13 @@ fn normalize_cached_channel_turns(turns: Vec<ChatMessage>) -> Vec<ChatMessage> {
 }
 
 /// Cached conversation turns in the form a provider request carries them:
-/// alternation restored and internal markers stripped. Every reader that
+/// alternation restored while typed tool messages remain intact. Every reader that
 /// sends a sender's cached history to a model goes through this, so a channel
 /// turn and an internally initiated turn bound to the same conversation see
 /// the same thing. Inline image payloads are collapsed by the caller, which
 /// knows whether the last turn is the one being sent.
 fn provider_ready_cached_turns(turns: Vec<ChatMessage>) -> Vec<ChatMessage> {
-    let mut turns = normalize_cached_channel_turns(turns);
-
-    // Strip stale tool_result blocks from cached turns so the LLM never
-    // sees a `<tool_result>` without a preceding `<tool_call>`, which
-    // causes hallucinated output on subsequent heartbeat ticks or sessions.
-    for turn in &mut turns {
-        if turn.content.contains("<tool_result") {
-            turn.content = strip_tool_result_content(&turn.content);
-        }
-    }
-
-    // Strip [Used tools: ...] prefixes from cached assistant turns so the
-    // LLM never sees (and reproduces) this internal summary format.
-    for turn in &mut turns {
-        if turn.role == "assistant" && turn.content.starts_with("[Used tools:") {
-            turn.content = strip_tool_summary_prefix(&turn.content);
-        }
-    }
-
-    turns
+    normalize_cached_channel_turns(turns)
 }
 
 /// Remove `<tool_result …>…</tool_result>` blocks from visible output so stale tool
@@ -10714,7 +10695,7 @@ async fn process_channel_message_body_inner(
                 .scope(receipt_scope.clone(), tool_loop);
             let tool_loop = zeroclaw_runtime::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT
                 .scope(cost_tracking_context.clone(), tool_loop);
-            let tool_loop = scope_session_key(Some(history_key.clone()), tool_loop);
+            let tool_loop = scope_session_id(Some(history_key.clone()), tool_loop);
             let tool_loop = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION.scope(
                 Some(zeroclaw_api::conversation_binding::ActiveConversation {
                     surface: zeroclaw_api::conversation_binding::ConversationSurface::Channel,
@@ -19088,7 +19069,7 @@ fn bound_load_returns_the_history_a_channel_turn_would_send() {
                 kind: zeroclaw_api::media::AttachmentKind::Image,
             },
         ]),
-        ChatMessage::assistant("[Used tools: shell]\nA cat."),
+        ChatMessage::assistant("A cat."),
         ChatMessage::user("thanks"),
         ChatMessage::assistant("You're welcome."),
     ];
@@ -19360,6 +19341,8 @@ pub(crate) mod tests {
             success: Some(true),
             content: content.into(),
             attachments: Vec::new(),
+
+            session_prompt_tool_result: false,
         })
     }
 
@@ -23624,6 +23607,8 @@ api_key = "anthropic-key"
                 success: None,
                 content: ("sync output").into(),
                 attachments: vec![],
+
+                session_prompt_tool_result: false,
             }),
             ChatMessage::user("upgrade the host packages"),
         ];
@@ -27110,9 +27095,7 @@ runtime_profile = "hinted"
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<String> {
-            let has_tool_results = messages
-                .iter()
-                .any(|msg| msg.role == "user" && msg.content.contains("[Tool results]"));
+            let has_tool_results = messages.iter().any(|msg| msg.tool_result.is_some());
             if has_tool_results {
                 Ok("NO_REPLY".to_string())
             } else {
@@ -38063,7 +38046,7 @@ api_key = "other-key"
     #[test]
     fn native_channel_recovery_preserves_route_identity_and_attachment_parts() {
         use zeroclaw_api::channel::ChannelConversationScope;
-        use zeroclaw_api::media::{AttachmentKind, AttachmentReference, MediaAttachment};
+        use zeroclaw_api::media::{AttachmentKind, MarkerKind, MediaAttachment, RenderedMarker};
 
         let ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
             Arc::new(SendMessageRecordingChannel::matrix()),
@@ -38096,9 +38079,9 @@ api_key = "other-key"
                     file_name: "original.png".into(),
                     data: vec![1, 2, 3],
                     mime_type: Some("image/png".into()),
-                    reference: Some(AttachmentReference {
+                    marker: Some(RenderedMarker {
                         target: "original-target".into(),
-                        kind: AttachmentKind::Image,
+                        kind: MarkerKind::Image,
                     }),
                 });
                 let family = runtime_conversation_history_key(&ctx, &message);
@@ -38148,8 +38131,8 @@ api_key = "other-key"
                     Some("image/png")
                 );
                 assert_eq!(
-                    restored.attachments[0].reference,
-                    message.attachments[0].reference
+                    restored.attachments[0].marker,
+                    message.attachments[0].marker
                 );
                 assert!(session_history::recover_message(&ctx, &input, "another-family").is_err());
                 let mut changed = input;
@@ -44260,9 +44243,9 @@ api_key = "other-key"
         turn.id = "media-marker-turn".into();
         turn.content = "what [ is this?\n\nhi".into();
         turn.attachments = vec![zeroclaw_api::media::MediaAttachment {
-            reference: Some(zeroclaw_api::media::AttachmentReference {
+            marker: Some(zeroclaw_api::media::RenderedMarker {
                 target: format!("data:image/png;base64,{}", "a".repeat(256)),
-                kind: zeroclaw_api::media::AttachmentKind::Image,
+                kind: zeroclaw_api::media::MarkerKind::Image,
             }),
             ..Default::default()
         }];
@@ -49220,7 +49203,7 @@ api_key = "other-key"
                         0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
                     ],
                     mime_type: Some("image/png".to_string()),
-                    reference: None,
+                    marker: None,
                 }],
                 subject: None,
                 internal_sop_event: None,
@@ -49733,6 +49716,8 @@ api_key = "other-key"
                 content: ("{\"status\":200}").to_string(),
                 success: None,
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
                 tool_call_id: ("shell-1").to_string(),
@@ -49740,6 +49725,8 @@ api_key = "other-key"
                 content: ("Mon Feb 20").to_string(),
                 success: None,
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
 
@@ -52953,7 +52940,7 @@ This is an example JSON object for profile settings."#;
                         0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
                     ],
                     mime_type: Some("image/png".to_string()),
-                    reference: None,
+                    marker: None,
                 }],
                 subject: None,
                 internal_sop_event: None,
@@ -53063,14 +53050,10 @@ This is an example JSON object for profile settings."#;
             .await
             .expect_parsed("image document update should parse");
         assert!(
-            msg.attachments
-                .iter()
-                .any(|attachment| attachment
-                    .reference
-                    .as_ref()
-                    .is_some_and(
-                        |reference| reference.kind == zeroclaw_api::media::AttachmentKind::Image
-                    )),
+            msg.attachments.iter().any(|attachment| attachment
+                .marker
+                .as_ref()
+                .is_some_and(|marker| marker.kind == zeroclaw_api::media::MarkerKind::Image)),
             "channel must emit the path marker for image documents: {}",
             msg.content
         );
@@ -53223,22 +53206,19 @@ This is an example JSON object for profile settings."#;
                 .await
                 .expect_parsed("unsupported image document update should parse");
             assert!(
-                msg.attachments
-                    .iter()
-                    .any(|attachment| attachment
-                        .reference
-                        .as_ref()
-                        .is_some_and(|reference| reference.kind
-                            == zeroclaw_api::media::AttachmentKind::Document)),
+                msg.attachments.iter().any(|attachment| {
+                    attachment.marker.as_ref().is_some_and(|marker| {
+                        marker.kind == zeroclaw_api::media::MarkerKind::Document
+                    })
+                }),
                 "an unsupported image document must remain a document ({file_name}/{mime}): {:?}",
                 msg.attachments
             );
             assert!(
-                !msg.attachments.iter().any(|attachment| attachment
-                    .reference
-                    .as_ref()
-                    .is_some_and(
-                        |reference| reference.kind == zeroclaw_api::media::AttachmentKind::Image
+                !msg.attachments
+                    .iter()
+                    .any(|attachment| attachment.marker.as_ref().is_some_and(
+                        |marker| marker.kind == zeroclaw_api::media::MarkerKind::Image
                     )),
                 "an unsupported image document must not earn an image marker \
                  ({file_name}/{mime}): {}",
@@ -53247,7 +53227,7 @@ This is an example JSON object for profile settings."#;
             let document_path = msg
                 .attachments
                 .first()
-                .and_then(|a| a.reference_target())
+                .and_then(|a| a.marker_target())
                 .expect("the channel must record the document target")
                 .to_string();
 

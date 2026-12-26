@@ -522,7 +522,12 @@ async fn execute_one_tool_with_provenance(
                     });
                     Ok(ToolExecutionOutcome {
                         output: normalized_output.to_string(),
-                        attachments: r.output.attachments().to_vec(),
+                        attachments: r
+                            .output
+                            .attachments()
+                            .iter()
+                            .map(zeroclaw_api::media::AttachmentReference::from)
+                            .collect(),
                         output_data: r.output.into_data(),
                         success: true,
                         error_reason: None,
@@ -540,7 +545,12 @@ async fn execute_one_tool_with_provenance(
                     // it. Tools that already put everything into `error` and
                     // leave `output` empty (the common case) are unaffected.
                     let output_text = r.output.as_str().to_string();
-                    let attachments = r.output.attachments().to_vec();
+                    let attachments = r
+                        .output
+                        .attachments()
+                        .iter()
+                        .map(zeroclaw_api::media::AttachmentReference::from)
+                        .collect();
                     let output_data = r.output.into_data();
                     let reason = r.error.unwrap_or_else(|| output_text.clone());
                     let full_output = if !output_text.is_empty() && output_text != reason {

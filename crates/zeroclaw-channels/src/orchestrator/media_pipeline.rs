@@ -7,7 +7,9 @@ use zeroclaw_config::schema::MediaPipelineConfig;
 use zeroclaw_providers::transcription::TranscriptionManager;
 
 // Shared transport and provider attachment types.
-pub use zeroclaw_api::media::{AttachmentKind, AttachmentReference, MediaAttachment, MediaKind};
+pub use zeroclaw_api::media::{
+    AttachmentKind, AttachmentReference, MarkerKind, MediaAttachment, MediaKind, RenderedMarker,
+};
 
 /// The media understanding pipeline.
 /// Enriches message text while retaining explicit attachment references.
@@ -95,12 +97,15 @@ pub fn attachment_references(attachments: &[MediaAttachment]) -> Vec<AttachmentR
     attachments
         .iter()
         .filter_map(|attachment| {
-            if let Some(reference) = &attachment.reference
-                && (reference.kind != AttachmentKind::Image
-                    || !reference.target.starts_with("http")
-                    || attachment.data.is_empty())
-            {
-                return Some(reference.clone());
+            if let Some(marker) = &attachment.marker {
+                let reference = AttachmentReference::from(marker);
+                let kind = reference.kind;
+                if kind != AttachmentKind::Image
+                    || !marker.target.starts_with("http")
+                    || attachment.data.is_empty()
+                {
+                    return Some(reference);
+                }
             }
             if attachment.data.is_empty() {
                 return None;
@@ -207,7 +212,7 @@ mod tests {
             file_name: "voice.ogg".to_string(),
             data: vec![0u8; 100],
             mime_type: Some("audio/ogg".to_string()),
-            reference: None,
+            marker: None,
         }
     }
 
@@ -216,7 +221,7 @@ mod tests {
             file_name: "photo.jpg".to_string(),
             data: vec![0u8; 50],
             mime_type: Some("image/jpeg".to_string()),
-            reference: None,
+            marker: None,
         }
     }
 
@@ -225,7 +230,7 @@ mod tests {
             file_name: "clip.mp4".to_string(),
             data: vec![0u8; 200],
             mime_type: Some("video/mp4".to_string()),
-            reference: None,
+            marker: None,
         }
     }
 
@@ -259,15 +264,21 @@ mod tests {
     async fn explicit_document_disposition_survives_image_bytes() {
         let config = default_pipeline_config(true);
         let mut attachment = sample_image();
-        attachment.reference = Some(AttachmentReference {
-            kind: AttachmentKind::Document,
+        attachment.marker = Some(RenderedMarker {
+            kind: MarkerKind::Document,
             target: "/workspace/original.heic".into(),
         });
         let message = MediaPipeline::new(&config, None, true)
             .process_message("caption", &[attachment.clone()])
             .await;
         assert_eq!(message.content, "caption");
-        assert_eq!(message.attachments, vec![attachment.reference.unwrap()]);
+        assert_eq!(
+            message.attachments,
+            vec![AttachmentReference {
+                kind: AttachmentKind::Document,
+                target: "/workspace/original.heic".into(),
+            }]
+        );
     }
 
     #[test]
@@ -276,7 +287,7 @@ mod tests {
             file_name: "file".to_string(),
             data: vec![],
             mime_type: Some("audio/ogg".to_string()),
-            reference: None,
+            marker: None,
         };
         assert_eq!(audio.kind(), MediaKind::Audio);
 
@@ -284,7 +295,7 @@ mod tests {
             file_name: "file".to_string(),
             data: vec![],
             mime_type: Some("image/png".to_string()),
-            reference: None,
+            marker: None,
         };
         assert_eq!(image.kind(), MediaKind::Image);
 
@@ -292,7 +303,7 @@ mod tests {
             file_name: "file".to_string(),
             data: vec![],
             mime_type: Some("video/mp4".to_string()),
-            reference: None,
+            marker: None,
         };
         assert_eq!(video.kind(), MediaKind::Video);
     }
@@ -303,7 +314,7 @@ mod tests {
             file_name: "voice.ogg".to_string(),
             data: vec![],
             mime_type: None,
-            reference: None,
+            marker: None,
         };
         assert_eq!(audio.kind(), MediaKind::Audio);
 
@@ -311,7 +322,7 @@ mod tests {
             file_name: "photo.png".to_string(),
             data: vec![],
             mime_type: None,
-            reference: None,
+            marker: None,
         };
         assert_eq!(image.kind(), MediaKind::Image);
 
@@ -319,7 +330,7 @@ mod tests {
             file_name: "clip.mp4".to_string(),
             data: vec![],
             mime_type: None,
-            reference: None,
+            marker: None,
         };
         assert_eq!(video.kind(), MediaKind::Video);
 
@@ -327,7 +338,7 @@ mod tests {
             file_name: "data.bin".to_string(),
             data: vec![],
             mime_type: None,
-            reference: None,
+            marker: None,
         };
         assert_eq!(unknown.kind(), MediaKind::Unknown);
     }

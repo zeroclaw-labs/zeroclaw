@@ -17,6 +17,9 @@ pub(super) fn import_all(
     let source = super::legacy_acp::LegacyAcpStore::open_import(guard).map_err(storage)?;
     for id in source.list_session_ids().map_err(storage)? {
         let family = id.clone();
+        // ACP session UUIDs are protocol-owned opaque IDs. A value beginning
+        // with `gw_` or `rpc_` is still an ACP ID; only legacy transcript
+        // filenames use those prefixes as transport wrappers.
         let stream = opaque_session_id(&family)?;
         let key = format!("legacy-acp-complete:{stream}");
         if store

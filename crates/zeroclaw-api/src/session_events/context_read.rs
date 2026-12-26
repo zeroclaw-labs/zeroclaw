@@ -200,11 +200,22 @@ pub fn resolve_message(
                     }
                 }
             }
+            let reasoning_content = content
+                .reasoning_ref
+                .as_ref()
+                .map(|reference| {
+                    String::from_utf8(present(store, reference)?.body)
+                        .map_err(|error| ReadError::Corrupt(error.to_string()))
+                })
+                .transpose()?;
             let mut fields = metadata.as_object().cloned().unwrap_or_default();
             let is_user = role == "user";
             fields.insert("role".into(), role.into());
             fields.insert("content".into(), text.into());
             fields.insert("attachments".into(), serde_json::json!(attachments));
+            if let Some(reasoning) = reasoning_content {
+                fields.insert("reasoning_content".into(), reasoning.into());
+            }
             let timestamp = if matches!(event.body.data, EventData::ContextProjectionCreated { .. })
             {
                 // Only an existing independent legacy column provides time;

@@ -169,6 +169,28 @@ fn migration_notice_text(notice: &crate::config::migration::MigrationNotice, pat
                 format!("warning: lowered config key `{key}` in {path} to its maximum: {reason}"),
             )
         }
+        MigrationNotice::Replaced {
+            path: key,
+            replacement,
+            reason,
+        } => {
+            let reason = match crate::config::migration::retired_value_reason_id(reason) {
+                Some(id) => t(id, reason),
+                None => reason.to_string(),
+            };
+            ta(
+                "cli-config-retired-value-replaced",
+                &[
+                    ("key", key),
+                    ("path", path),
+                    ("replacement", replacement),
+                    ("reason", &reason),
+                ],
+                format!(
+                    "warning: replaced the retired value of config key `{key}` in {path} with `{replacement}`: {reason}"
+                ),
+            )
+        }
     }
 }
 
@@ -920,6 +942,23 @@ fn print_no_command_help(cmd: clap::Command) -> Result<()> {
     Ok(())
 }
 
+/// Make a serving process the owner of every process it spawns on Windows.
+/// The native session store is independent of this process-tree guard; this
+/// only restores the host lifecycle behavior from master.
+#[cfg(any(feature = "agent-runtime", feature = "gateway"))]
+fn own_process_tree() {
+    #[cfg(windows)]
+    if let Err(error) = zeroclaw_config::platform::job_object::confine_process_tree() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({ "error": error.to_string() })),
+            "the process could not take ownership of its process tree; child processes may outlive it"
+        );
+    }
+}
+
 #[cfg(windows)]
 fn pause_after_no_command_help() {
     println!();
@@ -978,6 +1017,8 @@ mod i18n;
 #[cfg(feature = "agent-runtime")]
 mod identity;
 #[cfg(feature = "agent-runtime")]
+mod identity_history;
+#[cfg(feature = "agent-runtime")]
 mod integrations;
 #[cfg(feature = "agent-runtime")]
 mod memory;
@@ -994,6 +1035,8 @@ mod plugin_registry;
 #[cfg(feature = "plugins-wasm")]
 mod plugins;
 mod providers;
+#[cfg(feature = "agent-runtime")]
+mod quickstart_editor;
 #[cfg(all(feature = "agent-runtime", feature = "plugins-wasm"))]
 mod quickstart_plugins;
 #[cfg(feature = "agent-runtime")]
@@ -1561,6 +1604,16 @@ Examples:
         peripheral_command: zeroclaw::PeripheralCommands,
     },
 
+    /// Manage private history for workspace-root SOUL.md and AGENTS.md.
+    #[cfg(feature = "agent-runtime")]
+    IdentityHistory {
+        /// Configured agent whose workspace to use
+        #[arg(long)]
+        agent: String,
+        #[command(subcommand)]
+        action: identity_history::Action,
+    },
+
     /// Manage agent memory (list, get, stats, clear)
     // i18n-exempt: clap derive help — framework requires a compile-time literal
     #[command(long_about = "\
@@ -1839,7 +1892,7 @@ async fn run_quickstart_cli(
     api_key: Option<String>,
     agent: Option<String>,
 ) -> anyhow::Result<()> {
-    use dialoguer::{Confirm, Editor, FuzzySelect, Input};
+    use dialoguer::{Confirm, FuzzySelect, Input};
     use zeroclaw_config::presets::{
         AgentIdentity, BuilderSubmission, ChannelQuickStart, MemoryChoice, ModelProviderChoice,
         RISK_PRESETS, SelectorChoice,
@@ -2776,7 +2829,7 @@ async fn run_quickstart_cli(
                     .default(false)
                     .interact_opt()?;
                 if let Some(true) = edit
-                    && let Some(edited) = Editor::new().edit(&system_prompt)?
+                    && let Some(edited) = quickstart_editor::edit_text(&system_prompt)
                 {
                     system_prompt = edited;
                 }
@@ -2911,18 +2964,20 @@ async fn run_quickstart_cli(
                                 .get(filename)
                                 .cloned()
                                 .unwrap_or_else(|| staged.clone());
-                            if let Some(edited) = Editor::new().edit(&seed)?
-                                && !edited.trim().is_empty()
-                            {
-                                personality_results.insert(filename.to_string(), edited);
-                            }
+                            quickstart_editor::stage_personality(
+                                &mut personality_results,
+                                filename,
+                                seed,
+                                quickstart_editor::edit_text(&seed),
+                            );
                         }
                         PersonalityAction::StartFromScratch => {
-                            if let Some(edited) = Editor::new().edit(&staged)?
-                                && !edited.trim().is_empty()
-                            {
-                                personality_results.insert(filename.to_string(), edited);
-                            }
+                            quickstart_editor::stage_personality(
+                                &mut personality_results,
+                                filename,
+                                staged.clone(),
+                                quickstart_editor::edit_text(&staged),
+                            );
                         }
                         PersonalityAction::Skip => {
                             // Keep any previously-staged content rather than
@@ -10205,6 +10260,14 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     #[cfg(feature = "agent-runtime")]
     warn_verifiable_intent_withheld(&config);
     #[cfg(feature = "agent-runtime")]
+    if matches!(
+        cli.command,
+        Commands::Daemon { .. } | Commands::Agent { .. }
+    ) {
+        let data = config.data_dir.clone();
+        ::zeroclaw_spawn::spawn!(async move { identity_history::maintain(data).await });
+    }
+    #[cfg(feature = "agent-runtime")]
     let standalone_authority = if let Some(expected_data_dir) = standalone_ownership_path.as_ref() {
         anyhow::ensure!(
             config.data_dir == *expected_data_dir,
@@ -10993,6 +11056,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             // swap the binary on disk (after which `current_exe()` resolves to a
             // "(deleted)" path on Linux). Used by the post-loop self-respawn.
             zeroclaw_runtime::restart::record_launch();
+            own_process_tree();
 
             // Reload loop. `daemon::run` returns DaemonExit::Shutdown on
             // SIGINT/SIGTERM (loop ends) or DaemonExit::Reload after a
@@ -12701,7 +12765,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                     .channels
                     .session_persistence
                     .then_some(history_source);
-                let result = Box::pin(channels::start_channels_with_history(
+                let channels = channels::start_channels_with_history(
                     authority,
                     None,
                     cancel,
@@ -12710,8 +12774,11 @@ Add pricing to the active provider profile or supply a catalog entry."
                     None,
                     sop_driver_sink,
                     native_sessions,
-                ))
-                .await;
+                );
+                let result = tokio::select! {
+                    result = channels => result,
+                    never = identity_history::maintain(config.data_dir.clone()) => never,
+                };
 
                 // `channel start` runs one configuration generation and exits,
                 // but drivers still hold the engine; drain them before the
@@ -12758,6 +12825,10 @@ Add pricing to the active provider profile or supply a catalog entry."
 
         Commands::Migrate { migrate_command } => {
             migration::handle_command(migrate_command, &config).await
+        }
+
+        Commands::IdentityHistory { agent, action } => {
+            Box::pin(identity_history::run(&config, &agent, action)).await
         }
 
         Commands::Memory { memory_command } => {
@@ -17096,6 +17167,7 @@ async fn run_gateway_if_enabled(
     // can self-respawn after the listener is released. Must mirror the same
     // call in the Daemon branch.
     zeroclaw_runtime::restart::record_launch();
+    own_process_tree();
     // With no daemon, this command owns what the daemon would: the
     // live-pricing refresher and the gateway-start hook, which fires once
     // the listener reports its bound address.

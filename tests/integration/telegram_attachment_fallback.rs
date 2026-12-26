@@ -57,8 +57,8 @@ async fn document_url_failure_falls_back_to_text_link() {
     let channel = test_channel(&server.uri());
     let msg = SendMessage::new("Here is the report", "123").with_attachments(vec![
         zeroclaw_api::media::MediaAttachment {
-            reference: Some(zeroclaw_api::media::AttachmentReference {
-                kind: zeroclaw_api::media::AttachmentKind::Document,
+            marker: Some(zeroclaw_api::media::RenderedMarker {
+                kind: zeroclaw_api::media::MarkerKind::Document,
                 target: "https://example.com/page.html".into(),
             }),
             ..Default::default()
@@ -93,8 +93,8 @@ async fn photo_url_failure_falls_back_to_text_link() {
     let channel = test_channel(&server.uri());
     let msg = SendMessage::new("Check this", "456").with_attachments(vec![
         zeroclaw_api::media::MediaAttachment {
-            reference: Some(zeroclaw_api::media::AttachmentReference {
-                kind: zeroclaw_api::media::AttachmentKind::Image,
+            marker: Some(zeroclaw_api::media::RenderedMarker {
+                kind: zeroclaw_api::media::MarkerKind::Image,
                 target: "https://internal-server.local/screenshot.png".into(),
             }),
             ..Default::default()
@@ -143,8 +143,8 @@ async fn caption_survives_a_failed_attachment_as_text() {
     let channel = test_channel(&server.uri());
     let msg = SendMessage::new("Here is the file", "789").with_attachments(vec![
         zeroclaw_api::media::MediaAttachment {
-            reference: Some(zeroclaw_api::media::AttachmentReference {
-                kind: zeroclaw_api::media::AttachmentKind::Document,
+            marker: Some(zeroclaw_api::media::RenderedMarker {
+                kind: zeroclaw_api::media::MarkerKind::Document,
                 target: "https://example.com/report.html".into(),
             }),
             ..Default::default()
@@ -213,15 +213,15 @@ async fn multiple_attachments_independent_fallback() {
     let channel = test_channel(&server.uri());
     let msg = SendMessage::new("Files:  and", "100").with_attachments(vec![
         zeroclaw_api::media::MediaAttachment {
-            reference: Some(zeroclaw_api::media::AttachmentReference {
-                kind: zeroclaw_api::media::AttachmentKind::Document,
+            marker: Some(zeroclaw_api::media::RenderedMarker {
+                kind: zeroclaw_api::media::MarkerKind::Document,
                 target: "https://example.com/page.html".into(),
             }),
             ..Default::default()
         },
         zeroclaw_api::media::MediaAttachment {
-            reference: Some(zeroclaw_api::media::AttachmentReference {
-                kind: zeroclaw_api::media::AttachmentKind::Image,
+            marker: Some(zeroclaw_api::media::RenderedMarker {
+                kind: zeroclaw_api::media::MarkerKind::Image,
                 target: "https://internal.local/pic.png".into(),
             }),
             ..Default::default()
@@ -273,8 +273,8 @@ async fn successful_attachment_no_fallback() {
     let channel = test_channel(&server.uri());
     let msg = SendMessage::new("Report attached", "200").with_attachments(vec![
         zeroclaw_api::media::MediaAttachment {
-            reference: Some(zeroclaw_api::media::AttachmentReference {
-                kind: zeroclaw_api::media::AttachmentKind::Document,
+            marker: Some(zeroclaw_api::media::RenderedMarker {
+                kind: zeroclaw_api::media::MarkerKind::Document,
                 target: "https://example.com/report.pdf".into(),
             }),
             ..Default::default()
@@ -333,8 +333,8 @@ async fn document_only_message_falls_back_to_text() {
     // Message is ONLY the attachment marker — no surrounding text
     let msg =
         SendMessage::new("", "300").with_attachments(vec![zeroclaw_api::media::MediaAttachment {
-            reference: Some(zeroclaw_api::media::AttachmentReference {
-                kind: zeroclaw_api::media::AttachmentKind::Document,
+            marker: Some(zeroclaw_api::media::RenderedMarker {
+                kind: zeroclaw_api::media::MarkerKind::Document,
                 target: "https://example.com/file.html".into(),
             }),
             ..Default::default()

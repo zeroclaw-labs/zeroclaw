@@ -1348,6 +1348,8 @@ mod graceful_summary_metering_tests {
                     content: ("captured screenshot").to_string(),
                     success: None,
                     attachments: Vec::new(),
+
+                    session_prompt_tool_result: false,
                 })
                 .with_attachments(vec![
                     zeroclaw_api::media::AttachmentReference {
@@ -1554,6 +1556,8 @@ mod graceful_summary_metering_tests {
                 tool_name: "shell".into(),
                 success: Some(true),
                 attachments,
+
+                session_prompt_tool_result: false,
             });
         let mut history = vec![
             ChatMessage::user("call the tool and tell me what you hear"),
@@ -1650,6 +1654,8 @@ mod graceful_summary_metering_tests {
                 tool_name: "shell".into(),
                 success: Some(true),
                 attachments,
+
+                session_prompt_tool_result: false,
             });
         let mut history = vec![
             ChatMessage::user("call the tool and describe the screenshot"),
@@ -1761,6 +1767,8 @@ mod graceful_summary_metering_tests {
                 tool_name: "shell".into(),
                 success: Some(true),
                 attachments,
+
+                session_prompt_tool_result: false,
             });
         let mut history = vec![
             ChatMessage::user("call the tool and describe both screenshots"),
@@ -1857,6 +1865,8 @@ mod graceful_summary_metering_tests {
                 tool_name: "shell".into(),
                 success: Some(true),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             });
         let mut history = vec![
             ChatMessage::user("call the tool and read the file"),
@@ -1952,6 +1962,8 @@ mod graceful_summary_metering_tests {
                 content: ("done").to_string(),
                 success: None,
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2047,6 +2059,8 @@ mod graceful_summary_metering_tests {
                 content: ("done").to_string(),
                 success: None,
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             ChatMessage::user("continue without images"),
         ];

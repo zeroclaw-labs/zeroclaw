@@ -1,4 +1,4 @@
-use crate::media::AttachmentReference;
+use crate::media::RenderedMarker;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -159,7 +159,7 @@ macro_rules! mock_tool_attribution {
 pub struct ToolOutput {
     text: String,
     data: Option<serde_json::Value>,
-    attachments: Vec<AttachmentReference>,
+    attachments: Vec<RenderedMarker>,
 }
 
 impl ToolOutput {
@@ -195,18 +195,18 @@ impl ToolOutput {
     /// `target` is the exact path or URI the multimodal loader should resolve;
     /// the attachment rides alongside the text and is never recovered by
     /// scanning it.
-    pub fn with_attachment(mut self, marker: AttachmentReference) -> Self {
+    pub fn with_attachment(mut self, marker: RenderedMarker) -> Self {
         self.attachments.push(marker);
         self
     }
 
     /// The attachments this tool declared, in declaration order.
-    pub fn attachments(&self) -> &[AttachmentReference] {
+    pub fn attachments(&self) -> &[RenderedMarker] {
         &self.attachments
     }
 
     /// Take the declared attachments, leaving the text and structured value.
-    pub fn take_attachments(&mut self) -> Vec<AttachmentReference> {
+    pub fn take_attachments(&mut self) -> Vec<RenderedMarker> {
         std::mem::take(&mut self.attachments)
     }
 
@@ -335,7 +335,7 @@ impl<'de> Deserialize<'de> for ToolOutput {
                 #[serde(default, deserialize_with = "deserialize_present_data")]
                 data: Option<serde_json::Value>,
                 #[serde(default)]
-                attachments: Option<Vec<AttachmentReference>>,
+                attachments: Option<Vec<RenderedMarker>>,
             },
         }
         Ok(match Repr::deserialize(deserializer)? {
@@ -376,7 +376,7 @@ impl ToolResult {
 
     /// Attach one media reference to this result, marking it as a deliberate
     /// attachment rather than text the model happens to be able to read.
-    pub fn with_attachment(mut self, marker: AttachmentReference) -> Self {
+    pub fn with_attachment(mut self, marker: RenderedMarker) -> Self {
         self.output = self.output.with_attachment(marker);
         self
     }
@@ -1195,11 +1195,10 @@ mod tests {
 
     #[test]
     fn attachments_ride_the_object_only_when_present() {
-        let output =
-            ToolOutput::text("image read").with_attachment(crate::media::AttachmentReference {
-                target: "/tmp/shot.png".to_string(),
-                kind: crate::media::AttachmentKind::Image,
-            });
+        let output = ToolOutput::text("image read").with_attachment(crate::media::RenderedMarker {
+            target: "/tmp/shot.png".to_string(),
+            kind: crate::media::MarkerKind::Image,
+        });
         let wire = serde_json::to_string(&output).expect("serializes");
         assert_eq!(
             wire,
@@ -1221,12 +1220,11 @@ mod tests {
 
     #[test]
     fn with_attachment_declares_without_touching_text() {
-        let result = ToolResult::ok("File: /tmp/shot.png").with_attachment(
-            crate::media::AttachmentReference {
+        let result =
+            ToolResult::ok("File: /tmp/shot.png").with_attachment(crate::media::RenderedMarker {
                 target: "/tmp/shot.png".to_string(),
-                kind: crate::media::AttachmentKind::Image,
-            },
-        );
+                kind: crate::media::MarkerKind::Image,
+            });
         assert_eq!(result.output.as_str(), "File: /tmp/shot.png");
         assert_eq!(result.output.attachments().len(), 1);
         let mut output = result.output;
@@ -1255,9 +1253,9 @@ mod tests {
 
     #[test]
     fn map_text_keeps_data_and_attachments() {
-        let marker = crate::media::AttachmentReference {
+        let marker = crate::media::RenderedMarker {
             target: "/ws/images/out.png".into(),
-            kind: crate::media::AttachmentKind::Image,
+            kind: crate::media::MarkerKind::Image,
         };
         let mut output = ToolOutput::json_with_text(serde_json::json!({"k": 1}), "body")
             .with_attachment(marker.clone());

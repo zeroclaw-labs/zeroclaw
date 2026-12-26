@@ -111,6 +111,7 @@ impl Harness {
             &ContentPayload {
                 message_id: MessageId::new(),
                 parts: vec![],
+                reasoning_ref: None,
             },
         )
         .expect("content");
@@ -1246,7 +1247,7 @@ async fn approval_resolution_preserves_the_exact_authenticated_reply_decision() 
             let reply = h
                 .events()
                 .into_iter()
-                .find(|event| matches!(&event.body.data, EventData::ControlInputRecorded { control_ref, .. } if control_ref.codec == "session.approval-reply/v1"))
+                .find(|event| matches!(&event.body.data, EventData::ControlInputRecorded { control_ref, .. } if control_ref.expected_codec == "session.approval-reply/v1"))
                 .expect("recorded reply");
             assert_eq!(reply.actor, actor);
             let requested = h
@@ -1402,7 +1403,7 @@ async fn approval_resolution_follows_the_delivered_reply_across_native_fallbacks
             let replies: Vec<_> = h
                 .events()
                 .into_iter()
-                .filter(|event| matches!(&event.body.data, EventData::ControlInputRecorded { control_ref, .. } if control_ref.codec == "session.approval-reply/v1"))
+                .filter(|event| matches!(&event.body.data, EventData::ControlInputRecorded { control_ref, .. } if control_ref.expected_codec == "session.approval-reply/v1"))
                 .collect();
             assert_eq!(replies.len(), 2);
             assert_eq!(replies[0].event_id, abandoned);

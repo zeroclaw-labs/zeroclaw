@@ -70,15 +70,9 @@ tokio::task_local! {
     /// Read by model_providers that support native tool calling.
     pub static TOOL_CHOICE_OVERRIDE: Option<String>;
 
-    /// Canonical storage key for the currently active session. It may include
-    /// a storage-domain prefix not present in the caller-visible session ID.
-    /// Scoped by gateway and channel turns, read by session-scoped tools.
-    pub static TOOL_LOOP_SESSION_KEY: Option<String>;
-
-    /// Caller-visible session ID for child-process environment forwarding,
+    /// Canonical identity of the currently active session. The same ID is
+    /// used for session storage, child-process environment forwarding,
     /// external conversation attribution, and provider session affinity.
-    /// This remains distinct from `TOOL_LOOP_SESSION_KEY` when a storage
-    /// backend namespaces its keys.
     pub static TOOL_LOOP_SESSION_ID: Option<String>;
 
     /// Capability marker for primary durable chat turns. It is deliberately
@@ -87,7 +81,7 @@ tokio::task_local! {
     pub static TOOL_LOOP_SESSION_PROMPTS_ALLOWED: bool;
 
     /// The conversation the current turn is serving, when its surface
-    /// supports conversation binding. Scoped beside `TOOL_LOOP_SESSION_KEY`
+    /// supports conversation binding. Scoped beside `TOOL_LOOP_SESSION_ID`
     /// by that surface; read by tools that record a binding.
     pub static TOOL_LOOP_ACTIVE_CONVERSATION:
         Option<crate::conversation_binding::ActiveConversation>;

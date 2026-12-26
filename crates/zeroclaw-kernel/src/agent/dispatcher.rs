@@ -106,6 +106,8 @@ mod tests {
             tool_call_id: "tc1".into(),
             content: format!("Saved image to {path}"),
             tool_name: String::new(),
+
+            session_prompt_tool_result: false,
         }])];
         let messages = native.to_provider_messages(&history);
         assert_eq!(messages.len(), 1);

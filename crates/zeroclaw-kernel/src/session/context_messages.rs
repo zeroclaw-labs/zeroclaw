@@ -57,6 +57,7 @@ impl SessionCoordinator {
         let mut provenance_refs = Vec::new();
         let mut provider_parts = Vec::new();
         let mut provider_text = String::new();
+        let mut provider_reasoning_ref = None;
         if let Some(event) = history.iter().rev().find(|event| {
             event.turn_id.as_ref() == Some(turn)
                 && event.body.kind() == EventKind::ProviderAttemptCompleted
@@ -68,6 +69,9 @@ impl SessionCoordinator {
                 serde_json::from_slice(&present(self.store.as_ref(), response_ref)?.body)
                     .map_err(|error| ReadError::Corrupt(error.to_string()))?;
             for (block_index, block) in response.blocks.iter().enumerate() {
+                if let ResponseBlock::Reasoning { payload_ref, .. } = block {
+                    provider_reasoning_ref = Some(payload_ref.clone());
+                }
                 if let ResponseBlock::Text { text_ref } = block {
                     provider_text.push_str(
                         std::str::from_utf8(&present(self.store.as_ref(), text_ref)?.body)
@@ -111,11 +115,19 @@ impl SessionCoordinator {
             else {
                 continue;
             };
-            if chat.role != "assistant" || !chat.attachments.is_empty() {
+            // Tool exchanges and attachments remain backed by their typed
+            // conversation payload. Replacing them with an assistant text
+            // leaf would silently drop tool calls/results during compaction.
+            if chat.role != "assistant"
+                || !chat.attachments.is_empty()
+                || !chat.tool_calls.is_empty()
+                || chat.tool_result.is_some()
+            {
                 continue;
             }
             let matching_provider = chat.content == provider_text;
             let mut parts = provider_parts.clone();
+            let mut reasoning_ref = provider_reasoning_ref.clone();
             if chat.content != provider_text || parts.is_empty() {
                 let identity =
                     canonical_json(&(creation, index, &chat.content)).map_err(AppendError::from)?;
@@ -134,6 +146,22 @@ impl SessionCoordinator {
                 }];
                 plan.payloads.push(leaf);
             }
+            if reasoning_ref.is_none() {
+                if let Some(reasoning) = chat.reasoning_content {
+                    let leaf = PayloadRecord::new(
+                        PayloadId::parse(format!(
+                            "context-reasoning-{}",
+                            Digest::from_bytes(reasoning.as_bytes()).as_str()
+                        ))
+                        .map_err(AppendError::from)?,
+                        "session.reasoning/v1".into(),
+                        reasoning.into_bytes(),
+                    )
+                    .map_err(AppendError::from)?;
+                    reasoning_ref = Some(StoredPayloadRef::from(&leaf));
+                    plan.payloads.push(leaf);
+                }
+            }
             let content = super::retry::payload(
                 creation,
                 &format!("assistant-content-{index}"),
@@ -141,6 +169,7 @@ impl SessionCoordinator {
                 &ContentPayload {
                     message_id: item.message_id.clone(),
                     parts,
+                    reasoning_ref,
                 },
             )?;
             let mut event = SessionEvent::typed(

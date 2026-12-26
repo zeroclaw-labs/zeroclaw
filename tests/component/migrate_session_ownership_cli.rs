@@ -9,7 +9,19 @@
 
 use std::process::{Command, Output};
 
-use zeroclaw_infra::session_backend::ClaimOutcome;
+use zeroclaw_infra::session_events::upgrade::fixtures::{
+    session_backend::SessionBackend, session_store::SessionStore, sqlite::SqliteSessionBackend,
+};
+
+fn legacy_backend(data_dir: &std::path::Path, backend: &str) -> Box<dyn SessionBackend> {
+    match backend {
+        "sqlite" => {
+            Box::new(SqliteSessionBackend::new(data_dir).expect("open sqlite legacy backend"))
+        }
+        "jsonl" => Box::new(SessionStore::new(data_dir).expect("open jsonl legacy backend")),
+        other => panic!("unsupported test backend {other}"),
+    }
+}
 
 fn run_zeroclaw(config_dir: &std::path::Path, args: &[&str]) -> Output {
     let bin = env!("CARGO_BIN_EXE_zeroclaw");
@@ -45,19 +57,19 @@ enabled = true
 
 /// Seed a non-empty, unowned session in the given backend.
 fn seed_session(data_dir: &std::path::Path, backend: &str, key: &str) {
-    let backend = zeroclaw_infra::make_session_backend(data_dir, backend).expect("open backend");
+    let backend = legacy_backend(data_dir, backend);
     backend
         .append(key, &zeroclaw_providers::ChatMessage::user("seed message"))
         .expect("append seed message");
 }
 
 fn count_sessions(data_dir: &std::path::Path, backend: &str) -> usize {
-    let backend = zeroclaw_infra::make_session_backend(data_dir, backend).expect("open backend");
+    let backend = legacy_backend(data_dir, backend);
     backend.list_sessions().len()
 }
 
 fn owner_of(data_dir: &std::path::Path, backend: &str, key: &str) -> Option<String> {
-    let backend = zeroclaw_infra::make_session_backend(data_dir, backend).expect("open backend");
+    let backend = legacy_backend(data_dir, backend);
     backend.get_session_agent_alias(key).ok().flatten()
 }
 
@@ -429,7 +441,7 @@ fn migration_claim_conflict_bails(backend: &str) {
     seed_session(&data_dir, backend, "gw_conflict");
     // Pre-set the owner to "alice" via the backend.
     {
-        let be = zeroclaw_infra::make_session_backend(&data_dir, backend).expect("open backend");
+        let be = legacy_backend(&data_dir, backend);
         be.set_session_agent_alias("gw_conflict", "alice")
             .expect("set existing owner");
     }
@@ -486,7 +498,7 @@ fn migration_bulk_mixed_outcomes(backend: &str) {
     seed_session(&data_dir, backend, "gw_owned_target");
     // Pre-set owners on the already-owned sessions.
     {
-        let be = zeroclaw_infra::make_session_backend(&data_dir, backend).expect("open backend");
+        let be = legacy_backend(&data_dir, backend);
         be.set_session_agent_alias("gw_owned_diff", "alice")
             .expect("set owner");
         be.set_session_agent_alias("gw_owned_target", "default")
@@ -505,10 +517,9 @@ fn migration_bulk_mixed_outcomes(backend: &str) {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    // `collect_unowned` only surfaces sessions with `agent_alias IS NULL`,
+    // `--list` only surfaces sessions with no legacy owner,
     // so bulk migration only processes the two unowned sessions. Each
-    // unowned non-empty session goes through `NeedsMigration` → the
-    // trusted `set_session_agent_alias` adoption path → claimed.
+    // unowned non-empty session is claimed by the migration-only SQLite transaction.
     // The two pre-owned sessions are filtered out at collect time and
     // are NOT touched (verified below).
     assert!(
@@ -556,21 +567,12 @@ fn migration_bulk_mixed_outcomes_sqlite() {
 fn migration_claim_atomically_prevents_overwrite(backend: &str) {
     let config_dir = tempfile::tempdir().expect("temp config dir");
     let data_dir = write_config_with_agents(config_dir.path(), backend, &["bot-a"]);
-    // Pre-claim the (still-empty) session for "bot-b" so the cross-agent
-    // overwrite test below targets a session that is already owned. The
-    // empty/non-empty distinction matters: ordinary `claim` now returns
-    // `NeedsMigration` for an *ownerless* non-empty session, so we seed
-    // the transcript after the initial claim instead of before.
-    {
-        let be = zeroclaw_infra::make_session_backend(&data_dir, backend).expect("open backend");
-        let outcome = be
-            .claim_session_agent_alias("gw_atomic", "bot-b")
-            .expect("direct claim for bot-b should succeed");
-        assert_eq!(outcome, ClaimOutcome::Claimed);
-    }
-    // Seed the transcript. `append` does not touch `agent_alias`, so the
-    // session stays owned by bot-b.
+    // Seed the transcript and assign the existing owner directly in the
+    // legacy fixture. The migration command must never overwrite it.
     seed_session(&data_dir, backend, "gw_atomic");
+    legacy_backend(&data_dir, backend)
+        .set_session_agent_alias("gw_atomic", "bot-b")
+        .expect("set legacy owner");
 
     // Now the CLI tries to claim the same session for "bot-a".
     let out = run_zeroclaw(
