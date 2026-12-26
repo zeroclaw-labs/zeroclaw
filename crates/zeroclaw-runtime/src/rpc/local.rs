@@ -1026,16 +1026,41 @@ mod platform {
                             lock_path.display()
                         );
                     }
+                    // Best-effort: record this process as the last writer of
+                    // the lock file so a conflicting startup can mention that
+                    // pid. Ownership itself is the flock — a failed write only
+                    // degrades the conflict diagnostic, never correctness.
+                    {
+                        use std::io::{Seek, SeekFrom, Write};
+                        let pid = std::process::id().to_string();
+                        let _ = (&file).seek(SeekFrom::Start(0));
+                        let _ = (&file).write_all(pid.as_bytes());
+                        let _ = file.set_len(pid.len() as u64);
+                    }
                     Ok(Self { _file: file })
                 }
-                Err(TryLockError::WouldBlock) => Err(std::io::Error::new(
-                    ErrorKind::AddrInUse,
-                    format!(
-                        "local IPC endpoint lifecycle is already owned at {}",
-                        path.display()
-                    ),
-                )
-                .into()),
+                Err(TryLockError::WouldBlock) => {
+                    // A held flock proves some live process still owns the
+                    // endpoint. The recorded pid is only the last writer of
+                    // the lock file, which can lag the current holder.
+                    let recorded = read_owner_pid(&file)
+                        .map(|pid| format!(" The lock file records pid {pid} as the last owner."))
+                        .unwrap_or_default();
+                    Err(std::io::Error::new(
+                        ErrorKind::AddrInUse,
+                        format!(
+                            "another ZeroClaw daemon is already running and owns the \
+                             local IPC endpoint at {}.{recorded} A held lock means a live \
+                             process still owns this endpoint; this is not a stale socket, \
+                             so do not delete it. If ZeroCode is running, it supervises its \
+                             daemon and restarts it when killed; quit ZeroCode to stop that \
+                             daemon. Stop a standalone daemon with SIGTERM, or \
+                             `zeroclaw service stop` if it runs as a managed service.",
+                            path.display()
+                        ),
+                    )
+                    .into())
+                }
                 Err(TryLockError::Error(error)) => Err(error).with_context(|| {
                     format!(
                         "locking local IPC endpoint lifecycle at {}",
@@ -1044,6 +1069,19 @@ mod platform {
                 }),
             }
         }
+    }
+
+    /// Last pid recorded in the lifecycle lock file by [`EndpointLock::acquire`].
+    /// Absent or unparsable content (e.g. a lock held by an older daemon that
+    /// did not record its pid) degrades to `None` and the conflict error omits
+    /// the pid clause. The value is diagnostic only; the flock is ownership.
+    fn read_owner_pid(file: &std::fs::File) -> Option<u32> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut handle = file;
+        handle.seek(SeekFrom::Start(0)).ok()?;
+        let mut contents = String::new();
+        handle.take(32).read_to_string(&mut contents).ok()?;
+        contents.trim().parse().ok()
     }
 
     /// Removes the bound socket only while the path still names this listener.
@@ -2022,6 +2060,135 @@ mod tests {
         );
         let _next_owner = platform::EndpointLock::acquire(&sock_path).unwrap();
         drop(replacement);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn endpoint_lock_conflict_names_live_owner_and_recovery_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("daemon.sock");
+
+        let _owner = platform::EndpointLock::acquire(&sock_path).unwrap();
+        let error = platform::EndpointLock::acquire(&sock_path)
+            .expect_err("a held lifecycle lock must reject a second acquire");
+
+        let io = error
+            .downcast_ref::<std::io::Error>()
+            .expect("ownership conflict stays an io::Error");
+        assert_eq!(io.kind(), ErrorKind::AddrInUse);
+
+        let message = io.to_string();
+        assert!(
+            message.contains(&format!(
+                "lock file records pid {} as the last owner",
+                std::process::id()
+            )),
+            "conflict error must qualify the recorded pid as the last owner: {message}"
+        );
+        assert!(
+            message.contains("another ZeroClaw daemon"),
+            "conflict error must say a daemon is already running: {message}"
+        );
+        assert!(
+            message.contains("not a stale socket"),
+            "conflict error must distinguish a live owner from a stale socket: {message}"
+        );
+        assert!(
+            message.contains("ZeroCode"),
+            "conflict error must explain ZeroCode supervision: {message}"
+        );
+        assert!(
+            message.contains("zeroclaw service stop"),
+            "conflict error must give a safe recovery path: {message}"
+        );
+        assert!(
+            !message.contains("kill <pid>"),
+            "conflict error must not direct the operator to kill the recorded pid: {message}"
+        );
+        assert!(
+            !message.contains("lifecycle lock"),
+            "conflict error should describe the situation, not the lock mechanism: {message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn endpoint_lock_conflict_qualifies_a_stale_recorded_pid() {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("daemon.sock");
+        let lock_path = tmp.path().join("daemon.sock.lock");
+        let stale_pid = 999_999_u32;
+
+        let mut holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .unwrap();
+        holder.write_all(stale_pid.to_string().as_bytes()).unwrap();
+        holder.try_lock().unwrap();
+
+        let error = platform::EndpointLock::acquire(&sock_path)
+            .expect_err("a held lifecycle lock must reject a second acquire");
+        let io = error
+            .downcast_ref::<std::io::Error>()
+            .expect("ownership conflict stays an io::Error");
+        assert_eq!(io.kind(), ErrorKind::AddrInUse);
+
+        let message = io.to_string();
+        assert!(
+            message.contains(&format!(
+                "lock file records pid {stale_pid} as the last owner"
+            )),
+            "conflict error must report the recorded pid as last owner, not proven current owner: {message}"
+        );
+        assert!(
+            !message.contains(&format!("daemon (pid {stale_pid})")),
+            "conflict error must not treat a stale recorded pid as the live daemon: {message}"
+        );
+        assert!(
+            !message.contains("kill <pid>"),
+            "conflict error must not tell the operator to kill a recorded pid: {message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn endpoint_lock_conflict_omits_pid_when_lock_file_is_empty() {
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("daemon.sock");
+        let lock_path = tmp.path().join("daemon.sock.lock");
+
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .unwrap();
+        holder.try_lock().unwrap();
+
+        let error = platform::EndpointLock::acquire(&sock_path)
+            .expect_err("a held lifecycle lock must reject a second acquire");
+        let message = error.to_string();
+        assert!(
+            !message.contains("records pid"),
+            "an empty lock file from an older daemon must omit the pid clause: {message}"
+        );
+        assert!(
+            message.contains("another ZeroClaw daemon is already running"),
+            "conflict error must still describe the live owner: {message}"
+        );
     }
 
     #[cfg(unix)]
