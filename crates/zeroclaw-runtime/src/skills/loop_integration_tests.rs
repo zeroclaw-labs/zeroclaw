@@ -79,10 +79,7 @@ fn review_test_history() -> Vec<ChatMessage> {
         ChatMessage::system("test"),
         ChatMessage::user("hello"),
         ChatMessage::assistant("..."),
-        ChatMessage {
-            role: "tool".to_string(),
-            content: "ok".to_string(),
-        },
+        ChatMessage::tool("ok"),
     ]
 }
 
@@ -372,10 +369,7 @@ async fn skill_review_fork_survives_history_trim_without_panic() {
         ChatMessage::assistant("a2".to_string()),
         ChatMessage::user(format!("turn3 {big}")),
         ChatMessage::assistant("a3".to_string()),
-        ChatMessage {
-            role: "tool".to_string(),
-            content: "ok".to_string(),
-        },
+        ChatMessage::tool("ok"),
     ];
 
     // Turn 1: one native tool call against a real review tool, reporting
