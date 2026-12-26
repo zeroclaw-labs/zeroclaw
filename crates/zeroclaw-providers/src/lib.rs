@@ -33,6 +33,7 @@ pub mod opencode_session;
 pub mod openrouter;
 pub mod openrouter_catalog;
 pub mod pricing;
+mod protocols;
 mod qwen_video;
 pub use qwen_video::with_video_read_policy;
 pub mod reliable;
@@ -42,8 +43,10 @@ pub(crate) mod stream_guard;
 pub mod telnyx;
 pub mod traits;
 pub mod transcription;
+pub(crate) mod transport;
 pub mod tts;
 pub mod turn_accounting;
+mod vendors;
 pub mod vision_override;
 
 pub use anthropic::AnthropicRefusalError;
