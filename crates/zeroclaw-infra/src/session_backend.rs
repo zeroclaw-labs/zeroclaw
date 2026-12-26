@@ -300,6 +300,83 @@ pub enum StaleSettlement {
     Unsupported,
 }
 
+/// Where a reader's view of a transcript ended. Assigned by the store and
+/// meaningful only to the store that issued it, within this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptCursor(pub(crate) CursorKind);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorKind {
+    /// SQLite: id of the last row seen, `0` for an empty transcript. Ids are
+    /// never reused, so only an empty view needs `stamp`: the session it was
+    /// taken from, `None` if there was none yet.
+    Row { id: i64, stamp: Option<u64> },
+    /// JSONL: length and hash of the bytes seen, and the resets and deletions
+    /// of the file by then, which an empty prefix cannot show.
+    Prefix {
+        bytes: usize,
+        hash: u64,
+        resets: u64,
+    },
+    /// Default implementation: number of rows seen.
+    Count(usize),
+}
+
+/// Outcome of [`SessionBackend::remove_identified`].
+#[derive(Debug)]
+pub enum RowRemoval {
+    /// The row is gone. `cursor` ends the transcript that remains, and is set
+    /// only when no row followed the removed one.
+    Removed { cursor: Option<TranscriptCursor> },
+    /// The row can no longer be told apart. Nothing was written.
+    Unidentified,
+}
+
+/// Rows, breadcrumb flag and cursor taken in one read.
+#[derive(Debug)]
+pub struct ConversationView {
+    pub messages: Vec<ChatMessage>,
+    pub breadcrumb_present: Option<bool>,
+    pub cursor: TranscriptCursor,
+}
+
+/// Outcome of [`SessionBackend::write_conversation_view`].
+#[derive(Debug)]
+pub enum ViewWrite {
+    /// `cursor` ends at the last row the writer supplied. `kept` are the rows
+    /// appended after its view, now stored behind them.
+    Written {
+        cursor: TranscriptCursor,
+        kept: Vec<ChatMessage>,
+    },
+    /// What the writer saw was reset or rewritten. Nothing was written.
+    Stale,
+    /// The session no longer exists. Nothing was written.
+    Missing,
+}
+
+/// What [`SessionBackend::reconcile_conversation_state`] should write, decided
+/// from the transcript and breadcrumb flag it was handed.
+#[derive(Debug)]
+pub enum ConversationReconciliation {
+    /// Leave the durable state as it is.
+    Unchanged,
+    /// Keep the stored rows, optionally adding one and setting the flag.
+    Amend {
+        append: Option<ChatMessage>,
+        breadcrumb_present: Option<bool>,
+    },
+    /// Replace the whole transcript and its flag.
+    Replace {
+        messages: Vec<ChatMessage>,
+        breadcrumb_present: bool,
+    },
+}
+
+/// Decision callback for [`SessionBackend::reconcile_conversation_state`].
+pub type ConversationDecision<'a> =
+    dyn FnMut(Vec<ChatMessage>, Option<bool>) -> ConversationReconciliation + 'a;
+
 /// Trait for session persistence backends shared across async tasks.
 pub trait SessionBackend: Send + Sync {
     /// Select the first existing candidate and capture its identity together.
@@ -982,6 +1059,156 @@ pub trait SessionBackend: Send + Sync {
         }
         self.replace_conversation_state(session_key, messages, breadcrumb_present)?;
         Ok(true)
+    }
+
+    /// Append `message` and return the cursor that ends at it, taken in the
+    /// same step, which names that row to [`Self::remove_identified`].
+    /// `None` means the backend cannot name it.
+    fn append_identified(
+        &self,
+        session_key: &str,
+        message: &ChatMessage,
+    ) -> std::io::Result<Option<TranscriptCursor>> {
+        self.append(session_key, message)?;
+        Ok(None)
+    }
+
+    /// [`Self::append_with_session_prompt_owner`], naming the row as
+    /// [`Self::append_identified`] does.
+    fn append_identified_with_prompt_owner(
+        &self,
+        session_key: &str,
+        message: &ChatMessage,
+    ) -> std::io::Result<(SessionPromptOwner, Option<TranscriptCursor>)> {
+        let owner = self.append_with_session_prompt_owner(session_key, message)?;
+        Ok((owner, None))
+    }
+
+    /// Delete the row `row` ends at, only while it can still be told apart and
+    /// holds `message`. Rows before and after it are untouched.
+    fn remove_identified(
+        &self,
+        _session_key: &str,
+        _row: &TranscriptCursor,
+        _message: &ChatMessage,
+    ) -> std::io::Result<RowRemoval> {
+        Ok(RowRemoval::Unidentified)
+    }
+
+    /// Read the rows, the flag and the cursor of one state.
+    ///
+    /// The default implementations of this and the three methods below count
+    /// rows across separate calls: they are NOT atomic and cannot tell a
+    /// rewrite that kept the length. Both built-in backends override them.
+    fn read_conversation(&self, session_key: &str) -> std::io::Result<ConversationView> {
+        let messages = self.try_load(session_key)?;
+        let cursor = TranscriptCursor(CursorKind::Count(messages.len()));
+        Ok(ConversationView {
+            breadcrumb_present: self.get_session_trim_breadcrumb(session_key)?,
+            messages,
+            cursor,
+        })
+    }
+
+    /// Replace the rows up to `seen` with `messages` and keep the rows that
+    /// follow them. A writer that rebuilds a transcript from its own memory
+    /// must use this: a plain replacement drops what others appended.
+    fn write_conversation_view(
+        &self,
+        session_key: &str,
+        seen: &TranscriptCursor,
+        messages: &[ChatMessage],
+        breadcrumb_present: bool,
+    ) -> std::io::Result<ViewWrite> {
+        let CursorKind::Count(count) = seen.0 else {
+            return Ok(ViewWrite::Stale);
+        };
+        let stored = self.try_load(session_key)?;
+        if stored.len() < count {
+            return Ok(ViewWrite::Stale);
+        }
+        let kept = stored[count..].to_vec();
+        let mut merged = messages.to_vec();
+        merged.extend_from_slice(&kept);
+        if stored.is_empty() {
+            if !self.replace_conversation_state_if_exists(
+                session_key,
+                &merged,
+                breadcrumb_present,
+            )? {
+                return Ok(ViewWrite::Missing);
+            }
+        } else {
+            self.replace_conversation_state(session_key, &merged, breadcrumb_present)?;
+        }
+        Ok(ViewWrite::Written {
+            cursor: TranscriptCursor(CursorKind::Count(messages.len())),
+            kept,
+        })
+    }
+
+    /// The cursor `rows` rows past `seen`, only when exactly that many follow
+    /// it. `rows == 0` asks whether a view is still current.
+    fn advance_cursor(
+        &self,
+        session_key: &str,
+        seen: &TranscriptCursor,
+        rows: usize,
+    ) -> std::io::Result<Option<TranscriptCursor>> {
+        let CursorKind::Count(count) = seen.0 else {
+            return Ok(None);
+        };
+        let now = self.try_load(session_key)?.len();
+        Ok((now == count + rows).then_some(TranscriptCursor(CursorKind::Count(now))))
+    }
+
+    /// Read a session's transcript and breadcrumb flag, let `decide` choose
+    /// the correction, and write it. A backend that overrides this writes only
+    /// a decision taken on the state it replaces, with no other write to the
+    /// session in between.
+    ///
+    /// Nothing is created for an empty or missing transcript, and `decide` is
+    /// not called for one. It may be called twice: a first look that takes no
+    /// write lock, whose `Unchanged` is final, then the guarded one. If the
+    /// transcript is gone by then,
+    /// the second call receives an empty one and nothing is written. It runs
+    /// with the backend's guard possibly held and must not reenter storage.
+    ///
+    /// The JSONL backend excludes writers in this process only, and its
+    /// closing row and flag are two file writes, not one.
+    ///
+    /// The default implementation is a sequence of separate calls and is NOT
+    /// atomic: a write between the read and the replacement is lost. Both
+    /// built-in backends override it.
+    fn reconcile_conversation_state(
+        &self,
+        session_key: &str,
+        decide: &mut ConversationDecision<'_>,
+    ) -> std::io::Result<()> {
+        let messages = self.try_load(session_key)?;
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let breadcrumb = self.get_session_trim_breadcrumb(session_key)?;
+        match decide(messages, breadcrumb) {
+            ConversationReconciliation::Unchanged => Ok(()),
+            ConversationReconciliation::Amend {
+                append,
+                breadcrumb_present,
+            } => {
+                if let Some(message) = append {
+                    self.append(session_key, &message)?;
+                }
+                match breadcrumb_present {
+                    Some(present) => self.set_session_trim_breadcrumb(session_key, present),
+                    None => Ok(()),
+                }
+            }
+            ConversationReconciliation::Replace {
+                messages,
+                breadcrumb_present,
+            } => self.replace_conversation_state(session_key, &messages, breadcrumb_present),
+        }
     }
 
     /// Delete the recorded owner of `session_key` if it is still owned by

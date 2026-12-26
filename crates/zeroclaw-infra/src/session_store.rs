@@ -78,6 +78,55 @@ fn possibly_same_transcript(_first: &Path, _second: &Path) -> bool {
     true
 }
 
+/// Resets and deletions of each transcript file in this process.
+static TRANSCRIPT_RESETS: OnceLock<parking_lot::Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+
+fn transcript_resets(path: &Path) -> u64 {
+    let resets = TRANSCRIPT_RESETS.get_or_init(Default::default).lock();
+    resets.get(path).copied().unwrap_or(0)
+}
+
+fn note_transcript_reset(path: PathBuf) {
+    let mut resets = TRANSCRIPT_RESETS.get_or_init(Default::default).lock();
+    *resets.entry(path).or_insert(0) += 1;
+}
+
+fn prefix_cursor(bytes: &[u8], resets: u64) -> crate::session_backend::TranscriptCursor {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    crate::session_backend::TranscriptCursor(crate::session_backend::CursorKind::Prefix {
+        bytes: bytes.len(),
+        hash: hasher.finish(),
+        resets,
+    })
+}
+
+/// What follows the prefix `seen` was taken from, unless the file was reset or
+/// no longer starts with those bytes.
+fn bytes_after<'a>(
+    bytes: &'a [u8],
+    seen: &crate::session_backend::TranscriptCursor,
+    resets: u64,
+) -> Option<&'a [u8]> {
+    let crate::session_backend::CursorKind::Prefix { bytes: length, .. } = seen.0 else {
+        return None;
+    };
+    (bytes.len() >= length && prefix_cursor(&bytes[..length], resets) == *seen)
+        .then(|| &bytes[length..])
+}
+
+fn parse_rows(bytes: &[u8]) -> std::io::Result<Vec<ChatMessage>> {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+        .map(|line| {
+            serde_json::from_slice(line)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        })
+        .collect()
+}
+
 pub(crate) type MutationLock = parking_lot::Mutex<MutationState>;
 
 struct MutationLockRecord {
@@ -396,6 +445,15 @@ impl SessionStore {
         })
     }
 
+    /// The transcript file as bytes; empty when there is none.
+    fn transcript_bytes(&self, session_key: &str) -> std::io::Result<Vec<u8>> {
+        let path = self.session_path(session_key);
+        if !is_regular_jsonl_session_file(&path) {
+            return Ok(Vec::new());
+        }
+        std::fs::read(path)
+    }
+
     /// Compute the file path for a session key, sanitizing for filesystem safety.
     fn session_path(&self, session_key: &str) -> PathBuf {
         self.sessions_dir
@@ -417,7 +475,16 @@ impl SessionStore {
     /// trim breadcrumb. Respects the migration fence: fails if the JSONL
     /// store has been migrated to SQLite.
     pub fn set_trim_breadcrumb(&self, session_key: &str, present: bool) -> std::io::Result<()> {
-        let _guard = self.mutation_guard()?;
+        let guard = self.mutation_guard()?;
+        self.set_trim_breadcrumb_locked(&guard, session_key, present)
+    }
+
+    fn set_trim_breadcrumb_locked(
+        &self,
+        _guard: &parking_lot::MutexGuard<'_, MutationState>,
+        session_key: &str,
+        present: bool,
+    ) -> std::io::Result<()> {
         std::fs::write(
             self.trim_breadcrumb_path(session_key),
             if present { b"1" as &[u8] } else { b"0" },
@@ -654,6 +721,7 @@ impl SessionStore {
     }
 
     fn clear_messages_unlocked(&self, session_key: &str) -> std::io::Result<usize> {
+        note_transcript_reset(self.session_path(session_key));
         let _ = std::fs::remove_file(self.trim_breadcrumb_path(session_key));
         if !is_regular_jsonl_session_file(&self.session_path(session_key)) {
             return Ok(0);
@@ -682,6 +750,7 @@ impl SessionStore {
     ) -> std::io::Result<bool> {
         let path = self.session_path(session_key);
         let crumb_path = self.trim_breadcrumb_path(session_key);
+        note_transcript_reset(path.clone());
         if !is_regular_jsonl_session_file(&path) {
             let had_crumb = crumb_path.exists();
             let _ = std::fs::remove_file(&crumb_path);
@@ -953,6 +1022,58 @@ impl SessionBackend for SessionStore {
         self.remove_last(session_key)
     }
 
+    fn append_identified(
+        &self,
+        session_key: &str,
+        message: &ChatMessage,
+    ) -> std::io::Result<Option<crate::session_backend::TranscriptCursor>> {
+        let _guard = self.mutation_guard()?;
+        self.append_unlocked(session_key, message)?;
+        // The row is written: failing to name it must not report it as lost.
+        let resets = transcript_resets(&self.session_path(session_key));
+        Ok(self
+            .transcript_bytes(session_key)
+            .ok()
+            .map(|bytes| prefix_cursor(&bytes, resets)))
+    }
+
+    fn remove_identified(
+        &self,
+        session_key: &str,
+        row: &crate::session_backend::TranscriptCursor,
+        message: &ChatMessage,
+    ) -> std::io::Result<crate::session_backend::RowRemoval> {
+        use crate::session_backend::RowRemoval;
+        let _guard = self.mutation_guard()?;
+        let path = self.session_path(session_key);
+        let bytes = self.transcript_bytes(session_key)?;
+        let resets = transcript_resets(&path);
+        // The prefix the row ends must be intact, byte for byte.
+        let Some(later) = bytes_after(&bytes, row, resets) else {
+            return Ok(RowRemoval::Unidentified);
+        };
+        let through_row = &bytes[..bytes.len() - later.len()];
+        let body = through_row.strip_suffix(b"\n").unwrap_or(through_row);
+        let start = body
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |at| at + 1);
+        let holds = parse_rows(&body[start..])?
+            .first()
+            .is_some_and(|found| found.role == message.role && found.content == message.content);
+        if !holds {
+            return Ok(RowRemoval::Unidentified);
+        }
+        let remaining = [&bytes[..start], later].concat();
+        let mut temp = tempfile::Builder::new().make_in(&self.sessions_dir, create_staging_file)?;
+        temp.write_all(&remaining)?;
+        temp.as_file().sync_all()?;
+        publish_staged_rewrite(temp, &path)?;
+        Ok(RowRemoval::Removed {
+            cursor: later.is_empty().then(|| prefix_cursor(&remaining, resets)),
+        })
+    }
+
     fn rewrite_messages(&self, session_key: &str, messages: &[ChatMessage]) -> std::io::Result<()> {
         let _guard = self.mutation_guard()?;
         self.rewrite(session_key, messages)
@@ -978,6 +1099,123 @@ impl SessionBackend for SessionStore {
         // in-process failure converges back to the last known-good state.
         let guard = self.mutation_guard()?;
         self.replace_locked(&guard, session_key, messages, breadcrumb_present)
+    }
+
+    /// Holds the mutation guard across the read, the decision and the write.
+    /// The guard is shared by every store over this directory in this process;
+    /// it does not serialize another process.
+    fn reconcile_conversation_state(
+        &self,
+        session_key: &str,
+        decide: &mut crate::session_backend::ConversationDecision<'_>,
+    ) -> std::io::Result<()> {
+        use crate::session_backend::ConversationReconciliation;
+        // A first look without the guard: a transcript that needs no
+        // correction neither blocks writers nor needs a writable directory.
+        let messages = self.try_load(session_key)?;
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let breadcrumb = self.get_trim_breadcrumb(session_key)?;
+        if matches!(
+            decide(messages, breadcrumb),
+            ConversationReconciliation::Unchanged
+        ) {
+            return Ok(());
+        }
+        let guard = self.mutation_guard()?;
+        let messages = self.try_load(session_key)?;
+        if messages.is_empty() {
+            // Gone since the first look: say so, and write nothing.
+            decide(messages, None);
+            return Ok(());
+        }
+        let breadcrumb = self.get_trim_breadcrumb(session_key)?;
+        match decide(messages, breadcrumb) {
+            ConversationReconciliation::Unchanged => Ok(()),
+            ConversationReconciliation::Amend {
+                append,
+                breadcrumb_present,
+            } => {
+                if let Some(message) = append {
+                    self.append_unlocked(session_key, &message)?;
+                }
+                match breadcrumb_present {
+                    Some(present) => self.set_trim_breadcrumb_locked(&guard, session_key, present),
+                    None => Ok(()),
+                }
+            }
+            ConversationReconciliation::Replace {
+                messages,
+                breadcrumb_present,
+            } => self.replace_locked(&guard, session_key, &messages, breadcrumb_present),
+        }
+    }
+
+    fn read_conversation(
+        &self,
+        session_key: &str,
+    ) -> std::io::Result<crate::session_backend::ConversationView> {
+        let _guard = self.mutation_guard()?;
+        let messages = self.try_load(session_key)?;
+        Ok(crate::session_backend::ConversationView {
+            breadcrumb_present: self.get_trim_breadcrumb(session_key)?,
+            cursor: prefix_cursor(
+                &self.transcript_bytes(session_key)?,
+                transcript_resets(&self.session_path(session_key)),
+            ),
+            messages,
+        })
+    }
+
+    fn write_conversation_view(
+        &self,
+        session_key: &str,
+        seen: &crate::session_backend::TranscriptCursor,
+        messages: &[ChatMessage],
+        breadcrumb_present: bool,
+    ) -> std::io::Result<crate::session_backend::ViewWrite> {
+        use crate::session_backend::ViewWrite;
+        let guard = self.mutation_guard()?;
+        if !is_regular_jsonl_session_file(&self.session_path(session_key)) {
+            return Ok(ViewWrite::Missing);
+        }
+        let bytes = self.transcript_bytes(session_key)?;
+        let resets = transcript_resets(&self.session_path(session_key));
+        let Some(later) = bytes_after(&bytes, seen, resets) else {
+            return Ok(ViewWrite::Stale);
+        };
+        let kept = parse_rows(later)?;
+        let mut merged = messages.to_vec();
+        merged.extend_from_slice(&kept);
+        self.replace_locked(&guard, session_key, &merged, breadcrumb_present)?;
+        let mut written = self.transcript_bytes(session_key)?;
+        // The cursor ends before the rows that were kept.
+        let lines: usize = written
+            .split_inclusive(|byte| *byte == b'\n')
+            .take(messages.len())
+            .map(<[u8]>::len)
+            .sum();
+        written.truncate(lines);
+        Ok(ViewWrite::Written {
+            cursor: prefix_cursor(&written, resets),
+            kept,
+        })
+    }
+
+    fn advance_cursor(
+        &self,
+        session_key: &str,
+        seen: &crate::session_backend::TranscriptCursor,
+        rows: usize,
+    ) -> std::io::Result<Option<crate::session_backend::TranscriptCursor>> {
+        let _guard = self.mutation_guard()?;
+        let bytes = self.transcript_bytes(session_key)?;
+        let resets = transcript_resets(&self.session_path(session_key));
+        let Some(later) = bytes_after(&bytes, seen, resets) else {
+            return Ok(None);
+        };
+        Ok((parse_rows(later)?.len() == rows).then(|| prefix_cursor(&bytes, resets)))
     }
 
     fn replace_conversation_state_if_exists(
@@ -2385,5 +2623,198 @@ mod tests {
         let messages = backend.load("s1");
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].content, "pre-replace turn");
+    }
+
+    #[test]
+    fn reconcile_holds_off_a_second_writer_until_it_has_written() {
+        use crate::session_backend::{ConversationReconciliation, SessionBackend};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        let other = SessionStore::new(tmp.path()).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("old")).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::assistant("kept")).unwrap();
+
+        let mut calls = 0;
+        store
+            .reconcile_conversation_state("s", &mut |messages, _| {
+                calls += 1;
+                if calls == 2 {
+                    assert!(
+                        other.mutation_lock.try_lock().is_none(),
+                        "no writer may get in between the read and the write"
+                    );
+                }
+                ConversationReconciliation::Replace {
+                    messages: messages[1..].to_vec(),
+                    breadcrumb_present: false,
+                }
+            })
+            .unwrap();
+
+        assert_eq!(calls, 2);
+        assert_eq!(SessionBackend::try_load(&store, "s").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reconcile_leaves_the_transcript_when_its_write_fails() {
+        use crate::session_backend::{ConversationReconciliation, SessionBackend};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("old")).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::assistant("kept")).unwrap();
+
+        let mut calls = 0;
+        let outcome = store.reconcile_conversation_state("s", &mut |messages, _| {
+            calls += 1;
+            if calls == 2 {
+                // A directory where the flag file goes makes its write fail.
+                std::fs::create_dir(store.trim_breadcrumb_path("s")).unwrap();
+            }
+            ConversationReconciliation::Replace {
+                messages: messages[1..].to_vec(),
+                breadcrumb_present: false,
+            }
+        });
+
+        assert!(outcome.is_err());
+        assert_eq!(SessionBackend::try_load(&store, "s").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn reconcile_reports_a_transcript_deleted_after_its_first_look() {
+        use crate::session_backend::{ConversationReconciliation, SessionBackend};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        let other = SessionStore::new(tmp.path()).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("old")).unwrap();
+
+        let mut seen = Vec::new();
+        store
+            .reconcile_conversation_state("s", &mut |messages, _| {
+                if seen.is_empty() {
+                    SessionBackend::delete_session(&other, "s").unwrap();
+                }
+                seen.push(messages.len());
+                ConversationReconciliation::Replace {
+                    messages,
+                    breadcrumb_present: false,
+                }
+            })
+            .unwrap();
+
+        assert_eq!(seen, [1, 0]);
+        assert!(SessionBackend::try_load(&store, "s").unwrap().is_empty());
+    }
+
+    fn texts(backend: &SessionStore, key: &str) -> Vec<String> {
+        crate::session_backend::SessionBackend::try_load(backend, key)
+            .unwrap()
+            .into_iter()
+            .map(|message| message.content)
+            .collect()
+    }
+
+    #[test]
+    fn a_view_write_keeps_the_rows_that_followed_the_view() {
+        use crate::session_backend::{SessionBackend, ViewWrite};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        for text in ["old", "same", "same"] {
+            SessionBackend::append(&store, "s", &ChatMessage::user(text)).unwrap();
+        }
+        let view = store.read_conversation("s").unwrap();
+        // Identical to the last row seen: content cannot tell them apart.
+        SessionBackend::append(&store, "s", &ChatMessage::user("same")).unwrap();
+
+        let outcome = store
+            .write_conversation_view("s", &view.cursor, &[ChatMessage::user("same")], false)
+            .unwrap();
+
+        let ViewWrite::Written { cursor, kept } = outcome else {
+            panic!("expected a write, got {outcome:?}");
+        };
+        assert_eq!(kept.len(), 1);
+        assert_eq!(texts(&store, "s"), ["same", "same"]);
+        assert!(store.advance_cursor("s", &cursor, 0).unwrap().is_none());
+        assert!(store.advance_cursor("s", &cursor, 1).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_view_of_a_reset_or_deleted_session_writes_nothing() {
+        use crate::session_backend::{SessionBackend, ViewWrite};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("before")).unwrap();
+        let view = store.read_conversation("s").unwrap();
+
+        SessionBackend::clear_messages(&store, "s").unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("after the reset")).unwrap();
+        let outcome = store
+            .write_conversation_view("s", &view.cursor, &[ChatMessage::user("before")], false)
+            .unwrap();
+        assert!(matches!(outcome, ViewWrite::Stale), "{outcome:?}");
+        assert_eq!(texts(&store, "s"), ["after the reset"]);
+
+        SessionBackend::delete_session(&store, "s").unwrap();
+        let outcome = store
+            .write_conversation_view("s", &view.cursor, &[ChatMessage::user("before")], false)
+            .unwrap();
+        assert!(matches!(outcome, ViewWrite::Missing), "{outcome:?}");
+        assert!(SessionBackend::list_sessions(&store).is_empty());
+    }
+
+    #[test]
+    fn an_empty_view_does_not_outlive_a_reset_or_deletion() {
+        use crate::session_backend::{SessionBackend, ViewWrite};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        // Taken before the session exists: still valid once it does.
+        let before = store.read_conversation("s").unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("first")).unwrap();
+        assert!(
+            store
+                .advance_cursor("s", &before.cursor, 1)
+                .unwrap()
+                .is_some()
+        );
+
+        SessionBackend::clear_messages(&store, "s").unwrap();
+        let emptied = store.read_conversation("s").unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("second")).unwrap();
+        SessionBackend::clear_messages(&store, "s").unwrap();
+        let outcome = store
+            .write_conversation_view("s", &emptied.cursor, &[ChatMessage::user("old")], false)
+            .unwrap();
+        assert!(matches!(outcome, ViewWrite::Stale), "{outcome:?}");
+        assert!(
+            store
+                .advance_cursor("s", &emptied.cursor, 0)
+                .unwrap()
+                .is_none()
+        );
+
+        let empty_again = store.read_conversation("s").unwrap();
+        SessionBackend::delete_session(&store, "s").unwrap();
+        assert!(
+            store
+                .advance_cursor("s", &empty_again.cursor, 0)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reconcile_creates_nothing_for_a_missing_session() {
+        use crate::session_backend::SessionBackend;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+
+        store
+            .reconcile_conversation_state("absent", &mut |_, _| {
+                panic!("there is nothing to decide about")
+            })
+            .unwrap();
+
+        assert!(SessionBackend::list_sessions(&store).is_empty());
     }
 }
