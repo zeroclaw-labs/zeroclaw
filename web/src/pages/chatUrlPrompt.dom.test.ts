@@ -623,6 +623,81 @@ test('a direct fresh link waits for storage capability and holds q through dicta
   } finally { await chat.unmount(); }
 });
 
+test('jump to latest resumes a paused transcript without sending the draft', async () => {
+  const chat = await mountChatRoute('/agent/ops');
+  try {
+    const panel = chat.activePane();
+    const pane = panel.querySelector<HTMLElement>('.overflow-y-auto');
+    assert.ok(pane);
+    const jump = () => panel.querySelector<HTMLButtonElement>(`button[aria-label="${t('agent.jump_to_latest')}"]`);
+    // happy-dom has no layout. Clamp scrollTop at the end like a browser.
+    let height = 2000;
+    let top = 1200;
+    Object.defineProperties(pane, {
+      clientHeight: { value: 800 },
+      scrollHeight: { get: () => height },
+      scrollTop: { get: () => top, set: (value: number) => { top = Math.min(value, height - 800); } },
+    });
+    const scroll = async (offset: number) => {
+      top = offset;
+      await act(async () => { pane.dispatchEvent(new Event('scroll')); });
+    };
+    assert.equal(jump(), null);
+    await scroll(1049);
+    assert.ok(jump());
+    await scroll(1050);
+    assert.equal(jump(), null);
+    assert.equal(top, 1050, 'returning to the threshold is not a jump');
+    await scroll(400);
+    const socket = chat.socket();
+    const idleJump = jump();
+    assert.ok(idleJump);
+    await act(async () => {
+      idleJump.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }));
+    });
+    assert.equal(document.activeElement, chat.box());
+    await act(async () => {
+      chat.box().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, repeat: true }));
+    });
+    assert.equal(chat.box().value, 'Earlier draft', 'holding Enter through the jump keeps the draft');
+    assert.deepEqual(socket.sent, []);
+
+    await scroll(400);
+    await act(async () => { socket.emit({ type: 'chunk', content: 'First' }); });
+    assert.equal(top, 400, 'streaming respects the paused reader');
+    const button = jump();
+    assert.ok(button);
+    await act(async () => { button.click(); });
+    assert.equal(top, 1200);
+    assert.equal(jump(), null);
+    assert.equal(pane.hasAttribute('tabindex'), false, 'the transcript is not an extra tab stop');
+    height += 100;
+    await act(async () => { socket.emit({ type: 'chunk', content: ' next' }); });
+    assert.equal(top, 1300, 'following resumes even before the next scroll event');
+    assert.equal(chat.box().value, 'Earlier draft');
+    assert.deepEqual(socket.sent, []);
+    await act(async () => { socket.emit({ type: 'done', full_response: 'First next' }); });
+    assert.equal(document.activeElement, chat.box(), 'the composer gets focus back after streaming');
+
+    // Both changes shrink the range without firing scroll (top is unchanged).
+    await scroll(400);
+    assert.ok(jump());
+    height = 1300;
+    const compact = panel.querySelector<HTMLButtonElement>(`button[aria-label="${t('agent.compact_mode')}"]`);
+    assert.ok(compact);
+    await act(async () => { compact.click(); });
+    assert.equal(jump(), null);
+    assert.equal(top, 400, 'being near the end is not itself a jump');
+    await scroll(0);
+    assert.ok(jump());
+    height = 800;
+    const clear = panel.querySelector<HTMLButtonElement>(`button[aria-label="${t('agent.clear_all')}"]`);
+    assert.ok(clear);
+    await act(async () => { clear.click(); });
+    assert.equal(jump(), null, 'an empty transcript has no jump button');
+  } finally { await chat.unmount(); }
+});
+
 test('a direct link without q opens one empty conversation', async () => {
   const chat = await mountChatRoute('/agent/ops/new?keep=1#notes');
   try {
