@@ -1,165 +1,119 @@
-# Contributing to ZeroClaw
+# Developing 0x1337Claw
 
-Thanks for your interest. Every kind of contribution helps — code, docs, bug reports, design feedback. This file is the first stop; the full contributor guide lives in the [docs book](docs/book/src/contributing/how-to.md).
+This is a personal Linux distribution of ZeroClaw. The maintainer works with
+coding agents, Git and the GitHub CLI. A terminal in VS Code and a standalone
+shell use the same commands. Start agents with [AGENTS.md](AGENTS.md).
+If a client does not load it automatically, include it in the first prompt.
 
----
+## Resume a session
 
-## ⚠️ Branch Migration Notice (March 2026)
-
-**`master` is the ONLY default branch. The `main` branch no longer exists.**
-
-If you have an existing fork or local clone that tracks `main`, update it:
-
-```bash
-git checkout master
-git branch -D main 2>/dev/null          # delete local main if it exists
-git remote set-head origin master
-git fetch origin --prune                 # remove stale remote refs
-
-# If your fork still has a main branch, delete it
-git push origin --delete main 2>/dev/null
-```
-
-All PRs target **`master`**. PRs targeting `main` will be rejected.
-
----
-
-## First-time contributors
-
-1. **Find an issue.** Look for [`good first issue`](https://github.com/zeroclaw-labs/zeroclaw/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) labels — these are scoped for newcomers and include enough context to get moving.
-2. **Pick a small scope.** Typo fixes, doc improvements, test additions, and small bug fixes are the fastest path to a merged PR.
-3. **Fork → branch → change → test → PR.** PRs target `master`. Use `feat/*` or `fix/*` branch names.
-4. **Open a draft PR early** if you get stuck and ask questions in the description.
-
-For the full mechanics — code style, testing levels, PR template requirements, review process — see **[How to contribute](docs/book/src/contributing/how-to.md)**. For non-trivial architecture, workflow, config, security, or agent-assisted changes, use the **[Architecture and contribution map](docs/book/src/contributing/architecture-map.md)** to find the right foundation and architecture context before implementing.
-
-## Keep contributions moving
-
-Contributors are not expected to respond instantly, but should remain in contact throughout the review process to avoid their contributions becoming inactive. The policies below explain contributor expectations and how inactive work is handled.
-
-**Pull requests:** Respond to actionable review feedback. Resolve conflicts or update your branch when a maintainer asks, or leave a comment explaining what is blocking you. A PR that remains unresponsive after a documented author-action request and follow-up period may be closed for backlog hygiene. Closing the PR does not reject the underlying bug or idea. If the work remains valuable, maintainers may carry it forward through a takeover or superseding PR while preserving contributor attribution. See [PR backlog pruning](docs/book/src/maintainers/reviewer-playbook.md#pr-backlog-pruning) and [Superseding PRs](docs/book/src/maintainers/superseding.md).
-
-Before requesting or re-requesting review, inspect the current PR state yourself. Relevant checks should pass, obvious failures and conflicts should be resolved, prior review findings should be addressed, and the PR description and validation evidence should match the current head. Perform a focused self-review of the production and user-visible paths changed by the PR.
-
-Do not rely on maintainers to check the test status or determine whether you have addressed every review finding. When the PR is ready, post one concise comment summarizing what changed and requesting re-review, and also use GitHub's re-request review control so the appropriate reviewers are formally requested again.
-
-**Issues:** If you open an issue, follow the discussion when you can and add new details as they become available. Other participants may also provide evidence that the issue remains relevant. A substantive update, such as a current reproduction, logs, or a concrete affected use case, can keep it active; a generic `+1` cannot. Issues without current evidence may close for backlog hygiene, but updated evidence can support reopening the issue or filing a new one. See the [issue stale policy](docs/book/src/maintainers/labels.md#issue-stale-policy) for the canonical rules.
-
-## Development setup
+Run these read-only commands at the repository root before choosing a branch.
 
 ```bash
-# Clone
-git clone https://github.com/zeroclaw-labs/zeroclaw.git
-cd zeroclaw
-
-# Enable the pre-push hook (runs fmt, clippy, tests before every push)
-git config core.hooksPath .githooks
-
-# Build and test
-cargo build
-cargo test --locked
-
-# Format and lint (required before PR)
-./scripts/ci/rust_quality_gate.sh
-
-# Rustdoc warnings (required CI lint step; fatal via .cargo/config.toml).
-# Excludes zeroclaw-desktop — same surface as docs-deploy / xtask build_api.
-cargo doc --no-deps --workspace --exclude zeroclaw-desktop
-
-# Full CI parity in Docker
-./dev/ci.sh all
+git status --short --branch
+git worktree list
+git branch -vv
+git log -3 --oneline
+git diff --stat
+git diff --cached --stat
+gh pr list -R pierelucas/0x1337Claw --state open
 ```
 
-Pre-push hook opt-ins (set the env var to enable for one push):
+Check the actual branch, diff and PR before relying on an earlier chat.
+If GitHub is unavailable, state which remote facts are unverified. Keep
+credentials, personal prompts, private data and editor settings out of Git.
 
-| Variable | Effect |
-|---|---|
-| `ZEROCLAW_STRICT_LINT=1` | Strict lint pass on the full repo |
-| `ZEROCLAW_DOCS_LINT=1` | Markdown gate on changed lines |
-| `ZEROCLAW_DOCS_LINKS=1` | Link check on added links only |
+## Start one change
 
-Skip the hook for rapid iteration with `git push --no-verify`. CI runs the same checks regardless.
+`origin` is the [fork](https://github.com/pierelucas/0x1337Claw).
+`upstream` is [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw) for fetching.
+Check the remote names before pushing. Use a short branch such as
+`feat/local-model`, `fix/launcher`, `docs/setup` or `chore/tools`.
 
-## Local secret management
-
-ZeroClaw supports layered secret management for local development.
-
-**Storage options:**
-
-1. **Environment variables** (recommended for development) — copy `.env.example` to `.env` and fill in values. `.env` is git-ignored.
-2. **Config file** (`~/.zeroclaw/config.toml`) — when `secrets.encrypt = true` (default), values are encrypted with the key at `~/.zeroclaw/.secret_key`. Use `zeroclaw quickstart` for guided setup.
-
-**API key resolution order:**
-
-1. Explicit key passed from config or CLI.
-2. `ZEROCLAW_<lowercase_dotted_path>` env-var override (lands on the in-memory `Config` at load time; see below).
-
-Set credentials in your config file (`~/.zeroclaw/config.toml` by default; custom workspaces override the path) under `[providers.models.<type>.<alias>]`, or inject at runtime via the V0.8.0 schema-mirror grammar:
-
-```sh
-ZEROCLAW_providers__models__anthropic__default__api_key=sk-ant-...
-ZEROCLAW_providers__models__openrouter__prod_v2__model=anthropic/claude-sonnet-4-6
-ZEROCLAW_gateway__request_timeout_secs=120
-```
-
-The lowercase tail mirrors the dotted TOML path 1:1; each `__` (double underscore) is a path separator (`.` in TOML) and each single `_` is either a snake-case joiner inside a field name (`api_key` → `api-key`) or a literal char inside an alias key (`prod_v2`). Aliases are `[a-z0-9][a-z0-9_]{0,62}` — lowercase letters, digits, and single underscores; no leading underscore, no hyphen, no uppercase. Bootstrap variables (`ZEROCLAW_WORKSPACE`, `ZEROCLAW_CONFIG_DIR`) keep their UPPERCASE form; the case rule disambiguates them from the schema-mirror surface.
-
-V0.8.0 removed per-provider env-var fallbacks for model providers and most other integrations (`ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, …), the generic `ZEROCLAW_API_KEY` / `API_KEY`, and the legacy `ZEROCLAW_PROVIDER` / `PROVIDER` / `ZEROCLAW_MODEL` dispatchers. The configured legacy OpenAI STT section `[transcription.openai]` is a documented exception: `TRANSCRIPTION_API_KEY`, then `OPENAI_API_KEY`, can fill its typed `api_key` during config loading, but neither alias creates the section or enables OpenAI transcription. The standard `ZEROCLAW_transcription__openai__api_key` override remains canonical. Other legacy names have no runtime effect — they're silently ignored. See `docs/book/src/reference/env-vars.md` for the migration table and the `💉` visibility behavior.
-
-**Never commit:** `.env`, API keys / tokens / passwords / OAuth tokens / webhook signing secrets, `~/.zeroclaw/.secret_key`, or any personal identifier in tests or fixtures. The full content discipline is in **[Privacy & PII](docs/book/src/contributing/privacy.md)**.
-
-**Pre-commit secret scan.** `.githooks/pre-commit` runs `gitleaks protect --staged --redact` when `gitleaks` is installed; if it's not installed, the hook prints a warning and continues. Install one of:
-
-- [gitleaks](https://github.com/gitleaks/gitleaks) (what the hook uses)
-- [trufflehog](https://github.com/trufflesecurity/trufflehog)
-- [git-secrets](https://github.com/awslabs/git-secrets)
-
-Quick manual audit of the staged diff:
+With a clean checkout and no other session using it, start from the fork's latest master.
 
 ```bash
-git diff --cached | grep -iE '(api[_-]?key|secret|token|password|bearer|sk-)'
-git status --short | grep -E '\.env$'
+git fetch --prune origin
+git switch master
+git merge --ff-only origin/master
+git switch --no-track -c feat/local-model origin/master
 ```
 
-**If a secret lands in a commit by accident:** rotate the credential immediately, then purge history with `git filter-repo` or BFG and force-push (coordinate with maintainers). `git revert` alone is not enough — history still contains the secret. Also remove the leaked value from any PR, issue, discussion, or comment that quoted it.
+If another agent is working, or the checkout contains someone else's edits,
+create a separate worktree for an independent task instead. Each worktree has
+its own files and staging area. Open that directory in your editor or agent.
 
-## Where to find everything else
+```bash
+git fetch origin
+git worktree add --no-track -b fix/launcher ../claw-launcher origin/master
+cd ../claw-launcher
+```
 
-The book is the source of truth for everything contributor-facing. Quick links:
+For work that depends on an open PR, start from its reviewed commit and
+declare `Depends on #...`. Never discard edits to get a clean tree.
 
-| Topic | Page |
-|---|---|
-| The full contribution flow | [How to contribute](docs/book/src/contributing/how-to.md) |
-| What to read before architecture-sensitive changes | [Architecture and contribution map](docs/book/src/contributing/architecture-map.md) |
-| Communication channels | [Communication](docs/book/src/contributing/communication.md) |
-| Filing an RFC | [RFC process](docs/book/src/contributing/rfcs.md) |
-| Privacy & PII rules | [Privacy](docs/book/src/contributing/privacy.md) |
-| Testing taxonomy | [Testing](docs/book/src/contributing/testing.md) |
-| PR review protocol | [PR review protocol](docs/book/src/contributing/pr-review-protocol.md) |
-| Extension examples | [Plugin guides](docs/book/src/plugins/index.md) |
-| Contributor License Agreement | [CLA](docs/book/src/contributing/cla.md) |
-| Project foundations (governance, culture, infrastructure) | [Foundations](docs/book/src/foundations/README.md) |
+## Change and verify
 
-For maintainer-facing content (PR workflow, reviewer playbook, release runbook, labels), see the [Maintainers section](docs/book/src/maintainers/index.md).
+- **Branding** lives in [branding](branding/README.md). The exporter reads committed
+  HEAD. Rerun the check after committing so new inputs are included.
+- **Personal extensions** start in [customizations](customizations/README.md).
+  Connect them through existing interfaces and document how to turn them off.
+- **Core** changes need a specific reason. Read the
+  [architecture map](docs/book/src/contributing/architecture-map.md) and
+  the nearest component instructions. Keep runtime patches isolated.
+- **Checks** depend on the files changed. See [validation](AGENTS.md#validation)
+  and the [workflow guide](.github/workflows/README.md). Report skipped checks.
 
-## Quick rules
+## Commit and review
 
-- **One concern per PR.** Avoid mixing refactor + feature + infra.
-- **Small PRs first.** Prefer `XS/S/M`. Split large work into stacked PRs.
-- **Template is mandatory.** Complete every section in `.github/pull_request_template.md`.
-- **Validation evidence is required** — actual command output, not "CI will check."
-- **Privacy and identity discipline is a merge gate.** Never commit real names, emails, tokens, or PII.
-- **AI-assisted collaboration is welcome.** Do not add bot/AI attribution trailers or generated tool footers to PR bodies or commit-message tails. Human `Co-authored-by` trailers remain appropriate for incorporated contributor work when they follow the superseding and privacy rules.
-- **Squash-merge with conventional commits** is the merge style.
+Review individual paths, including new files. When sharing an index, use
+`git commit --only` with the exact paths you own. If someone else changed the
+same file, separate the changes first. A path filter includes the entire file.
 
-## Reporting
+```bash
+git add -- branding/README.md
+git diff --cached -- branding/README.md
+git commit --only -m "docs(branding): clarify local setup" -- branding/README.md
+git diff --check origin/master...HEAD
+git diff --stat origin/master...HEAD
+git push -u origin HEAD
+```
 
-- **Bugs** — use the bug template; include OS, `zeroclaw --version`, and `zeroclaw doctor` output.
-- **Features** — use the feature template; focus on use case and constraints.
-- **Security** — see `SECURITY.md` for responsible disclosure. Do not file public issues for vulnerabilities.
+Use the [PR template](.github/pull_request_template.md). For an agent-created
+PR, show the complete draft and obtain approval before submission. The
+following command opens the interactive GitHub CLI for the maintainer.
 
-## License
+```bash
+gh pr create -R pierelucas/0x1337Claw --base master --head "$(git branch --show-current)"
+gh pr checks -R pierelucas/0x1337Claw "$(git branch --show-current)" --watch
+```
 
-Dual-licensed: [MIT](LICENSE-MIT) OR [Apache 2.0](LICENSE-APACHE). Contributors automatically grant rights under both — see the [CLA](docs/book/src/contributing/cla.md).
+The maintainer decides when to merge. After a confirmed merge, refresh
+`master` with a fast-forward and remove only finished, clean worktrees.
+Use `git branch -d` for merged local branches. A refused deletion needs review.
 
-By submitting a contribution you agree to the CLA. No separate signature required.
+## Bring in ZeroClaw updates
+
+Start from an updated fork master in a clean worktree. Substitute the current
+date in the branch name. Keep the upstream merge separate from new features.
+
+```bash
+git fetch upstream
+git log --oneline HEAD..upstream/master
+git switch -c sync/zeroclaw-YYYY-MM-DD
+git merge --no-ff --no-commit upstream/master
+```
+
+Review conflicts, generated files, workflow triggers, publish targets and
+changes to the presentation inputs. Inspect the staged merge. If Git has
+a merge in progress, complete it with a conventional merge commit or use
+`git merge --abort` to abandon that isolated attempt. Run the branding check
+against the resulting commit and test the affected components. Open a PR
+to the fork and use a merge commit to preserve upstream ancestry.
+
+## Hand off
+
+End with the branch, commit or open PR, what changed, checks and remaining
+risks. Call out any local edits left untouched. Keep transient notes in the
+session or ignored `target/` directory. Put durable decisions in the owning
+guide and behavioral changes in the relevant tests.

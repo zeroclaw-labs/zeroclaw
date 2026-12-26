@@ -18,6 +18,7 @@ concurrency:
 
 jobs:
   plan:
+    if: github.repository == 'zeroclaw-labs/zeroclaw'
     name: Plan issue dashboard status
     runs-on: ubuntu-latest
     timeout-minutes: 5
