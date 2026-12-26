@@ -19103,6 +19103,13 @@ pub async fn doctor_channels(config: Config) -> Result<()> {
         println!("  ℹ️  Webhook   check via `zeroclaw gateway` then GET /health");
     }
 
+    if !config_arc.read().channels.wecom.is_empty() {
+        println!(
+            "  ℹ️  WeCom     {}",
+            channel_runtime_cli_string("channel-doctor-wecom-configuration-only")
+        );
+    }
+
     println!();
     println!("Summary: {healthy} healthy, {unhealthy} unhealthy, {timeout} timed out");
     Ok(())
