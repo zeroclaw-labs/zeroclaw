@@ -221,12 +221,47 @@ struct UsageInfo {
     completion_tokens: Option<u64>,
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
+    /// A wrong-shaped value degrades to `None` instead of failing the whole
+    /// response, since this field used to be ignored.
+    #[serde(default, deserialize_with = "deserialize_completion_tokens_details")]
+    completion_tokens_details: Option<CompletionTokensDetails>,
 }
 
 #[derive(Debug, Deserialize)]
 struct PromptTokensDetails {
     #[serde(default)]
     cached_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
+}
+
+fn deserialize_completion_tokens_details<'de, D>(
+    deserializer: D,
+) -> Result<Option<CompletionTokensDetails>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
+impl UsageInfo {
+    fn into_token_usage(self) -> TokenUsage {
+        TokenUsage {
+            input_tokens: self.prompt_tokens,
+            output_tokens: self.completion_tokens,
+            cached_input_tokens: self.prompt_tokens_details.and_then(|d| d.cached_tokens),
+            cache_creation_input_tokens: None,
+            reasoning_tokens: self
+                .completion_tokens_details
+                .and_then(|d| d.reasoning_tokens),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -639,13 +674,7 @@ impl OpenAiModelProvider {
         }
 
         let native_response: NativeChatResponse = response.json().await?;
-        let usage = native_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-            cache_creation_input_tokens: None,
-            ..Default::default()
-        });
+        let usage = native_response.usage.map(UsageInfo::into_token_usage);
         let message = native_response
             .choices
             .into_iter()
@@ -867,13 +896,7 @@ impl ModelProvider for OpenAiModelProvider {
         }
 
         let native_response: NativeChatResponse = response.json().await?;
-        let usage = native_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-            cache_creation_input_tokens: None,
-            ..Default::default()
-        });
+        let usage = native_response.usage.map(UsageInfo::into_token_usage);
         let message = native_response
             .choices
             .into_iter()
@@ -3733,6 +3756,90 @@ mod tests {
         let usage = resp.usage.unwrap();
         assert_eq!(usage.prompt_tokens, Some(100));
         assert_eq!(usage.completion_tokens, Some(50));
+    }
+
+    #[tokio::test]
+    async fn chat_completions_usage_keeps_reasoning_tokens() {
+        use axum::{Json, Router, routing::post};
+
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async {
+                Json(serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                    "usage": {
+                        "prompt_tokens": 120,
+                        "completion_tokens": 400,
+                        "total_tokens": 520,
+                        "prompt_tokens_details": {"cached_tokens": 45},
+                        "completion_tokens_details": {"reasoning_tokens": 320}
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let provider = OpenAiModelProvider::builder("test")
+            .credential(Some("sk-test"))
+            .base_url(&format!("http://{addr}"))
+            .build();
+        let messages = vec![ChatMessage::user("hello")];
+
+        let chat_usage = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking_level: None,
+                    thinking: None,
+                },
+                "o4-mini",
+                None,
+            )
+            .await
+            .expect("chat should succeed")
+            .usage
+            .expect("usage should propagate");
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {"name": "shell", "description": "run", "parameters": {"type": "object"}}
+        })];
+        let tools_usage = provider
+            .chat_with_tools(&messages, &tools, "o4-mini", None)
+            .await
+            .expect("chat_with_tools should succeed")
+            .usage
+            .expect("usage should propagate");
+        server.abort();
+
+        for usage in [chat_usage, tools_usage] {
+            assert_eq!(usage.input_tokens, Some(120));
+            assert_eq!(usage.output_tokens, Some(400));
+            assert_eq!(usage.cached_input_tokens, Some(45));
+            assert_eq!(usage.reasoning_tokens, Some(320));
+        }
+    }
+
+    #[test]
+    fn native_response_usage_tolerates_missing_or_malformed_completion_details() {
+        for usage in [
+            serde_json::json!({"prompt_tokens": 5, "completion_tokens": 7}),
+            serde_json::json!({"prompt_tokens": 5, "completion_tokens": 7, "completion_tokens_details": null}),
+            serde_json::json!({"prompt_tokens": 5, "completion_tokens": 7, "completion_tokens_details": "n/a"}),
+            serde_json::json!({"prompt_tokens": 5, "completion_tokens": 7, "completion_tokens_details": {}}),
+        ] {
+            let resp: NativeChatResponse = serde_json::from_value(serde_json::json!({
+                "choices": [{"message": {"content": "Hello"}}],
+                "usage": usage
+            }))
+            .unwrap();
+            let usage = resp.usage.unwrap().into_token_usage();
+            assert_eq!(usage.output_tokens, Some(7));
+            assert_eq!(usage.reasoning_tokens, None);
+        }
     }
 
     #[test]

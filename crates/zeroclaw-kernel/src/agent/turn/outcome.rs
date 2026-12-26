@@ -227,6 +227,8 @@ impl SystemPromptFloorExceedsBudget {
 
 #[derive(Debug)]
 pub(crate) struct StreamInterruptedAfterOutput {
+    /// Conservative signal for manual follow-up, never permission to replay.
+    pub(crate) check_tool_effects: bool,
     pub(crate) partial_text: String,
     pub(crate) message: String,
     pub(crate) usage: Option<zeroclaw_providers::traits::TokenUsage>,
@@ -453,6 +455,28 @@ fn terminal_completion_error_message_with_renderer(
     if zeroclaw_providers::model_refusal_from_error(err).is_some() {
         return Some(render("cli-agent-error-provider-refusal", &[]));
     }
+    // The ordinary server/timeout messages invite a retry. Once output
+    // was delivered, repeating the original request could repeat work.
+    // Prefer explicit follow-up guidance while keeping the typed cause,
+    // usage and committed text unchanged. Never grant replay here.
+    if let Some(interrupted) = err
+        .chain()
+        .find_map(|source| source.downcast_ref::<StreamInterruptedAfterOutput>())
+    {
+        use zeroclaw_providers::ReliableProviderTerminalFailureKind as Kind;
+        if matches!(
+            interrupted.cause.kind(),
+            Kind::Connection | Kind::Timeout | Kind::ProviderServer
+        ) {
+            let key =
+                if interrupted.check_tool_effects || interrupted.partial_text.trim().is_empty() {
+                    "turn-interrupted-verify-work"
+                } else {
+                    "turn-interrupted-continue-text"
+                };
+            return Some(render(key, &[]));
+        }
+    }
     if let Some(failure) = err.chain().find_map(|source| {
         source.downcast_ref::<zeroclaw_providers::ReliableProviderTerminalFailure>()
     }) {
@@ -630,6 +654,65 @@ pub fn is_model_switch_requested(err: &anyhow::Error) -> Option<(String, String)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_stream_guidance_preserves_typed_causes_and_omits_payloads() {
+        use zeroclaw_providers::ReliableProviderTerminalFailureKind as Kind;
+        for (kind, tools, text, key) in [
+            (
+                Kind::Timeout,
+                false,
+                "private",
+                "turn-interrupted-continue-text",
+            ),
+            (
+                Kind::Connection,
+                true,
+                "private",
+                "turn-interrupted-verify-work",
+            ),
+            (
+                Kind::ProviderServer,
+                false,
+                "",
+                "turn-interrupted-verify-work",
+            ),
+            (
+                Kind::RateLimited,
+                true,
+                "private",
+                "cli-agent-error-provider-rate-limited",
+            ),
+        ] {
+            let error = anyhow::Error::new(StreamInterruptedAfterOutput {
+                check_tool_effects: tools,
+                partial_text: text.into(),
+                usage: None,
+                message: "private diagnostic".into(),
+                cause: zeroclaw_providers::ReliableProviderTerminalFailure::new(
+                    kind,
+                    None,
+                    "private details".into(),
+                ),
+            })
+            .context("wrapper");
+            let message = terminal_completion_error_message_in_english(&error, None)
+                .expect("interruption should be classified through context");
+            assert_eq!(
+                message,
+                crate::i18n::get_english_cli_string_with_args(key, &[])
+            );
+            assert!(!message.contains("private"));
+            assert_eq!(
+                error
+                    .downcast_ref::<StreamInterruptedAfterOutput>()
+                    .unwrap()
+                    .cause
+                    .kind(),
+                kind
+            );
+        }
+    }
 
     #[test]
     fn context_window_error_preserves_its_typed_cause_and_localized_projection() {

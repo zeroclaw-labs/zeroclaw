@@ -58,6 +58,8 @@ Each agent has its own `Arc<dyn Memory>` instance. The factory (`zeroclaw_memory
 
 SQLite applies category and session filters before returning the full list of matching entries. `zeroclaw memory list` paginates that list by last update, newest first. An export or a batch clear can include matches beyond the first page.
 
+`zeroclaw memory clear` accepts either `--key` (an exact key or unique prefix) or `--category`. Supplying both stops the command before deletion, even with `--yes`. Omitting both selects all entries for a batch clear.
+
 An agent can recall a sibling’s shared notes. When automatic consolidation merges a duplicate update or fact, it chooses a merge target only from the writing agent’s own notes.
 
 Cross-backend cross-agent memory is not supported: the schema validator at config load rejects `read_memory_from` entries that point at a sibling on a different backend. Category grants are exact-match and non-transitive; an unknown category matches no rows.
