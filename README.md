@@ -17,34 +17,33 @@
 
 I want an agent I can run from a shell, point at a model I choose, and give just enough access for the task at hand. **0x1337Claw** is where I adapt [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw) to that setup.
 
-For now, the fork has its own branding and keeps the upstream Rust runtime. My first priorities are provider defaults, the tools available to each agent, and which actions need my approval.
+The [distribution build](branding/README.md) applies my branding to an isolated copy of the committed source. The Rust core, command syntax, workspace format and configuration keys stay compatible with ZeroClaw.
 
 ## Build the fork
 
-Use Rust 1.96 or newer. Build from this checkout to run the fork.
+On Linux, install the [upstream build prerequisites](docs/book/src/setup/linux.md), Node.js 24, Python 3.12+ with venv, Cairo and GNU coreutils. Use a fresh installation directory.
 
 ```sh
 git clone https://github.com/pierelucas/0x1337Claw.git
 cd 0x1337Claw
-cargo build --release
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install -r branding/requirements.txt
+./branding/install.sh
+export PATH="$HOME/.local/opt/0x1337claw:$PATH"
 ```
 
 > [!IMPORTANT]
-> The executable is still called `zeroclaw`. If you already use ZeroClaw, back up `~/.zeroclaw/config.toml` before setup. Both builds use the same default configuration.
+> Both commands use `~/.zeroclaw/config.toml` by default. Back up existing configuration before setup. Use the [fork rebuild instructions](branding/README.md) for updates. The original CLI updater and the dashboard update flow target upstream.
 
-Run the [setup wizard](docs/book/src/getting-started/quickstart.md) and choose a provider, model and risk profile. This example names the agent `assistant`.
-
-```sh
-./target/release/zeroclaw quickstart --agent assistant
-```
-
-Send a first message from the same directory.
+Run the [setup wizard](docs/book/src/getting-started/quickstart.md) to choose a model, provider and risk profile.
 
 ```sh
-./target/release/zeroclaw agent -a assistant -m "Explain the difference between a shell alias and a function."
+0x1337claw quickstart --agent assistant
+0x1337claw agent -a assistant -m "Explain the difference between a shell alias and a function."
 ```
 
-For an interactive session, omit `-m` and the message.
+For an interactive session, omit `-m` and the message. A plain `cargo build` still builds the original ZeroClaw interface.
 
 ## Make it yours
 
@@ -61,7 +60,7 @@ For code changes, use the [architecture map](docs/book/src/contributing/architec
 
 A hosted provider receives the prompts and context sent to it. Review tool permissions and workspace access before letting an agent work with sensitive files.
 
-[SECURITY.md](SECURITY.md) lists upstream reporting channels. Keep vulnerability details out of public issues.
+[SECURITY.md](SECURITY.md) lists upstream reporting channels. The fork has no dedicated private reporting channel yet. Keep vulnerability details out of public issues.
 
 ## Upstream and license
 

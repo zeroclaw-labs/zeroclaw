@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a reproducible defect in ZeroClaw
+description: Report a reproducible defect in 0x1337Claw
 title: "[Bug]: "
 labels:
   - bug
@@ -101,7 +101,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: ZeroClaw version
+      label: 0x1337Claw version
       placeholder: v0.1.0 / commit SHA
     validations:
       required: true

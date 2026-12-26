@@ -10,7 +10,7 @@
 
 ### What this does, simply
 
-Explain the change for someone unfamiliar with this part of ZeroClaw: what it is for, what was missing or wrong, and what this PR changes. Include important limits or unchanged behavior where relevant. Use ordinary language and enough context to tell the story, rather than repeating the technical summary.
+Explain the change for someone unfamiliar with this part of 0x1337Claw: what it is for, what was missing or wrong, and what this PR changes. Include important limits or unchanged behavior where relevant. Use ordinary language and enough context to tell the story, rather than repeating the technical summary.
 
 ## Testing (required)
 
