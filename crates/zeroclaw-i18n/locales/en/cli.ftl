@@ -1352,6 +1352,7 @@ cli-config-secret-set = {$path} is set (encrypted secret — value not displayed
 cli-config-secret-unset = {$path} is not set (encrypted secret)
 cli-config-value-prompt = Enter value for {$path}
 cli-config-updated = {$path} updated.
+cli-config-pre-existing-validation-warning = warning: config still has a pre-existing validation error: {$error}
 cli-config-auth-applied = Authorization change applied to the running daemon.
 cli-config-auth-pending = Saved to config.toml, but the running daemon still enforces the previous authorization policy: {$reason}. It applies at the next daemon reload or restart.
 cli-config-auth-rejected = The running daemon rejected this edit; nothing was saved: {$reason}
