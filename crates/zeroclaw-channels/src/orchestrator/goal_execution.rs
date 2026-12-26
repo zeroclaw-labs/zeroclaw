@@ -43,6 +43,9 @@ use zeroclaw_runtime::{
         ModelProviderGoalUsagePricer, RuntimeGoalDiagnosticTextGuard,
         RuntimeGoalOperationAccountingFactory,
     },
+    security::channel_restriction::{
+        exclude_registered_matches, with_inherited_channel_tool_restriction,
+    },
 };
 
 use super::foreground::{
@@ -1378,19 +1381,6 @@ impl MatrixGoalExecutionLease {
         result
     }
 
-    fn excluded_tools<'a>(
-        context: &'a ChannelRuntimeContext,
-        message: &ChannelMessage,
-    ) -> &'a [String] {
-        if message.channel == "cli"
-            || context.autonomy_level == zeroclaw_config::autonomy::AutonomyLevel::Full
-        {
-            &[]
-        } else {
-            context.non_cli_excluded_tools.as_ref()
-        }
-    }
-
     fn history(&self) -> Result<(Vec<ChatMessage>, bool)> {
         read_goal_canonical_history(self.context.as_ref(), &self.session_key.durable_id())
     }
@@ -1401,8 +1391,9 @@ impl MatrixGoalExecutionLease {
         route: &ChannelRouteSelection,
         thinking: &super::ChannelThinkingResolution,
         turn_context: Option<&str>,
+        host_prompt: &str,
+        excluded_tools: &[String],
     ) -> String {
-        let excluded_tools = Self::excluded_tools(self.context.as_ref(), &self.message);
         let native_tool_specs_present =
             zeroclaw_runtime::agent::loop_::native_tool_specs_present_for_turn(
                 provider,
@@ -1415,7 +1406,7 @@ impl MatrixGoalExecutionLease {
         let callable_protocol_exposed = callable_protocol_exposed_for_channel_turn(
             native_tool_specs_present,
             self.context.agent_cfg.resolved.strict_tool_parsing,
-            self.context.system_prompt.as_str(),
+            host_prompt,
         );
         let target_channel =
             find_channel_for_message(&self.context.channels_by_name, &self.message);
@@ -1424,7 +1415,7 @@ impl MatrixGoalExecutionLease {
             .and_then(|room| room.purpose);
         let base_system_prompt = system_prompt_for_channel_turn(
             self.context.as_ref(),
-            self.context.system_prompt.as_str(),
+            host_prompt,
             true,
             callable_protocol_exposed,
             excluded_tools,
@@ -1436,7 +1427,10 @@ impl MatrixGoalExecutionLease {
             target_channel,
             native_tool_specs_present,
         );
-        if super::send_message_to_peer_tool_available(self.context.as_ref(), &self.message)
+        if !excluded_tools
+            .iter()
+            .any(|name| name == "send_message_to_peer")
+            && super::send_message_to_peer_tool_available(self.context.as_ref(), &self.message)
             && let Some(current_channel_ref) =
                 super::peer_prompt_channel_ref(self.context.as_ref(), &self.message)
         {
@@ -1606,6 +1600,12 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
         operation: &GoalOperationScope,
         turn: GoalParentTurn,
     ) -> Result<GoalParentTurnResult> {
+        let restriction = super::channel_tool_restriction(&self.context, &self.message);
+        let mut excluded_tools =
+            super::channel_turn_excluded_tools(&self.context, &self.message, &restriction);
+        if !restriction.is_empty() {
+            exclude_registered_matches(self.context.tools_registry.as_ref(), &mut excluded_tools);
+        }
         let defaults = runtime_defaults_snapshot(self.context.as_ref());
         // Goal has no lawful user row for ordinary channel turn context, so
         // place it above the Goal framing and reuse it for in-turn switches.
@@ -1613,6 +1613,11 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
             super::build_channel_turn_context_preamble(
                 &self.message,
                 find_channel_for_message(&self.context.channels_by_name, &self.message),
+                if restriction.is_empty() {
+                    &[]
+                } else {
+                    &excluded_tools
+                },
             )
         });
         let history_key = self.session_key.durable_id();
@@ -1643,6 +1648,15 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
             let foreground_handle =
                 matrix_goal_control_plane(self.context.as_ref(), &self.session_key.durable_id())
                     .context("Matrix Goal foreground control plane is unavailable")?;
+            let host_prompt = if restriction.is_empty() {
+                Arc::clone(&self.context.system_prompt)
+            } else {
+                Arc::new(super::render_restricted_goal_host_prompt(
+                    &self.context,
+                    &restriction,
+                    &excluded_tools,
+                )?)
+            };
             let resolved_agent = defaults
                 .config
                 .resolved_agent_config(&self.context.agent_alias);
@@ -1685,6 +1699,8 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                 &route,
                 &thinking,
                 turn_context.as_deref(),
+                host_prompt.as_str(),
+                &excluded_tools,
             );
             let history = match turn.kind {
                 GoalParentTurnKind::Start | GoalParentTurnKind::Resume => {
@@ -1706,26 +1722,33 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
             );
             let channel = find_channel_for_message(&self.context.channels_by_name, &self.message)
                 .context("Matrix Goal channel is no longer available")?;
-            Ok::<_, anyhow::Error>((foreground_handle, provider, history, Arc::clone(channel)))
+            Ok::<_, anyhow::Error>((
+                foreground_handle,
+                provider,
+                history,
+                Arc::clone(channel),
+                host_prompt,
+            ))
         }
         .await;
-        let (foreground_handle, mut provider, mut history, prepared_channel) = match preparation {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                if let Some(channel) =
-                    find_channel_for_message(&self.context.channels_by_name, &self.message)
-                {
-                    publish_matrix_goal_core_error(
-                        self.context.as_ref(),
-                        channel.as_ref(),
-                        &self.message,
-                        &error,
-                    )
-                    .await;
+        let (foreground_handle, mut provider, mut history, prepared_channel, host_prompt) =
+            match preparation {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    if let Some(channel) =
+                        find_channel_for_message(&self.context.channels_by_name, &self.message)
+                    {
+                        publish_matrix_goal_core_error(
+                            self.context.as_ref(),
+                            channel.as_ref(),
+                            &self.message,
+                            &error,
+                        )
+                        .await;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
+            };
         let channel = &prepared_channel;
         let draft_stream = start_matrix_goal_draft_stream(
             self.context.as_ref(),
@@ -1867,6 +1890,8 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
             parent_token.clone(),
             parent_deadline,
         );
+        let inherited_restriction =
+            (!restriction.is_empty()).then(|| Arc::<[String]>::from(restriction));
         let scoped_turn = super::scope_provider_fallback(scope_session_key(
             Some(history_key.clone()),
             async {
@@ -1884,7 +1909,7 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                                     notify_observer.as_ref(),
                                     &approval_manager,
                                     &loop_knobs,
-                                    Self::excluded_tools(self.context.as_ref(), &self.message),
+                                    &excluded_tools,
                                     thinking.effective_temperature,
                                 ),
                                 history: &mut history,
@@ -1940,6 +1965,10 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                         );
                         let tool_loop = zeroclaw_runtime::tools::TURN_ROUTING
                             .scope(Some(Arc::clone(&turn_routing)), tool_loop);
+                        let tool_loop = with_inherited_channel_tool_restriction(
+                            inherited_restriction.clone(),
+                            tool_loop,
+                        );
                         let tool_loop = zeroclaw_runtime::agent::thinking::scope_native_thinking(
                             &thinking.params,
                             tool_loop,
@@ -2069,6 +2098,8 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                                     &route,
                                     &thinking,
                                     turn_context.as_deref(),
+                                    host_prompt.as_str(),
+                                    &excluded_tools,
                                 );
                                 history[0] =
                                     input.recompose_goal_system_row_for_switch(&base, &history[0]);
@@ -7094,7 +7125,14 @@ mod tests {
                 snapshot.defaults.temperature,
             );
             // Capture the pre-P5h ordinary base, independent of the selected key.
-            let base = lease.base_system_prompt(provider.as_ref(), &route, &thinking, None);
+            let base = lease.base_system_prompt(
+                provider.as_ref(),
+                &route,
+                &thinking,
+                None,
+                lease.context.system_prompt.as_str(),
+                &[],
+            );
             omit_rows.push(
                 goal_parent_turn_input(&turn)
                     .compose_goal_system_row(&base)
@@ -7103,6 +7141,7 @@ mod tests {
             contexts.push(super::super::build_channel_turn_context_preamble(
                 &lease.message,
                 find_channel_for_message(&lease.context.channels_by_name, &lease.message),
+                &[],
             ));
             let result = lease.run_parent_turn(&operation, turn).await.unwrap();
             let candidate = result.candidate().to_owned();
@@ -9592,6 +9631,7 @@ mod tests {
 
     async fn matrix_peer_map_requests(
         autonomy: zeroclaw_config::autonomy::AutonomyLevel,
+        h6_exclusions: Option<&[&str]>,
     ) -> (String, String, String) {
         let mut requests = Vec::new();
         let mut expected_map = None;
@@ -9613,6 +9653,17 @@ mod tests {
             let mut config = ctx.prompt_config.as_ref().clone();
             config.data_dir = tmp.path().join("data");
             config.config_path = tmp.path().join("config.toml");
+            if let Some(excluded) = h6_exclusions {
+                config.goal.include_channel_turn_context = true;
+                config.channels.matrix.insert(
+                    "default".into(),
+                    zeroclaw_config::schema::MatrixConfig {
+                        excluded_tools: excluded.iter().map(|name| (*name).into()).collect(),
+                        ..Default::default()
+                    },
+                );
+                ctx.workspace_dir = Arc::new(tmp.path().to_owned());
+            }
             config.risk_profiles.insert(
                 "fixture-peer-policy".into(),
                 zeroclaw_config::schema::RiskProfileConfig {
@@ -9664,6 +9715,9 @@ mod tests {
                     ),
                 ]),
             );
+            if h6_exclusions.is_some() {
+                seed_matrix_h6_startup_prompt(ctx, true);
+            }
             let message = ChannelMessage::new(
                 "peer-event",
                 "user",
@@ -9734,7 +9788,7 @@ mod tests {
     #[tokio::test]
     async fn matrix_goal_peer_map_matches_the_ordinary_prompt() {
         let (ordinary, goal, peer_map) =
-            matrix_peer_map_requests(zeroclaw_config::autonomy::AutonomyLevel::Full).await;
+            matrix_peer_map_requests(zeroclaw_config::autonomy::AutonomyLevel::Full, None).await;
         assert_eq!(ordinary.matches(&peer_map).count(), 1);
         assert_eq!(goal.matches(&peer_map).count(), 1);
         assert!(goal.find(&peer_map).unwrap() < goal.find("bounded repair").unwrap());
@@ -9743,9 +9797,32 @@ mod tests {
     #[tokio::test]
     async fn matrix_goal_peer_map_exclusion_matches_ordinary_supervised_policy() {
         let (ordinary, goal, peer_map) =
-            matrix_peer_map_requests(zeroclaw_config::autonomy::AutonomyLevel::Supervised).await;
+            matrix_peer_map_requests(zeroclaw_config::autonomy::AutonomyLevel::Supervised, None)
+                .await;
         assert!(!ordinary.contains(&peer_map));
         assert!(!goal.contains(&peer_map));
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_restriction_filters_generated_hints() {
+        use zeroclaw_config::autonomy::AutonomyLevel::Full;
+
+        for excluded in [&[][..], &["send_message_to_peer", "cron_add", "reaction"]] {
+            let allowed = excluded.is_empty();
+            let (_, goal, peer_map) = matrix_peer_map_requests(Full, Some(excluded)).await;
+            assert!(goal.contains("[turn-context]"));
+            assert_eq!(goal.contains(&peer_map), allowed, "generated peer map");
+            assert_eq!(
+                goal.contains("via cron_add for this conversation"),
+                allowed,
+                "generated scheduling hint"
+            );
+            assert_eq!(
+                goal.contains("the `reaction` tool"),
+                allowed,
+                "generated reaction hint"
+            );
+        }
     }
 
     type GoalSenderBudgetObservations = Arc<Mutex<Vec<(Option<String>, bool)>>>;
@@ -10871,21 +10948,33 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_goal_model_switch_reuses_ordinary_route_and_tool_continuation() {
-        assert_matrix_switch_continuation(true, false, true).await;
-        assert_matrix_switch_continuation(true, false, false).await;
+        assert_matrix_switch_continuation(true, false, true, false).await;
+        assert_matrix_switch_continuation(true, false, false, false).await;
     }
 
     #[tokio::test]
     async fn matrix_goal_model_switch_recall_native_remains_turn_local() {
-        assert_matrix_switch_continuation(true, true, true).await;
+        assert_matrix_switch_continuation(true, true, true, false).await;
     }
 
     #[tokio::test]
     async fn matrix_goal_model_switch_recall_xml_moves_only_between_attempts() {
-        assert_matrix_switch_continuation(false, true, true).await;
+        assert_matrix_switch_continuation(false, true, true, false).await;
     }
 
-    async fn assert_matrix_switch_continuation(native: bool, recall: bool, automatic: bool) {
+    #[tokio::test]
+    async fn matrix_goal_restriction_survives_model_switch() {
+        for native in [false, true] {
+            assert_matrix_switch_continuation(native, true, true, true).await;
+        }
+    }
+
+    async fn assert_matrix_switch_continuation(
+        native: bool,
+        recall: bool,
+        automatic: bool,
+        restricted_goal: bool,
+    ) {
         use wiremock::{Mock, MockServer, Respond, ResponseTemplate, matchers::method};
 
         struct TargetReply {
@@ -10966,28 +11055,52 @@ mod tests {
             target.model = Some("target-model".into());
             target.live_pricing = false;
             target.thinking_passthrough = true;
-            let risk = zeroclaw_config::schema::RiskProfileConfig {
+            let mut risk = zeroclaw_config::schema::RiskProfileConfig {
                 auto_approve: vec!["echo".into(), "model_switch".into()],
                 ..Default::default()
             };
+            if goal && restricted_goal {
+                risk.level = zeroclaw_config::autonomy::AutonomyLevel::Full;
+                ctx.autonomy_level = risk.level;
+                ctx.workspace_dir = Arc::new(tmp.path().to_owned());
+                config.channels.matrix.insert(
+                    "default".into(),
+                    zeroclaw_config::schema::MatrixConfig {
+                        excluded_tools: vec!["shell".into()],
+                        ..Default::default()
+                    },
+                );
+            }
             config
                 .risk_profiles
                 .insert("switch-fixture".into(), risk.clone());
             config.agents.get_mut("test").unwrap().risk_profile = "switch-fixture".into();
             ctx.agent_cfg = Arc::new(config.agents["test"].clone());
+            let mut tools: Vec<Box<dyn zeroclaw_api::tool::Tool>> = vec![
+                Box::new(zeroclaw_runtime::tools::ModelSwitchTool::new(
+                    ctx.security.clone(),
+                    Arc::new(config.clone()),
+                )),
+                Box::new(GoalPolicyCountingTool(tool_calls.clone())),
+            ];
+            if goal && restricted_goal {
+                tools.extend(H6_TOOLS.into_iter().map(|metadata| {
+                    Box::new(MatrixH6Tool {
+                        metadata,
+                        calls: Arc::new(Default::default()),
+                    }) as Box<dyn zeroclaw_api::tool::Tool>
+                }));
+            }
             ctx.tools_registry = Arc::new(
-                zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
-                    Box::new(zeroclaw_runtime::tools::ModelSwitchTool::new(
-                        ctx.security.clone(),
-                        Arc::new(config.clone()),
-                    )),
-                    Box::new(GoalPolicyCountingTool(tool_calls.clone())),
-                ]),
+                zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(tools),
             );
             ctx.prompt_config = Arc::new(config.clone());
             ctx.live_config = zeroclaw_config::live::LiveConfig::new(config).handle();
             ctx.approval_manager =
                 Arc::new(zeroclaw_runtime::approval::ApprovalManager::for_non_interactive(&risk));
+            if goal && restricted_goal {
+                seed_matrix_h6_startup_prompt(ctx, native);
+            }
             let message =
                 ChannelMessage::new("switch-event", "user", "room", "finish", "matrix", 1);
             let key = super::super::conversation_history_key(&message);
@@ -11335,6 +11448,39 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
         let rows = body["messages"].as_array().unwrap();
         assert_eq!(rows.iter().filter(|row| row["role"] == "system").count(), 1);
+        if restricted_goal {
+            let system = rows[0]["content"].as_str().unwrap();
+            let auth = matrix_h6_section(system, "## Tool Authorization\n").unwrap();
+            assert!(auth.contains("registered under Full autonomy: file_write."));
+            assert!(!auth.contains("run a shell command"));
+            if native {
+                let specs = body["tools"].as_array().unwrap();
+                assert!(!specs.iter().any(|spec| spec["function"]["name"] == "shell"
+                    || spec["function"]["name"] == "h6_shell_skill"));
+                assert!(
+                    specs
+                        .iter()
+                        .any(|spec| spec["function"]["name"] == "file_write"
+                            && spec["function"]["parameters"]["properties"]["h6_write_args"]["type"]
+                                == "string")
+                );
+            } else {
+                for marker in [
+                    "**shell**:",
+                    "**h6_shell_skill**:",
+                    "H6 excluded probe",
+                    "H6 wrapper probe",
+                    "h6_shell_args",
+                    "h6_wrapper_args",
+                ] {
+                    assert!(
+                        !system.contains(marker),
+                        "switched request still offers {marker}"
+                    );
+                }
+                assert!(system.contains("**file_write**:") && system.contains("h6_write_args"));
+            }
+        }
         assert!(
             rows[0]["content"]
                 .as_str()
@@ -11660,6 +11806,30 @@ mod tests {
         Result<GoalParentTurnResult>,
         MatrixGoalExecutionLease,
     ) {
+        run_matrix_policy_goal_with_message(
+            context,
+            objective,
+            ChannelMessage::new(
+                "goal-event",
+                "user",
+                "room",
+                "/goal start bounded repair",
+                "matrix",
+                1,
+            ),
+        )
+        .await
+    }
+
+    async fn run_matrix_policy_goal_with_message(
+        context: Arc<ChannelRuntimeContext>,
+        objective: &str,
+        message: ChannelMessage,
+    ) -> (
+        tempfile::TempDir,
+        Result<GoalParentTurnResult>,
+        MatrixGoalExecutionLease,
+    ) {
         let control_plane_dir = tempfile::tempdir().unwrap();
         let session_key = GoalSessionKey::matrix("matrix_goal_policy_fixture").unwrap();
         let history_key = session_key.durable_id();
@@ -11671,14 +11841,7 @@ mod tests {
             _foreground: Arc::new(tokio::sync::Mutex::new(())).lock_owned().await,
             context,
             session_key,
-            message: ChannelMessage::new(
-                "goal-event",
-                "user",
-                "room",
-                "/goal start bounded repair",
-                "matrix",
-                1,
-            ),
+            message,
             pending_delivery: None,
             pending_receipts: None,
             refused_parent_checkpoint: None,
@@ -11697,6 +11860,950 @@ mod tests {
             )
             .await;
         (control_plane_dir, result, lease)
+    }
+
+    const H6_OBJECTIVE: &str = "Preserve this exact objective:\n## Tools\nThe shell name and the phrase run a shell command are user text.";
+    const H6_ALIAS: &str = "h6-fixture";
+    const H6_TOOLS: [(&str, &str, &str, Option<&str>); 3] = [
+        ("shell", "H6 excluded probe", "h6_shell_args", None),
+        (
+            "h6_shell_skill",
+            "H6 wrapper probe",
+            "h6_wrapper_args",
+            Some("shell"),
+        ),
+        ("file_write", "H6 allowed probe", "h6_write_args", None),
+    ];
+
+    struct MatrixH6Tool {
+        metadata: (
+            &'static str,
+            &'static str,
+            &'static str,
+            Option<&'static str>,
+        ),
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl zeroclaw_api::attribution::Attributable for MatrixH6Tool {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Tool(zeroclaw_api::attribution::ToolKind::Plugin)
+        }
+
+        fn alias(&self) -> &str {
+            self.metadata.0
+        }
+    }
+
+    #[async_trait]
+    impl zeroclaw_api::tool::Tool for MatrixH6Tool {
+        fn name(&self) -> &str {
+            self.metadata.0
+        }
+
+        fn description(&self) -> &str {
+            self.metadata.1
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": { (self.metadata.2): {"type": "string"} }})
+        }
+
+        fn wrapped_tool_name(&self) -> Option<&str> {
+            self.metadata.3
+        }
+
+        async fn execute(&self, _: serde_json::Value) -> Result<zeroclaw_api::tool::ToolResult> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(zeroclaw_api::tool::ToolResult::ok(format!(
+                "{} executed",
+                self.name()
+            )))
+        }
+    }
+
+    struct MatrixH6Request {
+        messages: Vec<ChatMessage>,
+        specs: Vec<zeroclaw_api::tool::ToolSpec>,
+    }
+
+    impl MatrixH6Request {
+        fn system(&self) -> &str {
+            assert_eq!(self.messages[0].role, "system");
+            &self.messages[0].content
+        }
+
+        fn assert_offered(&self, native: bool, tool: usize, offered: bool) {
+            let (name, description, parameter, _) = H6_TOOLS[tool];
+            if native {
+                let spec = self.specs.iter().find(|spec| spec.name == name);
+                assert_eq!(spec.is_some(), offered, "native spec for {name}");
+                if let Some(spec) = spec {
+                    assert_eq!(spec.description, description);
+                    assert_eq!(spec.parameters["properties"][parameter]["type"], "string");
+                }
+            } else {
+                assert!(self.specs.is_empty());
+                let system = self.system();
+                assert_eq!(
+                    system.contains(&format!("**{name}**:")),
+                    offered,
+                    "text list entry for {name}"
+                );
+                assert_eq!(
+                    system.contains(description),
+                    offered,
+                    "text description for {name}"
+                );
+                assert_eq!(
+                    system.contains(parameter),
+                    offered,
+                    "text parameter schema for {name}"
+                );
+            }
+        }
+    }
+
+    struct MatrixH6Provider {
+        native: bool,
+        calls: &'static [&'static str],
+        requests: Mutex<Vec<MatrixH6Request>>,
+    }
+
+    impl zeroclaw_api::attribution::Attributable for MatrixH6Provider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "matrix-h6-fixture"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for MatrixH6Provider {
+        fn supports_native_tools(&self) -> bool {
+            self.native
+        }
+
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> Result<String> {
+            bail!("fixture requires the real request boundary")
+        }
+
+        async fn chat(
+            &self,
+            request: ChatRequest<'_>,
+            _: &str,
+            _: Option<f64>,
+        ) -> Result<zeroclaw_providers::ChatResponse> {
+            if let Some(response) = matrix_fixture_reply_intent(&request) {
+                return Ok(response);
+            }
+            let mut requests = self.requests.lock().unwrap();
+            let index = requests.len();
+            requests.push(MatrixH6Request {
+                messages: request.messages.to_vec(),
+                specs: request.tools.unwrap_or_default().to_vec(),
+            });
+            let mut response = zeroclaw_providers::ChatResponse {
+                text: None,
+                tool_calls: Vec::new(),
+                usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                    input_tokens: Some(10 + index as u64),
+                    output_tokens: Some(2),
+                    ..Default::default()
+                }),
+                reasoning_content: None,
+            };
+            match self.calls.get(index) {
+                Some(name) if self.native => response.tool_calls.push(zeroclaw_providers::ToolCall {
+                    id: format!("h6-call-{index}"),
+                    name: (*name).into(),
+                    arguments: if *name == "spawn_subagent" {
+                        serde_json::json!({"prompt": "Run the H6 fixture child", "model_hint": "h6-child"}).to_string()
+                    } else {
+                        "{}".into()
+                    },
+                    extra_content: None,
+                }),
+                Some(name) => response.text = Some(format!(r#"<tool_call>{{"name":"{name}","arguments":{{}}}}</tool_call>"#)),
+                None => response.text = Some("H6 candidate".into()),
+            }
+            Ok(response)
+        }
+    }
+
+    struct MatrixH6Fixture {
+        context: Arc<ChannelRuntimeContext>,
+        provider: Arc<MatrixH6Provider>,
+        live: zeroclaw_config::live::LiveConfig,
+        calls: [Arc<std::sync::atomic::AtomicUsize>; H6_TOOLS.len()],
+    }
+
+    fn matrix_h6_context(
+        path: &std::path::Path,
+        native: bool,
+        calls: &'static [&'static str],
+        excluded: &[&str],
+    ) -> MatrixH6Fixture {
+        let provider = Arc::new(MatrixH6Provider {
+            native,
+            calls,
+            requests: Mutex::new(Vec::new()),
+        });
+        let channel = Arc::new(MatrixGoalErrorRecordingChannel::default());
+        let backend =
+            Arc::new(zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(path).unwrap());
+        let counters: [_; H6_TOOLS.len()] =
+            std::array::from_fn(|_| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let mut context = matrix_policy_context(
+            backend,
+            channel.clone(),
+            provider.clone(),
+            counters[0].clone(),
+        );
+        let ctx = Arc::get_mut(&mut context).unwrap();
+        ctx.channels_by_name = Arc::new(
+            [(format!("matrix.{H6_ALIAS}"), channel as Arc<dyn Channel>)]
+                .into_iter()
+                .collect(),
+        );
+        let mut config = ctx.prompt_config.as_ref().clone();
+        config.data_dir = path.join("data");
+        config.config_path = path.join("config.toml");
+        config.agents.get_mut("test").unwrap().channels = vec![format!("matrix.{H6_ALIAS}").into()];
+        config.channels.matrix.insert(
+            H6_ALIAS.into(),
+            zeroclaw_config::schema::MatrixConfig {
+                excluded_tools: excluded.iter().map(|tool| (*tool).into()).collect(),
+                ..Default::default()
+            },
+        );
+        config
+            .runtime_profiles
+            .get_mut("test")
+            .unwrap()
+            .strict_tool_parsing = false;
+        let risk = config.risk_profiles.get_mut("policy-fixture").unwrap();
+        let autonomy = zeroclaw_config::autonomy::AutonomyLevel::Full;
+        risk.level = autonomy;
+        risk.auto_approve = H6_TOOLS.iter().map(|(name, ..)| (*name).into()).collect();
+        ctx.approval_manager =
+            Arc::new(zeroclaw_runtime::approval::ApprovalManager::for_non_interactive(risk));
+        ctx.autonomy_level = autonomy;
+        ctx.workspace_dir = Arc::new(path.to_owned());
+        ctx.provider_runtime_options.native_tools = Some(native);
+        ctx.tools_registry = Arc::new(
+            zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                H6_TOOLS
+                    .into_iter()
+                    .zip(&counters)
+                    .map(|(metadata, calls)| {
+                        Box::new(MatrixH6Tool {
+                            metadata,
+                            calls: calls.clone(),
+                        }) as Box<dyn zeroclaw_api::tool::Tool>
+                    })
+                    .collect(),
+            ),
+        );
+        ctx.agent_cfg = Arc::new(config.resolved_agent_config("test").unwrap());
+        ctx.prompt_config = Arc::new(config.clone());
+        let live = zeroclaw_config::live::LiveConfig::new(config);
+        ctx.live_config = live.handle();
+        seed_matrix_h6_startup_prompt(ctx, native);
+        MatrixH6Fixture {
+            context,
+            provider,
+            live,
+            calls: counters,
+        }
+    }
+
+    fn seed_matrix_h6_startup_prompt(ctx: &mut ChannelRuntimeContext, native: bool) {
+        let tools = ctx.tools_registry.as_ref();
+        let descs = tools
+            .iter()
+            .map(|tool| (tool.name(), tool.description()))
+            .collect::<Vec<_>>();
+        let names = tools.iter().map(|tool| tool.name()).collect::<HashSet<_>>();
+        let mut prompt = zeroclaw_runtime::agent::system_prompt::build_system_prompt_with_mode_and_effective_tools(
+            ctx.workspace_dir.as_path(),
+            ctx.model.as_str(),
+            &descs,
+            |name| names.contains(name),
+            &[],
+            Some(&ctx.agent_cfg.identity),
+            None,
+            ctx.prompt_config.risk_profile_for_agent("test"),
+            native,
+            ctx.prompt_config.effective_skills_prompt_mode("test"),
+            false,
+            ctx.agent_cfg.resolved.max_system_prompt_chars,
+            true,
+            ctx.show_tool_calls,
+            None,
+        );
+        if !native {
+            prompt.push_str(&super::super::build_channel_text_tool_instructions(
+                tools, &names,
+            ));
+        }
+        ctx.system_prompt = Arc::new(prompt);
+        ctx.goal_prompt_inputs = Some(Arc::new(super::super::ChannelGoalPromptInputs {
+            tool_search: None,
+            pinned_section: String::new(),
+            shell_profile: None,
+        }));
+    }
+
+    fn matrix_h6_message() -> ChannelMessage {
+        let mut message = ChannelMessage::new(
+            "h6-event",
+            "@fixture:example.invalid",
+            "!fixture:example.invalid",
+            "/goal start h6",
+            "matrix",
+            1,
+        );
+        message.channel_alias = Some(H6_ALIAS.into());
+        message
+    }
+
+    async fn run_matrix_h6_goal(
+        context: Arc<ChannelRuntimeContext>,
+    ) -> Result<GoalParentTurnResult> {
+        let (_control_plane_dir, result, _) =
+            run_matrix_policy_goal_with_message(context, H6_OBJECTIVE, matrix_h6_message()).await;
+        result
+    }
+
+    fn matrix_h6_section<'a>(system: &'a str, heading: &str) -> Option<&'a str> {
+        let (_, body) = system.split_once(heading)?;
+        Some(
+            body.split_once("\n## ")
+                .map_or(body, |(section, _)| section),
+        )
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_restricted_text_prompt_omits_excluded_tools() {
+        for exclusion in ["shell", " SHELL "] {
+            let tmp = tempfile::tempdir().unwrap();
+            let fixture = matrix_h6_context(tmp.path(), false, &[], &[exclusion]);
+            assert_eq!(
+                run_matrix_h6_goal(fixture.context)
+                    .await
+                    .unwrap()
+                    .candidate(),
+                "H6 candidate"
+            );
+            let requests = fixture.provider.requests.lock().unwrap();
+            let [first] = requests.as_slice() else {
+                panic!("expected one parent request");
+            };
+            first.assert_offered(false, 0, false);
+            first.assert_offered(false, 1, false);
+            first.assert_offered(false, 2, true);
+            assert!(first.system().contains(H6_OBJECTIVE));
+        }
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_unrestricted_prompt_is_unchanged() {
+        use std::sync::atomic::Ordering;
+
+        for native in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let fixture = matrix_h6_context(tmp.path(), native, &["shell", "file_write"], &[]);
+            let startup = fixture.context.system_prompt.clone();
+            assert_eq!(
+                run_matrix_h6_goal(fixture.context)
+                    .await
+                    .unwrap()
+                    .candidate(),
+                "H6 candidate"
+            );
+            let requests = fixture.provider.requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            for (tool, count) in [1, 0, 1].into_iter().enumerate() {
+                requests[0].assert_offered(native, tool, true);
+                assert_eq!(fixture.calls[tool].load(Ordering::SeqCst), count);
+            }
+            const AUTH: &str = "## Tool Authorization\n";
+            assert_eq!(
+                matrix_h6_section(requests[0].system(), AUTH),
+                matrix_h6_section(startup.as_str(), AUTH)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_restricted_native_prompt_and_specs_agree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture = matrix_h6_context(tmp.path(), true, &[], &["shell"]);
+        assert_eq!(
+            run_matrix_h6_goal(fixture.context)
+                .await
+                .unwrap()
+                .candidate(),
+            "H6 candidate"
+        );
+        let requests = fixture.provider.requests.lock().unwrap();
+        let [first] = requests.as_slice() else {
+            panic!("expected one parent request");
+        };
+        first.assert_offered(true, 0, false);
+        first.assert_offered(true, 1, false);
+        first.assert_offered(true, 2, true);
+        let auth = matrix_h6_section(first.system(), "## Tool Authorization\n").unwrap();
+        assert!(auth.contains("registered under Full autonomy: file_write."));
+        assert!(!auth.contains("run a shell command"));
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_missing_prompt_inputs_fail_before_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut fixture = matrix_h6_context(tmp.path(), false, &[], &["shell"]);
+        Arc::get_mut(&mut fixture.context)
+            .unwrap()
+            .goal_prompt_inputs = None;
+        let result = run_matrix_h6_goal(fixture.context).await;
+        assert!(
+            result.is_err(),
+            "a restricted turn without startup prompt inputs must fail closed"
+        );
+        assert!(fixture.provider.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_restriction_follows_live_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture = matrix_h6_context(tmp.path(), false, &[], &[]);
+        let (_control, initial, mut lease) =
+            run_matrix_policy_goal_with_message(fixture.context, H6_OBJECTIVE, matrix_h6_message())
+                .await;
+        let mut previous = initial.unwrap();
+        assert_eq!(previous.candidate(), "H6 candidate");
+        {
+            let requests = fixture.provider.requests.lock().unwrap();
+            for tool in 0..H6_TOOLS.len() {
+                requests[0].assert_offered(false, tool, true);
+            }
+        }
+        for excluded in [vec!["shell".to_owned()], vec![]] {
+            let restricted = !excluded.is_empty();
+            let mut config = fixture.live.snapshot();
+            config
+                .channels
+                .matrix
+                .get_mut(H6_ALIAS)
+                .unwrap()
+                .excluded_tools = excluded;
+            fixture
+                .live
+                .publish(fixture.live.next_revision().unwrap(), config)
+                .unwrap();
+            lease.discard_parent_delivery().await;
+            let mut history = previous.working_history().to_vec();
+            history.push(zeroclaw_goal::control::goal_verifier_feedback_message(
+                "Finish the remaining fixture checks.",
+            ));
+            let operation = GoalOperationScope::new(
+                GoalExecutionScope::new("goal-policy-fixture", lease.session_key.durable_id(), 1)
+                    .unwrap(),
+            );
+            previous = lease
+                .run_parent_turn(
+                    &operation,
+                    GoalParentTurn {
+                        kind: GoalParentTurnKind::Continue,
+                        objective: H6_OBJECTIVE.into(),
+                        working_history: history,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(previous.candidate(), "H6 candidate");
+            let requests = fixture.provider.requests.lock().unwrap();
+            let latest = requests.last().unwrap();
+            latest.assert_offered(false, 0, !restricted);
+            latest.assert_offered(false, 1, !restricted);
+            latest.assert_offered(false, 2, true);
+        }
+        assert_eq!(fixture.provider.requests.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_restricted_full_autonomy_wording() {
+        const AUTH: &str = "## Tool Authorization\n";
+        for native in [false, true] {
+            for excluded in [
+                &[][..],
+                &[" SHELL "],
+                &["file_write"],
+                &["shell", "file_write"],
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let fixture = matrix_h6_context(tmp.path(), native, &[], excluded);
+                let startup = fixture.context.system_prompt.clone();
+                assert_eq!(
+                    run_matrix_h6_goal(fixture.context)
+                        .await
+                        .unwrap()
+                        .candidate(),
+                    "H6 candidate"
+                );
+                let requests = fixture.provider.requests.lock().unwrap();
+                let [first] = requests.as_slice() else {
+                    panic!("expected one parent request");
+                };
+                assert!(first.system().contains(H6_OBJECTIVE));
+                let authorization = matrix_h6_section(first.system(), AUTH);
+                match excluded {
+                    [] => assert_eq!(authorization, matrix_h6_section(startup.as_str(), AUTH)),
+                    [" SHELL "] => {
+                        let section = authorization.unwrap();
+                        assert!(section.contains("registered under Full autonomy: file_write."));
+                        assert!(section.contains(
+                            "asks you to write or edit a file, or otherwise act through these tools"
+                        ));
+                        assert!(!section.contains("run a shell command"));
+                        assert!(!section.contains("shell or file-write tooling"));
+                    }
+                    ["file_write"] => {
+                        let section = authorization.unwrap();
+                        assert!(section.contains("registered under Full autonomy: shell."));
+                        assert!(section.contains("asks you to run a shell command, edit a file, or otherwise act through these tools"));
+                        assert!(!section.contains("write or edit a file"));
+                        assert!(!section.contains("file-write tooling"));
+                    }
+                    _ => assert!(authorization.is_none()),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_restricted_truncation_does_not_instruct_file_read() {
+        use zeroclaw_runtime::agent::system_prompt::BOOTSTRAP_MAX_CHARS;
+
+        for restricted in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(
+                tmp.path().join("AGENTS.md"),
+                format!(
+                    "H6 workspace instructions\n{}\nH6 omitted tail",
+                    "x".repeat(BOOTSTRAP_MAX_CHARS)
+                ),
+            )
+            .unwrap();
+            let mut fixture = matrix_h6_context(
+                tmp.path(),
+                false,
+                &[],
+                if restricted { &["file_read"] } else { &[] },
+            );
+            // Raise the total cap so the file's own marker reaches the model.
+            let ctx = Arc::get_mut(&mut fixture.context).unwrap();
+            Arc::make_mut(&mut ctx.agent_cfg)
+                .resolved
+                .max_system_prompt_chars = BOOTSTRAP_MAX_CHARS * 2;
+            seed_matrix_h6_startup_prompt(ctx, false);
+            assert_eq!(
+                run_matrix_h6_goal(fixture.context)
+                    .await
+                    .unwrap()
+                    .candidate(),
+                "H6 candidate"
+            );
+            let requests = fixture.provider.requests.lock().unwrap();
+            let system = requests[0].system();
+            assert!(system.contains("H6 workspace instructions"));
+            assert!(!system.contains("H6 omitted tail"));
+            assert!(system.contains("The rest of this file is not loaded"));
+            assert_eq!(
+                system.contains("do NOT re-read them with file_read"),
+                !restricted
+            );
+            assert_eq!(
+                system.contains("read `AGENTS.md` with file_read"),
+                !restricted
+            );
+        }
+    }
+
+    async fn run_matrix_h6_supervised(
+        mut context: Arc<ChannelRuntimeContext>,
+        path: &std::path::Path,
+    ) -> String {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use zeroclaw_commands::goal::{GoalBudgetSelection, GoalCommand};
+        use zeroclaw_runtime::control_plane::TaskStatus;
+
+        let verifier = MockServer::start().await;
+        let verdict = serde_json::json!({"decision": "complete", "reason": "fixture complete", "blockers": []});
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {"role": "assistant", "content": verdict.to_string()},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 80, "completion_tokens": 3, "total_tokens": 83}
+            })))
+            .expect(1)
+            .mount(&verifier)
+            .await;
+        let mut config = fixture_goal_config(&context);
+        config.goal.verifier.model_provider = "openai.h6-verifier".into();
+        config.goal.verifier.model = Some("h6-verifier".into());
+        let profile = config
+            .providers
+            .models
+            .ensure("openai", "h6-verifier")
+            .unwrap();
+        profile.kind = Some("openai-compatible".into());
+        profile.api_key = Some("synthetic-key".into());
+        profile.uri = Some(verifier.uri());
+        profile.model = Some("h6-verifier".into());
+        profile.wire_api = Some(zeroclaw_config::schema::WireApi::ChatCompletions);
+        profile.live_pricing = false;
+        config.reliability.provider_retries = 0;
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let ctx = Arc::get_mut(&mut context).unwrap();
+        ctx.prompt_config = Arc::new(config.clone());
+        ctx.live_config = live.handle();
+
+        let message = matrix_h6_message();
+        let raw_mxid = message.sender.clone();
+        let key = super::super::conversation_history_key(&message);
+        let route = format!("matrix.{H6_ALIAS}:{}", message.reply_target);
+        let control = install_matrix_test_control_plane(&context, &path.join("control"), &key);
+        let store = control.goal_store().unwrap();
+        let command = goal_command_lock(&context.persist_locks, &key)
+            .lock_owned()
+            .await;
+        let driver = Arc::new(
+            MatrixGoalSessionDriver::new(
+                context,
+                key.clone(),
+                raw_mxid.clone(),
+                route.clone(),
+                message,
+                command,
+            )
+            .unwrap(),
+        );
+        let ingress = GoalIngressContext::trusted(
+            driver.session_key.clone(),
+            "test",
+            route,
+            GoalIngressPrincipal::Matrix { raw_mxid },
+        )
+        .unwrap();
+        let settings = GoalHostSettings::from_config(&config, 1, control.boot_id.clone()).unwrap();
+        let source =
+            GoalHostSettingsSource::new(live.handle(), 1, control.boot_id.clone()).unwrap();
+        let accounting = Arc::new(
+            RuntimeGoalOperationAccountingFactory::new(
+                store.clone(),
+                Arc::new(CostTracker::new(config.cost.clone(), path).unwrap()),
+                "test",
+                Arc::new(ModelProviderGoalUsagePricer::new(Arc::new(
+                    build_type_level_model_provider_pricing(&config),
+                ))),
+            )
+            .unwrap(),
+        );
+        let runtime = GoalRuntime::new(store.clone());
+        let supervisor =
+            GoalExecutionSupervisor::new(Arc::new(runtime.execution_engine(accounting)));
+        let mut submission = supervisor
+            .submit(
+                &settings,
+                ingress,
+                driver,
+                GoalCommand::Start {
+                    budget: GoalBudgetSelection::Defaults,
+                    objective: H6_OBJECTIVE.into(),
+                },
+            )
+            .await
+            .unwrap();
+        let GoalResponse::Started(projection) = submission.response() else {
+            panic!("fixture must admit a Goal");
+        };
+        let task_id = projection.task_id.clone();
+        let scope = GoalExecutionScope::new(&task_id, &key, projection.execution_epoch).unwrap();
+        supervisor
+            .launch_after_response(&source, &mut submission)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), supervisor.drain(&scope))
+                .await
+                .unwrap()
+                .unwrap(),
+            zeroclaw_goal::GoalExecutionOutcome::Completed,
+        );
+        assert_eq!(
+            store
+                .current_goal_for_session(&key)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TaskStatus::Completed
+        );
+        task_id
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_restriction_denies_execution() {
+        use std::sync::atomic::Ordering;
+
+        for native in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let fixture = matrix_h6_context(
+                tmp.path(),
+                native,
+                &["shell", "h6_shell_skill", "file_write"],
+                &["shell"],
+            );
+            let task_id = run_matrix_h6_supervised(fixture.context, tmp.path()).await;
+            let requests = fixture.provider.requests.lock().unwrap();
+            assert_eq!(requests.len(), 4);
+            assert_eq!(
+                fixture.calls.map(|calls| calls.load(Ordering::SeqCst)),
+                [0, 0, 1]
+            );
+            for (index, name) in ["shell", "h6_shell_skill"].into_iter().enumerate() {
+                let previous = &requests[index].messages;
+                let next = &requests[index + 1].messages;
+                let feedback_count = |messages: &[ChatMessage]| {
+                    messages
+                        .iter()
+                        .filter(|row| {
+                            row.role == "user" && row.content.starts_with("[Tool call parse error]")
+                        })
+                        .count()
+                };
+                let unavailable = format!("Tool not available in this turn: {name}");
+                if native {
+                    assert_eq!(feedback_count(next), 0);
+                    let id = format!("h6-call-{index}");
+                    assert!(
+                        next.iter().any(|row| {
+                            if row.role != "tool" {
+                                return false;
+                            }
+                            let body: serde_json::Value =
+                                serde_json::from_str(&row.content).unwrap();
+                            body["tool_call_id"] == id && row.content.contains(&unavailable)
+                        }),
+                        "native call {id} must receive its own unavailable result"
+                    );
+                } else {
+                    assert_eq!(feedback_count(next), feedback_count(previous) + 1);
+                    assert!(next.iter().all(|row| row.role != "tool"
+                        && !row.content.contains("[Tool results]")
+                        && !row.content.contains("Tool not available in this turn")));
+                }
+            }
+            assert!(
+                requests[3]
+                    .messages
+                    .iter()
+                    .any(|row| row.content.contains("file_write executed"))
+            );
+            let mut usage = std::fs::read_to_string(tmp.path().join("state/costs.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<zeroclaw_config::cost::CostRecord>(line).unwrap()
+                })
+                .map(|record| {
+                    assert_eq!(record.task_id.as_deref(), Some(task_id.as_str()));
+                    (record.usage.input_tokens, record.usage.output_tokens)
+                })
+                .collect::<Vec<_>>();
+            usage.sort_unstable();
+            assert_eq!(usage, [(10, 2), (11, 2), (12, 2), (13, 2), (80, 3)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_restricted_parent_restricts_spawned_child() {
+        Box::pin(matrix_h6_real_spawn_case()).await;
+    }
+
+    async fn matrix_h6_real_spawn_case() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        for restricted in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(tmp.path().join("h6-proof.txt"), "H6_SYNTHETIC_FILE_CONTENT").unwrap();
+            std::fs::write(
+                tmp.path().join("h6-allowed-result.txt"),
+                "allowed glob match",
+            )
+            .unwrap();
+            let server = MockServer::start().await;
+            let child_calls = Arc::new(AtomicUsize::new(0));
+            let calls = child_calls.clone();
+            Mock::given(method("POST"))
+                .respond_with(move |request: &wiremock::Request| {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(body["model"], "h6-hinted-child-model");
+                    let index = calls.fetch_add(1, Ordering::SeqCst);
+                    let message = match index {
+                        0 => serde_json::json!({"role": "assistant", "content": null, "tool_calls": [{
+                            "id": "h6-child-read", "type": "function", "function": {
+                                "name": "file_read", "arguments": "{\"path\":\"h6-proof.txt\"}"
+                            }
+                        }]}),
+                        1 => serde_json::json!({"role": "assistant", "content": null, "tool_calls": [{
+                            "id": "h6-child-glob", "type": "function", "function": {
+                                "name": "glob_search", "arguments": "{\"pattern\":\"h6-allowed-*.txt\"}"
+                            }
+                        }]}),
+                        _ => serde_json::json!({"role": "assistant", "content": "H6 child finished"}),
+                    };
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "choices": [{"message": message, "finish_reason": if index < 2 { "tool_calls" } else { "stop" }}],
+                        "usage": {"prompt_tokens": 40, "completion_tokens": 2, "total_tokens": 42}
+                    }))
+                })
+                .expect(3)
+                .mount(&server)
+                .await;
+            let mut fixture = matrix_h6_context(
+                tmp.path(),
+                true,
+                &["spawn_subagent"],
+                if restricted { &["file_read"] } else { &[] },
+            );
+            let ctx = Arc::get_mut(&mut fixture.context).unwrap();
+            let mut config = ctx.prompt_config.as_ref().clone();
+            config.channels.restricted_channels_allow_detached_work = true;
+            config.providers.models.ollama.insert(
+                "h6-child".into(),
+                zeroclaw_config::schema::OllamaModelProviderConfig {
+                    base: zeroclaw_config::schema::ModelProviderConfig {
+                        model: Some("h6-default-child-model".into()),
+                        uri: Some(server.uri()),
+                        native_tools: Some(true),
+                        live_pricing: false,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            config
+                .model_routes
+                .push(zeroclaw_config::schema::ModelRouteConfig {
+                    hint: "h6-child".into(),
+                    model_provider: "ollama.h6-child".into(),
+                    model: "h6-hinted-child-model".into(),
+                    api_key: None,
+                });
+            let agent = config.agents.get_mut("test").unwrap();
+            agent.model_provider = "ollama.h6-child".into();
+            agent.workspace.path = Some(tmp.path().into());
+            agent.precheck.enabled = false;
+            let risk = config.risk_profiles.get_mut("policy-fixture").unwrap();
+            risk.allowed_tools = ["spawn_subagent", "model_switch", "file_read", "glob_search"]
+                .map(str::to_owned)
+                .to_vec();
+            ctx.agent_cfg = Arc::new(config.resolved_agent_config("test").unwrap());
+            let security = Arc::new(
+                zeroclaw_runtime::security::SecurityPolicy::for_agent(&config, "test").unwrap(),
+            );
+            let config = Arc::new(config);
+            ctx.tools_registry = Arc::new(
+                zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
+                    Box::new(zeroclaw_runtime::tools::SpawnSubagentTool::new(
+                        config.clone(),
+                        "test",
+                        security,
+                    )),
+                ]),
+            );
+            ctx.prompt_config = config.clone();
+            ctx.live_config =
+                zeroclaw_config::live::LiveConfig::new(config.as_ref().clone()).handle();
+            seed_matrix_h6_startup_prompt(ctx, true);
+
+            let task_id = run_matrix_h6_supervised(fixture.context, tmp.path()).await;
+            let captured = server.received_requests().await.unwrap();
+            let posts = captured
+                .iter()
+                .filter(|request| request.method.as_str() == "POST")
+                .map(|request| serde_json::from_slice::<serde_json::Value>(&request.body).unwrap())
+                .collect::<Vec<_>>();
+            let [first, second, third] = posts.as_slice() else {
+                panic!("real child must complete three scripted model attempts");
+            };
+            let specs = first["tools"].as_array().unwrap();
+            assert_eq!(
+                specs
+                    .iter()
+                    .any(|spec| spec["function"]["name"] == "file_read"),
+                !restricted
+            );
+            assert!(
+                specs
+                    .iter()
+                    .any(|spec| spec["function"]["name"] == "glob_search"
+                        && spec["function"]["parameters"]["properties"]["pattern"]["type"]
+                            == "string")
+            );
+            let child_result = |request: &serde_json::Value, id: &str| {
+                request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["role"] == "tool" && row["tool_call_id"] == id)
+                    .unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            let result = child_result(second, "h6-child-read");
+            assert_eq!(result.contains("H6_SYNTHETIC_FILE_CONTENT"), !restricted);
+            assert_eq!(
+                result.contains("Tool not available in this turn: file_read"),
+                restricted
+            );
+            assert!(child_result(third, "h6-child-glob").contains("h6-allowed-result.txt"));
+            assert_eq!(child_calls.load(Ordering::SeqCst), 3);
+            let parent = fixture.provider.requests.lock().unwrap();
+            assert_eq!(parent.len(), 2);
+            assert!(
+                parent[1]
+                    .messages
+                    .iter()
+                    .any(|row| row.role == "tool" && row.content.contains("H6 child finished"))
+            );
+
+            let sql =
+                rusqlite::Connection::open(tmp.path().join("control/control_plane.db")).unwrap();
+            assert_eq!(sql.query_row(
+                "SELECT status FROM tasks WHERE kind = 'subagent' AND parent_id = ?1 AND depth = 1",
+                [&task_id], |row| row.get::<_, String>(0),
+            ).unwrap(), "completed");
+        }
     }
 
     struct DelayBeforeTimeoutFixtureCall(std::time::Duration);

@@ -942,6 +942,33 @@ pub fn build_system_prompt_for_turn(
     thinking_prefix: Option<&str>,
     shell_profile: Option<&zeroclaw_api::runtime_traits::ShellProfile>,
 ) -> Result<String> {
+    let goal_excluded_tools = if crate::goal_accounting::GoalForegroundContext::current().is_some()
+    {
+        use crate::security::channel_restriction::{
+            exclude_registered_matches, merge_active_channel_restriction,
+        };
+
+        merge_active_channel_restriction(excluded_tools).map(|mut excluded| {
+            // The prompt indexes tools by their registered spelling. Resolve
+            // normalized exclusions before calculating any visible surface.
+            exclude_registered_matches(tools_registry, &mut excluded);
+            if let Some(activated) = activated_tools {
+                let activated_matches: Vec<_> = activated
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .tool_names()
+                    .into_iter()
+                    .filter(|name| crate::agent::tool_execution::is_excluded_tool(name, &excluded))
+                    .map(str::to_owned)
+                    .collect();
+                excluded.extend(activated_matches);
+            }
+            excluded
+        })
+    } else {
+        None
+    };
+    let excluded_tools = goal_excluded_tools.as_deref().unwrap_or(excluded_tools);
     let native_tools = model_provider
         .capabilities_for_model(model_name)
         .native_tool_calling;

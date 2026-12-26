@@ -9,7 +9,7 @@ use crate::agent::loop_::{
     TOOL_LOOP_SESSION_KEY, TOOL_LOOP_THREAD_ID, ToolLoop, apply_text_tool_prompt_policy,
     run_tool_call_loop,
 };
-use crate::agent::prompt::{PromptContext, SystemPromptBuilder};
+use crate::agent::prompt::{PromptContext, SystemPromptBuilder, goal_channel_excludes};
 use crate::approval::{ApprovalManager, ApprovalRequirement};
 use crate::live_config_authority::{AgentExecutionAdmission, AgentExecutionCapability};
 use crate::observability::traits::{Observer, ObserverEvent, ObserverMetric};
@@ -5739,7 +5739,8 @@ impl DelegateTool {
                 let files = crate::agent::personality::personality_files_without_memory();
                 crate::agent::personality::load_personality_files(&target_workspace, &files)
             };
-            enriched.push_str(&profile.render());
+            let file_read_excluded = goal_channel_excludes("file_read");
+            enriched.push_str(&profile.render_with_file_read_excluded(file_read_excluded));
         }
 
         let trimmed = enriched.trim().to_string();
@@ -6274,11 +6275,13 @@ impl DelegateTool {
         // keeps the caller's `self.workspace_dir`.
         let prompt_workspace = sub_workspace.as_deref().unwrap_or(&self.workspace_dir);
         let hidden_builtin_names = sub_tools.hidden_builtin_names();
-        if let Some(state) = &sub_activated {
+        if let Some(state) = &sub_activated
+            && !goal_channel_excludes("tool_search")
+        {
             let section = state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .deferred_builtin_prompt_section();
+                .deferred_builtin_prompt_section_filtered(|name| !goal_channel_excludes(name));
             if !section.is_empty() {
                 if !sub_deferred_section.is_empty() {
                     sub_deferred_section.push_str("\n\n");
@@ -26906,6 +26909,659 @@ command = "rm independent-delegate-marker"
                 .pending_call_id
                 .is_none()
         );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum GoalRestrictionChild {
+        Spawn,
+        Delegate(DelegateExecutionMode),
+    }
+
+    struct GoalRestrictionProbe {
+        name: &'static str,
+        description: &'static str,
+        parameter: &'static str,
+        output: &'static str,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    zeroclaw_api::mock_tool_attribution!(GoalRestrictionProbe);
+
+    #[async_trait]
+    impl Tool for GoalRestrictionProbe {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            self.description
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            json!({
+                "type": "object",
+                "properties": {(self.parameter): {"type": "string"}},
+                "required": [self.parameter],
+            })
+        }
+
+        async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(args[self.parameter].is_string(), "missing probe argument");
+            Ok(ToolResult {
+                success: true,
+                output: self.output.into(),
+                error: None,
+            })
+        }
+    }
+
+    fn goal_restriction_call(
+        native: bool,
+        name: &str,
+        id: &str,
+        args: serde_json::Value,
+    ) -> serde_json::Value {
+        if native {
+            tool_call_completion_with_usage(name, id, args)
+        } else {
+            let call = json!({"name": name, "arguments": args});
+            usage_completion(&format!("<tool_call>\n{call}\n</tool_call>"))
+        }
+    }
+
+    fn goal_restriction_system_prompt(request: &serde_json::Value) -> &str {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "system")
+            .and_then(|message| message["content"].as_str())
+            .expect("child provider request contains a system prompt")
+    }
+
+    fn assert_goal_restriction_offer(
+        request: &serde_json::Value,
+        spec: &zeroclaw_api::tool::ToolSpec,
+        native: bool,
+        offered: bool,
+    ) {
+        let prompt = goal_restriction_system_prompt(request);
+        let listing = format!("**{}**:", spec.name);
+        let localized_description =
+            crate::i18n::get_tool_description(&spec.name).unwrap_or(&spec.description);
+        let has_description =
+            prompt.contains(localized_description) || prompt.contains(&spec.description);
+        let schema = format!("Parameters: `{}`", spec.parameters.as_ref());
+        for (kind, present) in [
+            ("list entry", prompt.contains(&listing)),
+            ("description", has_description),
+            ("schema", prompt.contains(&schema)),
+        ] {
+            assert_eq!(
+                present,
+                offered && !native,
+                "unexpected generated text {kind} for {} (native={native}, offered={offered})",
+                spec.name,
+            );
+        }
+        if native {
+            let specs = request["tools"].as_array().expect("native tool specs");
+            let matches: Vec<_> = specs
+                .iter()
+                .map(|tool| &tool["function"])
+                .filter(|function| function["name"].as_str() == Some(spec.name.as_str()))
+                .collect();
+            assert_eq!(matches.len(), usize::from(offered), "{}", spec.name);
+            if let Some(function) = matches.first() {
+                assert_eq!(function["description"], spec.description);
+                assert_eq!(&function["parameters"], spec.parameters.as_ref());
+            }
+        } else {
+            assert!(
+                request.get("tools").is_none(),
+                "text-only request sent specs"
+            );
+            assert!(prompt.contains("## Tool Use Protocol"));
+        }
+    }
+
+    async fn goal_child_channel_restriction_case(
+        child: GoalRestrictionChild,
+        native: bool,
+        restricted: bool,
+        truncated_agents: bool,
+    ) {
+        use crate::security::channel_restriction::with_inherited_channel_tool_restriction;
+        use zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING;
+
+        const PRIVATE_OUTPUT: &str = "H6_PRIVATE_FILE_CONTENT";
+        const ALLOWED_OUTPUT: &str = "h6-allowed-result.txt";
+        let bounded = matches!(
+            child,
+            GoalRestrictionChild::Delegate(DelegateExecutionMode::Bounded)
+        );
+        let private_probe = Arc::new(GoalRestrictionProbe {
+            name: "h6_private_probe",
+            description: "H6 private counting-tool description.",
+            parameter: "path",
+            output: PRIVATE_OUTPUT,
+            calls: Default::default(),
+        });
+        let allowed_probe = Arc::new(GoalRestrictionProbe {
+            name: "h6_allowed_probe",
+            description: "H6 allowed counting-tool description.",
+            parameter: "pattern",
+            output: ALLOWED_OUTPUT,
+            calls: Default::default(),
+        });
+        let (private_name, allowed_name) = if bounded {
+            (private_probe.name(), allowed_probe.name())
+        } else {
+            ("file_read", "glob_search")
+        };
+        let (server, captured) = start_scripted_chat_server(&[
+            goal_restriction_call(
+                native,
+                private_name,
+                "h6_private_call",
+                json!({"path": "h6-proof.txt"}),
+            ),
+            goal_restriction_call(
+                native,
+                allowed_name,
+                "h6_allowed_call",
+                json!({"pattern": "h6-allowed-*.txt"}),
+            ),
+            usage_completion("H6 child finished"),
+        ])
+        .await;
+        let fixture = delegate_cost_fixture(server.uri.clone(), 1000.0, true, 0).await;
+        let (root, inner, tracker) = goal_scope_for_delegate_fixture(&fixture).await;
+        let admits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let settlements = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accountant: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+            Arc::new(AdmissionCountingDelegateAccounting {
+                inner,
+                admits: Arc::clone(&admits),
+                settlements: Arc::clone(&settlements),
+            });
+
+        let mut config = (*fixture.config).clone();
+        config
+            .providers
+            .models
+            .ollama
+            .get_mut("default")
+            .unwrap()
+            .base
+            .native_tools = Some(native);
+        let profile = config
+            .runtime_profiles
+            .get_mut("delegate_cost_runtime")
+            .unwrap();
+        profile.strict_tool_parsing = false;
+        profile.compact_context = Some(false);
+        let risk = config
+            .risk_profiles
+            .get_mut("delegate_cost_profile")
+            .unwrap();
+        risk.allowed_tools = ["delegate", "spawn_subagent", private_name, allowed_name]
+            .map(str::to_string)
+            .to_vec();
+        risk.auto_approve
+            .extend([private_name, allowed_name].map(str::to_string));
+        let caller_workspace = fixture._tmp.path().join("caller-workspace");
+        let target_workspace = fixture._tmp.path().join("target-workspace");
+        let workspace = match child {
+            GoalRestrictionChild::Delegate(DelegateExecutionMode::Independent) => &target_workspace,
+            _ => &caller_workspace,
+        };
+        std::fs::create_dir_all(workspace).unwrap();
+        std::fs::write(workspace.join("h6-proof.txt"), PRIVATE_OUTPUT).unwrap();
+        std::fs::write(workspace.join(ALLOWED_OUTPUT), "allowed glob match").unwrap();
+        if truncated_agents {
+            let identity = format!(
+                "H6_AUTHORED_IDENTITY\n{}\nH6_UNLOADED_IDENTITY_TAIL",
+                "x".repeat(crate::agent::personality::MAX_FILE_CHARS),
+            );
+            std::fs::write(workspace.join("AGENTS.md"), identity).unwrap();
+        }
+        config.agents.get_mut("caller").unwrap().workspace.path = Some(caller_workspace.clone());
+        config.agents.get_mut("target").unwrap().workspace.path = Some(target_workspace);
+        if let GoalRestrictionChild::Delegate(mode) = child {
+            config.agents.get_mut("caller").unwrap().delegates = vec![DelegateTargetConfig {
+                agent: "target".into(),
+                mode,
+            }];
+        }
+        let config = Arc::new(config);
+        let security = Arc::new(SecurityPolicy::for_agent(&config, "caller").unwrap());
+        let (private_spec, allowed_spec) = if bounded {
+            (private_probe.spec(), allowed_probe.spec())
+        } else {
+            (
+                crate::tools::FileReadTool::new(Arc::clone(&security)).spec(),
+                crate::tools::GlobSearchTool::new(Arc::clone(&security)).spec(),
+            )
+        };
+        let (tool, args): (Box<dyn Tool>, _) = match child {
+            GoalRestrictionChild::Spawn => (
+                Box::new(crate::tools::SpawnSubagentTool::new(
+                    config, "caller", security,
+                )),
+                json!({"prompt": "Run the scripted child checks"}),
+            ),
+            GoalRestrictionChild::Delegate(_) => {
+                let mut tool = DelegateTool::new(config.agents.clone(), None, security)
+                    .with_root_config(Arc::clone(&config))
+                    .with_workspace_dir(caller_workspace)
+                    .with_runtime(Arc::new(DelegateTestRuntime))
+                    .with_risk_profiles(config.risk_profiles.clone())
+                    .with_runtime_profiles(config.runtime_profiles.clone())
+                    .with_caller_alias("caller");
+                if bounded {
+                    tool = tool.with_parent_tools(Arc::new(RwLock::new(vec![
+                        private_probe.clone(),
+                        allowed_probe.clone(),
+                    ])));
+                }
+                (
+                    Box::new(tool),
+                    json!({"agent": "target", "prompt": "Run the scripted child checks"}),
+                )
+            }
+        };
+        let restriction = restricted.then(|| Arc::from([private_name.to_string()]));
+        let result = GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accountant),
+                root.scope(with_inherited_channel_tool_restriction(
+                    restriction,
+                    Box::pin(tool.execute(args)),
+                )),
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "{child:?}: {result:?}");
+        assert!(result.output.contains("H6 child finished"), "{result:?}");
+        let requests: Vec<_> = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| http_request_json(request.as_bytes()))
+            .collect();
+        assert_eq!(requests.len(), 3, "{child:?}");
+        assert_eq!(admits.load(Ordering::SeqCst), requests.len());
+        assert_eq!(settlements.load(Ordering::SeqCst), requests.len());
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("child-proof-goal")
+                .unwrap()
+                .0,
+            3600
+        );
+        if bounded {
+            assert_eq!(
+                private_probe.calls.load(Ordering::SeqCst),
+                usize::from(!restricted)
+            );
+            assert_eq!(allowed_probe.calls.load(Ordering::SeqCst), 1);
+        }
+
+        let second = requests[1]["messages"].as_array().unwrap();
+        // Text-compatible providers can coalesce adjacent user messages.
+        let feedback_count = second
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .filter_map(|message| message["content"].as_str())
+            .map(|content| {
+                content
+                    .matches(
+                        "[Tool call parse error]\n\
+                         Your previous response looked like an internal tool-call protocol payload, \
+                         but ZeroClaw could not parse it into a valid tool call. Use the supported \
+                         tool-call schema, or answer in natural language if no tool is needed.",
+                    )
+                    .count()
+            })
+            .sum::<usize>();
+        assert_eq!(feedback_count, usize::from(restricted && !native));
+        assert_eq!(
+            requests[1].to_string().contains(PRIVATE_OUTPUT),
+            !restricted
+        );
+        let has_native_denial = |message: &serde_json::Value| {
+            message["role"] == "tool"
+                && message["tool_call_id"] == "h6_private_call"
+                && message["content"].as_str().is_some_and(|content| {
+                    content.contains(&format!("Tool not available in this turn: {private_name}"))
+                })
+        };
+        assert_eq!(
+            second
+                .iter()
+                .filter(|message| has_native_denial(message))
+                .count(),
+            usize::from(restricted && native)
+        );
+        if restricted && !native {
+            assert!(second.iter().all(|message| {
+                message["role"] != "tool"
+                    && (message["role"] == "system"
+                        || message["content"].as_str().is_none_or(|content| {
+                            !content.contains("<tool_result")
+                                && !content.contains("Tool not available in this turn")
+                        }))
+            }));
+        }
+        let third = requests[2]["messages"].as_array().unwrap();
+        assert_eq!(
+            third
+                .iter()
+                .filter(|message| {
+                    message["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains(ALLOWED_OUTPUT))
+                        && if native {
+                            message["role"] == "tool"
+                                && message["tool_call_id"] == "h6_allowed_call"
+                        } else {
+                            message["role"] == "user"
+                        }
+                })
+                .count(),
+            1,
+            "allowed child result must reach the provider once"
+        );
+        for request in &requests {
+            assert_goal_restriction_offer(request, &allowed_spec, native, true);
+            assert_goal_restriction_offer(request, &private_spec, native, !restricted);
+        }
+        if truncated_agents {
+            let prompt = goal_restriction_system_prompt(&requests[0]);
+            assert!(prompt.contains("H6_AUTHORED_IDENTITY"));
+            assert!(prompt.contains("AGENTS.md truncated at"));
+            assert!(!prompt.contains("H6_UNLOADED_IDENTITY_TAIL"));
+            let read_guidance =
+                "The rest of this file is not loaded: read `AGENTS.md` with file_read";
+            assert_eq!(prompt.contains(read_guidance), !restricted);
+            assert_eq!(
+                prompt.contains("The rest of this file is not loaded.]"),
+                restricted
+            );
+        }
+    }
+
+    async fn assert_goal_child_channel_restriction(child: GoalRestrictionChild) {
+        for restricted in [false, true] {
+            for native in [true, false] {
+                goal_child_channel_restriction_case(child, native, restricted, false).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_restricted_spawn_filters_prompt_and_denies() {
+        assert_goal_child_channel_restriction(GoalRestrictionChild::Spawn).await;
+    }
+
+    #[tokio::test]
+    async fn goal_restricted_bounded_delegate_filters_prompt_and_denies() {
+        assert_goal_child_channel_restriction(GoalRestrictionChild::Delegate(
+            DelegateExecutionMode::Bounded,
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_restricted_independent_delegate_filters_prompt_and_denies() {
+        assert_goal_child_channel_restriction(GoalRestrictionChild::Delegate(
+            DelegateExecutionMode::Independent,
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_restricted_independent_delegate_truncation_omits_read_guidance() {
+        for restricted in [false, true] {
+            goal_child_channel_restriction_case(
+                GoalRestrictionChild::Delegate(DelegateExecutionMode::Independent),
+                true,
+                restricted,
+                true,
+            )
+            .await;
+        }
+    }
+
+    fn goal_restriction_prompt_section<'a>(prompt: &'a str, heading: &str) -> Option<&'a str> {
+        let (_, section) = prompt.split_once(heading)?;
+        Some(section.split("\n## ").next().unwrap())
+    }
+
+    #[tokio::test]
+    async fn goal_scope_filters_generated_blocks() {
+        use crate::agent::system_prompt::build_system_prompt_with_mode_and_effective_tools;
+        use crate::security::channel_restriction::with_channel_tool_restriction;
+        use zeroclaw_config::schema::{RiskProfileConfig, SkillsPromptInjectionMode};
+
+        let fixture = delegate_cost_fixture("http://127.0.0.1:1".into(), 1000.0, true, 0).await;
+        let (root, _, _) = goal_scope_for_delegate_fixture(&fixture).await;
+        let profile = RiskProfileConfig {
+            level: crate::security::AutonomyLevel::Full,
+            always_ask: vec!["file_edit".into()],
+            ..Default::default()
+        };
+        let render = |tools: &[(&str, &str)]| {
+            build_system_prompt_with_mode_and_effective_tools(
+                fixture._tmp.path(),
+                "h6-fixture-model",
+                tools,
+                |name| tools.iter().any(|(tool, _)| *tool == name),
+                &[],
+                None,
+                None,
+                Some(&profile),
+                false,
+                SkillsPromptInjectionMode::Full,
+                false,
+                0,
+                false,
+                false,
+                None,
+            )
+        };
+        let power_tools = [
+            ("shell", "H6 shell fixture"),
+            ("file_write", "H6 write fixture"),
+        ];
+        let gpio_tools = [
+            ("gpio_read", "H6 read fixture"),
+            ("gpio_write", "H6 pin fixture"),
+        ];
+        let capability_tools = [
+            ("gpio_read", "H6 read fixture"),
+            ("hardware_capabilities", "H6 capabilities fixture"),
+        ];
+        let auth = "## Tool Authorization\n";
+        let hardware = "## Hardware Access\n";
+        let unscoped = render(&power_tools);
+        let restriction = |names: &[&str]| {
+            Arc::<[String]>::from(names.iter().map(|name| (*name).into()).collect::<Vec<_>>())
+        };
+        assert_eq!(root.scope(async { render(&power_tools) }).await, unscoped);
+        assert_eq!(
+            with_channel_tool_restriction(restriction(&[" SHELL "]), async {
+                render(&power_tools)
+            })
+            .await,
+            unscoped
+        );
+        let original_auth = goal_restriction_prompt_section(&unscoped, auth).unwrap();
+        assert!(original_auth.contains("registered under Full autonomy: shell, file_write."));
+        let original_gpio = render(&gpio_tools);
+        assert!(goal_restriction_prompt_section(&original_gpio, hardware).is_some());
+        assert_eq!(
+            root.scope(async { render(&gpio_tools) }).await,
+            original_gpio
+        );
+        assert_eq!(
+            with_channel_tool_restriction(restriction(&["gpio_write"]), async {
+                render(&gpio_tools)
+            })
+            .await,
+            original_gpio
+        );
+        let original_capabilities = render(&capability_tools);
+        let original_hardware =
+            goal_restriction_prompt_section(&original_capabilities, hardware).unwrap();
+
+        root.scope(async {
+            let result = with_channel_tool_restriction(restriction(&["gpio_write"]), async {
+                render(&gpio_tools)
+            })
+            .await;
+            assert!(
+                goal_restriction_prompt_section(&result, hardware).is_none(),
+                "excluded gpio_write is still named in the hardware block"
+            );
+            let result =
+                with_channel_tool_restriction(restriction(&["hardware_capabilities"]), async {
+                    render(&capability_tools)
+                })
+                .await;
+            assert_eq!(
+                goal_restriction_prompt_section(&result, hardware),
+                Some(original_hardware)
+            );
+            for (excluded, kept, wording, removed) in [
+                (
+                    " SHELL ",
+                    "file_write",
+                    "write or edit a file",
+                    "run a shell command",
+                ),
+                (
+                    "file_write",
+                    "shell",
+                    "run a shell command, edit a file",
+                    "write or edit a file",
+                ),
+            ] {
+                let result = with_channel_tool_restriction(restriction(&[excluded]), async {
+                    render(&power_tools)
+                })
+                .await;
+                let section = goal_restriction_prompt_section(&result, auth).unwrap();
+                assert!(
+                    section.contains(&format!("registered under Full autonomy: {kept}.")),
+                    "{section}"
+                );
+                assert!(
+                    section.contains(&format!(
+                        "asks you to {wording}, or otherwise act through these tools"
+                    )),
+                    "{section}"
+                );
+                assert!(
+                    section.contains("the request uses these tools"),
+                    "{section}"
+                );
+                assert!(!section.contains(removed), "{section}");
+                assert!(
+                    !section.contains("shell or file-write tooling"),
+                    "{section}"
+                );
+                for line in original_auth.lines().filter(|line| {
+                    line.contains("still require operator approval")
+                        || line.starts_with("Full autonomy auto-approves")
+                }) {
+                    assert!(section.contains(line), "missing unchanged guidance: {line}");
+                }
+            }
+            let result =
+                with_channel_tool_restriction(restriction(&["shell", "file_write"]), async {
+                    render(&power_tools)
+                })
+                .await;
+            assert!(goal_restriction_prompt_section(&result, auth).is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_restricted_child_builder_keeps_allowed_hardware_tool_and_schema() {
+        use crate::security::channel_restriction::with_channel_tool_restriction;
+        use zeroclaw_config::schema::SkillsPromptInjectionMode;
+
+        let fixture = delegate_cost_fixture("http://127.0.0.1:1".into(), 1000.0, true, 0).await;
+        let (root, _, _) = goal_scope_for_delegate_fixture(&fixture).await;
+        let tools: Vec<Box<dyn Tool>> = [
+            ("gpio_read", "H6 allowed GPIO description", "allowed_pin"),
+            ("gpio_write", "H6 excluded GPIO description", "excluded_pin"),
+        ]
+        .into_iter()
+        .map(|(name, description, parameter)| {
+            Box::new(GoalRestrictionProbe {
+                name,
+                description,
+                parameter,
+                output: "unused",
+                calls: Default::default(),
+            }) as Box<dyn Tool>
+        })
+        .collect();
+        let descriptions: Vec<_> = tools
+            .iter()
+            .map(|tool| (tool.name(), tool.description()))
+            .collect();
+        let render = || {
+            crate::agent::loop_::build_system_prompt_for_turn(
+                fixture._tmp.path(),
+                "h6-fixture-model",
+                &descriptions,
+                "",
+                &[],
+                None,
+                None,
+                &RiskProfileConfig::default(),
+                &FinalOnlyModelProvider,
+                &tools,
+                &[],
+                None,
+                false,
+                SkillsPromptInjectionMode::Full,
+                false,
+                0,
+                false,
+                false,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let unrestricted = root.scope(async { render() }).await;
+        let restricted = root
+            .scope(with_channel_tool_restriction(
+                Arc::from([" GPIO_WRITE ".into()]),
+                async { render() },
+            ))
+            .await;
+        for tool in &tools {
+            let entry = format!("**{}**:", tool.name());
+            let schema = format!("Parameters: `{}`", tool.parameters_schema());
+            for fragment in [entry.as_str(), tool.description(), schema.as_str()] {
+                assert!(unrestricted.contains(fragment), "{fragment}");
+                assert_eq!(
+                    restricted.contains(fragment),
+                    tool.name() == "gpio_read",
+                    "{fragment}"
+                );
+            }
+        }
+        assert!(unrestricted.contains("## Hardware Access\n"));
+        assert!(!restricted.contains("## Hardware Access\n"));
     }
 
     #[tokio::test]

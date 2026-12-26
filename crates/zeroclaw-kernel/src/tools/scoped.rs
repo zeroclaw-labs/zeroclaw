@@ -19,6 +19,7 @@ use crate::agent::loop_::{
     mcp_allowed_tool_count, mcp_tool_access_policy, preactivate_always_filter_groups,
     register_eager_mcp_tool_if_allowed,
 };
+use crate::agent::prompt::goal_channel_excludes;
 use crate::composition::RegistryConstruction;
 use crate::ports::skills::{
     PreparedElevatedTool, PreparedSkillEntry, Skill, SlotId, TargetRef, composed_tool_name,
@@ -1297,7 +1298,10 @@ impl ScopedToolRegistry {
                     // leak into either side. The `with_access_policy` step on
                     // the search tool is now defense-in-depth — the stub set is
                     // already pre-filtered.
-                    let filtered_deferred = deferred_set.filter_by_policy(mcp_policy.as_ref());
+                    let mut filtered_deferred = deferred_set.filter_by_policy(mcp_policy.as_ref());
+                    filtered_deferred
+                        .stubs
+                        .retain(|stub| !goal_channel_excludes(&stub.prefixed_name));
                     let allowed_stub_count = mcp_allowed_tool_count(
                         filtered_deferred
                             .stubs
@@ -1305,10 +1309,12 @@ impl ScopedToolRegistry {
                             .map(|stub| stub.prefixed_name.as_str()),
                         mcp_policy.as_ref(),
                     );
-                    deferred_section = tools::build_deferred_tools_section_filtered(
-                        &filtered_deferred,
-                        mcp_policy.as_ref(),
-                    );
+                    if !goal_channel_excludes(tools::ToolSearchTool::NAME) {
+                        deferred_section = tools::build_deferred_tools_section_filtered(
+                            &filtered_deferred,
+                            mcp_policy.as_ref(),
+                        );
+                    }
                     // Listing registries expose the real deferred MCP tools as
                     // eager wrappers above and never consume the deferred prompt
                     // section, the activation handle, or invoke tools. Skip
@@ -1351,11 +1357,6 @@ impl ScopedToolRegistry {
                                 "MCP deferred: pre-activated tool(s) via tool_filter_groups mode=always"
                             );
                         }
-                        // Pre-activated tools stay listed so activation never changes the prompt.
-                        deferred_section = tools::build_deferred_tools_section_filtered(
-                            &filtered_deferred,
-                            mcp_policy.as_ref(),
-                        );
                         #[cfg(all(
                             any(test, feature = "test-util"),
                             feature = "plugins-wasm-cranelift"
@@ -1367,7 +1368,8 @@ impl ScopedToolRegistry {
                             0,
                         );
                         let mut tool_search =
-                            tools::ToolSearchTool::new(filtered_deferred, activated);
+                            tools::ToolSearchTool::new(filtered_deferred, activated)
+                                .with_turn_name_filter(|name| !goal_channel_excludes(name));
                         #[cfg(all(
                             any(test, feature = "test-util"),
                             feature = "plugins-wasm-cranelift"
@@ -1705,7 +1707,8 @@ impl ScopedToolRegistry {
                         0,
                     );
                     let mut search =
-                        tools::ToolSearchTool::for_builtin_schemas(Arc::clone(activated));
+                        tools::ToolSearchTool::for_builtin_schemas(Arc::clone(activated))
+                            .with_turn_name_filter(|name| !goal_channel_excludes(name));
                     #[cfg(all(
                         any(test, feature = "test-util"),
                         feature = "plugins-wasm-cranelift"
@@ -3865,6 +3868,215 @@ mod tests {
             "no-MCP assembly must export an empty origin set; got {:?}",
             out.mcp_tool_names
         );
+    }
+
+    #[tokio::test]
+    async fn goal_restricted_deferred_tools_are_not_discoverable() {
+        assert_goal_deferred_discovery(false).await;
+    }
+
+    #[tokio::test]
+    async fn goal_restricted_deferred_tools_are_not_discoverable_in_child() {
+        assert_goal_deferred_discovery(true).await;
+    }
+
+    async fn assert_goal_deferred_discovery(assemble_in_goal: bool) {
+        use crate::goal_accounting::GoalForegroundContext;
+        use crate::security::channel_restriction::with_channel_tool_restriction;
+        use zeroclaw_config::schema::{McpBundleConfig, McpServerConfig, McpTransport};
+
+        let server = mock_mcp_http_server_with_tools(&[
+            ("h6_mcp_allowed", "h6 allowed MCP description"),
+            ("h6_mcp_excluded", "h6 excluded MCP description"),
+        ])
+        .await;
+        let mut config = builtin_deferral_config(true);
+        config.mcp.enabled = true;
+        config.mcp.deferred_loading = true;
+        config.mcp.servers = vec![McpServerConfig {
+            name: "fixture".into(),
+            transport: McpTransport::Http,
+            url: Some(server.uri()),
+            ..Default::default()
+        }];
+        config.mcp_bundles.insert(
+            "fixture".into(),
+            McpBundleConfig {
+                servers: vec!["fixture".into()],
+                exclude: Vec::new(),
+            },
+        );
+        config.agents.get_mut("default").unwrap().mcp_bundles = vec!["fixture".into()];
+        let registry = Arc::new(
+            tools::McpRegistry::connect_all(&config.mcp_servers_for_agent("default"))
+                .await
+                .unwrap(),
+        );
+        const BUILTIN_ALLOWED: &str = "h6_builtin_allowed";
+        const BUILTIN_EXCLUDED: &str = "h6_builtin_excluded";
+        const MCP_ALLOWED: &str = "fixture__h6_mcp_allowed";
+        const MCP_EXCLUDED: &str = "fixture__h6_mcp_excluded";
+        assert_eq!(registry.tool_names(), [MCP_ALLOWED, MCP_EXCLUDED]);
+
+        let directory = tempfile::tempdir().unwrap();
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: directory.path().to_path_buf(),
+            ..Default::default()
+        });
+        let builtin_calls = Arc::new(AtomicUsize::new(0));
+        let assemble = || {
+            ScopedToolRegistry::assemble(ScopedAssembly {
+                interactive: false,
+                config: &config,
+                agent_alias: "default",
+                security: &security,
+                built: built_with_counting_tools(
+                    Arc::clone(&builtin_calls),
+                    &[BUILTIN_ALLOWED, BUILTIN_EXCLUDED],
+                ),
+                skills: &[],
+                runtime: Arc::new(crate::platform::NativeRuntime::new()),
+                caller_allowed: None,
+                connect_mcp: true,
+                connect_peripherals: false,
+                exclude_memory: false,
+                acp_delivery: false,
+                list_deferred_mcp_specs: false,
+                emit_assembly_logs: false,
+                mcp_registry: Some(Arc::clone(&registry)),
+            })
+        };
+        // The parent keeps this actual startup instance; it must not depend
+        // on a constructor that ran within the restricted turn.
+        let retained = assemble().await;
+        let listing = retained
+            .tool_search_handle
+            .as_ref()
+            .unwrap()
+            .deferred_prompt_section();
+        for name in [BUILTIN_ALLOWED, BUILTIN_EXCLUDED, MCP_ALLOWED, MCP_EXCLUDED] {
+            assert!(listing.contains(name), "missing startup offer for {name}");
+        }
+        let root = GoalForegroundContext::new_root(
+            zeroclaw_goal::GoalExecutionScope::new("h6-search", "h6-session", 1).unwrap(),
+            crate::control_plane::ControlPlaneHandle::open(directory.path()).unwrap(),
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+        let restriction = Arc::<[String]>::from([
+            " H6_BUILTIN_EXCLUDED ".into(),
+            " FIXTURE__H6_MCP_EXCLUDED ".into(),
+        ]);
+        let goal = if assemble_in_goal { root.child() } else { root };
+        goal.scope(with_channel_tool_restriction(restriction, async {
+            let child = if assemble_in_goal {
+                Some(assemble().await)
+            } else {
+                None
+            };
+            let assembled = child.as_ref().unwrap_or(&retained);
+            let search = assembled.tool_search_handle.as_ref().unwrap();
+            let activated = assembled.activated_handle.as_ref().unwrap();
+            if assemble_in_goal {
+                let deferred = assembled.deferred_section();
+                assert!(deferred.contains(MCP_ALLOWED));
+                assert!(!deferred.contains(MCP_EXCLUDED), "{deferred}");
+
+                let tool_descs = assembled
+                    .registry
+                    .iter()
+                    .map(|tool| (tool.name(), tool.description()))
+                    .collect::<Vec<_>>();
+                let listing = crate::agent::loop_::build_system_prompt_for_turn(
+                    directory.path(),
+                    "fixture-model",
+                    &tool_descs,
+                    deferred,
+                    &[],
+                    None,
+                    None,
+                    &Default::default(),
+                    &crate::composition::test_support::StubProvider,
+                    &assembled.registry,
+                    &[],
+                    Some(activated),
+                    false,
+                    Default::default(),
+                    false,
+                    0,
+                    false,
+                    false,
+                    None,
+                    None,
+                )
+                .unwrap();
+                for name in [BUILTIN_ALLOWED, MCP_ALLOWED] {
+                    assert!(listing.contains(name), "{listing}");
+                }
+                for marker in [
+                    BUILTIN_EXCLUDED,
+                    MCP_EXCLUDED,
+                    "h6 excluded MCP description",
+                ] {
+                    assert!(!listing.contains(marker), "{listing}");
+                }
+            } else {
+                let listing = search.deferred_mcp_prompt_section_filtered(|name| {
+                    !crate::security::channel_restriction::active_restriction_excludes(name)
+                });
+                assert!(listing.contains(MCP_ALLOWED), "{listing}");
+                assert!(!listing.contains(MCP_EXCLUDED), "{listing}");
+                assert!(
+                    !listing.contains("h6 excluded MCP description"),
+                    "{listing}"
+                );
+            }
+            for query in [
+                "h6_builtin_excluded".to_string(),
+                "h6_mcp_excluded".to_string(),
+                format!("select:{BUILTIN_EXCLUDED},{MCP_EXCLUDED}"),
+            ] {
+                let result = search
+                    .execute(serde_json::json!({"query": query}))
+                    .await
+                    .unwrap();
+                assert!(result.success, "unexpected tool_search error: {result:?}");
+                assert!(
+                    search_schemas(&result).is_empty(),
+                    "{query} disclosed an excluded schema: {}",
+                    result.output
+                );
+                if query.starts_with("select:") {
+                    assert!(result.output.contains("Not found:"));
+                    assert!(result.output.contains(BUILTIN_EXCLUDED));
+                    assert!(result.output.contains(MCP_EXCLUDED));
+                }
+            }
+            let result = search
+                .execute(serde_json::json!({
+                    "query": format!("select:{BUILTIN_ALLOWED},{MCP_ALLOWED}")
+                }))
+                .await
+                .unwrap();
+            let schemas = search_schemas(&result);
+            for name in [BUILTIN_ALLOWED, MCP_ALLOWED] {
+                assert!(
+                    schemas.iter().any(|schema| schema["name"] == name),
+                    "{schemas:?}"
+                );
+            }
+            {
+                let state = activated.lock().unwrap();
+                assert!(state.is_activated(MCP_ALLOWED));
+                assert!(state.is_builtin_schema_exposed(BUILTIN_ALLOWED));
+                assert!(!state.is_builtin_schema_exposed(BUILTIN_EXCLUDED));
+                for name in [BUILTIN_ALLOWED, BUILTIN_EXCLUDED, MCP_EXCLUDED] {
+                    assert!(!state.is_activated(name), "unexpected activation of {name}");
+                }
+            }
+            assert_eq!(builtin_calls.load(Ordering::SeqCst), 0);
+        }))
+        .await;
     }
 
     #[tokio::test]

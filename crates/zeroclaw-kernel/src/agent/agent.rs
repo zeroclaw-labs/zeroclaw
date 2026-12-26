@@ -4312,7 +4312,7 @@ impl Agent {
         };
         let has_advertised_tools = prompt_tools
             .iter()
-            .any(|tool| crate::agent::prompt::tool_is_advertised_for_current_turn(tool.name()));
+            .any(|tool| crate::agent::prompt::tool_is_advertised_for_current_turn(tool.as_ref()));
         let instructions = if has_advertised_tools {
             dispatcher.prompt_instructions(prompt_tools)
         } else {

@@ -397,17 +397,27 @@ fn transport_escaped_json_candidate(content: &str) -> Option<String> {
         .then(|| content.replace(r#"\""#, "\""))
 }
 
+/// Whether the active foreground Goal inherits a channel exclusion for a tool.
+pub(crate) fn goal_channel_excludes(name: &str) -> bool {
+    crate::goal_accounting::GoalForegroundContext::current().is_some()
+        && crate::security::channel_restriction::active_restriction_excludes(name)
+}
+
 /// Whether a tool belongs in the model-visible catalog for this turn.
 ///
 /// Session-prompt tools are registered in the sealed agent registry so their
 /// execution path can be enabled for durable primary chat turns. Their
 /// availability is nevertheless per-turn: advertising them outside that
 /// capability scope would invite a call the runtime must reject.
-pub(crate) fn tool_is_advertised_for_current_turn(name: &str) -> bool {
-    zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+pub(crate) fn tool_is_advertised_for_current_turn(tool: &dyn Tool) -> bool {
+    let name = tool.name();
+    let session_prompt_tool_allowed = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
         .try_with(|allowed| *allowed)
         .unwrap_or(false)
-        || !zeroclaw_api::SESSION_PROMPT_TOOL_NAMES.contains(&name)
+        || !zeroclaw_api::SESSION_PROMPT_TOOL_NAMES.contains(&name);
+    session_prompt_tool_allowed
+        && !goal_channel_excludes(name)
+        && !tool.wrapped_tool_name().is_some_and(goal_channel_excludes)
 }
 
 pub(crate) fn append_timestamp_orientation(prompt: &mut String) {
@@ -903,7 +913,7 @@ impl PromptSection for ToolHonestySection {
         if !ctx
             .tools
             .iter()
-            .any(|tool| tool_is_advertised_for_current_turn(tool.name()))
+            .any(|tool| tool_is_advertised_for_current_turn(tool.as_ref()))
         {
             return Ok(String::new());
         }
@@ -927,7 +937,7 @@ impl PromptSection for ToolsSection {
         if !ctx
             .tools
             .iter()
-            .any(|tool| tool_is_advertised_for_current_turn(tool.name()))
+            .any(|tool| tool_is_advertised_for_current_turn(tool.as_ref()))
         {
             return Ok(String::new());
         }
@@ -939,7 +949,7 @@ impl PromptSection for ToolsSection {
         for tool in ctx
             .tools
             .iter()
-            .filter(|tool| tool_is_advertised_for_current_turn(tool.name()))
+            .filter(|tool| tool_is_advertised_for_current_turn(tool.as_ref()))
         {
             if ctx
                 .hidden_builtin_names
@@ -1036,7 +1046,7 @@ impl PromptSection for SkillsSection {
         let mode = crate::ports::skills::skills_prompt_mode_with_loader_fallback(
             ctx.skills_prompt_mode,
             ctx.tools.iter().any(|tool| {
-                tool_is_advertised_for_current_turn(tool.name()) && tool.name() == "read_skill"
+                tool.name() == "read_skill" && tool_is_advertised_for_current_turn(tool.as_ref())
             }),
         );
         Ok(crate::ports::skills::skill_port().render_skills_prompt(
@@ -1045,7 +1055,7 @@ impl PromptSection for SkillsSection {
             mode,
             &|name| {
                 ctx.tools.iter().any(|tool| {
-                    tool_is_advertised_for_current_turn(tool.name()) && tool.name() == name
+                    tool.name() == name && tool_is_advertised_for_current_turn(tool.as_ref())
                 })
             },
         ))
@@ -1104,7 +1114,7 @@ impl PromptSection for ShellSection {
         if !zeroclaw_api::runtime_traits::needs_shell_dialect_guidance(
             ctx.tools
                 .iter()
-                .filter(|tool| tool_is_advertised_for_current_turn(tool.name()))
+                .filter(|tool| tool_is_advertised_for_current_turn(tool.as_ref()))
                 .map(|tool| tool.name()),
         ) {
             return Ok(String::new());

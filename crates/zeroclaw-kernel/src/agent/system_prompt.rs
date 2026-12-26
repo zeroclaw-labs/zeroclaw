@@ -5,9 +5,12 @@
 use crate::agent::prompt::{
     PROJECT_CONTEXT_HEADER, TIMESTAMP_ORIENTATION, append_timestamp_orientation,
 };
+use crate::agent::tool_execution::is_excluded_tool;
+use crate::goal_accounting::GoalForegroundContext;
 use crate::identity;
 use crate::ports::skills::Skill;
 use crate::security::AutonomyLevel;
+use crate::security::channel_restriction::active_channel_tool_restriction;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
@@ -47,6 +50,7 @@ const BOOTSTRAP_FILES_HEADER: &str = "The following workspace files define your 
 /// Header used instead when any file was cut, so it agrees with the
 /// truncation marker rather than forbidding the read that recovers the rest.
 const TRUNCATED_BOOTSTRAP_FILES_HEADER: &str = "The following workspace files define your identity, behavior, and context. They are ALREADY injected below—do NOT re-read them with file_read, except a file marked as truncated: its remainder is not loaded, so read that file with file_read before relying on it.\n\n";
+const RESTRICTED_TRUNCATED_BOOTSTRAP_FILES_HEADER: &str = "The following workspace files define your identity, behavior, and context. They are ALREADY injected below.\n\n";
 pub const NO_TOOLS_TASK_FRAMING: &str = "No tools are available for this turn";
 // Keep this byte-identical in length to `NO_TOOLS_TASK_FRAMING`: the turn
 // loop may swap the framing after the final system-prompt budget is enforced.
@@ -66,19 +70,75 @@ fn full_autonomy_always_ask_prompt_lines(always_ask: &[String]) -> String {
     }
 }
 
+fn append_full_autonomy_tool_authorization(
+    prompt: &mut String,
+    tools: &[(&str, &str)],
+    always_ask: &[String],
+    restricted_tools: &[String],
+) {
+    use std::fmt::Write;
+
+    let names = ["shell", "file_write", "file_edit"];
+    let allowed = names.map(|name| !is_excluded_tool(name, restricted_tools));
+    // Wording follows the restriction, not the catalog: the host can omit
+    // file_edit from its list even when the channel allows it.
+    let (actions, request_uses) = match allowed {
+        [true, true, true] => (
+            "run a shell command, write or edit a file",
+            "shell or file-write tooling",
+        ),
+        [false, true, true] => ("write or edit a file", "these tools"),
+        [true, false, true] => ("run a shell command, edit a file", "these tools"),
+        [true, true, false] => ("run a shell command, write a file", "these tools"),
+        [false, false, true] => ("edit a file", "these tools"),
+        [false, true, false] => ("write a file", "these tools"),
+        [true, false, false] => ("run a shell command", "these tools"),
+        [false, false, false] => return,
+    };
+    let power_tools: Vec<&str> = names
+        .into_iter()
+        .zip(allowed)
+        .filter_map(|(name, allowed)| {
+            (allowed && tools.iter().any(|(tool, _)| *tool == name)).then_some(name)
+        })
+        .collect();
+    if power_tools.is_empty() {
+        return;
+    }
+
+    let _ = writeln!(
+        prompt,
+        "## Tool Authorization\n\n\
+         The runtime autonomy policy is set to `full`. Uncovered tools are authorized to call (to attempt) without per-call approval. The following tools are registered under Full autonomy: {}.",
+        power_tools.join(", "),
+    );
+    prompt.push_str(&full_autonomy_always_ask_prompt_lines(always_ask));
+    let _ = write!(
+        prompt,
+        "When the user asks you to {actions}, or otherwise act through these tools, CALL the tool directly unless it is listed in `always_ask` — do NOT self-refuse with simulated text such as \"blocked by security policy\" or \"restricted in this environment\" merely because the request uses {request_uses}.\n\
+         Full autonomy auto-approves uncovered tools; it does not remove runtime safeguards: command policy, `forbidden_commands`, `forbidden_paths`, and OS sandboxing still apply, and a call can still return a real tool error. If such an error occurs, it is reported as a tool error in the conversation; only then should you explain what was blocked. Never invent a block that did not happen.\n\n",
+    );
+}
+
 fn load_openclaw_bootstrap_files(
     prompt: &mut String,
     workspace_dir: &std::path::Path,
     max_chars_per_file: usize,
     inject_memory: bool,
+    file_read_excluded: bool,
 ) {
     // Render the files first: the header depends on whether any was cut.
     let mut files = String::new();
     let mut any_truncated = false;
 
     for filename in BOOTSTRAP_FILES {
-        any_truncated |=
-            inject_workspace_file(&mut files, workspace_dir, filename, max_chars_per_file);
+        any_truncated |= inject_workspace_file(
+            &mut files,
+            workspace_dir,
+            filename,
+            max_chars_per_file,
+            file_read_excluded,
+        );
     }
 
     // BOOTSTRAP.md — only if it exists (first-run ritual)
@@ -89,6 +149,7 @@ fn load_openclaw_bootstrap_files(
             workspace_dir,
             bootstrap_name,
             max_chars_per_file,
+            file_read_excluded,
         );
     }
 
@@ -101,13 +162,14 @@ fn load_openclaw_bootstrap_files(
             workspace_dir,
             CONDITIONAL_BOOTSTRAP_FILES[1],
             max_chars_per_file,
+            file_read_excluded,
         );
     }
 
-    prompt.push_str(if any_truncated {
-        TRUNCATED_BOOTSTRAP_FILES_HEADER
-    } else {
-        BOOTSTRAP_FILES_HEADER
+    prompt.push_str(match (any_truncated, file_read_excluded) {
+        (true, true) => RESTRICTED_TRUNCATED_BOOTSTRAP_FILES_HEADER,
+        (true, false) => TRUNCATED_BOOTSTRAP_FILES_HEADER,
+        (false, _) => BOOTSTRAP_FILES_HEADER,
     });
     prompt.push_str(&files);
 }
@@ -118,8 +180,10 @@ fn append_project_context(
     identity_config: Option<&zeroclaw_config::schema::IdentityConfig>,
     bootstrap_max_chars: Option<usize>,
     inject_memory: bool,
+    file_read_excluded: bool,
 ) {
     prompt.push_str(PROJECT_CONTEXT_HEADER);
+    let max_chars = bootstrap_max_chars.unwrap_or(BOOTSTRAP_MAX_CHARS);
 
     if let Some(config) = identity_config
         && identity::is_aieos_configured(config)
@@ -131,22 +195,22 @@ fn append_project_context(
                     prompt.push_str(&aieos_prompt);
                     prompt.push_str("\n\n");
                 }
+                return;
             }
-            Ok(None) => {
-                let max_chars = bootstrap_max_chars.unwrap_or(BOOTSTRAP_MAX_CHARS);
-                load_openclaw_bootstrap_files(prompt, workspace_dir, max_chars, inject_memory);
-            }
+            Ok(None) => {}
             Err(e) => {
                 eprintln!("Warning: Failed to load AIEOS identity: {e}. Using OpenClaw format.");
-                let max_chars = bootstrap_max_chars.unwrap_or(BOOTSTRAP_MAX_CHARS);
-                load_openclaw_bootstrap_files(prompt, workspace_dir, max_chars, inject_memory);
             }
         }
-        return;
     }
 
-    let max_chars = bootstrap_max_chars.unwrap_or(BOOTSTRAP_MAX_CHARS);
-    load_openclaw_bootstrap_files(prompt, workspace_dir, max_chars, inject_memory);
+    load_openclaw_bootstrap_files(
+        prompt,
+        workspace_dir,
+        max_chars,
+        inject_memory,
+        file_read_excluded,
+    );
 }
 
 /// Build the default system prompt.
@@ -285,7 +349,8 @@ pub fn build_system_prompt_with_mode_and_autonomy(
 /// Build the system prompt with the effective callable tool names supplied by
 /// the turn's assembled registry. The tool descriptions remain separately
 /// filtered for the prompt surface, while skill callable metadata uses this
-/// name set as its availability source of truth.
+/// name set as its availability source of truth. Only an active Goal uses the
+/// inherited channel restriction for generated guidance.
 #[allow(clippy::too_many_arguments)]
 pub fn build_system_prompt_with_mode_and_effective_tools(
     workspace_dir: &std::path::Path,
@@ -303,6 +368,54 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
     inject_memory: bool,
     show_tool_calls: bool,
     shell_profile: Option<&ShellProfile>,
+) -> String {
+    let restriction = if GoalForegroundContext::current().is_some() {
+        active_channel_tool_restriction()
+    } else {
+        None
+    };
+    build_system_prompt_with_channel_restriction(
+        workspace_dir,
+        model_name,
+        tools,
+        is_tool_available,
+        skills,
+        identity_config,
+        bootstrap_max_chars,
+        autonomy_config,
+        native_tool_specs_present,
+        skills_prompt_mode,
+        compact_context,
+        max_system_prompt_chars,
+        inject_memory,
+        show_tool_calls,
+        shell_profile,
+        restriction.as_deref().unwrap_or_default(),
+    )
+}
+
+/// Build the system prompt using the supplied channel restriction to narrow
+/// generated guidance. An empty restriction leaves that guidance unchanged.
+/// This renderer does not consult task-local scopes. Callers still supply the
+/// effective tool catalog and the availability predicate used by skills.
+#[allow(clippy::too_many_arguments)]
+pub fn build_system_prompt_with_channel_restriction(
+    workspace_dir: &std::path::Path,
+    model_name: &str,
+    tools: &[(&str, &str)],
+    is_tool_available: impl Fn(&str) -> bool,
+    skills: &[Skill],
+    identity_config: Option<&zeroclaw_config::schema::IdentityConfig>,
+    bootstrap_max_chars: Option<usize>,
+    autonomy_config: Option<&zeroclaw_config::schema::RiskProfileConfig>,
+    native_tool_specs_present: bool,
+    skills_prompt_mode: zeroclaw_config::schema::SkillsPromptInjectionMode,
+    compact_context: bool,
+    max_system_prompt_chars: usize,
+    inject_memory: bool,
+    show_tool_calls: bool,
+    shell_profile: Option<&ShellProfile>,
+    restricted_tools: &[String],
 ) -> String {
     use std::fmt::Write;
     let mut prompt = String::with_capacity(8192);
@@ -341,6 +454,7 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
         identity_config,
         bootstrap_max_chars,
         inject_memory,
+        is_excluded_tool("file_read", restricted_tools),
     );
 
     // ── 0b. Tool Honesty ───────────────────────────────────────
@@ -372,16 +486,22 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
     }
 
     // ── 1b. Hardware (when gpio/arduino tools present) ───────────
-    let has_hardware = tools.iter().any(|(name, _)| {
-        *name == "gpio_read"
-            || *name == "gpio_write"
-            || *name == "arduino_upload"
-            || *name == "hardware_memory_map"
-            || *name == "hardware_board_info"
-            || *name == "hardware_memory_read"
-            || *name == "hardware_capabilities"
-    });
-    if has_hardware {
+    const HARDWARE_BLOCK_TOOLS: &[&str] = &[
+        "gpio_read",
+        "gpio_write",
+        "arduino_upload",
+        "hardware_memory_map",
+        "hardware_board_info",
+        "hardware_memory_read",
+    ];
+    let has_hardware = tools
+        .iter()
+        .any(|(name, _)| *name == "hardware_capabilities" || HARDWARE_BLOCK_TOOLS.contains(name));
+    if has_hardware
+        && !HARDWARE_BLOCK_TOOLS
+            .iter()
+            .any(|name| is_excluded_tool(name, restricted_tools))
+    {
         prompt.push_str(
             "## Hardware Access\n\n\
              You HAVE direct access to connected hardware (Arduino, Nucleo, etc.). The user owns this system and has configured it.\n\
@@ -403,28 +523,16 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
     // policy): command policy, forbidden_commands, forbidden_paths, and OS
     // sandboxing may still reject a real call, so the model must not
     // self-refuse merely because the request uses these tools.
-    if has_tools && autonomy_config.map(|cfg| cfg.level) == Some(AutonomyLevel::Full) {
-        let power_tools: Vec<&str> = ["shell", "file_write", "file_edit"]
-            .into_iter()
-            .filter(|name| tools.iter().any(|(t, _)| t == name))
-            .collect();
-        if !power_tools.is_empty() {
-            prompt.push_str(
-                "## Tool Authorization\n\n\
-                 The runtime autonomy policy is set to `full`. Uncovered tools are authorized to call (to attempt) without per-call approval. The following tools are registered under Full autonomy: ",
-            );
-            prompt.push_str(&power_tools.join(", "));
-            prompt.push_str(".\n");
-            prompt.push_str(&full_autonomy_always_ask_prompt_lines(
-                autonomy_config
-                    .map(|cfg| cfg.always_ask.as_slice())
-                    .unwrap_or(&[]),
-            ));
-            prompt.push_str(
-                "When the user asks you to run a shell command, write or edit a file, or otherwise act through these tools, CALL the tool directly unless it is listed in `always_ask` — do NOT self-refuse with simulated text such as \"blocked by security policy\" or \"restricted in this environment\" merely because the request uses shell or file-write tooling.\n\
-                 Full autonomy auto-approves uncovered tools; it does not remove runtime safeguards: command policy, `forbidden_commands`, `forbidden_paths`, and OS sandboxing still apply, and a call can still return a real tool error. If such an error occurs, it is reported as a tool error in the conversation; only then should you explain what was blocked. Never invent a block that did not happen.\n\n",
-            );
-        }
+    if has_tools
+        && let Some(config) = autonomy_config
+        && config.level == AutonomyLevel::Full
+    {
+        append_full_autonomy_tool_authorization(
+            &mut prompt,
+            tools,
+            &config.always_ask,
+            restricted_tools,
+        );
     }
 
     // ── 1c. Action instruction (avoid meta-summary) ───────────────
@@ -835,9 +943,27 @@ pub fn truncate_bootstrap_content(
 /// Model-facing note appended after a capped bootstrap file. Shared by both
 /// prompt paths (this module and `personality`) so the wording cannot drift.
 pub fn bootstrap_truncation_marker(filename: &str, limit: usize) -> String {
-    format!(
-        "\n\n[... {filename} truncated at {limit} chars. The rest of this file is not loaded: read `{filename}` with file_read before relying on its later sections.]\n"
-    )
+    bootstrap_truncation_marker_with_file_read_excluded(filename, limit, false)
+}
+
+pub(crate) fn bootstrap_truncation_marker_with_file_read_excluded(
+    filename: &str,
+    limit: usize,
+    file_read_excluded: bool,
+) -> String {
+    use std::fmt::Write;
+
+    let mut marker = format!(
+        "\n\n[... {filename} truncated at {limit} chars. The rest of this file is not loaded"
+    );
+    if !file_read_excluded {
+        let _ = write!(
+            marker,
+            ": read `{filename}` with file_read before relying on its later sections"
+        );
+    }
+    marker.push_str(".]\n");
+    marker
 }
 
 /// Last reported over-cap size per (path, limit) for
@@ -912,6 +1038,7 @@ fn inject_workspace_file(
     workspace_dir: &std::path::Path,
     filename: &str,
     max_chars: usize,
+    file_read_excluded: bool,
 ) -> bool {
     use std::fmt::Write;
 
@@ -924,7 +1051,11 @@ fn inject_workspace_file(
             }
             if let Some(truncation) = truncation {
                 prompt.push_str(text);
-                prompt.push_str(&bootstrap_truncation_marker(filename, max_chars));
+                prompt.push_str(&bootstrap_truncation_marker_with_file_read_excluded(
+                    filename,
+                    max_chars,
+                    file_read_excluded,
+                ));
                 prompt.push('\n');
                 let _ = note_bootstrap_truncation(&path, filename, truncation, max_chars);
                 true
@@ -1305,6 +1436,176 @@ mod tests {
             prompt.contains("timestamp metadata added by the runtime"),
             "compact system prompt must orient the model on the date/time-prefix convention: {prompt}"
         );
+    }
+
+    #[test]
+    fn channel_restriction_input_filters_generated_blocks() {
+        let workspace = tempfile::TempDir::new().expect("tempdir");
+        let autonomy = zeroclaw_config::schema::RiskProfileConfig {
+            level: AutonomyLevel::Full,
+            always_ask: vec!["shell".into()],
+            ..Default::default()
+        };
+        let render = |tools: &[(&str, &str)], excluded: &[&str]| {
+            let restricted_tools: Vec<String> =
+                excluded.iter().map(|name| (*name).into()).collect();
+            build_system_prompt_with_channel_restriction(
+                workspace.path(),
+                "test-model",
+                tools,
+                |_| true,
+                &[],
+                None,
+                Some(64),
+                Some(&autonomy),
+                false,
+                SkillsPromptInjectionMode::Full,
+                false,
+                0,
+                true,
+                false,
+                None,
+                &restricted_tools,
+            )
+        };
+        fn section<'a>(prompt: &'a str, name: &str) -> Option<&'a str> {
+            let heading = format!("## {name}\n\n");
+            prompt.split_once(&heading)?.1.split("\n## ").next()
+        }
+
+        let tools = [("shell", "shell probe"), ("file_write", "write probe")];
+        let unscoped = build_system_prompt_with_mode_and_effective_tools(
+            workspace.path(),
+            "test-model",
+            &tools,
+            |_| true,
+            &[],
+            None,
+            Some(64),
+            Some(&autonomy),
+            false,
+            SkillsPromptInjectionMode::Full,
+            false,
+            0,
+            true,
+            false,
+            None,
+        );
+        assert_eq!(render(&tools, &[]), unscoped);
+        let auth = section(&unscoped, "Tool Authorization").expect("unrestricted guidance");
+        let original_names = "registered under Full autonomy: shell, file_write.";
+        let original_actions =
+            "asks you to run a shell command, write or edit a file, or otherwise";
+        let original_request = "the request uses shell or file-write tooling.";
+        for original in [original_names, original_actions, original_request] {
+            assert!(auth.contains(original), "{auth}");
+        }
+        assert_eq!(
+            section(&render(&tools, &["unrelated"]), "Tool Authorization"),
+            Some(auth)
+        );
+        // The host lists shell and file_write but not file_edit. The action
+        // wording still retains allowed file_edit guidance in that catalog.
+        let all_power_tools = [tools[0], tools[1], ("file_edit", "edit probe")];
+        for (catalog, excluded, names, actions) in [
+            (
+                tools.as_slice(),
+                [" SHELL "].as_slice(),
+                "file_write",
+                "write or edit a file",
+            ),
+            (
+                &tools,
+                &["file_write"],
+                "shell",
+                "run a shell command, edit a file",
+            ),
+            (
+                &tools,
+                &["file_edit"],
+                "shell, file_write",
+                "run a shell command, write a file",
+            ),
+            (
+                &all_power_tools,
+                &["shell", "file_write"],
+                "file_edit",
+                "edit a file",
+            ),
+            (
+                &tools,
+                &["shell", "file_edit"],
+                "file_write",
+                "write a file",
+            ),
+            (
+                &tools,
+                &["file_write", "file_edit"],
+                "shell",
+                "run a shell command",
+            ),
+        ] {
+            let prompt = render(catalog, excluded);
+            let expected = auth
+                .replace(
+                    original_names,
+                    &format!("registered under Full autonomy: {names}."),
+                )
+                .replace(
+                    original_actions,
+                    &format!("asks you to {actions}, or otherwise"),
+                )
+                .replace(original_request, "the request uses these tools.");
+            assert_eq!(
+                section(&prompt, "Tool Authorization"),
+                Some(expected.as_str()),
+                "restriction {excluded:?}"
+            );
+        }
+        for excluded in [
+            ["shell", "file_write"].as_slice(),
+            &["shell", "file_write", "file_edit"],
+        ] {
+            assert!(section(&render(&tools, excluded), "Tool Authorization").is_none());
+        }
+
+        let gpio = [("gpio_read", "read probe"), ("gpio_write", "write probe")];
+        let gpio_unrestricted = render(&gpio, &[]);
+        let hardware = section(&gpio_unrestricted, "Hardware Access").expect("hardware guidance");
+        for name in [
+            "gpio_read",
+            " GPIO_WRITE ",
+            "arduino_upload",
+            "hardware_memory_map",
+            "hardware_board_info",
+            "hardware_memory_read",
+        ] {
+            let prompt = render(&[gpio[0]], &[name]);
+            assert!(section(&prompt, "Hardware Access").is_none(), "{name}");
+            assert!(prompt.contains("- **gpio_read**: read probe"));
+        }
+        let capabilities = [gpio[0], ("hardware_capabilities", "capability probe")];
+        assert_eq!(
+            section(
+                &render(&capabilities, &["hardware_capabilities"]),
+                "Hardware Access"
+            ),
+            Some(hardware)
+        );
+
+        let agents = workspace.path().join("AGENTS.md");
+        std::fs::write(&agents, "context".repeat(16)).expect("write capped bootstrap file");
+        let capped = render(&[], &[]);
+        let restricted = render(&[], &[" FILE_READ "]);
+        assert!(capped.contains("read `AGENTS.md` with file_read"));
+        assert!(restricted.contains("They are ALREADY injected below.\n\n"));
+        assert!(restricted.contains(
+            "[... AGENTS.md truncated at 64 chars. The rest of this file is not loaded.]"
+        ));
+        assert!(!restricted.contains("file_read"));
+        assert_eq!(render(&[], &["unrelated"]), capped);
+        std::fs::write(agents, "short context").expect("write uncapped bootstrap file");
+        assert_eq!(render(&[], &["file_read"]), render(&[], &[]));
     }
 
     #[test]

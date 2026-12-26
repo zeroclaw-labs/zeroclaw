@@ -80,6 +80,7 @@ pub struct ToolSearchTool {
     activated: Arc<Mutex<ActivatedToolSet>>,
     access_policy: Option<ToolAccessPolicy>,
     activation_hook: Option<ActivationHook>,
+    turn_name_filter: Option<fn(&str) -> bool>,
 }
 
 impl ToolSearchTool {
@@ -92,6 +93,7 @@ impl ToolSearchTool {
             activated,
             access_policy: None,
             activation_hook: None,
+            turn_name_filter: None,
         }
     }
 
@@ -102,6 +104,7 @@ impl ToolSearchTool {
             activated,
             access_policy: None,
             activation_hook: None,
+            turn_name_filter: None,
         }
     }
 
@@ -112,6 +115,13 @@ impl ToolSearchTool {
 
     pub fn with_activation_hook(mut self, hook: ActivationHook) -> Self {
         self.activation_hook = Some(hook);
+        self
+    }
+
+    /// Narrow both keyword search and exact selection using the current turn.
+    /// The predicate runs on lookup, not when this catalog is constructed.
+    pub fn with_turn_name_filter(mut self, is_allowed: fn(&str) -> bool) -> Self {
+        self.turn_name_filter = Some(is_allowed);
         self
     }
 
@@ -154,10 +164,33 @@ impl ToolSearchTool {
         section
     }
 
+    /// Render just the MCP listing with an extra request-local name filter.
+    /// The live catalog and access policy are not changed.
+    pub fn deferred_mcp_prompt_section_filtered(
+        &self,
+        is_allowed: impl Fn(&str) -> bool,
+    ) -> String {
+        let deferred = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(deferred) = deferred.as_ref() else {
+            return String::new();
+        };
+        let mut render_policy = self.access_policy.clone().unwrap_or_default();
+        let denied = render_policy.denied.get_or_insert_with(Vec::new);
+        denied.extend(
+            deferred
+                .stubs
+                .iter()
+                .filter(|stub| !is_allowed(&stub.prefixed_name))
+                .map(|stub| stub.prefixed_name.clone()),
+        );
+        crate::mcp_deferred::build_deferred_tools_section_filtered(deferred, Some(&render_policy))
+    }
+
     fn is_allowed(&self, tool_name: &str) -> bool {
         self.access_policy
             .as_ref()
             .is_none_or(|p| p.is_tool_allowed(tool_name))
+            && self.turn_name_filter.is_none_or(|filter| filter(tool_name))
     }
 
     fn notify_activated(&self, tools: Vec<Arc<dyn Tool>>) {

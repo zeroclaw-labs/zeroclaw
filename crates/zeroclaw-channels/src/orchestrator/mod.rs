@@ -799,6 +799,7 @@ struct ChannelRuntimeContext {
     tools_registry: Arc<zeroclaw_runtime::tools::scoped::ScopedToolRegistry>,
     observer: Arc<dyn Observer>,
     system_prompt: Arc<String>,
+    goal_prompt_inputs: Option<Arc<ChannelGoalPromptInputs>>,
     model: Arc<String>,
     temperature: Option<f64>,
     auto_save_memory: bool,
@@ -869,6 +870,14 @@ struct ChannelRuntimeContext {
     sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
     sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
+}
+
+/// The immutable startup inputs not otherwise retained by the channel host.
+/// The restriction itself always comes from live configuration at admission.
+struct ChannelGoalPromptInputs {
+    tool_search: Option<Arc<tools::ToolSearchTool>>,
+    pinned_section: String,
+    shell_profile: Option<zeroclaw_api::runtime_traits::ShellProfile>,
 }
 
 /// Build the channel turn's non-interactive manager while retaining the
@@ -2953,6 +2962,7 @@ fn find_latest_date_heading_before(prompt: &str, before: usize) -> Option<(usize
 fn build_channel_turn_context_preamble(
     msg: &zeroclaw_api::channel::ChannelMessage,
     target_channel: Option<&Arc<dyn Channel>>,
+    excluded_tools: &[String],
 ) -> String {
     if msg.reply_target.is_empty() {
         // CLI-style path: no channel recipient, no need to inject channel
@@ -2990,11 +3000,7 @@ fn build_channel_turn_context_preamble(
          channel={channel} reply_target={reply_target} sender={sender} \
          message_id={message_id}. The sender field is the platform-specific \
          user ID of the person who sent this message. Use it to distinguish \
-         between different users. The message_id field identifies this \
-         incoming message; pass it as the `message_id` argument when calling \
-         the `reaction` tool. When scheduling delayed messages or reminders \
-         via cron_add for this conversation, use {delivery_hint} so the \
-         message reaches the user.\n\n",
+         between different users.",
         time = now.format("%H:%M:%S"),
         date = now.format("%Y-%m-%d"),
         weekday = now.format("%A"),
@@ -3003,8 +3009,21 @@ fn build_channel_turn_context_preamble(
         reply_target = reply_target,
         sender = sender,
         message_id = message_id,
-        delivery_hint = delivery_hint,
     );
+    if !channel_prompt_excludes(excluded_tools, "reaction") {
+        preamble.push_str(
+            " The message_id field identifies this incoming message; pass it as the `message_id` \
+             argument when calling the `reaction` tool.",
+        );
+    }
+    if !channel_prompt_excludes(excluded_tools, "cron_add") {
+        let _ = write!(
+            preamble,
+            " When scheduling delayed messages or reminders via cron_add for this conversation, \
+             use {delivery_hint} so the message reaches the user.",
+        );
+    }
+    preamble.push_str("\n\n");
 
     if let Some(channel) = target_channel
         && let Some(mention) = channel.self_addressed_mention()
@@ -12075,7 +12094,7 @@ async fn process_channel_message_body(
     // The exact enriched content, so the post-loop strip finds this turn's
     // row even when the loop appended user-role rows after it.
     let mut outgoing_user_turn_composed_content: Option<String> = None;
-    let preamble = build_channel_turn_context_preamble(&msg, target_channel.as_ref());
+    let preamble = build_channel_turn_context_preamble(&msg, target_channel.as_ref(), &[]);
     if let Some(last_turn) = history.last_mut()
         && last_turn.role == "user"
     {
@@ -19842,6 +19861,7 @@ struct ChannelAssembledTools {
     tools: zeroclaw_runtime::tools::scoped::ScopedToolRegistry,
     deferred_section: String,
     pinned_section: String,
+    tool_search_handle: Option<Arc<tools::ToolSearchTool>>,
     ask_user_handle: Option<tools::PerToolChannelHandle>,
     reaction_handle: tools::PerToolChannelHandle,
     poll_handle: Option<tools::PerToolChannelHandle>,
@@ -19957,6 +19977,7 @@ async fn assemble_channel_agent_tools(
         escalate_handle,
         channel_room_handle,
         activated_handle,
+        tool_search_handle,
         ..
     } = assembled;
     ChannelAssembledTools {
@@ -19966,6 +19987,7 @@ async fn assemble_channel_agent_tools(
         tools: registry,
         deferred_section,
         pinned_section,
+        tool_search_handle,
         ask_user_handle,
         reaction_handle,
         poll_handle,
@@ -20002,6 +20024,270 @@ fn compose_channel_mcp_prompt_sections(
     );
     append_pinned_mcp_section(deferred_section, pinned_section);
     expose_text_tool_protocol
+}
+
+struct ChannelHostPrompt<'a> {
+    config: &'a Config,
+    agent_alias: &'a str,
+    agent: &'a zeroclaw_config::schema::AliasedAgentConfig,
+    risk_profile: &'a zeroclaw_config::schema::RiskProfileConfig,
+    workspace: &'a Path,
+    model: &'a str,
+    model_provider: &'a dyn ModelProvider,
+    tools_registry: &'a tools::scoped::ScopedToolRegistry,
+    activated_tools: Option<&'a Arc<Mutex<tools::ActivatedToolSet>>>,
+    skills: &'a [zeroclaw_runtime::skills::Skill],
+    shell_profile: Option<&'a zeroclaw_api::runtime_traits::ShellProfile>,
+    hidden_builtin_names: &'a HashSet<String>,
+    deferred_section: String,
+    pinned_section: &'a str,
+    excluded_tools: &'a [String],
+    restricted_tools: &'a [String],
+}
+
+fn channel_prompt_excludes(excluded_tools: &[String], name: &str) -> bool {
+    excluded_tools
+        .iter()
+        .any(|entry| entry.trim().eq_ignore_ascii_case(name.trim()))
+}
+
+fn render_restricted_goal_host_prompt(
+    ctx: &ChannelRuntimeContext,
+    restricted_tools: &[String],
+    excluded_tools: &[String],
+) -> Result<String> {
+    let retained = ctx
+        .goal_prompt_inputs
+        .as_deref()
+        .context("Matrix Goal channel host prompt inputs are unavailable")?;
+    let agent_alias = ctx.agent_alias.as_str();
+    let config = ctx.prompt_config.as_ref();
+    let risk_profile = config
+        .risk_profile_for_agent(agent_alias)
+        .context("Matrix Goal channel host prompt risk profile is unavailable")?;
+    let workspace = ctx.workspace_dir.as_path();
+    let tools_registry = ctx.tools_registry.as_ref();
+    let skills = zeroclaw_runtime::skills::load_skills_for_agent(workspace, config, agent_alias);
+    let (hidden_builtin_names, deferred_section) =
+        if channel_prompt_excludes(excluded_tools, "tool_search") {
+            (HashSet::new(), String::new())
+        } else {
+            let deferred = retained
+                .tool_search
+                .as_ref()
+                .map_or_else(String::new, |search| {
+                    search.deferred_mcp_prompt_section_filtered(|name| {
+                        !channel_prompt_excludes(excluded_tools, name)
+                    })
+                });
+            (tools_registry.hidden_builtin_names(), deferred)
+        };
+    render_channel_host_prompt(ChannelHostPrompt {
+        config,
+        agent_alias,
+        agent: ctx.agent_cfg.as_ref(),
+        risk_profile,
+        workspace,
+        model: ctx.model.as_str(),
+        model_provider: ctx.model_provider.as_ref(),
+        tools_registry,
+        activated_tools: ctx.activated_tools.as_ref(),
+        skills: &skills,
+        shell_profile: retained.shell_profile.as_ref(),
+        hidden_builtin_names: &hidden_builtin_names,
+        deferred_section,
+        pinned_section: &retained.pinned_section,
+        excluded_tools,
+        restricted_tools,
+    })
+}
+
+fn render_channel_host_prompt(input: ChannelHostPrompt<'_>) -> Result<String> {
+    let ChannelHostPrompt {
+        config,
+        agent_alias,
+        agent,
+        risk_profile,
+        workspace,
+        model,
+        model_provider,
+        tools_registry,
+        activated_tools,
+        skills,
+        shell_profile,
+        hidden_builtin_names,
+        mut deferred_section,
+        pinned_section,
+        excluded_tools,
+        restricted_tools,
+    } = input;
+
+    let mut tool_descs: Vec<(&str, &str)> = vec![
+        (
+            "shell",
+            "Execute terminal commands. Use when: running local checks, build/test commands, diagnostics. Don't use when: a safer dedicated tool exists, or command is destructive without approval.",
+        ),
+        (
+            "file_read",
+            "Read file contents. Use when: inspecting project files, configs, logs. Don't use when: a targeted search is enough.",
+        ),
+        (
+            "file_write",
+            "Write file contents. Use when: applying focused edits, scaffolding files, updating docs/code. Don't use when: side effects are unclear or file ownership is uncertain.",
+        ),
+        (
+            "memory_store",
+            "Save to memory. Use when: preserving durable preferences, decisions, key context. Don't use when: information is transient/noisy/sensitive without need.",
+        ),
+        (
+            "memory_recall",
+            "Search memory. Use when: retrieving prior decisions, user preferences, historical context. Don't use when: answer is already in current context.",
+        ),
+        (
+            "memory_forget",
+            "Delete a memory entry. Use when: memory is incorrect/stale or explicitly requested for removal. Don't use when: impact is uncertain.",
+        ),
+    ];
+
+    if zeroclaw_runtime::skills::skills_require_read_tool(
+        skills,
+        config.effective_skills_prompt_mode(agent_alias),
+    ) {
+        tool_descs.push((
+            "read_skill",
+            zeroclaw_runtime::i18n::get_tool_description("read_skill").unwrap_or(
+                "Load the full source for an available skill by name. Use when: its prompt entry marks the instructions as on-demand.",
+            ),
+        ));
+    }
+    if config.browser.enabled {
+        tool_descs.push((
+            "browser_open",
+            "Open approved HTTPS URLs in system browser (allowlist-only, no scraping)",
+        ));
+    }
+    if tools::composio_tool_available(config) {
+        tool_descs.push((
+            "composio",
+            "Execute actions on 1000+ apps via Composio (Gmail, Notion, GitHub, Slack, etc.). Use action='list' to discover actions, 'list_accounts' to retrieve connected account IDs, 'execute' to run (optionally with connected_account_id), and 'connect' for OAuth.",
+        ));
+    }
+    tool_descs.push((
+        "schedule",
+        "Manage scheduled tasks (create/list/get/cancel/pause/resume). Supports recurring cron and one-shot delays.",
+    ));
+    tool_descs.push((
+        "pushover",
+        "Send a Pushover notification to your device. Requires PUSHOVER_TOKEN and PUSHOVER_USER_KEY in .env file.",
+    ));
+    tool_descs.push((
+        "channel_room",
+        "Create channel rooms and invite users through active channels. Use with Matrix channel keys such as matrix.default.",
+    ));
+    if !config.agents.is_empty() {
+        tool_descs.push((
+            "delegate",
+            "Delegate a subtask to a specialized agent. Use when: a task benefits from a different model (e.g. fast summarization, deep reasoning, code generation). The sub-agent runs a single prompt and returns its response.",
+        ));
+    }
+    if config.channels.email.values().any(|c| c.enabled) {
+        tool_descs.push((
+            "email_search",
+            "Search the IMAP inbox by sender, subject, or date. Returns a list of matching emails with UID, sender, subject, and date. Use when asked about email. Follow up with email_read to fetch the full body.",
+        ));
+        tool_descs.push((
+            "email_read",
+            "Fetch the full content of an email by its UID (from email_search). Returns sender, to, date, subject, body text, and attachments.",
+        ));
+    }
+
+    // Filter out tools excluded for non-CLI channels so this agent's
+    // system prompt does not advertise them for channel-driven runs.
+    {
+        let active_profile = risk_profile;
+        let excluded = &active_profile.excluded_tools;
+        if !excluded.is_empty() && active_profile.level != AutonomyLevel::Full {
+            tool_descs.retain(|(name, _)| !excluded.iter().any(|ex| ex == name));
+        }
+    }
+    let mut effective_tool_names = effective_non_cli_tool_names(tools_registry, risk_profile);
+    effective_tool_names.retain(|name| {
+        !hidden_builtin_names.contains(*name)
+            && (restricted_tools.is_empty() || !channel_prompt_excludes(excluded_tools, name))
+    });
+    tool_descs.retain(|(name, _)| effective_tool_names.contains(name));
+
+    let bootstrap_max_chars = if agent.resolved.compact_context {
+        Some(COMPACT_BOOTSTRAP_MAX_CHARS)
+    } else {
+        None
+    };
+    let native_tools = ::zeroclaw_runtime::agent::loop_::native_tool_specs_present_for_turn(
+        model_provider,
+        model,
+        tools_registry,
+        excluded_tools,
+        activated_tools,
+    )?;
+    let search_excluded =
+        !restricted_tools.is_empty() && channel_prompt_excludes(excluded_tools, "tool_search");
+    if !search_excluded && let Some(state) = activated_tools {
+        let state = state.lock().unwrap_or_else(|error| error.into_inner());
+        let section = if restricted_tools.is_empty() {
+            state.deferred_builtin_prompt_section()
+        } else {
+            state.deferred_builtin_prompt_section_filtered(|name| {
+                !channel_prompt_excludes(excluded_tools, name)
+            })
+        };
+        if !section.is_empty() {
+            if !deferred_section.is_empty() {
+                deferred_section.push_str("\n\n");
+            }
+            deferred_section.push_str(&section);
+        }
+    }
+    let expose_text_tool_protocol = compose_channel_mcp_prompt_sections(
+        native_tools,
+        agent.resolved.strict_tool_parsing,
+        &mut tool_descs,
+        &mut deferred_section,
+        pinned_section,
+    );
+    let callable_protocol_exposed = native_tools || expose_text_tool_protocol;
+    let mut system_prompt =
+        zeroclaw_runtime::agent::system_prompt::build_system_prompt_with_channel_restriction(
+            workspace,
+            model,
+            &tool_descs,
+            |name| callable_protocol_exposed && effective_tool_names.contains(name),
+            skills,
+            Some(&agent.identity),
+            bootstrap_max_chars,
+            Some(risk_profile),
+            native_tools,
+            config.effective_skills_prompt_mode(agent_alias),
+            agent.resolved.compact_context,
+            agent.resolved.max_system_prompt_chars,
+            true,
+            config.channels.show_tool_calls,
+            shell_profile,
+            restricted_tools,
+        );
+    if expose_text_tool_protocol {
+        system_prompt.push_str(&build_channel_text_tool_instructions(
+            tools_registry,
+            &effective_tool_names,
+        ));
+    }
+    if !deferred_section.is_empty() {
+        system_prompt.push('\n');
+        system_prompt.push_str(&deferred_section);
+    }
+    if agent.resolved.tool_receipts.enabled && agent.resolved.tool_receipts.inject_system_prompt {
+        system_prompt.push_str(zeroclaw_runtime::agent::tool_receipts::SYSTEM_PROMPT_ADDENDUM);
+    }
+    Ok(system_prompt)
 }
 
 /// Result of hydrating one session's transcript at startup.
@@ -20604,8 +20890,9 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
         // non-native strict-tool-parsing target.
         let ChannelAssembledTools {
             tools: built_tools,
-            mut deferred_section,
+            deferred_section,
             pinned_section,
+            tool_search_handle,
             ask_user_handle: ask_user_handle_ch,
             reaction_handle: reaction_handle_ch,
             poll_handle: poll_handle_ch,
@@ -20634,168 +20921,34 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
 
         let tools_registry = Arc::new(built_tools);
 
-        let mut tool_descs: Vec<(&str, &str)> = vec![
-            (
-                "shell",
-                "Execute terminal commands. Use when: running local checks, build/test commands, diagnostics. Don't use when: a safer dedicated tool exists, or command is destructive without approval.",
-            ),
-            (
-                "file_read",
-                "Read file contents. Use when: inspecting project files, configs, logs. Don't use when: a targeted search is enough.",
-            ),
-            (
-                "file_write",
-                "Write file contents. Use when: applying focused edits, scaffolding files, updating docs/code. Don't use when: side effects are unclear or file ownership is uncertain.",
-            ),
-            (
-                "memory_store",
-                "Save to memory. Use when: preserving durable preferences, decisions, key context. Don't use when: information is transient/noisy/sensitive without need.",
-            ),
-            (
-                "memory_recall",
-                "Search memory. Use when: retrieving prior decisions, user preferences, historical context. Don't use when: answer is already in current context.",
-            ),
-            (
-                "memory_forget",
-                "Delete a memory entry. Use when: memory is incorrect/stale or explicitly requested for removal. Don't use when: impact is uncertain.",
-            ),
-        ];
-
-        if zeroclaw_runtime::skills::skills_require_read_tool(
-            &skills,
-            config.effective_skills_prompt_mode(agent_alias),
-        ) {
-            tool_descs.push((
-                "read_skill",
-                zeroclaw_runtime::i18n::get_tool_description("read_skill").unwrap_or(
-                    "Load the full source for an available skill by name. Use when: its prompt entry marks the instructions as on-demand.",
-                ),
-            ));
-        }
-        if config.browser.enabled {
-            tool_descs.push((
-                "browser_open",
-                "Open approved HTTPS URLs in system browser (allowlist-only, no scraping)",
-            ));
-        }
-        if tools::composio_tool_available(&config) {
-            tool_descs.push((
-                "composio",
-                "Execute actions on 1000+ apps via Composio (Gmail, Notion, GitHub, Slack, etc.). Use action='list' to discover actions, 'list_accounts' to retrieve connected account IDs, 'execute' to run (optionally with connected_account_id), and 'connect' for OAuth.",
-            ));
-        }
-        tool_descs.push((
-            "schedule",
-            "Manage scheduled tasks (create/list/get/cancel/pause/resume). Supports recurring cron and one-shot delays.",
-        ));
-        tool_descs.push((
-            "pushover",
-            "Send a Pushover notification to your device. Requires PUSHOVER_TOKEN and PUSHOVER_USER_KEY in .env file.",
-        ));
-        tool_descs.push((
-            "channel_room",
-            "Create channel rooms and invite users through active channels. Use with Matrix channel keys such as matrix.default.",
-        ));
-        if !config.agents.is_empty() {
-            tool_descs.push((
-                "delegate",
-                "Delegate a subtask to a specialized agent. Use when: a task benefits from a different model (e.g. fast summarization, deep reasoning, code generation). The sub-agent runs a single prompt and returns its response.",
-            ));
-        }
-        if config.channels.email.values().any(|c| c.enabled) {
-            tool_descs.push((
-                "email_search",
-                "Search the IMAP inbox by sender, subject, or date. Returns a list of matching emails with UID, sender, subject, and date. Use when asked about email. Follow up with email_read to fetch the full body.",
-            ));
-            tool_descs.push((
-                "email_read",
-                "Fetch the full content of an email by its UID (from email_search). Returns sender, to, date, subject, body text, and attachments.",
-            ));
-        }
-
-        // Filter out tools excluded for non-CLI channels so this agent's
-        // system prompt does not advertise them for channel-driven runs.
-        {
-            let active_profile = &risk_profile;
-            let excluded = &active_profile.excluded_tools;
-            if !excluded.is_empty() && active_profile.level != AutonomyLevel::Full {
-                tool_descs.retain(|(name, _)| !excluded.iter().any(|ex| ex == name));
-            }
-        }
-        let mut effective_tool_names =
-            effective_non_cli_tool_names(tools_registry.as_ref(), &risk_profile);
-        let hidden_builtin_names = tools_registry.hidden_builtin_names();
-        effective_tool_names.retain(|name| !hidden_builtin_names.contains(*name));
-        tool_descs.retain(|(name, _)| effective_tool_names.contains(name));
-
-        let bootstrap_max_chars = if agent.resolved.compact_context {
-            Some(COMPACT_BOOTSTRAP_MAX_CHARS)
-        } else {
-            None
-        };
+        let goal_prompt_inputs = Arc::new(ChannelGoalPromptInputs {
+            tool_search: tool_search_handle,
+            pinned_section,
+            shell_profile: runtime.shell_profile(),
+        });
         let startup_excluded_tools: &[String] = if risk_profile.level == AutonomyLevel::Full {
             &[]
         } else {
             &risk_profile.excluded_tools
         };
-        let native_tools = ::zeroclaw_runtime::agent::loop_::native_tool_specs_present_for_turn(
-            model_provider.as_ref(),
-            model.as_str(),
-            tools_registry.as_ref(),
-            startup_excluded_tools,
-            ch_activated_handle.as_ref(),
-        )?;
-        if let Some(state) = &ch_activated_handle {
-            let section = state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .deferred_builtin_prompt_section();
-            if !section.is_empty() {
-                if !deferred_section.is_empty() {
-                    deferred_section.push_str("\n\n");
-                }
-                deferred_section.push_str(&section);
-            }
-        }
-        let expose_text_tool_protocol = compose_channel_mcp_prompt_sections(
-            native_tools,
-            agent.resolved.strict_tool_parsing,
-            &mut tool_descs,
-            &mut deferred_section,
-            &pinned_section,
-        );
-        let callable_protocol_exposed = native_tools || expose_text_tool_protocol;
-        let mut system_prompt = build_system_prompt_with_mode_and_effective_tools(
-            &workspace,
-            &model,
-            &tool_descs,
-            |name| callable_protocol_exposed && effective_tool_names.contains(name),
-            &skills,
-            Some(&agent.identity),
-            bootstrap_max_chars,
-            Some(&risk_profile),
-            native_tools,
-            config.effective_skills_prompt_mode(agent_alias),
-            agent.resolved.compact_context,
-            agent.resolved.max_system_prompt_chars,
-            true,
-            config.channels.show_tool_calls,
-            runtime.shell_profile().as_ref(),
-        );
-        if expose_text_tool_protocol {
-            system_prompt.push_str(&build_channel_text_tool_instructions(
-                tools_registry.as_ref(),
-                &effective_tool_names,
-            ));
-        }
-        if !deferred_section.is_empty() {
-            system_prompt.push('\n');
-            system_prompt.push_str(&deferred_section);
-        }
-        if agent.resolved.tool_receipts.enabled && agent.resolved.tool_receipts.inject_system_prompt
-        {
-            system_prompt.push_str(zeroclaw_runtime::agent::tool_receipts::SYSTEM_PROMPT_ADDENDUM);
-        }
+        let system_prompt = render_channel_host_prompt(ChannelHostPrompt {
+            config: &config,
+            agent_alias,
+            agent: &agent,
+            risk_profile: &risk_profile,
+            workspace: &workspace,
+            model: model.as_str(),
+            model_provider: model_provider.as_ref(),
+            tools_registry: tools_registry.as_ref(),
+            activated_tools: ch_activated_handle.as_ref(),
+            skills: &skills,
+            shell_profile: goal_prompt_inputs.shell_profile.as_ref(),
+            hidden_builtin_names: &tools_registry.hidden_builtin_names(),
+            deferred_section,
+            pinned_section: &goal_prompt_inputs.pinned_section,
+            excluded_tools: startup_excluded_tools,
+            restricted_tools: &[],
+        })?;
 
         if channels_by_name_shared.is_none() {
             if !skills.is_empty() {
@@ -21045,6 +21198,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             tools_registry: Arc::clone(&tools_registry),
             observer: Arc::clone(&observer),
             system_prompt: Arc::new(system_prompt),
+            goal_prompt_inputs: Some(goal_prompt_inputs),
             model: Arc::new(model.clone()),
             temperature,
             auto_save_memory: config.memory.auto_save,
@@ -21846,6 +22000,7 @@ fn concurrent_persist_lock_serialization() {
     };
 
     let ctx = Arc::new(ChannelRuntimeContext {
+        goal_prompt_inputs: None,
         sop_driver_sink: None,
         channels_by_name: Arc::new(HashMap::new()),
         model_provider: Arc::new(tests::DummyModelProvider),
@@ -22029,6 +22184,7 @@ fn test_channel_ctx_with_backend(
     backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend>,
 ) -> Arc<ChannelRuntimeContext> {
     Arc::new(ChannelRuntimeContext {
+        goal_prompt_inputs: None,
         channels_by_name: Arc::new(HashMap::new()),
         security: Arc::new(SecurityPolicy::default()),
         model_provider: Arc::new(tests::DummyModelProvider),
@@ -22153,6 +22309,7 @@ fn test_channel_ctx_with_backend_channel_and_provider(
     );
 
     Arc::new(ChannelRuntimeContext {
+        goal_prompt_inputs: None,
         channels_by_name: Arc::new(channels_by_name),
         security: Arc::new(SecurityPolicy::default()),
         model_provider,
@@ -27852,6 +28009,7 @@ temperature = 0.3
     /// ctxs aren't usable for actually running the dispatch loop.
     fn router_test_ctx() -> Arc<ChannelRuntimeContext> {
         Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(HashMap::new()),
             model_provider: Arc::new(DummyModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -28872,6 +29030,7 @@ temperature = 0.3
         model: &str,
     ) -> ChannelRuntimeContext {
         ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(HashMap::new()),
             model_provider: Arc::new(DummyModelProvider),
             model_provider_ref: Arc::new(default_model_provider.to_string()),
@@ -29525,6 +29684,7 @@ api_key = "anthropic-key"
         );
 
         let ctx = ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(HashMap::new()),
             model_provider: Arc::new(DummyModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -29632,6 +29792,7 @@ api_key = "anthropic-key"
     fn append_sender_turn_stores_single_turn_per_call() {
         let sender = "telegram_u2".to_string();
         let ctx = ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(HashMap::new()),
             model_provider: Arc::new(DummyModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -30167,6 +30328,7 @@ api_key = "anthropic-key"
             ],
         );
         let ctx = ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(HashMap::new()),
             model_provider: Arc::new(DummyModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -30298,6 +30460,7 @@ api_key = "anthropic-key"
         );
 
         let ctx = ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(HashMap::new()),
             model_provider: Arc::new(DummyModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -33310,6 +33473,7 @@ api_key = "anthropic-key"
 
         let interrupt_on_new_message = interrupt_on_new_message_config(&prompt_config.channels);
         Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider,
             model_provider_ref: Arc::new(model_provider_ref.to_string()),
@@ -33956,6 +34120,7 @@ api_key = "anthropic-key"
         let interrupt_on_new_message = interrupt_on_new_message_config(&prompt_config.channels);
 
         Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider,
             model_provider_ref: Arc::new(model_provider_ref.to_string()),
@@ -38259,6 +38424,7 @@ BTC is currently around $65,000 based on latest tool output."#
         tools_registry: Arc<zeroclaw_runtime::tools::scoped::ScopedToolRegistry>,
     ) -> Arc<ChannelRuntimeContext> {
         Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: provider_impl,
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -38833,6 +38999,7 @@ BTC is currently around $65,000 based on latest tool output."#
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(ToolCallingModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -39560,6 +39727,7 @@ BTC is currently around $65,000 based on latest tool output."#
         channels_by_name.insert(telegram.name().to_string(), telegram);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             security: Arc::new(SecurityPolicy::default()),
             model_provider: Arc::new(NarratingNativeToolProvider {
@@ -39769,6 +39937,7 @@ BTC is currently around $65,000 based on latest tool output."#
             .insert("telegram_test_alias".to_string(), TelegramConfig::default());
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             security: Arc::new(SecurityPolicy::default()),
             model_provider: Arc::new(LeakingNarratingToolProvider {
@@ -39958,6 +40127,7 @@ BTC is currently around $65,000 based on latest tool output."#
         hook_runner.register(Box::new(RewritingSendHook));
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             security: Arc::new(SecurityPolicy::default()),
             model_provider: Arc::new(NarratingNativeToolProvider {
@@ -40159,6 +40329,7 @@ BTC is currently around $65,000 based on latest tool output."#
         hook_runner.register(Box::new(RecordingSendHook { seen: seen.clone() }));
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             security: Arc::new(SecurityPolicy::default()),
             model_provider: Arc::new(NarratingNativeToolProvider {
@@ -40742,6 +40913,7 @@ BTC is currently around $65,000 based on latest tool output."#
         }));
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             security: Arc::new(SecurityPolicy::default()),
             model_provider: Arc::new(NarratingNativeToolProvider {
@@ -40896,6 +41068,7 @@ BTC is currently around $65,000 based on latest tool output."#
             Arc::new(zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap());
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(SessionsCurrentModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -41295,6 +41468,7 @@ BTC is currently around $65,000 based on latest tool output."#
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(ToolCallingModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -41456,6 +41630,7 @@ BTC is currently around $65,000 based on latest tool output."#
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(ToolThenNoReplyModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -41773,6 +41948,7 @@ BTC is currently around $65,000 based on latest tool output."#
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(ToolCallingModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -41910,6 +42086,7 @@ BTC is currently around $65,000 based on latest tool output."#
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(ToolCallingModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -42068,6 +42245,7 @@ BTC is currently around $65,000 based on latest tool output."#
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(ToolCallingModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -42226,6 +42404,7 @@ BTC is currently around $65,000 based on latest tool output."#
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(RawToolArtifactModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -42353,6 +42532,7 @@ BTC is currently around $65,000 based on latest tool output."#
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(ToolCallingAliasModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -42500,6 +42680,7 @@ BTC is currently around $65,000 based on latest tool output."#
             .expect("openrouter slot must exist");
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::clone(&agent_model_provider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -43072,6 +43253,7 @@ api_key = "other-key"
         );
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::clone(&agent_model_provider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -43277,6 +43459,7 @@ api_key = "other-key"
         );
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::clone(&default_model_provider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -44379,6 +44562,7 @@ api_key = "other-key"
         provider_cache_seed.insert("test-provider".to_string(), reloaded_model_provider);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::clone(&startup_model_provider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -44497,6 +44681,7 @@ api_key = "other-key"
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(IterativeToolModelProvider {
                 required_tool_iterations: 11,
@@ -44629,6 +44814,7 @@ api_key = "other-key"
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(IterativeToolModelProvider {
                 required_tool_iterations: 20,
@@ -46131,6 +46317,7 @@ api_key = "other-key"
         let peak_in_flight = Arc::new(AtomicUsize::new(0));
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(ConcurrencyTrackingProvider {
                 delay: Duration::from_millis(250),
@@ -46346,6 +46533,7 @@ api_key = "other-key"
         });
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: provider_impl.clone(),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -46525,6 +46713,7 @@ api_key = "other-key"
         prompt_config.channels.debounce_ms = 0;
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: provider_impl.clone(),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -46767,6 +46956,7 @@ api_key = "other-key"
         });
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: provider_impl.clone(),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -46932,6 +47122,7 @@ api_key = "other-key"
         });
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: provider_impl.clone(),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -47104,6 +47295,7 @@ api_key = "other-key"
         });
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: provider_impl.clone(),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -47324,6 +47516,7 @@ api_key = "other-key"
         });
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: provider_impl.clone(),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -47554,6 +47747,7 @@ api_key = "other-key"
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(SlowModelProvider {
                 delay: Duration::from_millis(180),
@@ -47700,6 +47894,7 @@ api_key = "other-key"
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(SlowModelProvider {
                 delay: Duration::from_millis(20),
@@ -48399,6 +48594,7 @@ api_key = "other-key"
         let ack_reactions = prompt_config.channels.ack_reactions;
 
         Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(SlowModelProvider {
                 delay: Duration::from_millis(5),
@@ -48964,6 +49160,7 @@ api_key = "other-key"
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(NoReplyModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -49107,6 +49304,7 @@ api_key = "other-key"
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(NoReplyRefusedModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -49242,6 +49440,7 @@ api_key = "other-key"
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(NoReplyFailedModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -49377,6 +49576,7 @@ api_key = "other-key"
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(NoReplyRefusedModelProvider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -49799,6 +49999,7 @@ api_key = "other-key"
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(SlowModelProvider { delay: model_delay }),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -52111,6 +52312,7 @@ api_key = "other-key"
         );
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(SlowModelProvider {
                 delay: Duration::from_millis(150),
@@ -59475,6 +59677,7 @@ api_key = "other-key"
         let provider_impl = Arc::new(HistoryCaptureModelProvider::default());
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: provider_impl.clone(),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -59679,6 +59882,7 @@ api_key = "other-key"
 
         let provider_impl = Arc::new(HistoryCaptureModelProvider::default());
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: provider_impl.clone(),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -60269,6 +60473,7 @@ api_key = "other-key"
         channels_by_name.insert(channel.name().to_string(), channel);
 
         Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: provider_impl,
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -60767,6 +60972,7 @@ api_key = "other-key"
             ..Default::default()
         });
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: provider_impl.clone(),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -60948,6 +61154,7 @@ api_key = "other-key"
         );
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: provider_impl.clone(),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -65171,6 +65378,7 @@ This is an example JSON object for profile settings."#;
         std::fs::write(&photo_path, b"not a real jpeg, existence is enough").expect("write photo");
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(DummyModelProvider),
             model_provider_ref: Arc::new("dummy".to_string()),
@@ -65308,6 +65516,7 @@ This is an example JSON object for profile settings."#;
         std::fs::write(&photo_path, b"not a real jpeg, existence is enough").expect("write photo");
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(DummyModelProvider),
             model_provider_ref: Arc::new("dummy".to_string()),
@@ -65485,6 +65694,7 @@ This is an example JSON object for profile settings."#;
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(FormatErrorModelProvider),
             model_provider_ref: Arc::new("dummy".to_string()),
@@ -65833,6 +66043,7 @@ This is an example JSON object for profile settings."#;
         }];
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::clone(&agent_model_provider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -65998,6 +66209,7 @@ This is an example JSON object for profile settings."#;
         }];
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::clone(&agent_model_provider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -66155,6 +66367,7 @@ This is an example JSON object for profile settings."#;
         }];
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::clone(&agent_model_provider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -66332,6 +66545,7 @@ This is an example JSON object for profile settings."#;
         ];
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::clone(&agent_model_provider),
             model_provider_ref: Arc::new("test-provider".to_string()),
@@ -67737,6 +67951,7 @@ This is an example JSON object for profile settings."#;
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            goal_prompt_inputs: None,
             channels_by_name: Arc::new(channels_by_name),
             model_provider: Arc::new(SlowModelProvider {
                 delay: Duration::from_millis(150),
@@ -72147,7 +72362,7 @@ Done."#;
             id: "msg-1".into(),
             ..Default::default()
         };
-        let preamble = build_channel_turn_context_preamble(&msg, None);
+        let preamble = build_channel_turn_context_preamble(&msg, None, &[]);
         assert_eq!(
             preamble, "",
             "CLI-style empty reply_target must yield no preamble"
@@ -72166,7 +72381,7 @@ Done."#;
             id: "msg-xyz789".into(),
             ..Default::default()
         };
-        let preamble = build_channel_turn_context_preamble(&msg, None);
+        let preamble = build_channel_turn_context_preamble(&msg, None, &[]);
 
         assert!(
             preamble.contains("[turn-context]"),
@@ -72257,7 +72472,7 @@ Done."#;
 
         for instance in &configured {
             let msg = channel_message("signal", instance.alias.as_deref());
-            let preamble = build_channel_turn_context_preamble(&msg, Some(&instance.channel));
+            let preamble = build_channel_turn_context_preamble(&msg, Some(&instance.channel), &[]);
             assert!(preamble.contains(" channel=signal reply_target=r1"));
             let (_, hint) = preamble.split_once("delivery=").unwrap();
             let delivery: serde_json::Value = serde_json::Deserializer::from_str(hint)
@@ -72286,7 +72501,7 @@ Done."#;
             id: "msg-1".into(),
             ..Default::default()
         };
-        let preamble = build_channel_turn_context_preamble(&msg, None);
+        let preamble = build_channel_turn_context_preamble(&msg, None, &[]);
         assert!(preamble.contains("\"channel\":\"webhook.work\""));
         assert!(
             preamble.contains("\"to\":\"user:abc\""),
@@ -72311,7 +72526,7 @@ Done."#;
             id: "msg-1".into(),
             ..Default::default()
         };
-        let preamble = build_channel_turn_context_preamble(&msg, None);
+        let preamble = build_channel_turn_context_preamble(&msg, None, &[]);
         assert!(preamble.contains("\"channel\":\"slack\""));
         assert!(
             preamble.contains("\"to\":\"C12345\""),

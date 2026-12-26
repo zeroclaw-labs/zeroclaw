@@ -1,6 +1,7 @@
 //! Personality system — loads workspace identity files (SOUL.md, IDENTITY.md,
 //! USER.md) and injects them into the system prompt pipeline.
 
+use crate::agent::system_prompt::bootstrap_truncation_marker_with_file_read_excluded;
 use std::path::{Path, PathBuf};
 
 /// Maximum characters per personality file before truncation.
@@ -88,13 +89,19 @@ impl PersonalityProfile {
 
     /// Render all loaded personality files into a prompt fragment.
     pub fn render(&self) -> String {
+        self.render_with_file_read_excluded(false)
+    }
+
+    /// Render without suggesting a follow-up `file_read` call when excluded.
+    pub(crate) fn render_with_file_read_excluded(&self, file_read_excluded: bool) -> String {
         let mut out = String::new();
         for file in &self.files {
             out.push_str(&file.content);
             if file.truncated {
-                out.push_str(&crate::agent::system_prompt::bootstrap_truncation_marker(
+                out.push_str(&bootstrap_truncation_marker_with_file_read_excluded(
                     &file.name,
                     MAX_FILE_CHARS,
+                    file_read_excluded,
                 ));
                 out.push('\n');
             } else {
