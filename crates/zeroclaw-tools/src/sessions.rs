@@ -557,15 +557,16 @@ impl Tool for SessionsHistoryTool {
             }
         }
 
-        let resolved_session_id = if require_existing_chat_session {
-            let Some(session_key) = resolve_existing_session_key(self.backend.as_ref(), session_id)
-            else {
-                return Ok(session_not_found(session_id));
+        // Resolve the id the same way sessions_send does, so a dashboard
+        // session id finds its `gw_<id>` transcript here too.
+        let resolved_session_id =
+            match resolve_existing_session_key(self.backend.as_ref(), session_id) {
+                Some(session_key) => session_key,
+                None if require_existing_chat_session => {
+                    return Ok(session_not_found(session_id));
+                }
+                None => session_id.to_string(),
             };
-            session_key
-        } else {
-            session_id.to_string()
-        };
         let messages = self.backend.load(&resolved_session_id);
 
         if messages.is_empty() {
@@ -1743,6 +1744,27 @@ mod tests {
         let result = tool.execute(json!({"session_id": "   "})).await.unwrap();
         assert!(!result.success);
         assert!(result.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn history_accepts_dashboard_session_id() {
+        let (_tmp, backend) = test_backend();
+        backend
+            .append("gw_operator-1", &ChatMessage::user("dashboard hello"))
+            .unwrap();
+        let tool = SessionsHistoryTool::new(backend, test_security());
+
+        let result = tool
+            .execute(json!({"session_id": "operator-1"}))
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        assert!(
+            result.output.contains("dashboard hello"),
+            "{}",
+            result.output.as_str()
+        );
     }
 
     #[test]

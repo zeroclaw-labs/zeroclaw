@@ -847,6 +847,18 @@ model = "deepseek-v4.1-flash-1017"
 api_key = "..."
 ```
 
+**Sidehop**: slot `sidehop`. OpenAI-compatible endpoint
+`https://api.sidehop.com/v1` with bearer-token auth.
+`GET https://api.sidehop.com/v1/models` lists available model IDs, prices and
+capabilities without a key. Create a key at
+[sidehop.com/dashboard/keys](https://sidehop.com/dashboard/keys/).
+
+```toml
+[providers.models.sidehop.default]
+model = "glm-5.3"
+api_key = "..."
+```
+
 **MartLLM**: slot `martllm`. OpenAI-compatible endpoint
 `https://api.martllm.com/v1` with bearer-token auth.
 `GET https://api.martllm.com/v1/models` lists available model IDs without a
@@ -879,6 +891,21 @@ Model IDs have no vendor prefix, for example `claude-sonnet-5.5`.
 ```toml
 [providers.models.aigrow.default]
 model = "claude-sonnet-5.5"
+api_key = "..."
+```
+
+**CommentLLM**: slot `commentllm`. Prepaid API access to abliterated
+open-weight models (GLM, DeepSeek, Kimi, Qwen, and Hy4) and one security
+build, for authorized security work, coding, and research under an
+[acceptable use policy](https://commentllm.com/legal/acceptable-use).
+OpenAI-compatible endpoint `https://api.commentllm.com/v1` with bearer-token
+auth. `GET https://api.commentllm.com/v1/models` lists available model IDs
+without a key. Browse the [models](https://commentllm.com/models) for limits
+and prices.
+
+```toml
+[providers.models.commentllm.default]
+model = "comment-deepseek-v4.1-flash"
 api_key = "..."
 ```
 

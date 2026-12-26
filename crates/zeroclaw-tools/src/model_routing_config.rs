@@ -4773,7 +4773,10 @@ mod tests {
         const ALIAS: &str = "rollback_write_lock_case";
         let server = wiremock::MockServer::start().await;
         mount_slow_model_not_found(&server, std::time::Duration::from_millis(200)).await;
-        let saved = seed_probed_alias(&*test_config(&tmp).await, &server, ALIAS).await;
+        // Boxed: both futures hold a whole `Config`, which an unoptimized
+        // build would otherwise carry in this test's own frame.
+        let base = Box::pin(test_config(&tmp)).await;
+        let saved = Box::pin(seed_probed_alias(&base, &server, ALIAS)).await;
         let tool = ModelRoutingConfigTool::new(saved, test_security());
 
         let lock = zeroclaw_config::write_lock::shared_config_write_lock();
@@ -5253,11 +5256,12 @@ mod tests {
              temperature = 0.25\n",
         );
         let test_probe_gate::Gate { reached, release } = test_probe_gate::arm(&cfg_path);
-        let other_writer = async {
+        // Keep the config-loading writer out of join!'s inline future state.
+        let other_writer = Box::pin(async {
             reached.await.unwrap();
             set_prop_as_another_writer(&tmp, "providers.models.openai.trial.model", "other").await;
             let _ = release.send(test_probe_gate::Release::Reject);
-        };
+        });
         let (result, ()) = tokio::join!(
             tool.execute(json!({
                 "action": "set_default",
