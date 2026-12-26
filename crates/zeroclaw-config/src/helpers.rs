@@ -688,27 +688,48 @@ fn parse_prop_value(value_str: &str, kind: PropKind) -> anyhow::Result<toml::Val
         // (e.g. `Option<ModelPricing>`). Inserting a raw String here would
         // fail serde because the field is typed, not free-form text.
         PropKind::Object => {
-            let v: serde_json::Value = serde_json::from_str(value_str).map_err(|e| {
-                reject(
-                    "object",
-                    ::serde_json::json!({"kind": "object", "error": format!("{}", e)}),
-                );
-                anyhow::Error::msg(format!("invalid JSON object: {e}"))
-            })?;
-            if !matches!(v, serde_json::Value::Object(_)) {
-                reject(
-                    "object_shape",
-                    ::serde_json::json!({"kind": "object", "got_shape": "non-object"}),
-                );
-                anyhow::bail!("Object field requires a JSON object; got {v}");
+            // Accept a JSON object (from the dashboard / API) or a TOML inline
+            // table (`{ enable_thinking = false }`, what `get_prop` returns).
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(value_str) {
+                if !matches!(v, serde_json::Value::Object(_)) {
+                    reject(
+                        "object_shape",
+                        ::serde_json::json!({"kind": "object", "got_shape": "non-object"}),
+                    );
+                    anyhow::bail!("Object field requires a JSON object; got {v}");
+                }
+                return json_to_toml(v).ok_or_else(|| {
+                    reject(
+                        "object_nulls",
+                        ::serde_json::json!({"kind": "object", "reason": "all-null"}),
+                    );
+                    anyhow::Error::msg("JSON object contained only nulls, nothing to write")
+                });
             }
-            json_to_toml(v).ok_or_else(|| {
-                reject(
-                    "object_nulls",
-                    ::serde_json::json!({"kind": "object", "reason": "all-null"}),
-                );
-                anyhow::Error::msg("JSON object contained only nulls, nothing to write")
-            })
+            let inline = format!("value = {}\n", value_str.trim());
+            match toml::from_str::<toml::Table>(&inline) {
+                Ok(mut table) => match table.remove("value") {
+                    Some(toml::Value::Table(inner)) => Ok(toml::Value::Table(inner)),
+                    _ => {
+                        reject(
+                            "object_shape",
+                            ::serde_json::json!({"kind": "object", "got_shape": "non-object"}),
+                        );
+                        anyhow::bail!(
+                            "Object field requires a JSON object or TOML inline table; got {value_str}"
+                        )
+                    }
+                },
+                Err(e) => {
+                    reject(
+                        "object",
+                        ::serde_json::json!({"kind": "object", "error": format!("{}", e)}),
+                    );
+                    Err(anyhow::Error::msg(format!(
+                        "invalid JSON object or TOML inline table: {e}"
+                    )))
+                }
+            }
         }
         // Secret-map container rows are intercepted by the Configurable
         // derive (entries are set per `<path>.<KEY>`); reaching the generic
@@ -1205,6 +1226,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(narrow.threshold, f32::MAX);
+    }
+
+    #[test]
+    fn parse_object_accepts_json_object_and_toml_inline_table() {
+        let from_json = parse_prop_value(r#"{"enable_thinking": false}"#, PropKind::Object)
+            .expect("JSON object parses");
+        let from_inline = parse_prop_value("{ enable_thinking = false }", PropKind::Object)
+            .expect("TOML inline table parses");
+        let from_display = parse_prop_value(&from_json.to_string(), PropKind::Object)
+            .expect("get_prop display text round-trips");
+        assert_eq!(from_json, from_inline);
+        assert_eq!(from_json, from_display);
+        assert_eq!(
+            from_json
+                .as_table()
+                .unwrap()
+                .get("enable_thinking")
+                .and_then(toml::Value::as_bool),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn parse_object_rejects_invalid_text_and_non_objects() {
+        for bad in ["not json", "[1, 2]", "42", r#""text""#, "{ enable_thinking = }"] {
+            let err = parse_prop_value(bad, PropKind::Object)
+                .expect_err(bad);
+            let message = err.to_string();
+            assert!(
+                message.contains("Object field requires a JSON object")
+                    || message.contains("invalid JSON object"),
+                "{bad}: {message}"
+            );
+        }
     }
 
     #[test]

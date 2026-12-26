@@ -191,13 +191,15 @@ export interface FieldFormHandle {
 
 function rendererFor(
   entry: ListResponseEntry,
-): "bool" | "array" | "object-array" | "secret" | "select" | "alias-ref" | "number" | "text" {
+): "bool" | "array" | "object" | "object-array" | "secret" | "select" | "alias-ref" | "number" | "text" {
   if (entry.is_secret) return "secret";
   switch (entry.kind) {
     case "bool":
       return "bool";
     case "string-array":
       return "array";
+    case "object":
+      return "object";
     case "object-array":
       return "object-array";
     case "integer":
@@ -393,6 +395,11 @@ function defaultInputValue(entry: ListResponseEntry): string {
     if (Array.isArray(v)) return JSON.stringify(v);
     return "[]";
   }
+  if (entry.kind === "object") {
+    if (typeof v === "string") return v === "<unset>" ? "" : v;
+    if (v !== null && typeof v === "object") return JSON.stringify(v);
+    return "";
+  }
   if (typeof v === "string") return v === "<unset>" ? "" : v;
   if (typeof v === "boolean") return v ? "true" : "false";
   if (Array.isArray(v)) return v.join("\n");
@@ -422,12 +429,40 @@ function parseInput(entry: ListResponseEntry, raw: string): unknown {
         return [];
       }
     }
+    case "object": {
+      // Structured fields (e.g. `chat_template_kwargs`, `provider_extra`)
+      // save the parsed JSON object so config.toml stores an inline table.
+      // TOML inline-table text is passed through for the server to parse;
+      // invalid text is rejected there with a validation error.
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed;
+        }
+        return raw;
+      } catch {
+        return raw;
+      }
+    }
     case "number": {
       // Section Save and Save all parse here; optional clears must stay `null`.
       return parseNumberDraft(entry.type_hint, raw, entry.kind === "integer");
     }
     default:
       return raw;
+  }
+}
+
+// Object drafts are JSON objects (`{"a": 1}`) or TOML inline tables
+// (`{ a = 1 }`); anything else is a validation error rather than a string.
+function looksLikeObjectDraft(trimmed: string): boolean {
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+  } catch {
+    return trimmed.startsWith("{") && trimmed.endsWith("}");
   }
 }
 
@@ -602,6 +637,10 @@ function validationHint(
     if (entry.kind === "integer" && !Number.isInteger(n)) {
       return t("cfg.field.validation.noDecimals");
     }
+  }
+
+  if (renderer === "object" && trimmed.length > 0 && !looksLikeObjectDraft(trimmed)) {
+    return t("cfg.field.validation.mustBeObject");
   }
 
   // MCP transport-gated fields own their own required decision (command-for-
@@ -2371,6 +2410,15 @@ function FieldRow({
             value={value}
             onChange={onChange}
             isOptional={isOptionalArray(entry.type_hint)}
+          />
+        ) : renderer === "object" ? (
+          <textarea
+            id={entry.path}
+            rows={Math.max(2, Math.min(value.split("\n").length + 1, 8))}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            className="input-electric w-full px-3 py-2 text-sm font-mono resize-y"
+            placeholder={t("fieldform.object_placeholder")}
           />
         ) : renderer === "object-array" ? (
           <ObjectArrayEditor

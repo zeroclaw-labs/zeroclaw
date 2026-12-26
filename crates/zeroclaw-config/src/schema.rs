@@ -34842,17 +34842,13 @@ impl HasPropKind for SandboxPolicyConfig {
 }
 
 impl HasPropKind for serde_json::Value {
-    // `serde_json::Value` is an arbitrary JSON document, not an enum.
-    // Classifying it as `Enum` previously made `enum_variants_for::<Value>()`
-    // hand back the literal placeholder `"(unknown variants)"`, and the
-    // dashboard form rendered fields like `model_providers.<key>.provider_extra`
-    // as a single-option dropdown. `String` is the closest scalar kind —
-    // the form renders a text input where the user pastes raw JSON.
-    // Round-trip via `set_prop` stays correct: serde deserializes the TOML
-    // string back into `Value::String(...)`. Power users editing complex
-    // objects still use `zeroclaw config set --json` or hand-edit the
-    // `config.toml`.
-    const PROP_KIND: PropKind = PropKind::String;
+    // `Option<serde_json::Value>` fields such as `provider_extra` and
+    // `chat_template_kwargs` hold a JSON object stored as a TOML inline
+    // table. Classifying them as `Object` makes the config API advertise
+    // `kind: "object"` and both write paths parse a JSON object (or TOML
+    // inline table) into the structured value instead of storing a quoted
+    // TOML string.
+    const PROP_KIND: PropKind = PropKind::Object;
 }
 
 #[cfg(test)]
@@ -35749,6 +35745,89 @@ mod tests {
                 .top_k,
             Some(0)
         );
+    }
+
+    /// Regression: the WebUI used to advertise `chat_template_kwargs` /
+    /// `provider_extra` as `kind: "string"`, so the form sent the JSON text
+    /// as a string and `config.toml` stored a quoted string. They are
+    /// `PropKind::Object` now: the JSON text is parsed into an inline table,
+    /// `get_prop` reads it back as TOML/JSON object text, and invalid text
+    /// is rejected instead of silently stored.
+    #[::core::prelude::v1::test]
+    fn chat_template_kwargs_and_provider_extra_set_prop_store_an_inline_table() {
+        let mut cfg = Config::default();
+        cfg.providers.models.llamacpp.insert(
+            "local".to_string(),
+            LlamacppModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("qwen3".into()),
+                    ..Default::default()
+                },
+            },
+        );
+
+        let path = "providers.models.llamacpp.local.chat_template_kwargs";
+        let meta = cfg
+            .prop_fields()
+            .into_iter()
+            .find(|prop| prop.name == path)
+            .unwrap_or_else(|| panic!("missing prop {path}"));
+        assert_eq!(meta.kind, crate::traits::PropKind::Object);
+        assert_eq!(meta.tab, crate::traits::ConfigTab::Advanced);
+
+        cfg.set_prop(path, r#"{"enable_thinking": false}"#).unwrap();
+        let stored = cfg
+            .providers
+            .models
+            .llamacpp
+            .get("local")
+            .unwrap()
+            .base
+            .chat_template_kwargs
+            .as_ref()
+            .unwrap();
+        assert_eq!(stored["enable_thinking"], serde_json::json!(false));
+
+        let written = toml::to_string(&cfg).unwrap();
+        let reparsed: toml::Value = toml::from_str(&written).unwrap();
+        let stored_toml = reparsed
+            .get("providers")
+            .and_then(|v| v.get("models"))
+            .and_then(|v| v.get("llamacpp"))
+            .and_then(|v| v.get("local"))
+            .and_then(|v| v.get("chat_template_kwargs"))
+            .expect("chat_template_kwargs must be stored as a TOML table, not a string");
+        assert!(
+            stored_toml.is_table(),
+            "chat_template_kwargs must stay an object in config.toml, got: {written}"
+        );
+        assert_eq!(stored_toml.get("enable_thinking").and_then(toml::Value::as_bool), Some(false));
+        assert!(!written.contains("chat_template_kwargs = \""), "{written}");
+        assert!(!written.contains("chat_template_kwargs = '{ "), "{written}");
+        // Reading it back yields object text that `set_prop` accepts again.
+        let display = cfg.get_prop(path).unwrap();
+        assert!(display.contains("enable_thinking"), "{display}");
+        cfg.set_prop(path, &display).unwrap();
+        assert_eq!(
+            cfg.providers.models.llamacpp["local"]
+                .base
+                .chat_template_kwargs
+                .as_ref()
+                .unwrap()["enable_thinking"],
+            serde_json::json!(false)
+        );
+
+        for bad in ["not json", r#""just text""#, "[1, 2]", "{ enable_thinking = }"] {
+            let err = cfg
+                .set_prop(path, bad)
+                .expect_err("invalid object text must be rejected")
+                .to_string();
+            assert!(
+                err.contains("Object field requires a JSON object") ||
+                    err.contains("invalid JSON object"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     // ── Nextcloud Talk: one normalized bot secret for both directions ──
