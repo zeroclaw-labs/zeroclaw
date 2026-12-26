@@ -17854,6 +17854,370 @@ This is an example, not an invocation."#;
         assert_eq!(outcome.reasoning_content, "Step 1: consider options.");
     }
 
+    #[tokio::test]
+    async fn kimi_streamed_tool_call_replay_preserves_reasoning_content() {
+        // A Kimi-shaped SSE tool-call turn must replay the assembled
+        // `reasoning_content` on the next Chat Completions request. The mock
+        // speaks the documented Kimi stream (`delta.reasoning_content`, then
+        // `delta.tool_calls`).
+        use axum::response::IntoResponse;
+        use axum::{Json, Router, routing::post};
+        use tokio::net::TcpListener;
+        use zeroclaw_providers::compatible::{AuthStyle, OpenAiCompatibleModelProvider};
+
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_for_route = Arc::clone(&captured);
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let request_count_for_route = Arc::clone(&request_count);
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let captured = Arc::clone(&captured_for_route);
+                let request_count = Arc::clone(&request_count_for_route);
+                async move {
+                    let n = request_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    captured.lock().unwrap().push(body);
+                    let sse = if n == 1 {
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Need to inspect \"}}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"the workspace.\"}}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_kimi_1\",\"type\":\"function\",\"function\":{\"name\":\"count_tool\",\"arguments\":\"\"}}]}}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"value\\\":\\\"A\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                            "data: [DONE]\n\n",
+                        )
+                    } else {
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n",
+                        )
+                    };
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind Kimi confirmation server");
+        let addr = listener
+            .local_addr()
+            .expect("read Kimi confirmation address");
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve Kimi confirmation stream");
+        });
+
+        let model_provider = OpenAiCompatibleModelProvider::builder("kimi-code")
+            .display_name("Kimi Code")
+            .base_url(&format!("http://{addr}/v1"))
+            .credential(Some("test-key"))
+            .auth_style(AuthStyle::Bearer)
+            .user_agent("KimiCLI/0.77")
+            .build();
+
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let tools_registry =
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+                CountingTool::new("count_tool", Arc::clone(&invocations)),
+            )]);
+        let mut history = vec![
+            ChatMessage::system("test-system"),
+            ChatMessage::user("run native tools"),
+        ];
+        let observer = NoopObserver;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<DraftEvent>(64);
+
+        let result = run_tool_call_loop(ToolLoop {
+            parent_agent_alias: None,
+            served_route_sink: None,
+            sop_reassembly: None,
+            capability_binding: None,
+            exec: ResolvedAgentExecution {
+                model_access: ResolvedModelAccess {
+                    model_provider: &model_provider,
+                    provider_name: "kimi-code",
+                    model: "kimi-for-coding",
+                    dispatch_model: "kimi-for-coding",
+                    temperature: Some(0.0),
+                },
+                tools_registry: &tools_registry,
+                observer: &observer,
+                silent: true,
+                approval: None,
+                multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                config: None,
+                max_tool_iterations: 5,
+                hooks: None,
+                excluded_tools: &[],
+                dedup_exempt_tools: &[],
+                activated_tools: None,
+                model_switch_callback: None,
+                pacing: &zeroclaw_config::schema::PacingConfig::default(),
+                strict_tool_parsing: false,
+                parallel_tools: false,
+                max_tool_result_chars: 0,
+                keep_tool_context_turns: 2,
+                context_limits: test_context_limits(0),
+                context_limits_resolver: None,
+                receipt_generator: None,
+                knobs: &LoopKnobs::default(),
+                security: None,
+            },
+            history: &mut history,
+            history_has_trim_breadcrumb: &mut false,
+            injected_memory_preamble: &mut None,
+            channel_name: "telegram",
+            channel_reply_target: None,
+            cancellation_token: None,
+            on_delta: Some(tx),
+            shared_budget: None,
+            channel: None,
+            collected_receipts: None,
+            event_tx: None,
+            steering: None,
+            new_messages_out: None,
+            image_cache: None,
+            memory: None,
+            ingress: IngressContext::sub_turn(),
+            agent_alias: None,
+            turn_id: &turn_id,
+        })
+        .await
+        .expect("streamed Kimi tool-call turn should finish");
+
+        while rx.recv().await.is_some() {}
+        server.abort();
+
+        assert!(
+            result.ends_with("done"),
+            "result should end with 'done', got: {result}"
+        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        let requests = captured.lock().unwrap().clone();
+        assert!(
+            requests.len() >= 2,
+            "tool replay must issue a follow-up request, got {}",
+            requests.len()
+        );
+        let follow_up = &requests[1];
+        let assistant = follow_up["messages"]
+            .as_array()
+            .expect("follow-up messages")
+            .iter()
+            .find(|message| message["role"] == "assistant" && message.get("tool_calls").is_some())
+            .expect("follow-up request must include the assistant tool-call message");
+        assert_eq!(
+            assistant.get("reasoning_content").and_then(|v| v.as_str()),
+            Some("Need to inspect the workspace."),
+            "streamed Kimi reasoning_content must be replayed on the assistant tool-call message; assistant={assistant}"
+        );
+
+        let history_assistant = history
+            .iter()
+            .find(|message| message.role == "assistant" && message.content.contains("tool_calls"))
+            .expect("loop history must keep the assistant tool-call row");
+        let history_json: serde_json::Value =
+            serde_json::from_str(&history_assistant.content).expect("assistant history JSON");
+        assert_eq!(
+            history_json
+                .get("reasoning_content")
+                .and_then(|v| v.as_str()),
+            Some("Need to inspect the workspace."),
+            "loop history must keep streamed reasoning_content; history={history_json}"
+        );
+    }
+
+    async fn run_kimi_stream_replay_probe(
+        first_sse: &'static str,
+    ) -> (String, Vec<serde_json::Value>, Vec<ChatMessage>) {
+        use axum::response::IntoResponse;
+        use axum::{Json, Router, routing::post};
+        use tokio::net::TcpListener;
+        use zeroclaw_providers::compatible::{AuthStyle, OpenAiCompatibleModelProvider};
+
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_for_route = Arc::clone(&captured);
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let request_count_for_route = Arc::clone(&request_count);
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let captured = Arc::clone(&captured_for_route);
+                let request_count = Arc::clone(&request_count_for_route);
+                async move {
+                    let n = request_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    captured.lock().unwrap().push(body);
+                    let sse = if n == 1 {
+                        first_sse
+                    } else {
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n",
+                        )
+                    };
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind Kimi confirmation server");
+        let addr = listener
+            .local_addr()
+            .expect("read Kimi confirmation address");
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve Kimi confirmation stream");
+        });
+
+        let model_provider = OpenAiCompatibleModelProvider::builder("kimi-code")
+            .display_name("Kimi Code")
+            .base_url(&format!("http://{addr}/v1"))
+            .credential(Some("test-key"))
+            .auth_style(AuthStyle::Bearer)
+            .user_agent("KimiCLI/0.77")
+            .build();
+
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let tools_registry =
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+                CountingTool::new("count_tool", Arc::clone(&invocations)),
+            )]);
+        let mut history = vec![
+            ChatMessage::system("test-system"),
+            ChatMessage::user("run native tools"),
+        ];
+        let observer = NoopObserver;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<DraftEvent>(64);
+
+        let result = run_tool_call_loop(ToolLoop {
+            parent_agent_alias: None,
+            served_route_sink: None,
+            sop_reassembly: None,
+            capability_binding: None,
+            exec: ResolvedAgentExecution {
+                model_access: ResolvedModelAccess {
+                    model_provider: &model_provider,
+                    provider_name: "kimi-code",
+                    model: "kimi-for-coding",
+                    dispatch_model: "kimi-for-coding",
+                    temperature: Some(0.0),
+                },
+                tools_registry: &tools_registry,
+                observer: &observer,
+                silent: true,
+                approval: None,
+                multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                config: None,
+                max_tool_iterations: 5,
+                hooks: None,
+                excluded_tools: &[],
+                dedup_exempt_tools: &[],
+                activated_tools: None,
+                model_switch_callback: None,
+                pacing: &zeroclaw_config::schema::PacingConfig::default(),
+                strict_tool_parsing: false,
+                parallel_tools: false,
+                max_tool_result_chars: 0,
+                keep_tool_context_turns: 2,
+                context_limits: test_context_limits(0),
+                context_limits_resolver: None,
+                receipt_generator: None,
+                knobs: &LoopKnobs::default(),
+                security: None,
+            },
+            history: &mut history,
+            history_has_trim_breadcrumb: &mut false,
+            injected_memory_preamble: &mut None,
+            channel_name: "telegram",
+            channel_reply_target: None,
+            cancellation_token: None,
+            on_delta: Some(tx),
+            shared_budget: None,
+            channel: None,
+            collected_receipts: None,
+            event_tx: None,
+            steering: None,
+            new_messages_out: None,
+            image_cache: None,
+            memory: None,
+            ingress: IngressContext::sub_turn(),
+            agent_alias: None,
+            turn_id: &turn_id,
+        })
+        .await
+        .expect("streamed Kimi tool-call turn should finish");
+
+        while rx.recv().await.is_some() {}
+        server.abort();
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+        (result, captured.lock().unwrap().clone(), history)
+    }
+
+    fn follow_up_assistant_tool_call(requests: &[serde_json::Value]) -> serde_json::Value {
+        assert!(
+            requests.len() >= 2,
+            "tool replay must issue a follow-up request, got {}",
+            requests.len()
+        );
+        requests[1]["messages"]
+            .as_array()
+            .expect("follow-up messages")
+            .iter()
+            .find(|message| message["role"] == "assistant" && message.get("tool_calls").is_some())
+            .cloned()
+            .expect("follow-up request must include the assistant tool-call message")
+    }
+
+    #[tokio::test]
+    async fn kimi_streamed_tool_call_without_reasoning_replays_empty_field() {
+        let (_result, requests, _history) = run_kimi_stream_replay_probe(concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_kimi_1\",\"type\":\"function\",\"function\":{\"name\":\"count_tool\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"value\\\":\\\"A\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ))
+        .await;
+        let assistant = follow_up_assistant_tool_call(&requests);
+        assert_eq!(
+            assistant.get("reasoning_content").and_then(|v| v.as_str()),
+            Some(""),
+            "Kimi Code tool-call replay must include reasoning_content even when the stream emitted none; assistant={assistant}"
+        );
+    }
+
+    #[tokio::test]
+    async fn kimi_streamed_tool_call_empty_reasoning_deltas_replay_empty_field() {
+        let (_result, requests, _history) = run_kimi_stream_replay_probe(concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_kimi_1\",\"type\":\"function\",\"function\":{\"name\":\"count_tool\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"value\\\":\\\"A\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ))
+        .await;
+        let assistant = follow_up_assistant_tool_call(&requests);
+        assert_eq!(
+            assistant.get("reasoning_content").and_then(|v| v.as_str()),
+            Some(""),
+            "empty streamed Kimi reasoning_content must still be present on tool-call replay; assistant={assistant}"
+        );
+    }
+
     // ── glob_match tests ──────────────────────────────────────────────────────
 
     #[test]
