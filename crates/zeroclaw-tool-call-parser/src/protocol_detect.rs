@@ -9,7 +9,13 @@ use crate::{
     looks_like_tool_protocol_example, tool_protocol_envelope_mentions_known_tool,
     unframed_embedded_protocol_mentions_known_tool,
 };
+use regex::Regex;
 use std::collections::HashSet;
+use std::sync::LazyLock;
+
+/// The opener of a `TOOL_CALL { ... }} /TOOL_CALL` block, which the parser
+/// reads with or without square brackets, in this case only.
+const PLAIN_BLOCK_OPENER: &str = "TOOL_CALL";
 
 pub fn longest_suffix_matching_prefix(text: &str, pattern: &str) -> usize {
     (1..pattern.len())
@@ -38,6 +44,15 @@ pub fn find_embedded_protocol_candidate_start(text: &str) -> Option<usize> {
         }
     }
 
+    // Only the brace makes the plain word an opener; prose may mention it.
+    static PLAIN_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r"{PLAIN_BLOCK_OPENER}\s*\{{")).expect("PLAIN_BLOCK_RE must compile")
+    });
+    if let Some(found) = PLAIN_BLOCK_RE.find(text) {
+        let idx = found.start();
+        earliest = Some(earliest.map_or(idx, |current| current.min(idx)));
+    }
+
     for key in [
         "\"tool_calls\"",
         "\"toolcalls\"",
@@ -56,8 +71,40 @@ pub fn find_embedded_protocol_candidate_start(text: &str) -> Option<usize> {
 
 pub fn find_incomplete_protocol_candidate_start(text: &str) -> Option<usize> {
     let lower = text.to_ascii_lowercase();
-    let partial = longest_suffix_matching_prefix(&lower, SPECIAL_TOKEN_TOOL_CALL_OPEN);
+    // A tag cut short by the end of the chunk is held until the next delta
+    // shows what it is.
+    let partial = [
+        SPECIAL_TOKEN_TOOL_CALL_OPEN,
+        "<tool",
+        "<invoke",
+        "<function",
+    ]
+    .iter()
+    .map(|tag| longest_suffix_matching_prefix(&lower, tag))
+    .chain(
+        // Backticks alone open any code block, so a fence counts once its
+        // label has begun.
+        ["```tool", "```invoke"]
+            .iter()
+            .map(|fence| longest_suffix_matching_prefix(&lower, fence))
+            .filter(|&len| len > "```".len()),
+    )
+    .max()
+    .unwrap_or(0);
     let mut earliest = (partial > 0).then_some(text.len() - partial);
+
+    // The plain block opener waits, whole or cut short, until the text after
+    // it shows whether a brace follows.
+    let trimmed = text.trim_end();
+    let plain = if trimmed.ends_with(PLAIN_BLOCK_OPENER) {
+        Some(trimmed.len() - PLAIN_BLOCK_OPENER.len())
+    } else {
+        let len = longest_suffix_matching_prefix(text, PLAIN_BLOCK_OPENER);
+        (len > 0).then(|| text.len() - len)
+    };
+    if let Some(idx) = plain {
+        earliest = Some(earliest.map_or(idx, |current| current.min(idx)));
+    }
 
     for pattern in [
         "<tool",
@@ -66,6 +113,7 @@ pub fn find_incomplete_protocol_candidate_start(text: &str) -> Option<usize> {
         "```tool",
         "```invoke",
         "```json",
+        "[tool_call]",
     ] {
         if let Some(idx) = lower.rfind(pattern) {
             earliest = Some(earliest.map_or(idx, |current| current.min(idx)));
@@ -118,8 +166,11 @@ pub fn find_incomplete_protocol_candidate_start(text: &str) -> Option<usize> {
         }
         let tail = &lower[idx..];
         let rest = tail[ch.len_utf8()..].trim_start();
-        let json_like_start =
-            rest.starts_with('"') || rest.starts_with('{') || rest.starts_with('[');
+        // Indentation says nothing yet about what the opener starts.
+        let json_like_start = rest.is_empty()
+            || rest.starts_with('"')
+            || rest.starts_with('{')
+            || rest.starts_with('[');
         if json_like_start || tail.len() <= 16 {
             earliest = Some(earliest.map_or(idx, |current| current.min(idx)));
             break;
@@ -135,6 +186,21 @@ pub fn find_incomplete_protocol_candidate_start(text: &str) -> Option<usize> {
 /// streamed unexamined: deep nesting can cost the sender its streaming,
 /// not the reader a pasted tool call.
 const MAX_CANDIDATE_SCAN_BYTES: usize = 256 * 1024;
+
+/// Whether cutting `text` at `boundary` would split a bracketed value that
+/// closes after it, as when the opener found at `boundary` sits in a string.
+pub(crate) fn splits_closed_value(text: &str, boundary: usize) -> bool {
+    let mut from = 0usize;
+    while let Some(offset) = text[from..boundary].find(['{', '[']) {
+        let start = from + offset;
+        match json_like_value_span(&text[start..]) {
+            Some(span) if start + span > boundary => return true,
+            Some(span) => from = start + span,
+            None => from = start + 1,
+        }
+    }
+    false
+}
 
 /// The byte length of the bracketed value starting at `text[0]`, or `None`
 /// when it never closes within `text`. Brackets inside double-quoted strings
