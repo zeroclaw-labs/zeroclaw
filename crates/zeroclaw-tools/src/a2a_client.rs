@@ -330,10 +330,23 @@ impl Tool for A2aSendTool {
         let peer = require_str(&args, "peer")?;
         let agent = require_str(&args, "agent")?;
         let message = require_str(&args, "message")?;
-        let return_immediately = args
-            .get("return_immediately")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        // A value like "true" must not fall back to `false`, or the call
+        // blocks for a terminal state when the caller asked to return at once.
+        let return_immediately = match args.get("return_immediately") {
+            None | Some(Value::Null) => false,
+            Some(raw) => match raw.as_bool() {
+                Some(value) => value,
+                None => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(crate::i18n::get_required_tool_string(
+                            "tool-a2a-send-return-immediately-argument",
+                        )),
+                    });
+                }
+            },
+        };
         let context_id = args
             .get("context_id")
             .and_then(|v| v.as_str())
@@ -737,6 +750,33 @@ mod tests {
             agent_desc.contains("tenant") && agent_desc.contains("alias"),
             "a2a_send agent param must carry the alias+tenant route-identity wording from the catalog: {agent_desc}"
         );
+    }
+
+    #[tokio::test]
+    async fn a2a_send_rejects_return_immediately_that_is_not_a_bool() {
+        let config = Arc::new(RwLock::new(A2aClientConfig::default()));
+        let client = Arc::new(
+            A2aHttpClient::new_static(config, 30, ProxyPolicy::Direct, test_route_cache()).unwrap(),
+        );
+        let tool = A2aSendTool::new(Arc::clone(&client), Arc::new(SecurityPolicy::default()));
+        for value in [json!("true"), json!(1), json!("yes")] {
+            let result = tool
+                .execute(json!({
+                    "peer": "local",
+                    "agent": "assistant",
+                    "message": "hi",
+                    "return_immediately": value,
+                }))
+                .await
+                .unwrap();
+            assert!(!result.success, "return_immediately {value} was accepted");
+            assert_eq!(
+                result.error.as_deref(),
+                Some("'return_immediately' must be a boolean (true or false)")
+            );
+        }
+        // Rejected before any peer contact.
+        assert!(client.route_cache_handle().lock().is_empty());
     }
 
     #[tokio::test]

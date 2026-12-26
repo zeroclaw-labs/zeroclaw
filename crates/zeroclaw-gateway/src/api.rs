@@ -112,6 +112,10 @@ pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// Verify bearer token against PairingGuard. Returns error response if unauthorized.
+///
+/// Only a shared-operator token passes. The routes behind this check act with
+/// the operator's full authority, so a token bound to a roster user is
+/// refused here; it works on the principal-aware surfaces instead.
 pub(crate) fn require_auth(
     state: &AppState,
     headers: &HeaderMap,
@@ -2004,22 +2008,60 @@ pub async fn handle_api_sessions_list(
         return e.into_response();
     }
 
-    let Some(ref backend) = state.session_backend else {
+    if state.session_backend.is_none() {
         return Json(serde_json::json!({
             "sessions": [],
             "message": "Session persistence is disabled"
         }))
         .into_response();
-    };
+    }
 
+    Json(serde_json::json!({ "sessions": legacy_session_list(&state, true) })).into_response()
+}
+
+pub(crate) fn add_session_labels(
+    entry: &mut serde_json::Value,
+    name: Option<String>,
+    title: Option<String>,
+    show_titles: bool,
+) {
+    if let Some(name) = name {
+        entry["name"] = serde_json::Value::String(name);
+    }
+    // Disabling generated titles restores the id label without deleting the title.
+    if show_titles && let Some(title) = title.filter(|title| !title.is_empty()) {
+        entry["title"] = serde_json::Value::String(title);
+    }
+}
+
+pub(crate) fn legacy_session_list(
+    state: &AppState,
+    include_webchat: bool,
+) -> Vec<serde_json::Value> {
+    let Some(backend) = &state.session_backend else {
+        return Vec::new();
+    };
     // Include every session that's attributable (agent_alias stamped,
     // or a channel_id that resolves to an owning agent).
     // Pre-migration rows with neither set are skipped as orphans.
+    //
+    // The WebSocket handshake claims ownership before anything is sent, so a
+    // socket that never sends a message (or reconnects right after a clear)
+    // leaves a metadata row with no messages. Those claim-only rows are not
+    // conversations and are skipped, unless the session has been named or
+    // titled, or its first turn is still running and not yet persisted.
     let config = state.config.read().clone();
-    let all_metadata = backend.list_sessions_with_metadata();
-    let sessions: Vec<serde_json::Value> = all_metadata
+    let running: std::collections::HashSet<String> = backend
+        .list_running_sessions()
         .into_iter()
+        .map(|meta| meta.key)
+        .collect();
+    let all_metadata = backend.list_sessions_with_metadata();
+    all_metadata
+        .into_iter()
+        .filter(|meta| include_webchat || !meta.key.starts_with(GW_SESSION_PREFIX))
         .filter(|meta| meta.agent_alias.is_some() || meta.channel_id.is_some())
+        .filter(|meta| !is_claim_only_session(meta) || running.contains(&meta.key))
         .map(|meta| {
             // Resolve owning agent: prefer the stamped alias, otherwise
             // reverse-look-up via channel_id (= `<type>.<alias>`) against
@@ -2049,21 +2091,22 @@ pub async fn handle_api_sessions_list(
                 "agent_alias": agent_alias,
                 "channel_id": meta.channel_id,
             });
-            if let Some(name) = meta.name {
-                entry["name"] = serde_json::Value::String(name);
-            }
-            // A generated title is listed only while titling is on, so turning
-            // it off restores the id label without deleting stored titles.
-            if config.gateway.session_titles
-                && let Some(title) = meta.title.filter(|title| !title.is_empty())
-            {
-                entry["title"] = serde_json::Value::String(title);
-            }
+            add_session_labels(
+                &mut entry,
+                meta.name,
+                meta.title,
+                config.gateway.session_titles,
+            );
             entry
         })
-        .collect();
+        .collect()
+}
 
-    Json(serde_json::json!({ "sessions": sessions })).into_response()
+/// A metadata row with no messages, no name and no title: what an ownership
+/// claim leaves behind for a session nothing was ever sent to.
+fn is_claim_only_session(meta: &zeroclaw_infra::session_backend::SessionMetadata) -> bool {
+    let blank = |value: &Option<String>| value.as_deref().is_none_or(|v| v.trim().is_empty());
+    meta.message_count == 0 && blank(&meta.name) && blank(&meta.title)
 }
 
 /// Resolve a path `{id}` to the persisted session key.
@@ -2594,7 +2637,7 @@ pub async fn handle_api_session_rename(
 
 // Config owns the current aliases; deletion cannot retire an alias with active
 // work. Lifecycle leases own activity, independent of transport or persistence.
-fn runtime_work_is_busy(state: &AppState) -> bool {
+pub(crate) fn runtime_work_is_busy(state: &AppState) -> bool {
     use zeroclaw_runtime::live_config_authority::AgentDeleteBlocker;
     state.config.read().agents.keys().any(|alias| {
         state.agent_lifecycle.active_turn_count(alias) > 0
@@ -2854,6 +2897,7 @@ pub(crate) mod tests {
     // hid it, because `channel-linq` was always along for the ride.
     #[cfg(any(
         feature = "channel-linq",
+        feature = "channel-sendblue",
         feature = "channel-nextcloud",
         feature = "channel-whatsapp-cloud"
     ))]
@@ -3522,6 +3566,10 @@ pub(crate) mod tests {
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -4959,14 +5007,34 @@ pub(crate) mod tests {
         );
         backend.set_session_name("gw_named", "Billing DB").unwrap();
 
-        let listed = |enabled: bool| {
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(tmp.path()).unwrap());
+        store
+            .import_legacy_gateway_sessions(backend.as_ref(), |_| {
+                ("default".into(), tmp.path().into())
+            })
+            .unwrap();
+        let listed = |cutover: bool, enabled: bool| {
             let mut config = zeroclaw_config::schema::Config::default();
             config.gateway.session_titles = enabled;
             let state = test_state_with_session_backend(config, backend.clone());
+            let cutover = cutover.then(|| {
+                axum::Extension(crate::dashboard_core::CutoverWebChat {
+                    store: Arc::clone(&store),
+                    turns: Arc::new(crate::acp::AcpTurnHub::new(Arc::clone(
+                        &state.session_queue,
+                    ))),
+                })
+            });
             async move {
-                let response = handle_api_sessions_list(State(state), HeaderMap::new())
-                    .await
-                    .into_response();
+                let response = crate::dashboard_core::sessions_list(
+                    State(state),
+                    cutover,
+                    None,
+                    None,
+                    HeaderMap::new(),
+                )
+                .await;
                 assert_eq!(response.status(), StatusCode::OK);
                 let json = response_json(response).await;
                 let row = |id: &str| {
@@ -4982,15 +5050,17 @@ pub(crate) mod tests {
             }
         };
 
-        let (titled, named) = listed(true).await;
-        assert_eq!(titled["title"], "Postgres migration");
-        assert!(titled.get("name").is_none());
-        assert_eq!(named["name"], "Billing DB");
-        assert!(named.get("title").is_none());
+        for cutover in [false, true] {
+            let (titled, named) = listed(cutover, false).await;
+            assert!(titled.get("title").is_none());
+            assert_eq!(named["name"], "Billing DB");
 
-        // Turned off: the id label comes back and the stored title survives.
-        let (titled, _) = listed(false).await;
-        assert!(titled.get("title").is_none());
+            let (titled, named) = listed(cutover, true).await;
+            assert_eq!(titled["title"], "Postgres migration");
+            assert!(titled.get("name").is_none());
+            assert_eq!(named["name"], "Billing DB");
+            assert!(named.get("title").is_none());
+        }
         assert_eq!(
             backend
                 .get_session_metadata("gw_titled")
@@ -4998,6 +5068,66 @@ pub(crate) mod tests {
                 .as_deref(),
             Some("Postgres migration")
         );
+    }
+
+    #[tokio::test]
+    async fn sessions_list_skips_claim_only_sessions() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        // A socket that connected and never sent anything leaves only the
+        // ownership claim behind.
+        backend
+            .claim_session_agent_alias("gw_untouched", "default")
+            .unwrap();
+        // A cleared conversation: the socket reconnects with the same id
+        // and the handshake claims it again.
+        backend
+            .append("gw_cleared", &zeroclaw_providers::ChatMessage::user("hi"))
+            .unwrap();
+        backend
+            .set_session_agent_alias("gw_cleared", "default")
+            .unwrap();
+        assert!(backend.delete_session("gw_cleared").unwrap());
+        backend
+            .claim_session_agent_alias("gw_cleared", "default")
+            .unwrap();
+        // A deliberately named empty session stays listed.
+        backend
+            .claim_session_agent_alias("gw_named", "default")
+            .unwrap();
+        backend.set_session_name("gw_named", "Scratch").unwrap();
+        // A first turn still running has no persisted messages yet.
+        backend
+            .claim_session_agent_alias("gw_running", "default")
+            .unwrap();
+        backend
+            .set_session_state("gw_running", "running", Some("t1"))
+            .unwrap();
+        backend
+            .append("gw_used", &zeroclaw_providers::ChatMessage::user("hello"))
+            .unwrap();
+        backend
+            .set_session_agent_alias("gw_used", "default")
+            .unwrap();
+
+        let state = test_state_with_session_backend(
+            zeroclaw_config::schema::Config::default(),
+            backend.clone(),
+        );
+        let response = handle_api_sessions_list(State(state), HeaderMap::new())
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        let mut ids: Vec<String> = json["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["session_id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["named", "running", "used"]);
     }
 
     #[tokio::test]

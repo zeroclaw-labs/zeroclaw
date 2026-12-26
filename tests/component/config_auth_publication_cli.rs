@@ -513,6 +513,119 @@ fn config_set_json(fixture: &Fixture, path: &str, value: &str) -> Output {
     )
 }
 
+/// The offline CLI and daemon route share the warning contract. An unrelated
+/// incomplete agent is allowed to remain while editing a valid worker.
+fn agent_warning_fixture() -> Fixture {
+    let fixture = Fixture::new("admin");
+    fixture.write_config_text(&format!(
+        "{}\n{}",
+        fixture.config_text(),
+        r#"
+[providers.models.openai.primary]
+api_key = "test-key"
+model = "gpt-test"
+
+[risk_profiles.standard]
+level = "supervised"
+
+[agents.worker]
+enabled = false
+model_provider = "openai.primary"
+risk_profile = "standard"
+"#
+    ));
+    fixture
+}
+
+const AGENT_WARNING_EDIT: &str = "agents.worker.precheck.timeout_secs";
+
+fn assert_agent_set_warning(output: &Output, expected_warning: bool) {
+    assert!(output.status.success(), "{}", describe(output));
+    let envelope = stdout_json(output);
+    assert_eq!(envelope["path"], AGENT_WARNING_EDIT, "{envelope}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if expected_warning {
+        assert!(
+            stderr.contains("config still has a pre-existing validation error")
+                && stderr.contains("agents.alpha.model_provider"),
+            "{}",
+            describe(output)
+        );
+    } else {
+        assert_clean_stderr(output);
+    }
+}
+
+#[test]
+fn agent_set_warning_fixture_distinguishes_valid_and_preexisting_invalid_config() {
+    let fixture = agent_warning_fixture();
+    let mut config: zeroclaw_config::schema::Config =
+        toml::from_str(&fixture.config_text()).unwrap();
+    config.validate().unwrap();
+    assert!(
+        config
+            .set_prop_persistent_validated(AGENT_WARNING_EDIT, "6")
+            .unwrap()
+            .is_none()
+    );
+    config.create_map_key("agents", "alpha").unwrap();
+    let warning = config
+        .set_prop_persistent_validated(AGENT_WARNING_EDIT, "7")
+        .unwrap()
+        .expect("an unrelated incomplete agent must be reported as a warning");
+    assert!(
+        warning.to_string().contains("agents.alpha.model_provider"),
+        "{warning}"
+    );
+    assert_eq!(config.agents["worker"].precheck.timeout_secs, 7);
+    assert!(config.validate().is_err());
+}
+
+#[test]
+fn offline_agent_set_reports_preexisting_warning_on_stderr_with_json_stdout() {
+    let fixture = agent_warning_fixture();
+    let output = config_set_json(&fixture, AGENT_WARNING_EDIT, "6");
+    assert_agent_set_warning(&output, false);
+    fixture.write_config_text(&format!("{}\n[agents.alpha]\n", fixture.config_text()));
+    let output = config_set_json(&fixture, AGENT_WARNING_EDIT, "7");
+    assert_agent_set_warning(&output, true);
+    assert_eq!(
+        toml_at(&fixture.config_toml(), AGENT_WARNING_EDIT).and_then(toml::Value::as_integer),
+        Some(7),
+    );
+}
+
+#[test]
+fn daemon_agent_set_reports_preexisting_warning_on_stderr_with_json_stdout() {
+    let fixture = agent_warning_fixture();
+    let daemon = Daemon::start(&fixture);
+    let output = config_set_json(&fixture, AGENT_WARNING_EDIT, "6");
+    assert_agent_set_warning(&output, false);
+
+    // A staged alias is incomplete by design; create it via the running
+    // daemon so both its published snapshot and disk see the same error.
+    let created = run_cli(
+        &fixture,
+        &["config", "init", "agents.alpha", "--json"],
+        None,
+    );
+    assert!(created.status.success(), "{}", describe(&created));
+    assert_eq!(
+        stdout_json(&created)["initialized"],
+        json!(["agents.alpha"])
+    );
+
+    let output = config_set_json(&fixture, AGENT_WARNING_EDIT, "7");
+    assert_agent_set_warning(&output, true);
+    assert_eq!(
+        toml_at(&fixture.config_toml(), AGENT_WARNING_EDIT).and_then(toml::Value::as_integer),
+        Some(7),
+    );
+    let mut probe = daemon.probe();
+    let live = probe.config_get(AGENT_WARNING_EDIT).unwrap();
+    assert_eq!(live["value"], "7", "{live}");
+}
+
 fn config_patch_json(fixture: &Fixture, patch: &Value) -> Output {
     run_cli(
         fixture,
@@ -858,9 +971,13 @@ fn config_set_rejected_by_the_daemon_saves_nothing() {
         "an edit the daemon rejects must fail\n{}",
         describe(&output)
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = "a user with no permission profile holds no grants and cannot authenticate";
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Authorization config rejected"),
-        "stderr must carry the daemon's reason\n{}",
+        stderr.contains("[validation_failed]")
+            && stderr.contains("users.bob.permission_profiles is required")
+            && stderr.contains(reason),
+        "stderr must carry the daemon's structured validation reason\n{}",
         describe(&output)
     );
     assert!(
@@ -1264,9 +1381,13 @@ fn config_set_leaves_no_uncompilable_policy_pending() {
         "an edit whose policy does not compile must fail\n{}",
         describe(&output)
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = "a user with no permission profile holds no grants and cannot authenticate";
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("would not compile"),
-        "stderr must say the policy would not compile\n{}",
+        stderr.contains("[validation_failed]")
+            && stderr.contains("users.bob.permission_profiles is required")
+            && stderr.contains(reason),
+        "stderr must identify the missing permission profile\n{}",
         describe(&output)
     );
     assert!(
@@ -1797,8 +1918,12 @@ fn pending_env_invalid_effective_baseline_does_not_bypass_the_saved_policy_guard
         None,
     );
     assert!(!output.status.success(), "{}", describe(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = "a user with no permission profile holds no grants and cannot authenticate";
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("would not compile"),
+        stderr.contains("[validation_failed]")
+            && stderr.contains("users.charlie.permission_profiles is required")
+            && stderr.contains(reason),
         "{}",
         describe(&output)
     );
@@ -1837,7 +1962,14 @@ fn pending_env_set_keeps_the_effective_policy_guard_and_allows_valid_policies() 
                 Some(4000)
             );
         } else {
-            assert!(String::from_utf8_lossy(&output.stderr).contains("would not compile"));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("[validation_failed]")
+                    && stderr.contains("users.me.uid = 2000 is already mapped by users.bob")
+                    && stderr.contains("a uid must resolve to exactly one principal"),
+                "{}",
+                describe(&output)
+            );
             assert_eq!(
                 fixture.config_text(),
                 before,
@@ -1866,7 +1998,14 @@ fn pending_env_explicit_override_edit_keeps_the_effective_policy_guard() {
         None,
     );
     assert!(!output.status.success(), "{}", describe(&output));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("would not compile"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("[validation_failed]")
+            && stderr.contains("users.me.uid = 3000 is already mapped by users.bob")
+            && stderr.contains("a uid must resolve to exactly one principal"),
+        "{}",
+        describe(&output)
+    );
     assert_eq!(
         fixture.config_text(),
         before,

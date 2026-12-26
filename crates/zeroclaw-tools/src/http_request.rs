@@ -835,7 +835,21 @@ impl Tool for HttpRequestTool {
             },
             None => None,
         };
-        let body = args.get("body").and_then(|v| v.as_str());
+        let body = match args.get("body") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => match value.as_str() {
+                Some(body) => Some(body),
+                None => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(crate::i18n::get_required_tool_string(
+                            "tool-http-body-argument",
+                        )),
+                    });
+                }
+            },
+        };
 
         if !self.security.can_act() {
             return Ok(ToolResult {
@@ -2056,6 +2070,51 @@ api_token = "Bearer from-secret"
             saw_auth_header,
             "auth_secret must send the resolved Authorization header"
         );
+    }
+
+    #[tokio::test]
+    async fn non_string_body_is_rejected_before_sending() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // A JSON object body used to be dropped silently: the request went
+        // out with no body and the tool reported success.
+        let server = MockServer::start().await;
+        let addr = server.address();
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let tool = HttpRequestTool::new(
+            Arc::new(SecurityPolicy::default()),
+            vec!["*".into()],
+            1_048_576,
+            30,
+            true,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let url = format!("http://{}:{}/items", addr.ip(), addr.port());
+        let result = tool
+            .execute(json!({ "url": url, "method": "POST", "body": {"name": "x"} }))
+            .await
+            .expect("execute resolves");
+
+        assert!(!result.success, "output={}", result.output.as_str());
+        let expected = crate::i18n::get_required_tool_string("tool-http-body-argument");
+        assert_eq!(result.error.as_deref(), Some(expected.as_str()));
+        let received = server.received_requests().await.unwrap_or_default();
+        assert!(received.is_empty(), "nothing may be sent: {received:?}");
+
+        // An explicit null still means "no body".
+        let result = tool
+            .execute(json!({ "url": url, "method": "POST", "body": null }))
+            .await
+            .expect("execute resolves");
+        assert!(result.success, "error={:?}", result.error);
     }
 
     #[tokio::test]
