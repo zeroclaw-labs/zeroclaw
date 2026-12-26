@@ -980,6 +980,49 @@ pub fn message_image_summary(message: &ChatMessage) -> ImageMarkerSummary {
     }
 }
 
+/// Project non-image attachment references into temporary text for adapters
+/// that do not have native file blocks. Canonical history remains structured;
+/// this view exists only at the provider request boundary.
+pub(crate) fn project_attachment_metadata(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]> {
+    if !messages.iter().any(|message| {
+        message
+            .attachments
+            .iter()
+            .any(|attachment| attachment.kind != AttachmentKind::Image)
+    }) {
+        return Cow::Borrowed(messages);
+    }
+
+    let mut projected = messages.to_vec();
+    for message in &mut projected {
+        let descriptions: Vec<String> = message
+            .attachments
+            .iter()
+            .filter(|attachment| attachment.kind != AttachmentKind::Image)
+            .map(|attachment| {
+                let kind = match attachment.kind {
+                    AttachmentKind::Audio => "audio",
+                    AttachmentKind::Video => "video",
+                    AttachmentKind::Document => "document",
+                    AttachmentKind::Image => "image",
+                };
+                if attachment.target.starts_with("data:") {
+                    format!("Attached {kind}: inline data")
+                } else {
+                    format!("Attached {kind}: {}", attachment.target)
+                }
+            })
+            .collect();
+        if !descriptions.is_empty() {
+            message.append_note(&descriptions.join("\n"));
+            message
+                .attachments
+                .retain(|attachment| attachment.kind == AttachmentKind::Image);
+        }
+    }
+    Cow::Owned(projected)
+}
+
 pub fn count_image_markers(messages: &[ChatMessage]) -> usize {
     let current_turn_tool_indices = current_turn_tool_result_indices(messages);
     count_image_markers_with_current_turn_tool_results(messages, &current_turn_tool_indices)

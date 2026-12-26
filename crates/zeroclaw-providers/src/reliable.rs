@@ -5671,7 +5671,6 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -6543,7 +6542,6 @@ mod tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
 
@@ -6567,7 +6565,6 @@ mod tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -6617,7 +6614,6 @@ mod tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
 
@@ -6641,7 +6637,6 @@ mod tests {
                     ..Default::default()
                 }),
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -10690,6 +10685,7 @@ mod tests {
             _temperature: Option<f64>,
         ) -> anyhow::Result<ChatResponse> {
             self.next_outcome().map(|text| ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(text),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -10705,6 +10701,7 @@ mod tests {
             _temperature: Option<f64>,
         ) -> anyhow::Result<ChatResponse> {
             self.next_outcome().map(|text| ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(text),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -11523,7 +11520,6 @@ mod tests {
                 tool_calls: self.tool_calls.clone(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -11862,7 +11858,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -12272,7 +12267,6 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -12388,7 +12382,6 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
 
@@ -12405,7 +12398,6 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -13593,7 +13585,6 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
 
@@ -13663,7 +13654,6 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
 
@@ -13737,7 +13727,6 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
 
@@ -13787,7 +13776,6 @@ mod tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
 
@@ -13848,7 +13836,6 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 }),
                 SemanticRecoveryChatResult::Empty => Ok(ChatResponse {
                     output_blocks: Vec::new(),
@@ -13856,7 +13843,6 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 }),
                 SemanticRecoveryChatResult::Error => anyhow::bail!("recovery failed"),
             }

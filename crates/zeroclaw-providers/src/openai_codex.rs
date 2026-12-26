@@ -877,17 +877,18 @@ pub(crate) fn parse_responses_usage(usage: Option<&Value>) -> Option<TokenUsage>
         .and_then(|details| details.get("reasoning_tokens"))
         .and_then(Value::as_u64);
 
-    (input_tokens.is_some() || output_tokens.is_some() || cached_input_tokens.is_some()).then_some(
-        TokenUsage {
-            input_tokens,
-            output_tokens,
-            cached_input_tokens,
-            cache_creation_input_tokens: None,
-            reasoning_tokens: None,
-            provider_total_tokens: None,
-            provider_cost_usd: None,
-        },
-    )
+    (input_tokens.is_some()
+        || output_tokens.is_some()
+        || cached_input_tokens.is_some()
+        || reasoning_tokens.is_some())
+    .then_some(TokenUsage {
+        input_tokens,
+        output_tokens,
+        cached_input_tokens,
+        cache_creation_input_tokens: None,
+        reasoning_tokens,
+        ..Default::default()
+    })
 }
 
 fn record_responses_output_item(

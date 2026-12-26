@@ -1754,7 +1754,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: Some(self.reasoning_line.to_string()),
-                output_blocks: Vec::new(),
             })
         }
 
@@ -1849,7 +1848,6 @@ mod tests {
                     ..Default::default()
                 }),
                 reasoning_content: Some(r#"{"thinking":"t","signature":"sig"}"#.to_string()),
-                output_blocks: Vec::new(),
             })
         }
 

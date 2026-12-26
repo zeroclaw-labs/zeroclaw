@@ -2131,8 +2131,8 @@ async fn native_provider_tool_activity_preserves_real_ids_and_absence() {
                 _ => None,
             })
             .expect("opaque external identity survives");
-        assert_eq!(observation.codec, "session.bytes/v1");
-        assert!(content_leaf(&observation.codec));
+        assert_eq!(observation.expected_codec, "session.bytes/v1");
+        assert!(content_leaf(&observation.expected_codec));
         assert_eq!(
             nested_refs(&StoredPayload {
                 reference: observation.clone(),
