@@ -609,8 +609,12 @@ impl Channel for DingTalkChannel {
 
             // DingTalk rejects a reply (expired session webhook, rate limit,
             // oversized content) with HTTP 200 and a non-zero `errcode`;
-            // success is {"errcode":0,"errmsg":"ok"}.
-            let result: serde_json::Value = resp.json().await.unwrap_or_default();
+            // success is {"errcode":0,"errmsg":"ok"}. A body that cannot be
+            // read means the reply's outcome is unknown, so it is a failed
+            // send; a readable body that is not JSON or has no `errcode` is
+            // still taken as delivered.
+            let text = resp.text().await.map_err(reqwest::Error::without_url)?;
+            let result: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
             let errcode = result.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
             if errcode != 0 {
                 let errmsg = result
@@ -1257,6 +1261,72 @@ mod tests {
         let chain = format!("{err:#}");
         assert!(chain.contains("errcode=300001"), "{chain}");
         assert!(chain.contains("session expired"), "{chain}");
+    }
+
+    /// A reply whose body breaks off before Content-Length is reached cannot
+    /// be checked for an `errcode`, so the send is reported as failed.
+    #[tokio::test]
+    async fn send_reports_a_truncated_reply_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const SESSION: &str = "DINGTALK-TEST-SESSION-0123456789";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        zeroclaw_spawn::spawn!(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                          content-length: 100\r\n\r\n{\"errcode\":3",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let ch = DingTalkChannel::new(
+            "id".into(),
+            "secret".into(),
+            "dingtalk_test_alias",
+            Arc::new(Vec::new),
+        );
+        ch.session_webhooks.write().await.insert(
+            "chat-1".to_string(),
+            format!("http://{addr}/robot/sendBySession?session={SESSION}"),
+        );
+
+        let err = ch
+            .send(&SendMessage::new("hello", "chat-1"))
+            .await
+            .expect_err("a truncated reply body is a failed send");
+        for rendered in [format!("{err}"), format!("{err:#}"), format!("{err:?}")] {
+            assert!(
+                !rendered.contains(SESSION),
+                "body read error carries the session webhook URL: {rendered}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn send_accepts_a_non_json_reply() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let ch = DingTalkChannel::new(
+            "id".into(),
+            "secret".into(),
+            "dingtalk_test_alias",
+            Arc::new(Vec::new),
+        );
+        ch.session_webhooks.write().await.insert(
+            "chat-1".to_string(),
+            format!("{}/robot/sendBySession?session=s", server.uri()),
+        );
+
+        ch.send(&SendMessage::new("hello", "chat-1")).await.unwrap();
     }
 
     #[tokio::test]
