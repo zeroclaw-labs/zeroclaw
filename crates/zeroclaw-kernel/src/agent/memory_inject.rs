@@ -339,6 +339,10 @@ const MAX_MEMORY_RECALL_QUERY_CHARS: usize = 512;
 
 /// Inline attachment markers stripped before a message becomes an automatic
 /// memory recall query.
+///
+/// Mirrors `zeroclaw-channels::util::ATTACHMENT_KINDS` (not importable from
+/// `zeroclaw-kernel` per microkernel dependency direction), plus `ATTACHMENT`
+/// for Lark/Slack fallback markers.
 static ATTACHMENT_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
         r"(?i)\[\s*(?:IMAGE|PHOTO|DOCUMENT|FILE|VIDEO|AUDIO|VOICE|LOCATION|ATTACHMENT)\s*:[^\]]*\]",
@@ -346,17 +350,19 @@ static ATTACHMENT_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::Lazy
     .expect("attachment marker regex must compile")
 });
 
-/// `[Document: name] /path` markers include the saved path after the marker;
-/// remove the marker line tail so an attachment-only turn does not recall on
-/// the temporary workspace path.
+/// `[Document: name] /path` markers include the saved path right after the
+/// marker; remove the marker and its path token without stripping same-line
+/// user prose that follows.
 static DOCUMENT_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"(?i)\[\s*DOCUMENT\s*:[^\]]*\][^\n]*")
-        .expect("document marker regex must compile")
+    regex::Regex::new(
+        r"(?i)\[\s*DOCUMENT\s*:[^\]]*\](?:[ \t]+(?:(?:/|~/|\.\.?[\\/]|[A-Za-z]:[\\/]|\\\\|[a-z][a-z0-9+.-]*://)\S*))?",
+    )
+    .expect("document marker regex must compile")
 });
 
 /// Build the automatic memory recall query from a raw turn message: drop
 /// inline attachment markers and file preview blocks, collapse whitespace, and
-/// cap the result without allocating the whole message.
+/// cap the normalized output at `MAX_MEMORY_RECALL_QUERY_CHARS`.
 fn memory_recall_query(raw: &str) -> String {
     let without_preview = strip_file_previews(raw);
     let without_documents = DOCUMENT_MARKER_RE.replace_all(&without_preview, " ");
@@ -364,18 +370,17 @@ fn memory_recall_query(raw: &str) -> String {
     let mut query = String::with_capacity(MAX_MEMORY_RECALL_QUERY_CHARS);
     let mut chars = 0usize;
     for token in without_markers.split_whitespace() {
-        if chars == MAX_MEMORY_RECALL_QUERY_CHARS {
-            break;
-        }
         if !query.is_empty() {
-            if chars == MAX_MEMORY_RECALL_QUERY_CHARS {
+            if chars + 1 >= MAX_MEMORY_RECALL_QUERY_CHARS {
                 break;
             }
             query.push(' ');
             chars += 1;
+        } else if chars >= MAX_MEMORY_RECALL_QUERY_CHARS {
+            break;
         }
         for ch in token.chars() {
-            if chars == MAX_MEMORY_RECALL_QUERY_CHARS {
+            if chars >= MAX_MEMORY_RECALL_QUERY_CHARS {
                 break;
             }
             query.push(ch);
@@ -397,7 +402,7 @@ fn strip_file_previews(raw: &str) -> Cow<'_, str> {
     let Some(first_header) = FILE_PREVIEW_HEADER_RE.find(raw) else {
         return Cow::Borrowed(raw);
     };
-    let mut out = String::with_capacity(raw.len());
+    let mut out = String::with_capacity(raw.len().min(MAX_MEMORY_RECALL_QUERY_CHARS * 2));
     let mut cursor = 0;
     let mut next_header = Some(first_header);
     while let Some(header) = next_header {
@@ -423,7 +428,8 @@ fn strip_file_previews(raw: &str) -> Cow<'_, str> {
 /// Return the byte offset of the newline terminating a preview's closing fence
 /// line (or `raw.len()`), or `None` if the header has no closing fence. Embedded
 /// Markdown fences (backtick or tilde, tracking their opening run length) are
-/// paired before treating a bare three-backtick line as the preview close.
+/// paired before treating a column-0 bare three-backtick line as the preview
+/// close.
 fn find_file_preview_body_end(raw: &str, body_start: usize) -> Option<usize> {
     let mut offset = body_start;
     let mut embedded_fence: Option<(u8, usize)> = None;
@@ -432,20 +438,29 @@ fn find_file_preview_body_end(raw: &str, body_start: usize) -> Option<usize> {
         let line_end = rest.find('\n').map_or(raw.len(), |index| offset + index);
         let line = raw.get(offset..line_end)?;
         let line = line.trim_end_matches('\r');
-        let trimmed = line.trim_start_matches(' ');
-        let fence_char = trimmed.bytes().next().filter(|b| *b == b'`' || *b == b'~');
-        if let Some(ch) = fence_char {
-            let fence_len = trimmed.bytes().take_while(|b| *b == ch).count();
-            if fence_len >= 3 {
-                let info = trimmed.get(fence_len..).unwrap_or_default().trim();
-                if let Some((open_ch, open_len)) = embedded_fence {
-                    if ch == open_ch && fence_len >= open_len && info.is_empty() {
-                        embedded_fence = None;
+        let leading_spaces = line.bytes().take_while(|b| *b == b' ').count();
+        // CommonMark fenced code blocks allow at most 3 leading spaces; outer
+        // preview closing fences are emitted at column 0.
+        if leading_spaces <= 3 {
+            let trimmed = line.get(leading_spaces..).unwrap_or_default();
+            let fence_char = trimmed.bytes().next().filter(|b| *b == b'`' || *b == b'~');
+            if let Some(ch) = fence_char {
+                let fence_len = trimmed.bytes().take_while(|b| *b == ch).count();
+                if fence_len >= 3 {
+                    let info = trimmed.get(fence_len..).unwrap_or_default().trim();
+                    if let Some((open_ch, open_len)) = embedded_fence {
+                        if ch == open_ch && fence_len >= open_len && info.is_empty() {
+                            embedded_fence = None;
+                        }
+                    } else if leading_spaces == 0 && ch == b'`' && fence_len == 3 && info.is_empty()
+                    {
+                        return Some(line_end);
+                    } else if ch == b'~' || !info.contains('`') {
+                        // CommonMark forbids backticks in a backtick fence info
+                        // string, so inline code spans like ```code``` are not
+                        // fence openers.
+                        embedded_fence = Some((ch, fence_len));
                     }
-                } else if ch == b'`' && fence_len == 3 && info.is_empty() {
-                    return Some(line_end);
-                } else {
-                    embedded_fence = Some((ch, fence_len));
                 }
             }
         }
@@ -467,9 +482,6 @@ pub async fn render_memory_context(
     turn: TurnMeta<'_>,
 ) -> String {
     let backend = mem.name().to_string();
-    let recall_query = memory_recall_query(user_msg);
-    let skip_recall = recall_query.is_empty();
-    let query_summary = make_query_summary(&recall_query);
 
     // Over-fetch a larger candidate pool only when reranking is enabled;
     // otherwise recall exactly `limit` so the default path is unchanged.
@@ -483,6 +495,14 @@ pub async fn render_memory_context(
     } else {
         cfg.limit
     };
+
+    let recall_query = if backend == "none" || recall_limit == 0 {
+        String::new()
+    } else {
+        memory_recall_query(user_msg)
+    };
+    let skip_recall = recall_query.is_empty();
+    let query_summary = make_query_summary(&recall_query);
 
     let start = Instant::now();
     let mut entries: Vec<MemoryEntry> = Vec::new();
@@ -1319,19 +1339,53 @@ mod tests {
     #[test]
     fn memory_recall_query_drops_malformed_preview_tail() {
         // Each header opens a fence with no bare closing fence. Dropping the
-        // malformed tail prevents preview leakage and keeps work linear.
-        let raw = "[FILE:x]\n```txt\n".repeat(20_000);
+        // malformed tail stops on the first unmatched header so preview bytes
+        // never leak and later headers are not rescanned.
+        let raw = format!("prefix text\n{}", "[FILE:x]\n```txt\n".repeat(20_000));
         let query = memory_recall_query(&raw);
-        assert!(
-            query.is_empty(),
-            "malformed preview body must not leak into recall: {query}"
-        );
+        assert_eq!(query, "prefix text");
+        assert!(memory_recall_query(&"[FILE:x]\n```txt\n".repeat(20_000)).is_empty());
     }
 
     #[test]
     fn memory_recall_query_skips_attachment_only_markers() {
         assert!(memory_recall_query("[IMAGE:data:image/png;base64,AAAA]").is_empty());
         assert!(memory_recall_query("[Document: report.pdf] /tmp/files/report.pdf").is_empty());
+    }
+
+    #[test]
+    fn memory_recall_query_preserves_same_line_question_after_document_marker() {
+        assert_eq!(
+            memory_recall_query("[Document: report.pdf] /tmp/media/report.pdf summarize this"),
+            "summarize this"
+        );
+        assert_eq!(
+            memory_recall_query("[DOCUMENT:https://example.com/report.pdf] Ecco il file."),
+            "Ecco il file."
+        );
+        assert_eq!(
+            memory_recall_query("Before [DOCUMENT:/doc.pdf] middle [PHOTO:/p.jpg] after"),
+            "Before middle after"
+        );
+    }
+
+    #[test]
+    fn memory_recall_query_ignores_indented_fences_and_inline_backtick_spans_in_preview() {
+        let indented = "ask\n[FILE:doc.md]\n```md\n    ```\nstill inside preview\n```\nfollow up";
+        assert_eq!(memory_recall_query(indented), "ask follow up");
+
+        let inline_span =
+            "ask\n[FILE:doc.md]\n```md\n```inline_code```\nstill inside preview\n```\nfollow up";
+        assert_eq!(memory_recall_query(inline_span), "ask follow up");
+    }
+
+    #[test]
+    fn memory_recall_query_has_no_trailing_space_at_char_cap() {
+        let prefix = "a".repeat(MAX_MEMORY_RECALL_QUERY_CHARS - 1);
+        let raw = format!("{prefix} next");
+        let query = memory_recall_query(&raw);
+        assert_eq!(query.chars().count(), MAX_MEMORY_RECALL_QUERY_CHARS - 1);
+        assert!(!query.ends_with(' '));
     }
 
     #[tokio::test]
