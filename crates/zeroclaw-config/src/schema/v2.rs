@@ -100,6 +100,7 @@ pub const V3_CHANNEL_TYPES: &[&str] = &[
     "git",
     "voice_call",
     "voice_wake",
+    "speech_to_speech",
     "mqtt",
     "amqp",
     "filesystem",
