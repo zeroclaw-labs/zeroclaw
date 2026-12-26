@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["A2A_ERROR_DOMAIN","A2A_PROTOCOL_VERSION","CATALOG_CARD_PATH","CATALOG_CARD_PREFIXED_PATH","CATALOG_PROTOCOL_BINDING","WELL_KNOWN_AGENT_CARD_PATH"],"fn":["jsonrpc_error","task_not_found_error","unsupported_operation_error","version_not_supported_error","wants_return_immediately"]};

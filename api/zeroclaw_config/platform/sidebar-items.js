@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ShellDialect"],"fn":["create_runtime","create_runtime_with_path"],"mod":["docker","executable","job_object","native","pipe_server"],"struct":["ShellProfile"],"trait":["RuntimeAdapter"]};

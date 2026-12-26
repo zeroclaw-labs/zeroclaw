@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["parse_bearer_challenge","pick_bearer_challenge"],"struct":["BearerChallenge"]};

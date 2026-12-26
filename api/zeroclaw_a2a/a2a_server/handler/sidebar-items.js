@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["a2a_router","handle_jsonrpc","protocol_version","server_error_value"],"struct":["A2aAgent","A2aServerState","AdvertisedEndpoint","JsonRpcRequest"],"trait":["AdmissionCheck"]};

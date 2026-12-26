@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["origin_package_catalog","package_catalog"],"struct":["OriginCatalogEntry","PluginCatalogEntry"]};

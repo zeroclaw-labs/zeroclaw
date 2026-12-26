@@ -1,0 +1,62 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="URL/network policy for MCP OAuth."><title>zeroclaw_tools::mcp_oauth::policy - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-020b02a2.css"><script id="default-settings" 
+data-use_system_theme="false"
+data-theme="ayu"></script><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="zeroclaw_tools" data-themes="" data-resource-suffix="" data-rustdoc-version="1.101.0 (4fe83d837 2026-12-22)" data-channel="1.101.0" data-search-js="search-835b9732.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-9b351432.js" ><script src="../../../static.files/storage-41dd4d93.js"></script><script defer src="../sidebar-items.js"></script><script defer src="../../../static.files/main-b2682d9c.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-101b5a15.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"><!-- seo:start --><meta name="robots" content="noindex"><!-- seo:end --></head><body class="rustdoc mod"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">Module policy</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../../../zeroclaw_tools/index.html">zeroclaw_<wbr>tools</a><span class="version">0.9.1</span></h2></div><div class="sidebar-elems"><section id="rustdoc-toc"><h2 class="location"><a href="#">Module policy</a></h2><h3><a href="#structs">Module Items</a></h3><ul class="block"><li><a href="#structs" title="Structs">Structs</a></li><li><a href="#constants" title="Constants">Constants</a></li><li><a href="#functions" title="Functions">Functions</a></li></ul></section><div id="rustdoc-modnav"><h2><a href="../index.html">In zeroclaw_<wbr>tools::<wbr>mcp_<wbr>oauth</a></h2></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="../../index.html">zeroclaw_tools</a>::<wbr><a href="../index.html">mcp_oauth</a></div><h1>Module <span>policy</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"> </span></div><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>URL/network policy for MCP OAuth.</p>
+<p>One explicit policy seam for every URL the OAuth flow may touch: the
+configured MCP URL, protected-resource metadata, authorization-server
+metadata, registration, token, and server-advertised SSE message
+endpoints. Defaults are closed:</p>
+<ul>
+<li><code>https</code> everywhere; plain <code>http</code> only for the exact loopback hosts
+(127.0.0.1, localhost, <code>[::1]</code>) so local mock servers and stdio-style dev
+setups still work without opening the internet to cleartext;</li>
+<li>no userinfo, no fragment, host required;</li>
+<li>DNS answers are validated and pinned before connect, so a first lookup
+cannot advertise a public host and the connection then rebind to cloud
+metadata; validation runs through the crate-wide <code>net_guard</code> (the same
+classifier every other network-reaching tool uses), including decoding
+of NAT64-translated answers under the well-known <code>64:ff9b::/96</code> and the
+operator-declared <code>security.nat64_prefixes</code>;</li>
+<li>private/loopback/CGNAT/ULA addresses are trusted only for the HOST the
+operator configured (the configured MCP URL anchors that trust): a LAN
+MCP server with a same-host IdP is a supported shape, but
+server-supplied metadata pointing OAuth traffic at another origin must
+resolve to a globally routable address. Cloud-metadata addresses — the
+whole IPv4 <code>169.254.0.0/16</code> band and the documented provider endpoints,
+including NAT64-embedded forms — are rejected everywhere regardless of
+trust;</li>
+<li>the OAuth fetch client follows <strong>no redirects at all</strong>, and bearer
+material never rides along (tokens are only attached by the transport to
+the resource origin, never to these discovery URLs);</li>
+<li>a server-advertised SSE message endpoint is confined to the configured
+URL’s origin by the shared <code>require_sse_origin</code> gate in <code>mcp_transport</code>
+(the confined-SSE-endpoints change); with <code>oauth = true</code> the configured
+URL must itself be scheme-safe (https, or http on exact loopback), so
+the bearer can never ride plaintext.</li>
+</ul>
+</div></details><h2 id="structs" class="section-header">Structs<a href="#structs" class="anchor">§</a></h2><dl class="item-table"><dt><a class="struct" href="struct.OAuthClientFactory.html" title="struct zeroclaw_tools::mcp_oauth::policy::OAuthClientFactory">OAuth<wbr>Client<wbr>Factory</a></dt><dd>A reusable per-server factory producing one validated, DNS-pinned,
+no-redirect client per target URL. Discovery, registration, and token
+exchange each touch server-supplied URLs, so every fetch must go through
+<a href="struct.OAuthClientFactory.html#method.client_for" title="method zeroclaw_tools::mcp_oauth::policy::OAuthClientFactory::client_for"><code>OAuthClientFactory::client_for</code></a> rather than sharing one client across
+hosts. Deliberately no <code>Debug</code>: the held config carries decrypted
+<code>headers</code> secret material.</dd></dl><h2 id="constants" class="section-header">Constants<a href="#constants" class="anchor">§</a></h2><dl class="item-table"><dt><a class="constant" href="constant.MAX_METADATA_BYTES.html" title="constant zeroclaw_tools::mcp_oauth::policy::MAX_METADATA_BYTES">MAX_<wbr>METADATA_<wbr>BYTES</a></dt><dd>OAuth metadata documents are small; anything bigger is treated as a
+hostile or confused endpoint.</dd></dl><h2 id="functions" class="section-header">Functions<a href="#functions" class="anchor">§</a></h2><dl class="item-table"><dt><a class="fn" href="fn.build_oauth_http_client.html" title="fn zeroclaw_tools::mcp_oauth::policy::build_oauth_http_client">build_<wbr>oauth_<wbr>http_<wbr>client</a></dt><dd>Build the HTTP client for ONE OAuth target URL (metadata discovery,
+dynamic registration, token exchange). Per-target construction is the
+point: every URL the flow wants to fetch — including URLs that came from
+server-supplied metadata — gets its host validated and DNS-pinned before
+the connection. Posture: no redirects; DNS answers rejected per
+<a href="fn.validate_resolved_oauth_ips.html" title="fn zeroclaw_tools::mcp_oauth::policy::validate_resolved_oauth_ips"><code>validate_resolved_oauth_ips</code></a> (cloud metadata always; all
+non-globally-routable space for targets other than the configured host);
+pinned addrs, and the server’s additive custom CA exactly like its MCP
+transport.</dd><dt><a class="fn" href="fn.ensure_oauth_url.html" title="fn zeroclaw_tools::mcp_oauth::policy::ensure_oauth_url">ensure_<wbr>oauth_<wbr>url</a></dt><dd>Validate a URL the OAuth flow wants to touch. <code>what</code> names the endpoint
+class for the actionable error (and stays free of credentials).</dd><dt><a class="fn" href="fn.is_exact_loopback_host.html" title="fn zeroclaw_tools::mcp_oauth::policy::is_exact_loopback_host">is_<wbr>exact_<wbr>loopback_<wbr>host</a></dt><dd>Exact loopback hosts allowed for plain <code>http</code> (case-insensitive; <code>Url</code>
+already strips IPv6 brackets).</dd><dt><a class="fn" href="fn.origin_key.html" title="fn zeroclaw_tools::mcp_oauth::policy::origin_key">origin_<wbr>key</a></dt><dd><code>scheme://host[:port]</code> with default ports normalized away. Two URLs share
+an origin iff these keys match.</dd><dt><a class="fn" href="fn.resolve_and_pin_oauth_target.html" title="fn zeroclaw_tools::mcp_oauth::policy::resolve_and_pin_oauth_target">resolve_<wbr>and_<wbr>pin_<wbr>oauth_<wbr>target</a></dt><dd>Resolve <code>url</code>’s host, validate every answer against the SSRF posture, and
+return the pin list (empty for IP literals, which need no pinning).
+<code>trusted_origin</code> is the configured MCP URL (see
+<a href="fn.validate_resolved_oauth_ips.html" title="fn zeroclaw_tools::mcp_oauth::policy::validate_resolved_oauth_ips"><code>validate_resolved_oauth_ips</code></a>).</dd><dt><a class="fn" href="fn.validate_resolved_oauth_ips.html" title="fn zeroclaw_tools::mcp_oauth::policy::validate_resolved_oauth_ips">validate_<wbr>resolved_<wbr>oauth_<wbr>ips</a></dt><dd>Reject resolved DNS answers that must never receive MCP OAuth traffic,
+using the crate-wide SSRF guard (<code>zeroclaw_infra::net_guard</code> via
+<code>helpers::domain_guard</code>) — the same classifier every other network tool
+in this crate goes through, including the <code>a2a_client</code> this module
+mirrors. <code>nat64_prefixes</code> carries the operator-declared
+<code>security.nat64_prefixes</code> translators, so a v6 answer embedding a private
+or metadata IPv4 cannot slip through a translation layer.</dd></dl></section></div></main></body></html>

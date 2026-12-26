@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FAILURE_TURN_SENTINEL"],"enum":["AcpSessionAccess","AcpSessionKillTransition","AcpSessionRestore"],"struct":["AcpDeletionCandidate","AcpSessionData","AcpSessionIdConflict","AcpSessionPage","AcpSessionStore","AcpSessionSummary","AcpWebChatTitleSource"]};

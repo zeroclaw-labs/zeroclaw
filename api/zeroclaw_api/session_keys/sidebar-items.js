@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_SESSION_NAME_CHARS"],"fn":["canonical_memory_id","is_canonical_session_key","sanitize_session_key"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["GW_SESSION_PREFIX"],"fn":["gateway_cancel_key","gateway_session_key","register_cancel_token","remove_cancel_token_if_current","signal_deletion_at_generation"],"struct":["GatewayCancellationEntry","GatewayCancellationRegistry","GatewayDeletionCancellation","GatewaySessionCoordination"]};

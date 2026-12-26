@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["identity_for_subject"],"struct":["NativeAuthProvider"]};

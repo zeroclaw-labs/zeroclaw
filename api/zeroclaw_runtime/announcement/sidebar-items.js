@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["deliver_announcement","deliver_announcement_addressed","register_delivery_fn"],"type":["DeliveryFn"]};

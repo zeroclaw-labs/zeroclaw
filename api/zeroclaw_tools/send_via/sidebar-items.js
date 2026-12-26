@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["routed_peer"],"static":["TURN_ROUTING"],"struct":["SendViaTool","TurnRoutingEntry"],"type":["AgentPeerGroupResolver","PerToolChannelHandle","SendViaLimitsResolver","TurnRoutingHandle"]};

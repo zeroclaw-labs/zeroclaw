@@ -1,0 +1,36 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Whether `text` embeds a COMPLETE tool protocol object that names a known tool. Detection only: nothing found here is ever executed. The caller rejects the turn and retries it with feedback instead of rendering it."><title>embedded_tool_protocol_envelope_mentions_known_tool in zeroclaw_tool_call_parser - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../static.files/rustdoc-020b02a2.css"><script id="default-settings" 
+data-use_system_theme="false"
+data-theme="ayu"></script><meta name="rustdoc-vars" data-root-path="../" data-static-root-path="../static.files/" data-current-crate="zeroclaw_tool_call_parser" data-themes="" data-resource-suffix="" data-rustdoc-version="1.101.0 (4fe83d837 2026-12-22)" data-channel="1.101.0" data-search-js="search-835b9732.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-9b351432.js" ><script src="../static.files/storage-41dd4d93.js"></script><script defer src="sidebar-items.js"></script><script defer src="../static.files/main-b2682d9c.js"></script><noscript><link rel="stylesheet" href="../static.files/noscript-101b5a15.css"></noscript><link rel="alternate icon" type="image/png" href="../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../static.files/favicon-044be391.svg"><!-- seo:start --><meta name="robots" content="noindex"><!-- seo:end --></head><body class="rustdoc fn"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">embedded_tool_protocol_envelope_mentions_known_tool</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../zeroclaw_tool_call_parser/index.html">zeroclaw_<wbr>tool_<wbr>call_<wbr>parser</a><span class="version">0.9.1</span></h2></div><div class="sidebar-elems"><div id="rustdoc-modnav"></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="index.html">zeroclaw_tool_call_parser</a></div><h1>Function <span class="fn">embedded_<wbr>tool_<wbr>protocol_<wbr>envelope_<wbr>mentions_<wbr>known_<wbr>tool</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"> </span></div><pre class="rust item-decl"><code>pub fn embedded_tool_protocol_envelope_mentions_known_tool(
+    text: &amp;<a class="primitive" href="https://doc.rust-lang.org/1.101.0/std/primitive.str.html">str</a>,
+    known_tool_names: &amp;<a class="struct" href="https://doc.rust-lang.org/1.101.0/std/collections/hash/set/struct.HashSet.html" title="struct std::collections::hash::set::HashSet">HashSet</a>&lt;<a class="struct" href="https://doc.rust-lang.org/1.101.0/alloc/string/struct.String.html" title="struct alloc::string::String">String</a>&gt;,
+) -&gt; <a class="primitive" href="https://doc.rust-lang.org/1.101.0/std/primitive.bool.html">bool</a></code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Whether <code>text</code> embeds a COMPLETE tool protocol object that names a known
+tool. Detection only: nothing found here is ever executed. The caller
+rejects the turn and retries it with feedback instead of rendering it.</p>
+<p>What it detects: a complete envelope (canonical, alias-shaped or
+Responses-shaped), a malformed protocol member of one, or a python tool
+stub, naming an active tool (aliases such as <code>bash</code> for <code>shell</code>
+included). It can sit after prose, inside another JSON value, or inside
+malformed outer text, as long as the object itself parses, including once
+a python-style <code>\'</code> escape in it is repaired.</p>
+<p>What it does not detect, so such replies are not rejected here:</p>
+<ul>
+<li>an object that is itself cut off and never closes;</li>
+<li>replies longer than the embedded scan bound (64 KiB), which are not
+scanned;</li>
+<li>a tool result that names no tool;</li>
+<li>a bare call object with no container key (<code>{"name":…,"arguments":…}</code>),
+which cannot be told from ordinary data without its context (the
+channel orchestrator strips it from a reply when it stands on its own
+line outside a code fence and names an active tool);</li>
+<li>a duplicate or whitespace-padded protocol key, because detection reads
+the parsed value.</li>
+</ul>
+<p>Documentation is exempt; see <a href="fn.looks_like_tool_protocol_example.html" title="fn zeroclaw_tool_call_parser::looks_like_tool_protocol_example"><code>looks_like_tool_protocol_example</code></a>. Tag-
+and fence-delimited calls are judged for the reply as a whole, because a
+tag that is not documentation is parsed as a real call; a tag leak in a
+reply that also illustrates the protocol can therefore be rendered as
+text. Bare protocol objects are judged one by one: a reply that is
+documentation as a whole is still rejected when it carries a bare object
+without its own framing clause; see
+<a href="fn.unframed_embedded_protocol_mentions_known_tool.html" title="fn zeroclaw_tool_call_parser::unframed_embedded_protocol_mentions_known_tool"><code>unframed_embedded_protocol_mentions_known_tool</code></a>.</p>
+</div></details></section></div></main></body></html>

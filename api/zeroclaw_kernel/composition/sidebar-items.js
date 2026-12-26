@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["register_config_backed_factory"],"mod":["defaults"],"struct":["BoundCapabilities","ConfigBackedFactory","MemoryRequest","NativeRecipeInputs","ProviderRequest","RuntimeCapabilities","ToolRequest"],"trait":["ChannelSource","MemorySource","ProviderSource","ToolSource"],"type":["CapabilitySlot","NativeRegistryRecipe"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ApproveOrDeny","ApproverKind","ConsumeOutcome"],"struct":["ActionFingerprint","ActionFingerprintBuilder","RouteId","TimeWindow","TrustedConfirmation","UntrustedIntent"]};

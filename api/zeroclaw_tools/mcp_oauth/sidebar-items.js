@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["browser","challenge","discovery","listener","manager","metadata","pkce","policy","refresh","registration","resource","store","tokens","wiring"]};

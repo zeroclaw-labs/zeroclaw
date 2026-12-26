@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["register_client"],"struct":["RegisteredClient"]};

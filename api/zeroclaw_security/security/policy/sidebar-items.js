@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["IDENTITY_HISTORY_DIR"],"enum":["AutonomyLevel","CommandExecutionError","CommandRiskLevel","EscalationViolation","ToolOperation"],"fn":["canonicalize_best_effort"],"struct":["ActionReservation","ActionTracker","CommandShell","PerSenderTracker","SandboxPolicy","SecurityPolicy","ShellTarget"]};

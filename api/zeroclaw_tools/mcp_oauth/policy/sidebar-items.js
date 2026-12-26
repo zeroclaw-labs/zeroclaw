@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_METADATA_BYTES"],"fn":["build_oauth_http_client","ensure_oauth_url","is_exact_loopback_host","origin_key","resolve_and_pin_oauth_target","validate_resolved_oauth_ips"],"struct":["OAuthClientFactory"]};

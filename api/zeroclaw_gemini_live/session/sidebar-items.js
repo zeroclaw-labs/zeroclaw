@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ControlOutcome","Event","Expiry","SessionError"],"struct":["ClientConfig","ClientTextSender","ControlReceipt","Session"],"type":["Reconnector"]};

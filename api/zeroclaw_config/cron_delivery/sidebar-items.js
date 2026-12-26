@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CRON_DELIVERY_SCHEMA_CHANNELS"],"fn":["cron_delivery_channel_pattern"]};

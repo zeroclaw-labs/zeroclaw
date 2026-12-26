@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["LocalCredentialEvidence"],"fn":["auth_inputs","validate_accepted_auth_config"],"struct":["AcceptedAuthState","AuthDenied","AuthorityLease","ConnectionAuth","DeviceRefreshFence","OidcBinding","RpcInboundAuth"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"struct":["AcpSessionReadView","SessionDeleteTool","SessionOwnershipScope","SessionPromptDeleteTool","SessionPromptListTool","SessionPromptSetTool","SessionResetTool","SessionsCurrentTool","SessionsHistoryTool","SessionsListTool","SessionsSendTool"]};

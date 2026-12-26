@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DocFetch"],"fn":["fetch_json_document","fetch_json_document_opt","validate_auth_server","validate_protected_resource"],"struct":["AuthorizationServerMetadata","ProtectedResourceMetadata","ValidatedAs"]};

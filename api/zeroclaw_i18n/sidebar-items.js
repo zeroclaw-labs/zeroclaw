@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["available_locales","detect_locale","get_cli_string","get_cli_string_with_args","get_required_cli_string","get_required_cli_string_with_args","get_required_tool_string","get_tool_description","get_tool_string","init","normalize_locale"],"struct":["LocaleOption"]};
