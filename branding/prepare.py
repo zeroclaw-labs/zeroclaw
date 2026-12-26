@@ -87,6 +87,58 @@ def dashboard(out, brand):
         css.write("\n:root {\n" + "".join(f"  {k}: {v};\n" for k, v in values.items()) + "}\n")
 
 
+def applications(out, brand):
+    name = brand["name"]
+    # Only presentation catalogues. Preserve executable names, Fluent keys and variables.
+    for directory in ("crates/zeroclaw-i18n/locales", "apps/zerocode/locales"):
+        for path in (out / directory).glob("*/*.ftl"):
+            text = path.read_text()
+            updated = text.replace("ZeroClaw", name).replace("ZeroCode", name + " Code")
+            if updated != text:
+                path.write_text(updated)
+    apps = out / "apps"
+    for path in ("tauri/tauri.conf.json", "tauri/src/lib.rs", "tauri/src/tray/icon.rs",
+                 "tauri/src/tray/menu.rs", "tauri/src/tray/mod.rs", "zerocode/src/main.rs",
+                 "zerocode/src/enroll.rs", "zerocode/src/config_manager.rs",
+                 "zerorelay/src/main.rs", "zerorelay/src/frontdoor.rs"):
+        replace(apps / path, {"ZeroClaw": name})
+    replace(apps / "zerocode/src/zerocode_pane.rs",
+            {'visible.contains("ZeroCode")': f'visible.contains("{name} Code")'})
+    # Keep the TLS protocol identifier intact.
+    replace(apps / "zerorelay/src/frontdoor_assets.rs", {"ZeroClaw ": name + " "})
+    replace(apps / "tauri/splash/index.html", {
+        "ZeroClaw": name,
+        '<div class="mark">🦀</div>': '<img src="logo.svg" width="72" height="72" alt="">',
+        "#0e1116": brand["colors"]["background"], "#2f81f7": brand["colors"]["secondary"],
+    })
+    # Explicit opt-in template. Existing workspaces and core fallback prompts stay intact.
+    (out / "branding/IDENTITY.md").write_text(f"# Identity\n\nMy name is {name}.\n")
+
+
+def distribution(out, brand):
+    name = brand["name"]
+    repo = brand["repository"]
+    book = out / "docs/book"
+    replace(book / "book.toml", {
+        "ZeroClaw Docs": name + " Docs", "the ZeroClaw personal": "the " + name + " personal",
+        "github.com/zeroclaw-labs/zeroclaw": "github.com/" + repo,
+    })
+    replace(book / "theme/pc-enhance.js", {">ZeroClaw</div>": f">{name}</div>"})
+    replace(book / "src/introduction.md", {"# ZeroClaw": f"# {name}",
+            "ZeroClaw is an agent runtime": f"{name} is built on ZeroClaw, an agent runtime",
+            "New to ZeroClaw": f"New to {name}"})
+    with (out / "Dockerfile").open("a") as docker:
+        docker.write(f'\nLABEL org.opencontainers.image.title="{name}"\n'
+                     f'LABEL org.opencontainers.image.source="https://github.com/{repo}"\n')
+    (out / "branding/image.txt").write_text(f"ghcr.io/{repo.lower()}\n")
+    (out / "branding/command.txt").write_text(name.lower() + "\n")
+    (out / "branding/banner.txt").write_text(f"❯_  {name}  ·  Powered by ZeroClaw\n")
+    # Cargo and the desktop supervisor still rely on the original binary name.
+    (out / "branding/compose.yaml").write_text(
+        f"services:\n  agent:\n    image: ghcr.io/{repo.lower()}:local\n"
+        "    build:\n      context: ..\n      target: release\n")
+
+
 def export(out):
     out.mkdir(parents=True, exist_ok=False)
     with subprocess.Popen(["git", "archive", "HEAD"], cwd=ROOT, stdout=subprocess.PIPE) as git:
@@ -97,6 +149,8 @@ def export(out):
     brand = tomllib.loads((out / "branding/brand.toml").read_text())
     artwork(out, brand)
     dashboard(out, brand)
+    applications(out, brand)
+    distribution(out, brand)
 
 
 if __name__ == "__main__":
