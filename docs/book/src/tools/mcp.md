@@ -552,7 +552,7 @@ tracked follow-up.
 
 Storage: grants (access token, optional ID token, refresh token, client id,
 issuer, returned scope) live in the encrypted auth-profile store beside your
-`config.toml`, keyed per MCP resource, and never appear in logs or errors. OAuth **refuses to run** without
+`config.toml`, keyed per MCP resource and optional `oauth_account` slot, and never appear in logs or errors. OAuth **refuses to run** without
 encrypted secret storage: with `secrets.encrypt = false` the manager fails
 closed with an actionable message instead of persisting plaintext refresh
 tokens. While that sign-in exists every OTHER write to the profile store keeps
@@ -657,12 +657,61 @@ so they stay valid at the authorization server until they expire, and a
 running daemon keeps its in-memory copy until then, so restart the daemon to
 make the removal effective.
 
-Aliases of one URL share one grant: the stored grant is keyed by the
-canonical MCP resource URL, not by `name`, so running two `[[mcp.servers]]`
-entries with the same URL (different names, different bundles) does not
-create per-user isolation; the second sign-in replaces the first
-account's tokens. Use a separate ZeroClaw instance or config directory per
-person until explicit credential slots or per-principal credentials exist.
+By default, aliases of one canonical URL share one grant, preserving the
+original behavior for existing configurations. Set the optional
+`oauth_account` field to keep independent accounts on the same MCP endpoint.
+Configurations without the field keep their existing resource-keyed grants;
+no migration or new sign-in is required.
+Values use the lowercase alias grammar: 1-63 lowercase letters, digits, or single
+underscores, starting and ending with a letter or digit.
+**Rust API upgrade note:** this additive Rust API change is intentional.
+Adding `oauth_account` is source-breaking for downstream Rust code that
+constructs the public `McpServerConfig` with exhaustive literals. Those callers
+must add `oauth_account: None` or use `..Default::default()`. Existing TOML
+configurations need no changes.
+Each distinct account has its own encrypted grant, live manager state, refresh
+coordination, and sign-out operation. The account is a local credential slot,
+not an OAuth protocol parameter, and does not change the RFC 8707 `resource`
+sent to the authorization server.
+
+For example, two Silpo accounts can be granted to different agents:
+
+```toml
+[[mcp.servers]]
+name = "silpo_home"
+transport = "http"
+url = "https://mcp.silpo.ua/mcp"
+oauth = true
+oauth_scopes = ["mcp:tools"]
+oauth_account = "home"
+
+[[mcp.servers]]
+name = "silpo_work"
+transport = "http"
+url = "https://mcp.silpo.ua/mcp"
+oauth = true
+oauth_scopes = ["mcp:tools"]
+oauth_account = "work"
+
+[mcp_bundles.groceries_home]
+servers = ["silpo_home"]
+
+[mcp_bundles.groceries_work]
+servers = ["silpo_work"]
+
+[agents.home_assistant]
+mcp_bundles = ["groceries_home"]
+
+[agents.work_assistant]
+mcp_bundles = ["groceries_work"]
+```
+
+Run `zeroclaw mcp signin silpo_home` and `zeroclaw mcp signin silpo_work`
+separately. Use a separate browser profile or incognito window when the identity
+provider remembers only one account in its cookies. `zeroclaw mcp status` shows
+the account slot, and `zeroclaw mcp signout <server>` removes only that slot.
+An agent granted both servers can use both accounts; grant only the bundle for
+the account it should access.
 
 ## Top-level fields
 

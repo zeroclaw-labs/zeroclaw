@@ -15415,13 +15415,18 @@ fn mcp_oauth_server<'a>(
 /// rendering cannot print one; an absent scope or expiry renders as `-` and
 /// `unknown` so every row still shows every field.
 #[cfg(feature = "agent-runtime")]
-fn mcp_status_row(name: &str, grant: &zeroclaw_tools::mcp_oauth::GrantSummary) -> String {
+fn mcp_status_row(
+    name: &str,
+    account: Option<&str>,
+    grant: &zeroclaw_tools::mcp_oauth::GrantSummary,
+) -> String {
     ta(
         "cli-mcp-status-row",
         &[
             ("server", name),
             ("client_id", grant.client_id.as_str()),
             ("issuer", grant.issuer.as_str()),
+            ("account", account.unwrap_or("-")),
             ("scope", grant.scope.as_deref().unwrap_or("-")),
             ("expires", grant.expires_at.as_deref().unwrap_or("unknown")),
             (
@@ -15429,7 +15434,7 @@ fn mcp_status_row(name: &str, grant: &zeroclaw_tools::mcp_oauth::GrantSummary) -
                 if grant.has_refresh_token { "yes" } else { "no" },
             ),
         ],
-        "  {$server}  client_id={$client_id}  issuer={$issuer}  scope={$scope}  expires={$expires}  refresh={$refresh}",
+        "  {$server}  client_id={$client_id}  issuer={$issuer}  account={$account}  scope={$scope}  expires={$expires}  refresh={$refresh}",
     )
 }
 
@@ -15441,7 +15446,10 @@ async fn print_mcp_grant_status(
     entry: &zeroclaw_config::schema::McpServerConfig,
 ) -> Result<()> {
     match manager.stored_grant_summary(entry).await? {
-        Some(grant) => println!("{}", mcp_status_row(&entry.name, &grant)),
+        Some(grant) => println!(
+            "{}",
+            mcp_status_row(&entry.name, entry.oauth_account.as_deref(), &grant)
+        ),
         None => println!(
             "{}",
             ta(
@@ -20583,6 +20591,7 @@ mod tests {
 
         let row = mcp_status_row(
             "silpo",
+            None,
             &GrantSummary {
                 client_id: "dcr-9f2c".to_string(),
                 issuer: "https://auth.silpo.example".to_string(),
@@ -20595,6 +20604,7 @@ mod tests {
         assert!(row.contains("https://auth.silpo.example"));
         assert!(row.contains("2026-11-15T05:00:00+00:00"));
         assert!(row.contains("refresh=yes"));
+        assert!(row.contains("account=-"));
         // An absent scope renders as the dash placeholder, never as `None`.
         assert!(row.contains("scope=-") && !row.contains("None"));
         // The row is field names plus identifiers only: `GrantSummary`
@@ -20604,6 +20614,7 @@ mod tests {
 
         let row = mcp_status_row(
             "silpo",
+            Some("work"),
             &GrantSummary {
                 client_id: "dcr-9f2c".to_string(),
                 issuer: "https://auth.silpo.example".to_string(),
@@ -20615,6 +20626,7 @@ mod tests {
         assert!(row.contains("scope=mcp:tools"));
         assert!(row.contains("expires=unknown"));
         assert!(row.contains("refresh=no"));
+        assert!(row.contains("account=work"));
     }
 
     #[test]
