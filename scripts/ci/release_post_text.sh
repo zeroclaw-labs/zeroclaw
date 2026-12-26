@@ -17,8 +17,10 @@
 #                   the tag supplies the link, else --fallback-link is used.
 #   --highlights N  append up to N bullets from "## Highlights" after the
 #                   In brief text (for surfaces with room, such as Discord).
-#   --limit CHARS   body limit; default 280, or 255 when a link is appended,
-#                   which is how X counts a post (a link is 23 characters).
+#   --limit CHARS   body limit in Unicode code points. Discord passes 3500.
+#                   When omitted, the assembled X payload is limited to 280
+#                   weighted characters: NFC, emoji clusters, and every URL
+#                   counted as 23, including the appended link and separators.
 #
 # Counts come from the notes' preamble ("N commits", "M contributors") when
 # present, else from git for the tag range. Without "## In brief" the first
@@ -150,13 +152,13 @@ if [ -z "$LINK" ] && [ -n "$SITE_FEED" ] && [ -n "$TAG" ]; then
 fi
 LINK="${LINK:-$FALLBACK_LINK}"
 
-# Length guard and word-boundary truncation, in characters not bytes, with
-# paragraph breaks preserved.
-if [ -z "$LIMIT" ]; then
-    LIMIT=280
-    [ -n "$LINK" ] && LIMIT=255
-fi
-BODY="$(printf '%s' "$BODY" | LIMIT="$LIMIT" python3 -c '
+# Length guard and word-boundary truncation, with paragraph breaks preserved.
+# An explicit --limit keeps the Discord/code-point budget. The default X path
+# measures the final payload after counts, separators, and the link are added.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [ -n "$LIMIT" ]; then
+    BODY="$(printf '%s' "$BODY" | LIMIT="$LIMIT" python3 -c '
 import os, sys
 body = sys.stdin.read()
 limit = int(os.environ["LIMIT"])
@@ -169,9 +171,19 @@ if len(body) > limit:
     body = cut.rstrip() + "…"
 sys.stdout.write(body)
 ')"
+    if [ -n "$LINK" ]; then
+        printf '%s\n\n%s\n' "$BODY" "$LINK"
+    else
+        printf '%s\n' "$BODY"
+    fi
+    exit 0
+fi
 
 if [ -n "$LINK" ]; then
-    printf '%s\n\n%s\n' "$BODY" "$LINK"
+    PAYLOAD="$(printf '%s\n\n%s' "$BODY" "$LINK")"
 else
-    printf '%s\n' "$BODY"
+    PAYLOAD="$BODY"
 fi
+printf '%s' "$PAYLOAD" | python3 "$SCRIPT_DIR/x_post_length.py" fit \
+    --limit 280 --warn-label "release_post_text.sh"
+printf '\n'
