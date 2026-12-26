@@ -100,6 +100,7 @@ pub mod method {
     pub const AUTH_SIGN_OUT: &str = "auth/sign_out";
     pub const CONFIG_LIST: &str = "config/list";
     pub const CONFIG_SET: &str = "config/set";
+    pub const CONFIG_VALIDATE: &str = "config/validate";
     pub const CONFIG_STATUS: &str = "config/status";
     pub const CONFIG_DELETE: &str = "config/delete";
     pub const CONFIG_RELOAD: &str = "config/reload";
@@ -378,6 +379,13 @@ pub enum SessionUpdate {
         session_id: String,
         activity: zeroclaw_api::agent::DelegateActivity,
     },
+    /// TodoWrite plan durability is best-effort, but storage failures are
+    /// explicit so the UI can distinguish them from a legitimately empty plan.
+    PlanPersistence {
+        session_id: String,
+        operation: PlanPersistenceOperation,
+        status: PlanPersistenceStatus,
+    },
 }
 
 impl SessionUpdate {
@@ -396,9 +404,30 @@ impl SessionUpdate {
             | SessionUpdate::TurnComplete { session_id, .. }
             | SessionUpdate::Plan { session_id, .. }
             | SessionUpdate::DelegateActivity { session_id, .. }
-            | SessionUpdate::BudgetWarning { session_id, .. } => session_id,
+            | SessionUpdate::BudgetWarning { session_id, .. }
+            | SessionUpdate::PlanPersistence { session_id, .. } => session_id,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanPersistenceOperation {
+    Load,
+    Write,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanPersistenceStatus {
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PlanPersistenceState {
+    pub operation: PlanPersistenceOperation,
+    pub status: PlanPersistenceStatus,
 }
 
 /// Wire mirror of the daemon's `TurnCompletionOutcome`. Decoded straight from
@@ -525,6 +554,11 @@ pub fn parse_session_update(params: &serde_json::Value) -> Option<SessionUpdate>
         "delegate_activity" => Some(SessionUpdate::DelegateActivity {
             session_id: sid,
             activity: serde_json::from_value(params.clone()).ok()?,
+        }),
+        "plan_persistence" => Some(SessionUpdate::PlanPersistence {
+            session_id: sid,
+            operation: serde_json::from_value(params.get("operation")?.clone()).ok()?,
+            status: serde_json::from_value(params.get("status")?.clone()).ok()?,
         }),
         _ => None,
     }
@@ -3212,18 +3246,25 @@ impl RpcClient {
         Ok(result.entries)
     }
 
-    pub async fn config_set(
-        &self,
-        prop: &str,
-        value: Value,
-    ) -> Result<Option<crate::wire::PublishedConfigRevision>> {
+    pub async fn config_set(&self, prop: &str, value: Value) -> Result<ConfigSetOutcome> {
         let result: ConfigSetResult = self
             .call(
                 method::CONFIG_SET,
                 serde_json::json!({ "prop": prop, "value": value }),
             )
             .await?;
-        Ok(result.revision)
+        Ok(ConfigSetOutcome {
+            revision: result.revision,
+            pre_existing_validation_error: result.pre_existing_validation_error,
+        })
+    }
+
+    pub async fn config_validate(&self, agent: Option<&str>) -> Result<ConfigValidateResult> {
+        self.call(
+            method::CONFIG_VALIDATE,
+            serde_json::json!({ "agent": agent }),
+        )
+        .await
     }
 
     pub async fn config_delete(&self, prop: &str) -> Result<ConfigDeleteResult> {
@@ -4190,6 +4231,20 @@ pub struct ConfigListResult {
 pub struct ConfigSetResult {
     #[serde(default)]
     pub revision: Option<crate::wire::PublishedConfigRevision>,
+    /// A pre-existing validation error on an unrelated section that did not
+    /// block this write; absent when the whole config validates after the
+    /// write.
+    #[serde(default)]
+    pub pre_existing_validation_error: Option<String>,
+}
+
+/// Outcome of one `config/set` write: the committed publication revision
+/// (when the daemon reports one) plus any pre-existing validation error on an
+/// unrelated section that did not block the write.
+#[derive(Debug, Clone, Default)]
+pub struct ConfigSetOutcome {
+    pub revision: Option<crate::wire::PublishedConfigRevision>,
+    pub pre_existing_validation_error: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -4293,6 +4348,35 @@ mod initialize_version_tests {
 }
 
 #[cfg(test)]
+mod config_set_result_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_pre_existing_validation_error_alongside_revision() {
+        let parsed: ConfigSetResult = serde_json::from_value(json!({
+            "revision": {"epoch": "e", "sequence": 1},
+            "pre_existing_validation_error": "agents.other.model_provider: dangling reference"
+        }))
+        .unwrap();
+        assert!(parsed.revision.is_some());
+        assert_eq!(
+            parsed.pre_existing_validation_error.as_deref(),
+            Some("agents.other.model_provider: dangling reference")
+        );
+    }
+
+    #[test]
+    fn missing_pre_existing_validation_error_defaults_to_none() {
+        let parsed: ConfigSetResult = serde_json::from_value(json!({
+            "revision": {"epoch": "e", "sequence": 1}
+        }))
+        .unwrap();
+        assert!(parsed.pre_existing_validation_error.is_none());
+    }
+}
+
+#[cfg(test)]
 mod initialize_timeout_tests {
     use super::*;
 
@@ -4354,6 +4438,13 @@ pub struct ConfigDeletePlan {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ConfigReloadResult {}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ConfigValidateResult {
+    pub valid: bool,
+    pub error: Option<String>,
+}
 
 /// One selectable locale (`locales/list`).
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -5472,6 +5563,11 @@ pub struct SessionStateResult {
     /// compatibility with older daemons that do not expose plan state.
     #[serde(default)]
     pub plan: Option<Vec<crate::wire::PlanEntry>>,
+    /// Active ACP TodoWrite plan-persistence failure state for the live
+    /// session, or `None` when durable plan storage is healthy or omitted by
+    /// older daemons.
+    #[serde(default)]
+    pub plan_persistence: Option<PlanPersistenceState>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -7899,6 +7995,52 @@ mod plan_parse_tests {
             }
             other => panic!("expected BudgetWarning, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_plan_persistence_status_update() {
+        let params = serde_json::json!({
+            "type": "plan_persistence",
+            "session_id": "sess-2",
+            "operation": "load",
+            "status": "unavailable"
+        });
+        assert!(matches!(
+            parse_session_update(&params),
+            Some(SessionUpdate::PlanPersistence {
+                session_id,
+                operation: PlanPersistenceOperation::Load,
+                status: PlanPersistenceStatus::Unavailable,
+            }) if session_id == "sess-2"
+        ));
+    }
+
+    #[test]
+    fn parses_session_state_with_optional_plan_persistence() {
+        let healthy: SessionStateResult = serde_json::from_value(serde_json::json!({
+            "session_id": "sess-2",
+            "state": "idle"
+        }))
+        .unwrap();
+        assert_eq!(healthy.plan_persistence, None);
+
+        let failed: SessionStateResult = serde_json::from_value(serde_json::json!({
+            "session_id": "sess-2",
+            "state": "running",
+            "turn_id": "turn-1",
+            "plan_persistence": {
+                "operation": "write",
+                "status": "unavailable"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            failed.plan_persistence,
+            Some(PlanPersistenceState {
+                operation: PlanPersistenceOperation::Write,
+                status: PlanPersistenceStatus::Unavailable,
+            })
+        );
     }
 
     #[test]

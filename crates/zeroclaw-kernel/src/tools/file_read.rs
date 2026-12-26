@@ -135,9 +135,12 @@ impl FileReadTool {
             }
         };
 
-        // Read access: workspace + read-write allowlist + read-only allowlist
-        // + universal POSIX device files (/dev/null, etc.).
-        if !self.security.is_resolved_path_readable(&resolved_path) {
+        // Check the named entry as well as the exact target used below,
+        // even if the link changes between resolution and authorization.
+        if !self.security.is_resolved_path_readable(&full_path)
+            || (full_path != resolved_path
+                && !self.security.is_resolved_path_readable(&resolved_path))
+        {
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
@@ -390,7 +393,7 @@ fn looks_binary(bytes: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::security::{AutonomyLevel, SecurityPolicy};
-    use zeroclaw_tools::wrappers::{PathGuardedTool, RateLimitedTool};
+    use zeroclaw_tools::wrappers::{PathAccessMode, PathGuardedTool, RateLimitedTool};
 
     fn test_tool(workspace: std::path::PathBuf) -> FileReadTool {
         let security = Arc::new(SecurityPolicy {
@@ -792,6 +795,53 @@ mod tests {
             result.error
         );
         assert!(result.output.contains("1: prefixed content"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_read_blocks_unix_backslash_sibling_and_reads_literal_child() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("project");
+        tokio::fs::create_dir(&workspace).await.unwrap();
+        let sibling = root.path().join(r"project\secret.txt");
+        tokio::fs::write(&sibling, "outside secret").await.unwrap();
+        tokio::fs::write(workspace.join(r"literal\name.txt"), "inside control")
+            .await
+            .unwrap();
+        let tool = test_tool(workspace);
+        let denied = tool.execute(json!({"path": sibling})).await.unwrap();
+        assert!(!denied.success);
+        assert!(denied.output.is_empty());
+        assert!(
+            denied
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("escapes workspace")
+        );
+        let allowed = tool
+            .execute(json!({"path": r"literal\name.txt"}))
+            .await
+            .unwrap();
+        assert!(allowed.success, "{:?}", allowed.error);
+        assert!(allowed.output.contains("inside control"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_read_refuses_denied_symlink_even_with_a_readable_target() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("private")).unwrap();
+        std::fs::write(root.join("public.txt"), "public").unwrap();
+        std::os::unix::fs::symlink("../public.txt", root.join("private/link")).unwrap();
+        let mut profile = zeroclaw_config::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec!["private".into()]);
+        let tool = FileReadTool::new(Arc::new(SecurityPolicy::from_risk_profile(&profile, root)));
+        let direct = tool.execute(json!({"path": "public.txt"})).await.unwrap();
+        assert!(direct.success);
+        let denied = tool.execute(json!({"path": "private/link"})).await.unwrap();
+        assert!(!denied.success);
     }
 
     #[cfg(unix)]
@@ -1557,7 +1607,7 @@ mod tests {
         let inner = test_tool_with(dir.clone(), AutonomyLevel::Supervised, 2);
         let security = inner.security.clone();
         let tool = RateLimitedTool::new(
-            PathGuardedTool::new(inner, security.clone()),
+            PathGuardedTool::new(inner, security.clone(), PathAccessMode::Read),
             security.clone(),
         );
 
