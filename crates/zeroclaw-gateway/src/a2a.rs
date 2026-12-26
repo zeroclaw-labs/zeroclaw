@@ -351,6 +351,11 @@ async fn handle_catalog_card(
     if !config.a2a.server.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let mut endpoint = endpoint;
+    if let (Some(target), Some(port)) = (&mut endpoint, state.config_authority.bound_gateway_port())
+    {
+        target.port = port;
+    }
     Json(build_catalog_card_with_endpoint(&config, endpoint.as_ref())).into_response()
 }
 
@@ -363,6 +368,11 @@ async fn handle_alias_card(
     let config = state.config.read().clone();
     if !config.a2a.server.enabled {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut endpoint = endpoint;
+    if let (Some(target), Some(port)) = (&mut endpoint, state.config_authority.bound_gateway_port())
+    {
+        target.port = port;
     }
     match build_agent_card_with_endpoint(&config, &alias, endpoint.as_ref()) {
         Some(card) => Json(card).into_response(),

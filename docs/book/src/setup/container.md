@@ -12,6 +12,25 @@ Pushed to GitHub Container Registry (`ghcr.io`) on every stable release:
 
 Multi-arch: `linux/amd64`, `linux/arm64`.
 
+The same images are on Docker Hub as `zeroclawlabs/zeroclaw`, with the same tags and the same digests, for example `docker pull zeroclawlabs/zeroclaw:latest`. They are copied there from `ghcr.io` once a release's images are published, so a new tag appears on `ghcr.io` first. Docker Hub [limits pulls](https://docs.docker.com/docker-hub/usage/) per address for anonymous users; for CI, or many hosts behind one address, pull from `ghcr.io` or sign in to Docker Hub.
+
+The release workflow signs every image with [cosign](https://docs.sigstore.dev/cosign/), and the Docker Hub copy carries the same signature. To check an image:
+
+<div class="os-tabs-src">
+
+#### sh
+
+```sh
+cosign verify \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github.com/zeroclaw-labs/zeroclaw/' \
+  ghcr.io/zeroclaw-labs/zeroclaw:latest
+```
+
+</div>
+
+To check the Docker Hub copy, replace the last line with `zeroclawlabs/zeroclaw:latest`.
+
 > **Note on shell access:** The default `latest` image is intentionally distroless and does not include `sh`, `ash`, or `bash`. Use the `debian` tag if you need a shell inside the container (for example, to run `docker exec` for debugging).
 
 ## Alpine image (local build)
