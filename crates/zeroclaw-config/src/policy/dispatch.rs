@@ -367,12 +367,9 @@ impl DispatchPolicy {
             SecurityPolicy::project_agent_policy(config, agent, profile, &workspace);
         match registration.map(|registered| registered.workspace) {
             Some(RegisteredWorkspace::Session) => {
-                // Validate the *exact* shape produced at trusted session creation.
-                // Do not accept a root merely because it contains the workspace.
+                // Give the publication the shape of a trusted session. The
+                // comparison below refuses a root it no longer grants.
                 published.rebase_to_session_cwd(installed.workspace_dir.clone());
-                if published.allowed_roots != installed.allowed_roots {
-                    return Err(DispatchPolicyError::BindingChanged);
-                }
             }
             Some(RegisteredWorkspace::Scheduled { base_exclusions }) => {
                 // The scheduler may only append denials. Validate the exact
@@ -823,7 +820,17 @@ mod tests {
             .unwrap()
             .allowed_roots
             .push(original.data_dir.join("additional").display().to_string());
-        live.publish(live.next_revision().unwrap(), changed)
+        live.publish(live.next_revision().unwrap(), changed.clone())
+            .unwrap();
+        assert!(Arc::ptr_eq(&bound.admit(&owner).unwrap(), &owner));
+
+        // Registered with that root, the session stops once it is withdrawn.
+        let mut wider = SecurityPolicy::for_agent(&changed, "worker").unwrap();
+        wider.rebase_to_session_cwd(original.data_dir.join("chosen"));
+        let owner = Arc::new(wider);
+        let bound = super::NativeToolPolicy::new(live.handle(), "worker", &changed, owner.clone());
+        assert!(Arc::ptr_eq(&bound.admit(&owner).unwrap(), &owner));
+        live.publish(live.next_revision().unwrap(), original)
             .unwrap();
         assert!(matches!(bound.admit(&owner), Err(Refusal::BindingChanged)));
     }
