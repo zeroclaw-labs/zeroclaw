@@ -105,6 +105,11 @@ pub enum StreamDelta {
     Reasoning(String),
     /// Typed, non-sensitive agent lifecycle progress.
     Lifecycle(ProgressEvent),
+    /// Marks the end of a completed assistant narration phase without
+    /// rendering progress text. Flushes buffered narration for channels that
+    /// publish completed turns permanently, independent of optional status
+    /// text such as tool-round progress.
+    NarrationBoundary,
     /// Rendezvous barrier: flush any buffered draft narration for the
     /// in-flight turn, then ack. Queue FIFO guarantees all prior `Text`
     /// deltas were consumed first, letting the agent loop ensure narration
@@ -140,6 +145,7 @@ impl StreamDelta {
             | Self::Status(_)
             | Self::Reasoning(_)
             | Self::Lifecycle(_)
+            | Self::NarrationBoundary
             | Self::FlushBarrier(_) => None,
         }
     }

@@ -3343,6 +3343,7 @@ mod tests {
             crate::schema::UserConfig {
                 principal_id: Some("alice".into()),
                 uid: Some(4242),
+                password_hash: None,
                 permission_profiles: vec!["reader".into()],
             },
         );
@@ -3351,6 +3352,7 @@ mod tests {
             crate::schema::UserConfig {
                 principal_id: None,
                 uid: Some(4343),
+                password_hash: None,
                 permission_profiles: vec!["reader".into()],
             },
         );
