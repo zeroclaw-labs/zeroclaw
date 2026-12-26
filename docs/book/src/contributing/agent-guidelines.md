@@ -66,7 +66,8 @@ The stability-tier definitions and versioning policy live in [FND-001](../founda
 | `zeroclaw-tool-call-parser` | Beta | Stable at v0.8.0 |
 | `zeroclaw-channels` | Experimental | Plugin migration at v1.0.0 |
 | `zeroclaw-tools` | Experimental | Plugin migration at v1.0.0 |
-| `zeroclaw-runtime` | Experimental | Agent runtime: agent loop, security, cron, SOP, skills, and observability |
+| `zeroclaw-runtime` | Experimental | Agent runtime: agent loop, security, cron, skills, and observability |
+| `zeroclaw-sop` | Experimental | SOP engine, approvals, triggers, and agent-facing SOP tools |
 | `zeroclaw-gateway` | Experimental | Separate binary at v0.9.0 |
 | `zerocode` | Experimental | TUI onboarding wizard |
 | `zeroclaw-plugins` | Experimental | WASM plugin system and foundation for the v1.0.0 plugin ecosystem |

@@ -1,0 +1,67 @@
+[package]
+name = "zeroclaw-sop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standard Operating Procedures for ZeroClaw: loading, the run engine, approvals, triggers, and agent-facing tools."
+repository.workspace = true
+homepage.workspace = true
+publish = true
+
+[dependencies]
+zeroclaw-api.workspace = true
+zeroclaw-config.workspace = true
+zeroclaw-i18n.workspace = true
+zeroclaw-infra.workspace = true
+zeroclaw-kernel.workspace = true
+zeroclaw-log.workspace = true
+zeroclaw-macros.workspace = true
+zeroclaw-memory.workspace = true
+zeroclaw-providers.workspace = true
+zeroclaw-sop-graph.workspace = true
+zeroclaw-spawn.workspace = true
+zeroclaw-tools.workspace = true
+anyhow = "1.0"
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+cron = "0.15"
+glob = "0.3"
+hex = "0.4"
+parking_lot = "0.12"
+rand = "0.10"
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
+schemars = { version = "1.2", optional = true }
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+sha2 = "0.10"
+shellexpand = "3.1"
+strum = "0.28"
+strum_macros = "0.28"
+tempfile = "3.26"
+tokio = { version = "1.50", default-features = false, features = ["rt-multi-thread", "macros", "time", "sync"] }
+toml = "1.0"
+toml_edit = "0.25"
+uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
+
+[features]
+default = ["schema-export"]
+schema-export = [
+    "dep:schemars",
+    "zeroclaw-config/schema-export",
+    "zeroclaw-kernel/schema-export",
+    "zeroclaw-sop-graph/schema-export",
+]
+# Matches the runtime feature of the same name: the scope-group tests check
+# external tool names only when those tools are compiled in.
+tools-external = ["zeroclaw-kernel/tools-external"]
+# Test-only store doubles and engine probes for other crates' test builds.
+# Never enabled by a production dependency edge.
+test-util = ["zeroclaw-kernel/test-util"]
+
+[dev-dependencies]
+tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "test-util"] }
+wiremock = "0.6"
+zeroclaw-config = { workspace = true, features = ["test-helpers"] }
+zeroclaw-kernel = { workspace = true, features = ["test-util"] }
+zeroclaw-security = { workspace = true, features = ["test-util"] }
+zeroclaw-tools = { workspace = true, features = ["test-helpers"] }

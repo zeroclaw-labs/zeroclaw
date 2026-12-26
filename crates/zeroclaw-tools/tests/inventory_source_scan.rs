@@ -2,7 +2,7 @@
 //! `zeroclaw_tools::inventory::BUILTIN_TOOLS`.
 //!
 //! The scan reads every Rust file under `crates/zeroclaw-tools/src`,
-//! `crates/zeroclaw-kernel/src/tools`, and the runtime subsystem tool trees, skipping `tests.rs` and `*_tests.rs`
+//! `crates/zeroclaw-kernel/src/tools`, and the cron, skills, and SOP tool trees, skipping `tests.rs` and `*_tests.rs`
 //! files and cutting each file at its first inline module gated on a `cfg` that
 //! names `test`. From what is left it collects the string literal returned by
 //! each `fn name(&self) -> &str` that sits in an `impl ... Tool for ...` block,
@@ -23,7 +23,7 @@ const SOURCE_TREES: [&str; 5] = [
     "crates/zeroclaw-kernel/src/tools",
     "crates/zeroclaw-runtime/src/cron/tools",
     "crates/zeroclaw-runtime/src/skills/tools",
-    "crates/zeroclaw-runtime/src/sop/tools",
+    "crates/zeroclaw-sop/src/sop/tools",
 ];
 
 /// First-party tools with a literal name that stay out of the inventory, and why.
@@ -222,7 +222,7 @@ fn scan_reads_both_source_trees_and_patterns() {
         ("cron_add", "crates/zeroclaw-runtime/src/cron/tools/"),
         ("schedule", "crates/zeroclaw-runtime/src/cron/tools/"),
         ("read_skill", "crates/zeroclaw-runtime/src/skills/tools/"),
-        ("sop_list", "crates/zeroclaw-runtime/src/sop/tools/"),
+        ("sop_list", "crates/zeroclaw-sop/src/sop/tools/"),
     ] {
         assert!(
             names

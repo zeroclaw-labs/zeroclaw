@@ -461,6 +461,6 @@ impl SopRuntimePort for DefaultSopRuntimePort {
     }
 }
 
-pub(crate) fn default_sop_runtime_port() -> Arc<dyn SopRuntimePort> {
+pub fn default_sop_runtime_port() -> Arc<dyn SopRuntimePort> {
     Arc::new(DefaultSopRuntimePort)
 }

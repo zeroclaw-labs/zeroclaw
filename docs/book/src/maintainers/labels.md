@@ -125,7 +125,7 @@ Applied automatically by `pr-path-labeler.yml`. Globs live in `.github/labeler.y
 | `integration` | `src/integrations/**`, `crates/zeroclaw-providers/src/integrations/**` |
 | `memory` | `src/memory/**`, `crates/zeroclaw-memory/src/**` |
 | `security` | `src/security/**`, `crates/zeroclaw-security/src/security/**` |
-| `runtime` | `crates/zeroclaw-runtime/src/**` |
+| `runtime` | `crates/zeroclaw-kernel/src/**`, `crates/zeroclaw-runtime/src/**`, `crates/zeroclaw-sop/src/**` |
 | `quickstart` | `crates/zeroclaw-runtime/src/quickstart/**`, `crates/zeroclaw-gateway/src/api_quickstart.rs`, `apps/zerocode/src/quickstart_pane.rs`, `web/src/pages/quickstart/**` |
 | `desktop` | `apps/tauri/**` |
 | `hardware` | `src/hardware/**`, `src/peripherals/mod.rs`, `crates/zeroclaw-hardware/**`, `crates/zeroclaw-api/src/peripherals_traits.rs`, `firmware/**` |
@@ -282,7 +282,7 @@ Tools are grouped by logical function rather than one label per file.
 | `tool:pushover` | `pushover.rs` |
 | `tool:security` | `crates/zeroclaw-kernel/src/tools/security_ops.rs`, `crates/zeroclaw-tools/src/verifiable_intent_tool.rs`, `crates/zeroclaw-tools/src/verifiable_intent/**` |
 | `tool:shell` | `crates/zeroclaw-kernel/src/tools/shell.rs`, `crates/zeroclaw-gateway/src/node_tool.rs`, `crates/zeroclaw-tools/src/cli_discovery.rs` |
-| `tool:sop` | `crates/zeroclaw-runtime/src/sop/tools/sop_advance.rs`, `crates/zeroclaw-runtime/src/sop/tools/sop_approve.rs`, `crates/zeroclaw-runtime/src/sop/tools/sop_execute.rs`, `crates/zeroclaw-runtime/src/sop/tools/sop_list.rs`, `crates/zeroclaw-runtime/src/sop/tools/sop_status.rs` |
+| `tool:sop` | `crates/zeroclaw-sop/src/sop/tools/sop_advance.rs`, `crates/zeroclaw-sop/src/sop/tools/sop_approve.rs`, `crates/zeroclaw-sop/src/sop/tools/sop_execute.rs`, `crates/zeroclaw-sop/src/sop/tools/sop_list.rs`, `crates/zeroclaw-sop/src/sop/tools/sop_status.rs` |
 | `tool:web` | `web_fetch.rs`, `web_search_tool.rs`, `web_search_tool/**`, `web_search_provider_routing.rs`, `http_request.rs` |
 
 `tool:schema` is a manual-only label for tool-schema serialization and cleaning issues. Do not add broad schema files to `.github/labeler.yml`; many schema files are shared config, provider, or API surfaces and would over-label unrelated changes.

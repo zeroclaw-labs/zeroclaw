@@ -1,5 +1,5 @@
 //! SOP-specific untrusted-event screening adapter over the generic
-//! `zeroclaw_runtime::security::external_content` primitives.
+//! `zeroclaw_security::security::external_content` primitives.
 //!
 //! Keeping the SOP event coupling here means `security` stays below `sop` and
 //! does not import SOP types.
