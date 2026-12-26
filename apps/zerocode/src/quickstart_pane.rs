@@ -867,6 +867,9 @@ struct FieldFormRow {
 fn channel_fields_from_rows(rows: &[FieldFormRow]) -> std::collections::HashMap<String, String> {
     rows.iter()
         .filter_map(|row| {
+            if row.descriptor.key == "alias" {
+                return None;
+            }
             let value = row.buf.trim();
             (!value.is_empty() && value != UNSET_DISPLAY)
                 .then(|| (row.descriptor.key.clone(), value.to_string()))
@@ -1150,10 +1153,36 @@ impl QuickstartPane {
     }
 
     pub async fn init(&mut self) -> anyhow::Result<()> {
-        if let Ok(s) = self.rpc.quickstart_state().await {
-            self.state_snapshot = Some(s);
-        }
+        self.refresh_state_snapshot().await;
         Ok(())
+    }
+
+    /// Reload the daemon Quickstart snapshot. Occupied-alias checks
+    /// must not keep a channel list captured only at pane init.
+    async fn refresh_state_snapshot(&mut self) {
+        if let Ok(snapshot) = self.rpc.quickstart_state().await {
+            self.state_snapshot = Some(snapshot);
+        }
+    }
+
+    fn channel_alias_check_needs_refresh(
+        &self,
+        action: Option<crate::keymap::QuickstartModalAction>,
+    ) -> bool {
+        let Some(Modal::FieldForm(form)) = self.active_modal.as_ref() else {
+            return false;
+        };
+        if form.selector != Selector::Channels {
+            return false;
+        }
+        match action {
+            Some(crate::keymap::QuickstartModalAction::NextField)
+            | Some(crate::keymap::QuickstartModalAction::Down)
+            | Some(crate::keymap::QuickstartModalAction::Confirm) => {
+                current_field_form_row_is_alias(form) || field_form_cursor_is_last_visible(form)
+            }
+            _ => false,
+        }
     }
 
     pub fn help_context(&self) -> HelpNode {
@@ -1608,11 +1637,17 @@ impl QuickstartPane {
     }
 
     async fn handle_modal_key(&mut self, key: KeyEvent) {
+        if self.active_modal.is_none() {
+            return;
+        }
+        use crate::keymap::QuickstartModalAction;
+        let action = QuickstartModalAction::from_chord(&key);
+        if self.channel_alias_check_needs_refresh(action) {
+            self.refresh_state_snapshot().await;
+        }
         let Some(modal) = self.active_modal.as_mut() else {
             return;
         };
-        use crate::keymap::QuickstartModalAction;
-        let action = QuickstartModalAction::from_chord(&key);
         if let Modal::FieldForm(form) = modal {
             normalize_field_form_cursor(form);
         }
@@ -1762,10 +1797,8 @@ impl QuickstartPane {
                         self.last_errors = vec![error];
                         return;
                     }
-                    if current_field_form_row_is_model_provider_alias(f) {
-                        self.last_errors.retain(|e| {
-                            e.step != QuickstartStep::ModelProvider || e.field != "alias"
-                        });
+                    if current_field_form_row_is_alias(f) {
+                        self.last_errors.retain(|e| e.field != "alias");
                     }
                     move_field_form_cursor(f, 1);
                 }
@@ -1780,10 +1813,8 @@ impl QuickstartPane {
                             self.last_errors = vec![error];
                             return;
                         }
-                        if current_field_form_row_is_model_provider_alias(f) {
-                            self.last_errors.retain(|e| {
-                                e.step != QuickstartStep::ModelProvider || e.field != "alias"
-                            });
+                        if current_field_form_row_is_alias(f) {
+                            self.last_errors.retain(|e| e.field != "alias");
                         }
                         move_field_form_cursor(f, 1);
                         return;
@@ -2176,6 +2207,9 @@ impl QuickstartPane {
         section: QuickstartFieldSection,
         type_key: String,
     ) {
+        if matches!(section, QuickstartFieldSection::Channel) {
+            self.refresh_state_snapshot().await;
+        }
         let fields = match self.rpc.quickstart_fields(section, &type_key).await {
             Ok(res) => res.fields,
             Err(err) => {
@@ -2197,8 +2231,15 @@ impl QuickstartPane {
         };
         let alias = match section {
             QuickstartFieldSection::ModelProvider => "default".to_string(),
-            _ => type_key.clone(),
+            QuickstartFieldSection::Channel => next_available_channel_alias(
+                &type_key,
+                self.state_snapshot.as_ref(),
+                &self.form.channels,
+            ),
         };
+        if matches!(section, QuickstartFieldSection::Channel) {
+            rows.insert(0, channel_alias_row(&alias));
+        }
         self.active_modal = Some(Modal::FieldForm(FieldFormModal {
             selector: sel,
             type_key,
@@ -2299,7 +2340,9 @@ impl QuickstartPane {
                 .collect();
             return false;
         }
-        if let Some(error) = model_provider_alias_duplicate_error(self.state_snapshot.as_ref(), f) {
+        if let Some(error) =
+            field_form_alias_duplicate_error(self.state_snapshot.as_ref(), f, &self.form.channels)
+        {
             let alias_idx = f
                 .fields
                 .iter()
@@ -2358,9 +2401,10 @@ impl QuickstartPane {
                     .apply_provider_runtime_default(runtime_default.as_deref());
             }
             Selector::Channels => {
+                let alias = field_form_alias_value(f);
                 self.form.channels.push(ChannelDraft {
                     channel_type: f.type_key.clone(),
-                    alias: f.alias.clone(),
+                    alias,
                     fields: channel_fields_from_rows(&f.fields),
                     mode: SelectorMode::Fresh,
                 });
@@ -2694,13 +2738,17 @@ fn current_provider_picker_cursor(options: &[PickerOption], form: &FormState) ->
         .unwrap_or_else(|| first_selectable_option_index(options))
 }
 
-fn model_provider_alias_value(form: &FieldFormModal) -> String {
+fn field_form_alias_value(form: &FieldFormModal) -> String {
     form.fields
         .iter()
         .find(|row| row.descriptor.key == "alias")
         .map(|row| row.buf.trim().to_string())
         .filter(|alias| !alias.is_empty())
         .unwrap_or_else(|| form.alias.clone())
+}
+
+fn model_provider_alias_value(form: &FieldFormModal) -> String {
+    field_form_alias_value(form)
 }
 
 fn model_provider_alias_duplicate_error(
@@ -2732,6 +2780,48 @@ fn model_provider_alias_duplicate_error(
     })
 }
 
+fn channel_alias_duplicate_error(
+    snapshot: Option<&QuickstartStateResult>,
+    form: &FieldFormModal,
+    drafts: &[ChannelDraft],
+) -> Option<QuickstartError> {
+    if form.selector != Selector::Channels {
+        return None;
+    }
+    let alias = field_form_alias_value(form);
+    if alias.trim().is_empty() {
+        return None;
+    }
+    let family = saved_channel_family(&form.type_key);
+    let dotted = format!("{family}.{}", alias.trim());
+    let exists_in_config = snapshot
+        .map(|snap| snap.channels.iter().any(|existing| existing == &dotted))
+        .unwrap_or(false);
+    let exists_in_drafts = drafts.iter().any(|draft| {
+        saved_channel_family(&draft.channel_type) == family && draft.alias == alias.trim()
+    });
+    if !exists_in_config && !exists_in_drafts {
+        return None;
+    }
+    Some(QuickstartError {
+        step: QuickstartStep::Channels,
+        field: "alias".into(),
+        message: crate::i18n::t_args(
+            "zc-quickstart-channel-alias-exists",
+            &[("alias", dotted.as_str())],
+        ),
+    })
+}
+
+fn field_form_alias_duplicate_error(
+    snapshot: Option<&QuickstartStateResult>,
+    form: &FieldFormModal,
+    drafts: &[ChannelDraft],
+) -> Option<QuickstartError> {
+    model_provider_alias_duplicate_error(snapshot, form)
+        .or_else(|| channel_alias_duplicate_error(snapshot, form, drafts))
+}
+
 fn current_field_form_duplicate_error(
     snapshot: Option<&QuickstartStateResult>,
     form: &FieldFormModal,
@@ -2740,11 +2830,14 @@ fn current_field_form_duplicate_error(
     if row.descriptor.key != "alias" {
         return None;
     }
+    // Draft collisions are checked at commit time, when the pane has
+    // the in-progress channel list. Row-leave only needs the snapshot.
     model_provider_alias_duplicate_error(snapshot, form)
+        .or_else(|| channel_alias_duplicate_error(snapshot, form, &[]))
 }
 
-fn current_field_form_row_is_model_provider_alias(form: &FieldFormModal) -> bool {
-    form.selector == Selector::ModelProvider
+fn current_field_form_row_is_alias(form: &FieldFormModal) -> bool {
+    matches!(form.selector, Selector::ModelProvider | Selector::Channels)
         && form
             .fields
             .get(form.cursor)
@@ -2814,6 +2907,8 @@ fn build_field_form_rows(
         .collect();
     // Prepend an editable alias row for ModelProvider so users can
     // choose a custom alias instead of the hardcoded "default".
+    // Channel alias rows are inserted by `open_field_form`, which can
+    // pick a free default from the live snapshot and in-progress drafts.
     if matches!(section, QuickstartFieldSection::ModelProvider) {
         rows.insert(0, model_provider_alias_row());
     }
@@ -2840,6 +2935,60 @@ fn model_provider_alias_row() -> FieldFormRow {
         },
         buf: default_alias,
     }
+}
+
+fn channel_alias_row(default_alias: &str) -> FieldFormRow {
+    FieldFormRow {
+        descriptor: QuickstartFieldDescriptor {
+            key: "alias".to_string(),
+            label: crate::i18n::t("zc-quickstart-field-label-alias"),
+            help: crate::i18n::t("zc-quickstart-field-help-channel-alias"),
+            kind: crate::client::QuickstartFieldKind::String,
+            is_secret: false,
+            enum_variants: None,
+            required: true,
+            default: None,
+        },
+        buf: default_alias.to_string(),
+    }
+}
+
+/// Map a Quickstart picker kind onto the config family stored in
+/// snapshot channel refs. WhatsApp Web is advertised as
+/// `whatsapp-web`, while saved instances live under `whatsapp`.
+fn saved_channel_family(type_key: &str) -> String {
+    match type_key {
+        "whatsapp-web" | "whatsapp_web" => "whatsapp".to_string(),
+        "nextcloud" => "nextcloud_talk".to_string(),
+        other => other.replace('-', "_"),
+    }
+}
+
+fn next_available_channel_alias(
+    type_key: &str,
+    snapshot: Option<&QuickstartStateResult>,
+    drafts: &[ChannelDraft],
+) -> String {
+    let family = saved_channel_family(type_key);
+    let taken = |alias: &str| {
+        let dotted = format!("{family}.{alias}");
+        snapshot
+            .map(|snap| snap.channels.iter().any(|existing| existing == &dotted))
+            .unwrap_or(false)
+            || drafts.iter().any(|draft| {
+                saved_channel_family(&draft.channel_type) == family && draft.alias == alias
+            })
+    };
+    if !taken(type_key) {
+        return type_key.to_string();
+    }
+    for n in 2.. {
+        let candidate = format!("{type_key}{n}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("a free channel alias exists for every finite taken set")
 }
 
 fn field_row_variants(row: &FieldFormRow) -> Option<&[String]> {
@@ -3985,6 +4134,284 @@ mod tests {
         assert_eq!(fields["bot_token"], "123:ABC");
         assert_eq!(fields["allowed_users"], "[\"42\"]");
         assert!(!fields.contains_key("unused"));
+    }
+
+    #[test]
+    fn channel_fields_from_rows_excludes_alias() {
+        let rows = vec![
+            channel_alias_row("telegram2"),
+            field_row("bot_token", "123:ABC"),
+        ];
+
+        let fields = channel_fields_from_rows(&rows);
+
+        assert_eq!(fields["bot_token"], "123:ABC");
+        assert!(!fields.contains_key("alias"));
+    }
+
+    #[test]
+    fn next_available_channel_alias_keeps_type_key_when_free() {
+        let snap = model_provider_snapshot(Vec::new());
+        assert_eq!(
+            next_available_channel_alias("telegram", Some(&snap), &[]),
+            "telegram"
+        );
+    }
+
+    #[test]
+    fn next_available_channel_alias_skips_configured_and_draft_aliases() {
+        let mut snap = model_provider_snapshot(Vec::new());
+        snap.channels = vec!["telegram.telegram".into()];
+        let drafts = vec![ChannelDraft {
+            channel_type: "telegram".into(),
+            alias: "telegram2".into(),
+            fields: std::collections::HashMap::new(),
+            mode: SelectorMode::Fresh,
+        }];
+
+        assert_eq!(
+            next_available_channel_alias("telegram", Some(&snap), &drafts),
+            "telegram3"
+        );
+    }
+
+    #[test]
+    fn channel_alias_duplicate_is_caught_from_snapshot() {
+        let mut snap = model_provider_snapshot(Vec::new());
+        snap.channels = vec!["telegram.telegram".into()];
+        let form = FieldFormModal {
+            selector: Selector::Channels,
+            type_key: "telegram".into(),
+            alias: "telegram".into(),
+            model_catalog_state: ModelCatalogState::NotApplicable,
+            model_catalog_attempts: 0,
+            fields: vec![channel_alias_row("telegram")],
+            cursor: 0,
+        };
+
+        let error = channel_alias_duplicate_error(Some(&snap), &form, &[]).expect("duplicate");
+
+        assert_eq!(error.step, QuickstartStep::Channels);
+        assert_eq!(error.field, "alias");
+        assert!(error.message.contains("telegram.telegram"));
+    }
+
+    #[test]
+    fn channel_alias_duplicate_check_allows_new_aliases() {
+        let mut snap = model_provider_snapshot(Vec::new());
+        snap.channels = vec!["telegram.telegram".into()];
+        let form = FieldFormModal {
+            selector: Selector::Channels,
+            type_key: "telegram".into(),
+            alias: "telegram2".into(),
+            model_catalog_state: ModelCatalogState::NotApplicable,
+            model_catalog_attempts: 0,
+            fields: vec![channel_alias_row("telegram2")],
+            cursor: 0,
+        };
+
+        assert!(channel_alias_duplicate_error(Some(&snap), &form, &[]).is_none());
+    }
+
+    #[test]
+    fn channel_alias_duplicate_is_caught_from_in_progress_drafts() {
+        let snap = model_provider_snapshot(Vec::new());
+        let form = FieldFormModal {
+            selector: Selector::Channels,
+            type_key: "telegram".into(),
+            alias: "telegram2".into(),
+            model_catalog_state: ModelCatalogState::NotApplicable,
+            model_catalog_attempts: 0,
+            fields: vec![channel_alias_row("telegram2")],
+            cursor: 0,
+        };
+        let drafts = vec![ChannelDraft {
+            channel_type: "telegram".into(),
+            alias: "telegram2".into(),
+            fields: std::collections::HashMap::new(),
+            mode: SelectorMode::Fresh,
+        }];
+
+        let error =
+            channel_alias_duplicate_error(Some(&snap), &form, &drafts).expect("draft duplicate");
+
+        assert_eq!(error.step, QuickstartStep::Channels);
+        assert_eq!(error.field, "alias");
+        assert!(error.message.contains("telegram.telegram2"));
+    }
+
+    #[test]
+    fn whatsapp_web_alias_matches_saved_whatsapp_family() {
+        let mut snap = model_provider_snapshot(Vec::new());
+        snap.channels = vec!["whatsapp.work".into()];
+        let form = FieldFormModal {
+            selector: Selector::Channels,
+            type_key: "whatsapp-web".into(),
+            alias: "work".into(),
+            model_catalog_state: ModelCatalogState::NotApplicable,
+            model_catalog_attempts: 0,
+            fields: vec![channel_alias_row("work")],
+            cursor: 0,
+        };
+
+        let error = channel_alias_duplicate_error(Some(&snap), &form, &[]).expect("duplicate");
+
+        assert_eq!(error.step, QuickstartStep::Channels);
+        assert_eq!(error.field, "alias");
+        assert!(error.message.contains("whatsapp.work"));
+        assert_eq!(
+            next_available_channel_alias("whatsapp-web", Some(&snap), &[]),
+            "whatsapp-web"
+        );
+    }
+
+    #[test]
+    fn next_available_whatsapp_web_alias_skips_saved_family() {
+        let mut snap = model_provider_snapshot(Vec::new());
+        snap.channels = vec!["whatsapp.whatsapp-web".into()];
+
+        assert_eq!(
+            next_available_channel_alias("whatsapp-web", Some(&snap), &[]),
+            "whatsapp-web2"
+        );
+    }
+
+    #[test]
+    fn whatsapp_web_alias_matches_whatsapp_draft_family() {
+        let snap = model_provider_snapshot(Vec::new());
+        let form = FieldFormModal {
+            selector: Selector::Channels,
+            type_key: "whatsapp-web".into(),
+            alias: "work".into(),
+            model_catalog_state: ModelCatalogState::NotApplicable,
+            model_catalog_attempts: 0,
+            fields: vec![channel_alias_row("work")],
+            cursor: 0,
+        };
+        let drafts = vec![ChannelDraft {
+            channel_type: "whatsapp".into(),
+            alias: "work".into(),
+            fields: std::collections::HashMap::new(),
+            mode: SelectorMode::Fresh,
+        }];
+
+        let error =
+            channel_alias_duplicate_error(Some(&snap), &form, &drafts).expect("draft duplicate");
+
+        assert!(error.message.contains("whatsapp.work"));
+    }
+
+    fn snapshot_json(channels: &[&str]) -> serde_json::Value {
+        let mut snap = model_provider_snapshot(Vec::new());
+        snap.channels = channels
+            .iter()
+            .map(|channel| (*channel).to_string())
+            .collect();
+        serde_json::to_value(snap).expect("snapshot json")
+    }
+
+    async fn answer_quickstart_rpc(
+        writer_rx: &mut tokio::sync::mpsc::Receiver<String>,
+        outbound: &crate::jsonrpc::RpcOutbound,
+        channels: &[&str],
+    ) {
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(2), writer_rx.recv())
+            .await
+            .expect("Quickstart RPC must send a request")
+            .expect("RPC writer must remain connected");
+        let request: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let id = request["id"].as_str().expect("request id");
+        match request["method"].as_str() {
+            Some(crate::client::method::QUICKSTART_STATE) => {
+                outbound.dispatch_response(id, Some(snapshot_json(channels)), None);
+            }
+            Some(crate::client::method::QUICKSTART_VALIDATE) => {
+                outbound.dispatch_response(id, Some(serde_json::json!({ "kind": "ok" })), None);
+            }
+            other => panic!("unexpected Quickstart RPC {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn deleted_channel_alias_is_accepted_after_snapshot_refresh() {
+        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel(4);
+        let outbound = Arc::new(crate::jsonrpc::RpcOutbound::new(writer_tx));
+        let rpc = Arc::new(crate::client::RpcClient::with_rpc(Arc::clone(&outbound)));
+        let reconnect_state = Arc::new(std::sync::Mutex::new(
+            crate::app::CrossReconnectState::default(),
+        ));
+        let mut pane = QuickstartPane::new(rpc, reconnect_state);
+        let mut snap = model_provider_snapshot(Vec::new());
+        snap.channels = vec!["telegram.work".into()];
+        pane.state_snapshot = Some(snap);
+        pane.active_modal = Some(Modal::FieldForm(FieldFormModal {
+            selector: Selector::Channels,
+            type_key: "telegram".into(),
+            alias: "work".into(),
+            model_catalog_state: ModelCatalogState::NotApplicable,
+            model_catalog_attempts: 0,
+            fields: vec![channel_alias_row("work"), field_row("bot_token", "123:ABC")],
+            cursor: 1,
+        }));
+
+        {
+            let confirm = pane.handle_modal_key(synth_enter());
+            tokio::pin!(confirm);
+            tokio::select! {
+                _ = &mut confirm => panic!("alias commit finished before snapshot refresh"),
+                _ = answer_quickstart_rpc(&mut writer_rx, outbound.as_ref(), &[]) => {}
+            }
+            tokio::select! {
+                _ = &mut confirm => {}
+                _ = answer_quickstart_rpc(&mut writer_rx, outbound.as_ref(), &[]) => {}
+            }
+        }
+
+        assert_eq!(pane.form.channels.len(), 1);
+        assert_eq!(pane.form.channels[0].alias, "work");
+        assert!(pane.last_errors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn occupied_channel_alias_still_rejected_after_snapshot_refresh() {
+        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel(4);
+        let outbound = Arc::new(crate::jsonrpc::RpcOutbound::new(writer_tx));
+        let rpc = Arc::new(crate::client::RpcClient::with_rpc(Arc::clone(&outbound)));
+        let reconnect_state = Arc::new(std::sync::Mutex::new(
+            crate::app::CrossReconnectState::default(),
+        ));
+        let mut pane = QuickstartPane::new(rpc, reconnect_state);
+        let mut snap = model_provider_snapshot(Vec::new());
+        snap.channels = vec!["telegram.work".into()];
+        pane.state_snapshot = Some(snap);
+        pane.active_modal = Some(Modal::FieldForm(FieldFormModal {
+            selector: Selector::Channels,
+            type_key: "telegram".into(),
+            alias: "work".into(),
+            model_catalog_state: ModelCatalogState::NotApplicable,
+            model_catalog_attempts: 0,
+            fields: vec![channel_alias_row("work"), field_row("bot_token", "123:ABC")],
+            cursor: 1,
+        }));
+
+        {
+            let confirm = pane.handle_modal_key(synth_enter());
+            tokio::pin!(confirm);
+            tokio::select! {
+                _ = &mut confirm => panic!("alias commit finished before snapshot refresh"),
+                _ = answer_quickstart_rpc(
+                    &mut writer_rx,
+                    outbound.as_ref(),
+                    &["telegram.work"],
+                ) => {}
+            }
+            confirm.await;
+        }
+
+        assert!(pane.form.channels.is_empty());
+        assert_eq!(pane.last_errors.len(), 1);
+        assert_eq!(pane.last_errors[0].field, "alias");
+        assert!(pane.last_errors[0].message.contains("telegram.work"));
     }
 
     #[test]
