@@ -829,7 +829,7 @@ fn build_memory_with_storage(
             config.keyword_weight as f32,
             config.embedding_cache_size,
             sqlite_open_timeout_secs,
-            config.search_mode.clone(),
+            config.search_mode,
         )?
         .with_query_prefix(config.embedding_query_prefix.clone())
         .with_keyword_global_reach(config.keyword_recall_includes_global_rows);

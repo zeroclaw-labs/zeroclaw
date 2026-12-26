@@ -78,7 +78,7 @@ impl Search {
             endpoint,
             model: r.model.clone(),
             query_prefix: config.embedding_query_prefix.clone(),
-            mode: config.search_mode.clone(),
+            mode: config.search_mode,
             vector_weight: config.vector_weight as f32,
             keyword_weight: config.keyword_weight as f32,
         }))

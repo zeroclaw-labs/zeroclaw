@@ -373,6 +373,39 @@ pub struct AgentCostStats {
     pub request_count: usize,
 }
 
+/// Ledger totals for one chat conversation, over the ledger's whole history
+/// (no day or month window).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConversationCostStats {
+    pub cost_usd: f64,
+    /// Input tokens (uncached + cached).
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// Subset of `input_tokens` served from the provider's prompt cache.
+    pub cached_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+    pub total_tokens: u64,
+    /// Tokens without a price; `cost_usd` excludes them.
+    pub unpriced_tokens: u64,
+    /// Number of LLM responses.
+    pub request_count: usize,
+    pub by_model: std::collections::HashMap<String, ModelStats>,
+}
+
+/// Paid spend attributed to one model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelSpend {
+    pub model: String,
+    pub cost_usd: f64,
+}
+
+/// Paid spend per model for the current UTC day and month, costliest first.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PeriodModelCosts {
+    pub daily: Vec<ModelSpend>,
+    pub monthly: Vec<ModelSpend>,
+}
+
 /// Statistics for a specific model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelStats {
