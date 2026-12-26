@@ -279,6 +279,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_single_input_embeddings_can_omit_the_index() {
+        use serde_json::json;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::body_partial_json};
+
+        let server = MockServer::start().await;
+        let provider = OpenAiEmbedding::new(&server.uri(), "", "model", 1);
+        for (input, data) in [
+            (json!(["single"]), json!([{"embedding": [0.25]}])),
+            (
+                json!(["one", "two"]),
+                json!([{"embedding": [0.25]}, {"index": 1, "embedding": [0.5]}]),
+            ),
+        ] {
+            Mock::given(body_partial_json(json!({"input": input})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": data})))
+                .mount(&server)
+                .await;
+        }
+
+        assert_eq!(provider.embed_one("single").await.unwrap(), vec![0.25]);
+        let error = provider.embed(&["one", "two"]).await.unwrap_err();
+        assert_eq!(error.to_string(), "missing embedding response index");
+    }
+
+    #[tokio::test]
     async fn legacy_factory_preserves_server_dimensions_until_registry_cutover() {
         use wiremock::{
             Mock, MockServer, ResponseTemplate,

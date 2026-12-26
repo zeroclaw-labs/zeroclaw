@@ -15,7 +15,7 @@ struct EmbeddingResponse {
 }
 #[derive(Deserialize)]
 struct EmbeddingItem {
-    index: usize,
+    index: Option<usize>,
     embedding: Vec<f32>,
 }
 
@@ -41,7 +41,14 @@ pub(crate) async fn vectors(
     );
     let mut vectors = vec![None; count];
     for item in response.data {
-        ensure!(item.index < count, "embedding response index out of range");
+        // Some compatible endpoints omit the index for a single input. Never
+        // infer batch ordering from the order in which vectors arrive.
+        let index = match item.index {
+            Some(index) => index,
+            None if count == 1 => 0,
+            None => anyhow::bail!("missing embedding response index"),
+        };
+        ensure!(index < count, "embedding response index out of range");
         ensure!(
             dimensions.is_none_or(|expected| item.embedding.len() == expected),
             "embedding response dimensions differ from configured dimensions: expected {}, received {}",
@@ -53,7 +60,7 @@ pub(crate) async fn vectors(
             "non-finite embedding component"
         );
         ensure!(
-            vectors[item.index].replace(item.embedding).is_none(),
+            vectors[index].replace(item.embedding).is_none(),
             "duplicate embedding response index"
         );
     }
