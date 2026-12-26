@@ -19206,9 +19206,14 @@ fn collect_configured_channels_with_authority(
         );
     }
 
-    // Notion database poller channel
+    // Polling marks tasks running before dispatch, so only start with a unique owner.
     #[cfg(feature = "channel-notion")]
-    if config.notion.enabled && !config.notion.database_id.trim().is_empty() {
+    if active_channel_aliases
+        .agent_bindings
+        .owner_for("notion")
+        .is_some()
+        && !config.notion.database_id.trim().is_empty()
+    {
         let notion_api_key = config.notion.api_key.trim().to_string();
         if notion_api_key.is_empty() {
             ::zeroclaw_log::record!(
@@ -29977,13 +29982,52 @@ temperature = 0.3
         let notion_agent_ctx = router_test_ctx();
         let mut by_agent: HashMap<String, Arc<ChannelRuntimeContext>> = HashMap::new();
         by_agent.insert("ops".to_string(), Arc::clone(&notion_agent_ctx));
-        let mut owners: HashMap<String, String> = HashMap::new();
-        owners.insert("notion".to_string(), "ops".to_string());
+        let mut config = Config::default();
+        config.notion.enabled = true;
+        config.notion.database_id = "tasks".into();
+        config.agents.insert(
+            "ops".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                enabled: true,
+                channels: vec!["notion".into()],
+                ..Default::default()
+            },
+        );
+        let owners = config
+            .active_agent_channel_bindings()
+            .owner_by_channel_key();
         let router = AgentRouter::multi(by_agent, owners, None, None, None);
 
         let msg = channel_message("notion", None);
         let resolved = router.resolve(&msg).expect("notion resolves");
         assert!(Arc::ptr_eq(&resolved, &notion_agent_ctx));
+    }
+
+    #[cfg(feature = "channel-notion")]
+    #[test]
+    fn notion_poller_only_starts_with_a_routable_owner() {
+        for enabled in [false, true] {
+            let mut config = Config::default();
+            config.notion.enabled = true;
+            config.notion.database_id = "tasks".into();
+            config.notion.api_key = "test-key".into();
+            config.agents.insert(
+                "ops".into(),
+                zeroclaw_config::schema::AliasedAgentConfig {
+                    enabled,
+                    channels: vec!["notion".into()],
+                    ..Default::default()
+                },
+            );
+            let live = zeroclaw_config::live::LiveConfig::new(config).handle();
+            let channels = collect_configured_channels(&live, "test", &[], None, None, None);
+            assert_eq!(
+                channels
+                    .iter()
+                    .any(|entry| entry.channel.name() == "notion" && entry.alias.is_none()),
+                enabled
+            );
+        }
     }
 
     #[test]

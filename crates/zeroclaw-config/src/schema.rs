@@ -5255,9 +5255,9 @@ pub struct AliasedAgentConfig {
     #[tab(General)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
-    /// Channel aliases this agent handles (e.g. `["telegram.<alias>", "discord.<alias>"]`).
-    /// Each entry is a `ChannelRef` resolving through `[channels.<type>.<alias>]`;
-    /// `Config::validate()` fails loud on dangling references.
+    /// Channels this agent handles, such as `["telegram.main", "notion"]`.
+    /// Each entry names a configured `[channels.<type>.<alias>]` or the singleton
+    /// `[notion]` poller. `Config::validate()` rejects dangling references.
     #[tab(Channels)]
     #[serde(default)]
     pub channels: Vec<crate::providers::ChannelRef>,
@@ -5513,6 +5513,9 @@ pub struct ChannelAliasInfo {
     pub enabled: bool,
 }
 
+// The top-level [notion] poller has one exact route and no alias map.
+const NOTION_CHANNEL_REF: &str = "notion";
+
 /// Canonical config-derived view of agent/channel ownership.
 ///
 /// This view owns the binding-mode decision used by both channel collection
@@ -5552,14 +5555,15 @@ impl ActiveAgentChannelBindings {
         &self.enabled_bindings
     }
 
-    /// Active `<type>.<alias>` refs owned by `agent_alias`.
+    /// Exact configured refs, excluding bare compatibility keys for aliased channels.
     #[must_use]
     pub fn refs_owned_by_agent(&self, agent_alias: &str) -> Vec<String> {
         let mut refs: Vec<String> = self
             .owner_by_channel_key
             .iter()
             .filter(|(channel_ref, owner)| {
-                channel_ref.contains('.') && owner.as_str() == agent_alias
+                (channel_ref.contains('.') || channel_ref.as_str() == NOTION_CHANNEL_REF)
+                    && owner.as_str() == agent_alias
             })
             .map(|(channel_ref, _)| channel_ref.clone())
             .collect();
@@ -6227,8 +6231,8 @@ impl Config {
             .find(|(ty, al, _)| *ty == type_key && *al == alias_key)
     }
 
-    /// Reverse-lookup the canonical owner of an enabled configured channel
-    /// (`<type>.<alias>`). Ambiguous and orphaned channels fail closed with
+    /// Reverse-lookup the canonical owner of an enabled configured channel.
+    /// Ambiguous and orphaned channels fail closed with
     /// `None`; normal startup validation reports either configuration error.
     #[must_use]
     pub fn agent_for_channel(&self, channel_alias: &str) -> Option<&str> {
@@ -6271,12 +6275,7 @@ impl Config {
                     .map(|channel| channel.as_str().to_string())
             })
             .collect();
-        let enabled_channel_refs: BTreeSet<String> = self
-            .configured_channel_aliases()
-            .into_iter()
-            .filter(|channel| channel.enabled)
-            .map(|channel| format!("{}.{}", channel.channel_type, channel.alias))
-            .collect();
+        let enabled_channel_refs = self.enabled_channel_refs();
 
         let mut exact_owners = std::collections::BTreeMap::new();
         let mut ambiguous_refs = BTreeSet::new();
@@ -6423,6 +6422,20 @@ impl Config {
             channel.owning_agent = bindings.owner_for(&composite).map(str::to_string);
         }
         aliases
+    }
+
+    /// Exact routes shared by ownership resolution and duplicate-claim validation.
+    fn enabled_channel_refs(&self) -> std::collections::BTreeSet<String> {
+        let mut refs: std::collections::BTreeSet<_> = self
+            .configured_channel_aliases()
+            .into_iter()
+            .filter(|channel| channel.enabled)
+            .map(|channel| format!("{}.{}", channel.channel_type, channel.alias))
+            .collect();
+        if self.notion.enabled {
+            refs.insert(NOTION_CHANNEL_REF.to_owned());
+        }
+        refs
     }
 
     /// Enumerate configured channel blocks without materializing their secret-bearing
@@ -31358,12 +31371,7 @@ impl Config {
             }
         }
 
-        let enabled_channel_refs: std::collections::BTreeSet<String> = self
-            .configured_channel_aliases()
-            .into_iter()
-            .filter(|channel| channel.enabled)
-            .map(|channel| format!("{}.{}", channel.channel_type, channel.alias))
-            .collect();
+        let enabled_channel_refs = self.enabled_channel_refs();
         let mut enabled_channel_claims: std::collections::BTreeMap<&str, &str> =
             std::collections::BTreeMap::new();
         // Per-agent validation. Sorted iteration keeps whole-config error
@@ -32254,12 +32262,15 @@ impl Config {
         alias: &str,
         channels: &[crate::providers::ChannelRef],
     ) -> Result<()> {
-        // channels: each entry is a dotted `<type>.<inner>` ref into
-        // channels.<type>.<inner>. Empty list is valid (delegate-only agent).
+        // The Notion singleton is the only bare route. All other refs must
+        // name a configured alias. An empty list is valid for delegate-only agents.
         // Uses the schema-derived `get_map_keys` so new channel types
         // surface here automatically — no per-type match arm.
         for (i, ch) in channels.iter().enumerate() {
             let trimmed = ch.trim();
+            if ch.as_str() == NOTION_CHANNEL_REF {
+                continue;
+            }
             match trimmed.split_once('.') {
                 Some((ty, inner)) if !ty.is_empty() && !inner.is_empty() => {
                     // `get_map_keys` stores section names using the raw
@@ -65784,6 +65795,22 @@ allowed_users = []
     }
 
     #[test]
+    async fn notion_poller_allows_one_explicit_owner_and_rejects_duplicates() {
+        let mut config = multi_agent_test_config();
+        config.notion.enabled = true;
+        config.notion.database_id = "tasks".into();
+        config.notion.api_key = "test-key".into();
+        config.agents.get_mut("alpha").unwrap().channels = vec!["notion".into()];
+        config.validate().expect("bare Notion route is valid");
+
+        config
+            .agents
+            .insert("beta".into(), config.agents["alpha"].clone());
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("claimed by both agents"), "{err}");
+    }
+
+    #[test]
     async fn validate_rejects_duplicate_enabled_channel_owners() {
         let mut config = multi_agent_test_config();
         config.channels.plugin.insert(
@@ -69712,6 +69739,34 @@ model_provider = \"ollama.default\"
             vec!["telegram.main"]
         );
         assert!(config.channel_refs_owned_by_agent("default").is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn notion_poller_ownership_follows_binding_mode_and_fails_closed() {
+        let mut config = Config::default();
+        config.agents.clear();
+        config
+            .agents
+            .insert("ops".into(), agent_with_channels(true, &[]));
+        config.notion.database_id = "tasks".into();
+        assert_eq!(config.agent_for_channel("notion"), None);
+
+        config.notion.enabled = true;
+        assert_eq!(config.agent_for_channel("notion"), Some("ops"));
+        assert_eq!(config.channel_refs_owned_by_agent("ops"), ["notion"]);
+        config
+            .agents
+            .insert("other".into(), agent_with_channels(false, &["notion"]));
+        assert_eq!(config.agent_for_channel("notion"), None);
+        config.agents.get_mut("other").unwrap().enabled = true;
+        assert_eq!(config.agent_for_channel("notion"), Some("other"));
+        assert_eq!(
+            config.session_channel_keys_owned_by_agent("other"),
+            ["notion"]
+        );
+        assert!(config.channel_refs_owned_by_agent("ops").is_empty());
+        config.agents.get_mut("ops").unwrap().channels = vec!["notion".into()];
+        assert_eq!(config.agent_for_channel("notion"), None);
     }
 
     #[::core::prelude::v1::test]
