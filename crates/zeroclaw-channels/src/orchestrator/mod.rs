@@ -402,13 +402,14 @@ fn strip_file_previews(raw: &str) -> String {
     while let Some(header) = FILE_PREVIEW_HEADER_RE.find_at(raw, cursor) {
         out.push_str(raw.get(cursor..header.start()).unwrap_or_default());
         let body_start = header.end();
-        if let Some(body_end) = find_file_preview_body_end(raw, body_start) {
-            out.push(' ');
-            cursor = body_end;
-        } else {
-            out.push_str(raw.get(header.start()..body_start).unwrap_or_default());
-            cursor = body_start;
-        }
+        let Some(body_end) = find_file_preview_body_end(raw, body_start) else {
+            // Treat the rest as malformed preview content instead of
+            // rescanning the same suffix from every later header.
+            out.push_str(raw.get(header.start()..).unwrap_or_default());
+            return out;
+        };
+        out.push(' ');
+        cursor = body_end;
     }
     out.push_str(raw.get(cursor..).unwrap_or_default());
     out
@@ -457,8 +458,11 @@ fn find_file_preview_body_end(raw: &str, body_start: usize) -> Option<usize> {
 /// must not fall through to the memory backend's empty-query recent-entries
 /// path.
 fn automatic_memory_recall_query(raw: &str, auto_recall_enabled: bool) -> Option<String> {
+    if !auto_recall_enabled {
+        return None;
+    }
     let query = memory_recall_query(raw);
-    (auto_recall_enabled && !query.is_empty()).then_some(query)
+    (!query.is_empty()).then_some(query)
 }
 
 fn effort_routing_classification_content(message: &str) -> String {
@@ -63364,6 +63368,16 @@ This is an example JSON object for profile settings."#;
             !query.contains("secret preview body"),
             "preview body must still be stripped: {query}"
         );
+    }
+
+    #[test]
+    fn memory_recall_query_bounds_work_for_unmatched_preview_headers() {
+        // Each header opens a fence with no bare closing fence. A per-header
+        // suffix rescan would make this quadratic; the single forward pass
+        // preserves the malformed tail and stops after one scan.
+        let raw = "[FILE:x]\n```txt\n".repeat(20_000);
+        let query = memory_recall_query(&raw);
+        assert!(query.chars().count() <= MAX_MEMORY_RECALL_QUERY_CHARS);
     }
 
     #[test]
