@@ -29,6 +29,7 @@ pub mod presets;
 pub mod provider_aliases;
 pub mod providers;
 pub mod runtime_defaults;
+pub mod sandbox_policy;
 pub mod scattered_types;
 pub mod schema;
 #[cfg(feature = "schema-export")]
