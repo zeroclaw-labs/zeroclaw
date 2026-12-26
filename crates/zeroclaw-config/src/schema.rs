@@ -30897,6 +30897,8 @@ impl Config {
     /// custom endpoint.
     ///
     /// This returns the same structured error used by [`Config::validate`].
+    /// Goal execution admission calls this against the current config at each
+    /// Start, Resume, and execution acquisition. Do not cache its result.
     pub fn validate_goal_config(&self) -> Result<()> {
         if let Err(error) = self.goal.validate() {
             match error {
