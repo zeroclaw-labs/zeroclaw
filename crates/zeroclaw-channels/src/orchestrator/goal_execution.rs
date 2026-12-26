@@ -4930,6 +4930,7 @@ mod tests {
             "stray",
             "reordered",
             "unexpected_user",
+            "prompt_mode_results",
             "scope",
             "store",
             "retention",
@@ -4972,6 +4973,12 @@ mod tests {
                 "reordered" => vec![
                     assistant.clone(),
                     ChatMessage::tool(r#"{"tool_call_id":"call-b"}"#),
+                ],
+                "prompt_mode_results" => vec![
+                    ChatMessage::assistant(
+                        r#"<tool_call>{"name":"fixture_tool","arguments":{}}</tool_call>"#,
+                    ),
+                    ChatMessage::user("[Tool results]\nfixture_tool: fixture result"),
                 ],
                 "unexpected_user" => vec![
                     ChatMessage::user("[Tool call parse error]\nUser-authored text"),

@@ -187,6 +187,8 @@ Goal child-capable calls use a cooperative scope rather than the default droppin
 
 An ordinary spend-limit refusal in Goal work retains its native cause and operation-local tool-phase evidence. A structured batch becomes clean only after its actual call/result identities and order are validated, terminal handling finishes, and the paired round is appended. Open or invalid evidence cannot disappear through a successful return, child wrapper, or graceful summary and authorize a later budget pause. This local evidence does not replace durable pending-tool recovery. The Goal controller separately checks accounting, pricing, and exact execution ownership before committing a resumable budget pause.
 
+After a completed tool batch, a resumable budget pause also requires the host to verify and durably save the paired history.
+
 A correctly paired parent result does not prove that a spawned child's owner-bound task row settled. If that required cleanup fails, the original error carries negative refusal eligibility through the child, pipeline, and parent boundaries; a later clean outer tool phase cannot clear it. Successful cleanup or adoption of an exact terminal winner leaves the otherwise-qualified ordinary refusal resumable. Neither case adds a provider retry or changes ordinary non-Goal tool error handling.
 
 In-turn parallel and agentic delegates derive child tokens from this context. Explicit background delegates keep their separate tool-owned cancellation token and remain cancellable through `cancel_task`.

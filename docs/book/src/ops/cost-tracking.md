@@ -279,6 +279,12 @@ session history before that pause. Incomplete usage and an unverified tool
 phase still follow their own failure policies. A host that re-enters the tool
 loop during one logical turn must retain the same `ToolLoopRecovery` across
 entries, so a later refusal cannot forget earlier tool work.
+
+In Matrix, a budget refusal after tool use can pause the Goal only if
+the host can match native calls to results by unique call ID. Reused IDs
+and text-only tool results cannot establish those pairs. In either case
+the checkpoint writes no partial history and the Goal fails.
+
 If a failed provider attempt has an unknown usage outcome, a successful retry
 does not make that attempt's usage known; the Goal cannot safely continue.
 If a pause overlaps an operation whose usage is missing, invalid, or unknown,
@@ -303,7 +309,12 @@ messaging is unchanged.
 Parallel pipelines are likewise unavailable during Goal execution; sequential
 pipelines retain their normal behavior. SOP steps that invoke a model still
 need Goal accounting or a pre-dispatch refusal in the receiving host before
-that host can enable Goal execution. Post-turn memory consolidation runs in
+that host can enable Goal execution. A live SOP step also adds a prompt
+that the Matrix checkpoint cannot distinguish from a user message. A
+subsequent budget refusal in that turn fails the Goal instead of pausing
+it. Resolve this limitation before enabling the host.
+
+Post-turn memory consolidation runs in
 a separate task outside the tool-local guard; receiving hosts must likewise
 account for its model calls or prevent them during Goal execution.
 

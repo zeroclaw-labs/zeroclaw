@@ -67,6 +67,8 @@ Goal children invoked by `delegate` or `spawn_subagent` remain in the parent's f
 
 The candidate's parent and verifier calls use the ordinary daily/monthly cost tracker as well as the Goal budget. The Goal accountant remains the only writer for their usage. An ordinary pre-call spend refusal can pause the Goal only after accounting and the actual tool phase are clean. Wait for the ordinary limit to reset or raise it, then explicitly resume; resumption checks the same ordinary gate again. Missing or invalid accounting, unresolved tool work, and genuine operation failures do not become resumable merely because a budget error is also present.
 
+After a tool batch, the host must also verify the call/result pairs and save the partial turn durably before the Goal can pause.
+
 Production generation startup keeps Goal Start and Resume admission closed
 until policy reconciliation is wired; other Goal commands still use their
 ordinary policy checks.
