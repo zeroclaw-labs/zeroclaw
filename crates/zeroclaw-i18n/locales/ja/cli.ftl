@@ -1362,6 +1362,7 @@ cli-daemon-started-gateway = ゲートウェイ: {$url}
 cli-daemon-started-socket = ソケット:     {$path}
 cli-daemon-started-pairing = ペアリング: 有効（現在の状態は上のゲートウェイ出力を確認してください）
 cli-daemon-started-stop = Ctrl+C または SIGTERM で停止
+gateway-port-unavailable = ゲートウェイをポート {$port} に切り替えられなかったため、何も保存されませんでした。原因はデーモンのログに記録されています。
 cli-approval-prompt-yesno = { "   " }[Y] はい / [N] いいえ:{ " " }
 channel-runtime-session-prompt-budget-exceeded = ⚠️ 永続セッションコンテキストがシステムプロンプトの上限を超えているため、このリクエストはモデルに送信されませんでした。
 channel-runtime-session-prompt-load-failed = ⚠️ 永続セッションコンテキストを読み込めなかったため、このリクエストはモデルに送信されませんでした。

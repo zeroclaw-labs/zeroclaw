@@ -3391,6 +3391,42 @@ pub struct AigrowModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── CommentLLM ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CommentLlmEndpoint {
+    #[default]
+    Default,
+}
+
+impl CommentLlmEndpoint {
+    /// Canonical CommentLLM endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `CommentLlmModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.commentllm.com/v1";
+}
+
+impl ModelEndpoint for CommentLlmEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.commentllm"]
+pub struct CommentLlmModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── Synap ──
 
 #[derive(
@@ -4780,6 +4816,7 @@ impl_default_family_endpoint! {
     MartllmModelProviderConfig,
     AtmorouterModelProviderConfig,
     AigrowModelProviderConfig,
+    CommentLlmModelProviderConfig,
     Synap402ModelProviderConfig,
     GmiCloudModelProviderConfig,
     OvhModelProviderConfig,
@@ -19172,6 +19209,10 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub voice_wake: HashMap<String, VoiceWakeConfig>,
+    /// Speech-to-speech broker channel instances (`[channels.speech_to_speech.<alias>]`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub speech_to_speech: HashMap<String, SpeechToSpeechConfig>,
     /// MQTT channel instances (`[channels.mqtt.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -19241,9 +19282,10 @@ pub struct ChannelsConfig {
     /// not forwarded as individual channel messages. Default: `false`.
     #[serde(default = "default_false")]
     pub show_tool_calls: bool,
-    /// Controls the tool-round progress status emitted into streaming channel
-    /// drafts. Applies globally to orchestrated channels and CLI streaming,
-    /// and is read from live config at turn start.
+    /// Controls the tool-round progress status and per-tool start/completion
+    /// progress emitted into streaming channel drafts and CLI streaming.
+    /// Applies globally to orchestrated channels and CLI streaming, and is
+    /// read from live config at turn start.
     #[serde(default)]
     pub tool_status_mode: ToolStatusMode,
     /// Periodic plain-text liveness notices during channel turns. Zero disables
@@ -19318,6 +19360,13 @@ impl ChannelsConfig {
                 name: "Telegram",
                 desc: "connect your bot",
                 configured: !self.telegram.is_empty(),
+            },
+            ChannelInfo {
+                kind: "speech_to_speech",
+                config_key: "speech_to_speech",
+                name: "Speech-to-Speech",
+                desc: "Gemini Live voice broker",
+                configured: !self.speech_to_speech.is_empty(),
             },
             ChannelInfo {
                 kind: "discord",
@@ -19659,6 +19708,7 @@ impl ChannelsConfig {
             "mqtt" => excluded!(mqtt),
             "amqp" => excluded!(amqp),
             "filesystem" => excluded!(filesystem),
+            "speech_to_speech" => excluded!(speech_to_speech),
             // Plugin channels have no `excluded_tools` setting.
             "plugin" => Vec::new(),
             _ => return None,
@@ -19703,6 +19753,7 @@ impl ChannelsConfig {
             || self.bluesky.values().any(|c| c.enabled)
             || self.voice_call.values().any(|c| c.enabled)
             || self.voice_wake.values().any(|c| c.enabled)
+            || self.speech_to_speech.values().any(|c| c.enabled)
             || self.mqtt.values().any(|c| c.enabled)
             || self.amqp.values().any(|c| c.enabled)
             || self.filesystem.values().any(|c| c.enabled)
@@ -19717,7 +19768,7 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 37] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 38] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
@@ -19752,6 +19803,7 @@ impl ChannelsConfig {
             ("git", !self.git.is_empty(), true),
             ("voice_call", !self.voice_call.is_empty(), true),
             ("voice_wake", !self.voice_wake.is_empty(), false),
+            ("speech_to_speech", !self.speech_to_speech.is_empty(), false),
             ("mqtt", !self.mqtt.is_empty(), false),
             ("amqp", !self.amqp.is_empty(), false),
             ("filesystem", !self.filesystem.is_empty(), false),
@@ -19852,6 +19904,7 @@ impl Default for ChannelsConfig {
             git: HashMap::new(),
             voice_call: HashMap::new(),
             voice_wake: HashMap::new(),
+            speech_to_speech: HashMap::new(),
             mqtt: HashMap::new(),
             amqp: HashMap::new(),
             filesystem: HashMap::new(),
@@ -19997,7 +20050,7 @@ pub enum ToolStatusMode {
     /// Emit the liveness-only thinking status line (default).
     #[default]
     Thinking,
-    /// Emit nothing for the tool-round status.
+    /// Emit nothing for the tool-round status or per-tool progress lines.
     Off,
 }
 
@@ -20528,6 +20581,136 @@ impl ChannelConfig for TelegramConfig {
     }
     fn desc() -> &'static str {
         "connect your bot"
+    }
+}
+
+/// Speech-to-speech model interaction kind.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ModelKind {
+    /// Full native-audio duplex model turn (audio in, audio out, single model leg).
+    #[default]
+    NativeAudio,
+    /// Half-cascade pipeline (e.g. staged transcription/synthesis legs).
+    HalfCascade,
+}
+
+/// How a speech-to-speech broker session is triggered.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Activation {
+    /// Session starts/stops on an explicit hotkey toggle.
+    #[default]
+    HotkeyToggle,
+    /// Session is always listening/active while the channel is enabled.
+    AlwaysOn,
+    /// Session starts on detecting a configured wake word.
+    WakeWord,
+}
+
+/// Speech-to-speech backend provider.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechBackend {
+    /// Google Gemini Live API.
+    #[default]
+    GeminiLive,
+}
+
+/// Speech-to-speech broker channel configuration (`[channels.speech_to_speech]`).
+///
+/// Bridges a bidirectional voice model (e.g. Gemini Live) into ZeroClaw as a
+/// broker channel: audio in, transcript/audio out, with a broker persona
+/// steering how the model mediates the call. Distinct from `voice_duplex`
+/// (a direct open-mic gateway channel with no hosted speech-to-speech
+/// backend) -- this channel type always talks to a `backend` provider.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "channels.speech_to_speech"]
+pub struct SpeechToSpeechConfig {
+    /// Whether this channel is active. The runtime only loads channels whose
+    /// `enabled = true`. Default: `false` so an operator who pastes a partial
+    /// `[channels.<type>.<alias>]` block doesn't accidentally bring a channel
+    /// live before the rest of its config is filled in.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub enabled: bool,
+    /// Speech-to-speech backend provider. Default: `gemini_live`.
+    #[tab(Connection)]
+    #[serde(default)]
+    pub backend: SpeechBackend,
+    /// API key for the speech-to-speech backend. `#[serde(default)]` so a
+    /// config that omits or later has it pruned (e.g. a freshly created
+    /// alias with an empty key, stripped by `prune_empty_leaves` before
+    /// write) still deserializes as `None` instead of failing with
+    /// `missing field 'api_key'`.
+    #[secret]
+    #[tab(Connection)]
+    #[serde(default)]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub api_key: Option<String>,
+    /// Model interaction kind: full native-audio duplex vs. half-cascade
+    /// staged pipeline. Default: `native_audio`.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub model_kind: ModelKind,
+    /// Backend model identifier (e.g. `gemini-2.5-flash-native-audio-preview-12-2025`).
+    #[tab(Connection)]
+    #[serde(default)]
+    pub model: String,
+    /// Preferred synthesized voice name, when the backend supports selecting one.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub voice: Option<String>,
+    /// BCP-47 language/locale hint for speech recognition and synthesis.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Path (relative to the workspace) to a broker persona document that
+    /// steers how the broker mediates between the caller and the agent.
+    /// Confined to the workspace at resolution time: an absolute path
+    /// outside the workspace, or a `..`-escaping relative path, is rejected
+    /// rather than read (the file's contents are shipped to the provider as
+    /// the session's system instruction). A workspace-internal symlink is
+    /// followed; one that resolves outside the workspace is rejected too.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub broker_persona_path: Option<String>,
+    /// Inline broker persona text. When both this and `broker_persona_path`
+    /// are set, `broker_persona_path` takes precedence.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub broker_persona: Option<String>,
+    /// How a session with this channel is triggered. Default: `hotkey_toggle`.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub activation: Activation,
+    /// Model sampling temperature override, when the backend exposes one.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    /// Tools excluded from this channel's tool spec. When set, these tools
+    /// are not exposed to the model when responding via this channel.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub excluded_tools: Vec<String>,
+}
+
+impl ChannelConfig for SpeechToSpeechConfig {
+    fn name() -> &'static str {
+        "SpeechToSpeech"
+    }
+    fn desc() -> &'static str {
+        "speech-to-speech voice broker"
     }
 }
 
@@ -23078,6 +23261,78 @@ fn broad_root_names_match<'a>(root_names: impl Iterator<Item = &'a str>, names: 
             .all(|(root_name, name)| *root_name == "*" || root_name.eq_ignore_ascii_case(name))
 }
 
+/// WSL DrvFs mounts look like `/mnt/c`. Watching one is as broad as watching a
+/// Windows drive root; named bind mounts such as `/mnt/inbox` stay allowed.
+fn filesystem_path_is_drvfs_mnt_letter(path: &str) -> bool {
+    if !path.starts_with('/') {
+        return false;
+    }
+    // Normalize the whole absolute spelling before recognizing /mnt/<drive>:
+    // dot/parent segments can appear before /mnt as well as after it.
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                let _ = parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    matches!(
+        parts.as_slice(),
+        ["mnt", letter]
+            if letter.len() == 1 && letter.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+    )
+}
+
+#[cfg(test)]
+mod filesystem_path_drvfs_tests {
+    use super::{FilesystemConfig, filesystem_path_is_drvfs_mnt_letter};
+
+    #[test]
+    fn normalizes_equivalent_spellings() {
+        assert!(filesystem_path_is_drvfs_mnt_letter("/mnt/c"));
+        assert!(filesystem_path_is_drvfs_mnt_letter("/mnt/c/"));
+        assert!(filesystem_path_is_drvfs_mnt_letter("/mnt/./c"));
+        assert!(filesystem_path_is_drvfs_mnt_letter("/mnt//c"));
+        assert!(filesystem_path_is_drvfs_mnt_letter("/mnt/c/."));
+        assert!(filesystem_path_is_drvfs_mnt_letter("/mnt/./c/."));
+        assert!(!filesystem_path_is_drvfs_mnt_letter("/mnt/c/Users"));
+        assert!(!filesystem_path_is_drvfs_mnt_letter("/mnt"));
+        assert!(!filesystem_path_is_drvfs_mnt_letter("/media/c"));
+    }
+
+    #[test]
+    fn a_resolved_wsl_drive_mount_is_refused_like_a_configured_one() {
+        let config = FilesystemConfig {
+            paths: vec!["/srv/inbox".to_string()],
+            ..FilesystemConfig::default()
+        };
+        // A link that resolves into a DrvFs mount is still a drive watch.
+        let err = config
+            .ensure_resolved_path_is_not_broad("/srv/inbox", std::path::Path::new("/mnt/c"))
+            .expect_err("a resolved /mnt/c must be refused");
+        assert!(
+            err.to_string().contains("WSL drive mount"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            config
+                .ensure_resolved_path_is_not_broad(
+                    "/srv/inbox",
+                    std::path::Path::new("/mnt/c/projects")
+                )
+                .is_ok()
+        );
+        assert!(
+            config
+                .ensure_resolved_path_is_not_broad("/srv/inbox", std::path::Path::new("/srv/inbox"))
+                .is_ok()
+        );
+    }
+}
+
 impl FilesystemConfig {
     /// Validate the filesystem listener configuration. This reads each path
     /// as written; [`Self::validate_resolved_path`] also checks where a path
@@ -23090,6 +23345,11 @@ impl FilesystemConfig {
             if !self.allow_broad_roots && is_filesystem_broad_root(path) {
                 anyhow::bail!(
                     "path '{path}' is a broad system root; set allow_broad_roots = true to watch it"
+                );
+            }
+            if !self.allow_broad_roots && filesystem_path_is_drvfs_mnt_letter(path) {
+                anyhow::bail!(
+                    "path '{path}' is a WSL drive mount; set allow_broad_roots = true to watch it"
                 );
             }
         }
@@ -23120,9 +23380,27 @@ impl FilesystemConfig {
             Ok(resolved) => resolved,
             Err(err) => anyhow::bail!("path '{path}' cannot be resolved: {err}"),
         };
-        if is_filesystem_broad_root(&resolved.to_string_lossy()) {
+        self.ensure_resolved_path_is_not_broad(path, &resolved)
+    }
+
+    /// The resolved spelling has to pass the same broad-root rules as the
+    /// configured one, or a link such as `/srv/inbox -> /mnt/c` would be
+    /// watched as if it were a narrow path.
+    fn ensure_resolved_path_is_not_broad(
+        &self,
+        path: &str,
+        resolved: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        let resolved_text = resolved.to_string_lossy();
+        if is_filesystem_broad_root(&resolved_text) {
             anyhow::bail!(
                 "path '{path}' resolves to broad system root '{}'; set allow_broad_roots = true to watch it",
+                resolved.display()
+            );
+        }
+        if filesystem_path_is_drvfs_mnt_letter(&resolved_text) {
+            anyhow::bail!(
+                "path '{path}' resolves to WSL drive mount '{}'; set allow_broad_roots = true to watch it",
                 resolved.display()
             );
         }
@@ -28072,6 +28350,39 @@ impl Config {
         ));
     }
 
+    /// Privacy disclosure for the speech-to-speech broker channel: a live
+    /// session streams caller audio, and the transcripts/prompts derived from
+    /// it, to the configured speech backend provider (e.g. Google Gemini
+    /// Live). That provider may retain the audio, transcripts, and prompts it
+    /// receives, and session resumption can extend how long the provider
+    /// retains that data (on the order of ~24h beyond a single session).
+    /// The notice also states that enabled input/output transcription is
+    /// billed as text tokens on top of the audio usage. Raised once per
+    /// enabled `[channels.speech_to_speech.<alias>]` so an operator sees the
+    /// notice next to the alias they turned on.
+    fn collect_speech_to_speech_warnings(
+        &self,
+        warnings: &mut Vec<crate::validation_warnings::ValidationWarning>,
+    ) {
+        for (alias, cfg) in &self.channels.speech_to_speech {
+            if !cfg.enabled {
+                continue;
+            }
+            warnings.push(crate::validation_warnings::ValidationWarning::new(
+                "speech_to_speech_provider_retention",
+                format!(
+                    "channels.speech_to_speech.{alias} is enabled: a live voice session sends \
+                     caller audio, transcripts, and prompts to the speech-to-speech provider. \
+                     The provider may retain this audio/transcript/prompt data, and session \
+                     resumption can extend retention (on the order of ~24h beyond a session). \
+                     Input and output transcription, when enabled, is billed as text tokens on \
+                     top of the audio usage."
+                ),
+                format!("channels.speech_to_speech.{alias}.enabled"),
+            ));
+        }
+    }
+
     /// Collect non-fatal validation warnings — config that loads and
     /// validates successfully (`validate()` returns `Ok(())`) but will fail
     /// at runtime because of a logical inconsistency the schema cannot
@@ -28101,6 +28412,7 @@ impl Config {
         self.collect_compiled_out_tool_warnings(&mut warnings);
         self.collect_removed_tool_warnings(&mut warnings);
         self.collect_dead_delegate_grant_warnings(&mut warnings);
+        self.collect_speech_to_speech_warnings(&mut warnings);
         warnings.extend(validate_memory_semantics(&self.memory));
         for (alias, wa) in &self.channels.whatsapp {
             warnings.extend(validate_whatsapp_semantics(alias, wa));
@@ -38526,6 +38838,55 @@ service_scopes = ["api://zeroclaw/.default"]
     }
 
     #[test]
+    async fn filesystem_validate_rejects_drvfs_mnt_letter_by_default() {
+        for root in [
+            "/mnt/c",
+            "/mnt/C/",
+            "/mnt/d",
+            "/mnt/./c",
+            "/mnt//c",
+            "/mnt/c/.",
+            "/./mnt/c",
+            "/mnt/../mnt/c",
+            "/tmp/../mnt/c",
+            "/../../mnt/c",
+        ] {
+            let cfg = FilesystemConfig {
+                enabled: true,
+                paths: vec![root.into()],
+                ..FilesystemConfig::default()
+            };
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("WSL drive mount"),
+                "root {root} must be rejected by default: {err}"
+            );
+        }
+    }
+
+    #[test]
+    async fn filesystem_validate_allows_named_mnt_bind_and_drvfs_escape_hatch() {
+        let named = FilesystemConfig {
+            enabled: true,
+            paths: vec![
+                "/mnt/inbox".into(),
+                "/mnt/c/Users".into(),
+                "/./mnt/inbox".into(),
+            ],
+            ..FilesystemConfig::default()
+        };
+        assert!(named.validate().is_ok());
+
+        let escape = FilesystemConfig {
+            enabled: true,
+            paths: vec!["/mnt/c".into(), "/./mnt/c".into(), "/mnt/../mnt/c".into()],
+            allow_broad_roots: true,
+            ..FilesystemConfig::default()
+        };
+        assert!(escape.validate().is_ok());
+    }
+
+    #[test]
     async fn filesystem_defaults_are_safe() {
         let cfg = FilesystemConfig::default();
         assert!(!cfg.enabled);
@@ -38538,6 +38899,7 @@ service_scopes = ["api://zeroclaw/.default"]
         assert_eq!(cfg.max_content_bytes, Some(65536));
         assert_eq!(cfg.events.len(), 4);
     }
+
     use super::*;
     use std::ffi::OsString;
     #[cfg(unix)]
@@ -43421,6 +43783,7 @@ auto_save = true
                 bluesky: HashMap::new(),
                 git: HashMap::new(),
                 voice_call: HashMap::new(),
+                speech_to_speech: HashMap::new(),
                 voice_wake: HashMap::new(),
                 mqtt: HashMap::new(),
                 amqp: HashMap::new(),
@@ -46583,6 +46946,7 @@ access_token = "tok"
             bluesky: HashMap::new(),
             git: HashMap::new(),
             voice_call: HashMap::new(),
+            speech_to_speech: HashMap::new(),
             voice_wake: HashMap::new(),
             mqtt: HashMap::new(),
             amqp: HashMap::new(),
@@ -47276,6 +47640,7 @@ allowed_numbers = ["+1", "+2"]
             bluesky: HashMap::new(),
             git: HashMap::new(),
             voice_call: HashMap::new(),
+            speech_to_speech: HashMap::new(),
             voice_wake: HashMap::new(),
             mqtt: HashMap::new(),
             amqp: HashMap::new(),
@@ -54544,6 +54909,56 @@ enabled = false
             withheld[0].message.contains("vi_verify"),
             "the message must name the withheld tool: {}",
             withheld[0].message
+        );
+    }
+
+    /// The speech-to-speech broker channel streams live audio and derived
+    /// transcripts/prompts to a hosted provider (e.g. Google Gemini Live).
+    /// Enabling any alias must surface a privacy disclosure naming the
+    /// provider and its retention behavior, since that is not obvious from
+    /// the config surface alone.
+    #[test]
+    async fn enabling_speech_to_speech_emits_retention_warning() {
+        let mut config = Config::default();
+        suppress_semantic_memory_warning(&mut config);
+        config.channels.speech_to_speech.insert(
+            "desk".into(),
+            SpeechToSpeechConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+
+        let warnings = config.collect_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.message.to_lowercase().contains("retain")
+                    && w.message.to_lowercase().contains("provider")),
+            "expected a provider-retention warning, got {warnings:?}"
+        );
+    }
+
+    /// The channel is opt-in per alias, so a configured-but-disabled alias
+    /// must not trigger the disclosure.
+    #[test]
+    async fn disabled_speech_to_speech_alias_does_not_warn() {
+        let mut config = Config::default();
+        suppress_semantic_memory_warning(&mut config);
+        config.channels.speech_to_speech.insert(
+            "desk".into(),
+            SpeechToSpeechConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+
+        let warnings = config.collect_warnings();
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.code == "speech_to_speech_provider_retention"),
+            "a disabled alias must not warn, got {warnings:?}"
         );
     }
 
@@ -62891,6 +63306,29 @@ model = "gpt-4o"
     }
 
     #[test]
+    async fn speech_to_speech_config_defaults_and_parse() {
+        let toml = r#"
+        [channels.speech_to_speech.desk]
+        enabled = true
+        model_kind = "native_audio"
+        model = "gemini-2.5-flash-native-audio-preview-12-2025"
+        activation = "hotkey_toggle"
+        broker_persona_path = "personas/broker.md"
+    "#;
+        let cfg: Config = toml::from_str(toml).expect("parse");
+        let s = cfg
+            .channels
+            .speech_to_speech
+            .get("desk")
+            .expect("alias present");
+        assert!(s.enabled);
+        assert_eq!(s.model_kind, ModelKind::NativeAudio);
+        assert_eq!(s.activation, Activation::HotkeyToggle);
+        assert_eq!(s.broker_persona_path.as_deref(), Some("personas/broker.md"));
+        assert_eq!(s.backend, SpeechBackend::GeminiLive); // default
+    }
+
+    #[test]
     async fn deserialized_matrix_set_prop_round_trips_vec_string() {
         // Mirror the real-world daemon flow: config loaded from disk where
         // [channels.matrix] is present (possibly with all default fields),
@@ -68739,7 +69177,13 @@ model_provider = \"ollama.default\"
         undeliverable.sort_unstable();
         assert_eq!(
             undeliverable,
-            ["amqp", "filesystem", "mqtt", "voice_wake"],
+            [
+                "amqp",
+                "filesystem",
+                "mqtt",
+                "speech_to_speech",
+                "voice_wake"
+            ],
             "only input-only transports may be non-deliverable; update channel_presence and is_channel_deliverable together"
         );
     }

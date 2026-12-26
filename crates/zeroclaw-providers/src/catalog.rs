@@ -104,6 +104,9 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         // AIGROW serves a no-auth OpenAI-compatible `/models` endpoint,
         // handled in `list_models_for_family`.
         "aigrow" => (None, None),
+        // CommentLLM also serves a no-auth OpenAI-compatible `/models`
+        // endpoint, handled in `list_models_for_family`.
+        "commentllm" => (None, None),
         // Synap serves a no-auth OpenAI-compatible `/models` endpoint,
         // handled in `list_models_for_family`.
         "synap402" => (None, None),
@@ -275,6 +278,14 @@ pub async fn list_models_for_family(family: &str) -> Result<Vec<String>> {
         let url = format!(
             "{}/models",
             zeroclaw_config::schema::AigrowEndpoint::DEFAULT_URI
+        );
+        return list_public_openai_models(&url).await;
+    }
+
+    if family == "commentllm" {
+        let url = format!(
+            "{}/models",
+            zeroclaw_config::schema::CommentLlmEndpoint::DEFAULT_URI
         );
         return list_public_openai_models(&url).await;
     }
@@ -671,6 +682,13 @@ mod tests {
     #[test]
     fn aigrow_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("aigrow").expect("aigrow is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn commentllm_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("commentllm").expect("commentllm is canonical");
         assert_eq!(md, None);
         assert_eq!(or, None);
     }

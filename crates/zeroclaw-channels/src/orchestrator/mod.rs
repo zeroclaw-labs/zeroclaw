@@ -5,6 +5,7 @@ pub mod acp_embedded;
 #[cfg(feature = "channel-acp-server")]
 pub mod acp_server;
 pub mod consolidation;
+mod conversation_prompts;
 pub mod media_pipeline;
 #[cfg(feature = "channel-mqtt")]
 pub mod mqtt;
@@ -103,6 +104,7 @@ pub use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
 pub use zeroclaw_infra::stall_watchdog::StallWatchdog;
 
 use anyhow::{Context, Result};
+use conversation_prompts::ConversationPrompts;
 use futures_util::FutureExt;
 use parking_lot::RwLock;
 use portable_atomic::{AtomicU64, Ordering};
@@ -766,6 +768,7 @@ struct ChannelRuntimeContext {
     tools_registry: Arc<zeroclaw_runtime::tools::scoped::ScopedToolRegistry>,
     observer: Arc<dyn Observer>,
     system_prompt: Arc<String>,
+    conversation_prompts: ConversationPrompts,
     model: Arc<String>,
     temperature: Option<f64>,
     auto_save_memory: bool,
@@ -7375,6 +7378,7 @@ async fn run_draft_updater(
     outbound_hooks: Option<Arc<zeroclaw_runtime::hooks::HookRunner>>,
     leak_detection: zeroclaw_config::schema::LeakDetectionConfig,
     outbound_channel: String,
+    tool_status_mode: zeroclaw_config::schema::ToolStatusMode,
     rx: tokio::sync::mpsc::Receiver<zeroclaw_runtime::agent::loop_::DraftEvent>,
 ) {
     let content_format = outbound_content_format_for_channel(
@@ -7394,6 +7398,7 @@ async fn run_draft_updater(
         outbound_channel,
         None,
         zeroclaw_config::schema::StreamReasoningMode::Off,
+        tool_status_mode,
         rx,
     )
     .await;
@@ -7418,6 +7423,7 @@ async fn run_draft_updater_with_leak_detection(
     outbound_channel: String,
     turn_routing: Option<(tools::TurnRoutingHandle, Option<bool>)>,
     reasoning_mode: zeroclaw_config::schema::StreamReasoningMode,
+    tool_status_mode: zeroclaw_config::schema::ToolStatusMode,
     mut rx: tokio::sync::mpsc::Receiver<zeroclaw_runtime::agent::loop_::DraftEvent>,
 ) {
     use zeroclaw_runtime::agent::loop_::StreamDelta;
@@ -7594,10 +7600,13 @@ async fn run_draft_updater_with_leak_detection(
             // Structured tool events remain visible to ordinary draft
             // consumers through the runtime's conservative legacy renderer.
             // Matrix has its own disclosure policy in
-            // `run_matrix_single_message_draft_updater`.
+            // `run_matrix_single_message_draft_updater`. The user-visible
+            // per-tool start/completion line is part of tool-round progress:
+            // when `tool_status_mode` is `off`, only the internal narration
+            // phase boundary advances and no ⏳/✅ line reaches the draft.
             event @ (StreamDelta::ToolStart { .. } | StreamDelta::ToolComplete { .. }) => {
                 speech_phase_start = accumulated.len();
-                if let Some(text) = event.legacy_status() {
+                if let Some(text) = event.legacy_status_for_mode(tool_status_mode) {
                     let visible = sanitize_streaming_draft_text(&text, &known_tool_names);
                     if let Err(e) = channel
                         .update_draft_progress(&reply_target, &draft_id, &visible)
@@ -10437,6 +10446,26 @@ fn matrix_progress_text(
     })
 }
 
+fn matrix_progress_text_for_mode(
+    event: &zeroclaw_runtime::agent::loop_::StreamDelta,
+    config: &Config,
+    matrix_alias: &str,
+    tool_status_mode: zeroclaw_config::schema::ToolStatusMode,
+) -> Option<DraftProgress> {
+    use zeroclaw_config::schema::ToolStatusMode;
+    use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+    if tool_status_mode == ToolStatusMode::Off
+        && matches!(
+            event,
+            StreamDelta::ToolStart { .. } | StreamDelta::ToolComplete { .. }
+        )
+    {
+        return None;
+    }
+    matrix_progress_text(event, config, matrix_alias)
+}
+
 async fn run_matrix_single_message_draft_updater(
     mut rx: tokio::sync::mpsc::Receiver<zeroclaw_runtime::agent::loop_::StreamDelta>,
     channel: Arc<dyn Channel>,
@@ -10446,6 +10475,7 @@ async fn run_matrix_single_message_draft_updater(
     stream_draft_lines: usize,
     matrix_config: Arc<Config>,
     matrix_alias: String,
+    tool_status_mode: zeroclaw_config::schema::ToolStatusMode,
 ) {
     let interval = Duration::from_millis(interval_ms.max(50));
     let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel::<Option<String>>(1);
@@ -10459,7 +10489,12 @@ async fn run_matrix_single_message_draft_updater(
 
     macro_rules! queue_progress {
         ($event:expr) => {
-            if let Some(text) = matrix_progress_text(&$event, &matrix_config, &matrix_alias) {
+            if let Some(text) = matrix_progress_text_for_mode(
+                &$event,
+                &matrix_config,
+                &matrix_alias,
+                tool_status_mode,
+            ) {
                 push_matrix_single_message_pending(&mut pending, text, stream_draft_lines);
             }
         };
@@ -11402,6 +11437,10 @@ async fn process_channel_message_body(
         return;
     };
     let known_prefix = admitted_turn.history;
+    // A cold cache is not a new conversation: admission restores a persisted
+    // transcript, which then holds more than this turn.
+    let starts_conversation =
+        force_fresh_session || (!had_prior_history && known_prefix.len() <= 1);
     let session_prompt_owner = admitted_turn.prompt_owner;
 
     // Build history from per-sender conversation cache.
@@ -11438,10 +11477,20 @@ async fn process_channel_message_body(
             ctx.activated_tools.as_ref(),
         )
         .unwrap_or(false);
+    // A new conversation, or one whose kept prompt is gone, renders the
+    // workspace files and skills again; later turns reuse that text so the
+    // provider's prompt cache stays valid.
+    let conversation_prompt = if starts_conversation {
+        ctx.conversation_prompts
+            .begin(&history_key, &ctx.system_prompt)
+    } else {
+        ctx.conversation_prompts
+            .current(&history_key, &ctx.system_prompt)
+    };
     let callable_protocol_exposed = callable_protocol_exposed_for_channel_turn(
         per_turn_native_tool_specs_present,
         ctx.agent_cfg.resolved.strict_tool_parsing,
-        ctx.system_prompt.as_str(),
+        conversation_prompt.as_str(),
     );
     let route_differs_from_startup = route.model_provider.as_str()
         != ctx.model_provider_ref.as_str()
@@ -11461,8 +11510,8 @@ async fn process_channel_message_body(
         .and_then(|context| context.purpose);
     let base_system_prompt = system_prompt_for_channel_turn(
         ctx.as_ref(),
-        ctx.system_prompt.as_str(),
-        !had_prior_history || route_differs_from_startup,
+        conversation_prompt.as_str(),
+        starts_conversation || route_differs_from_startup,
         callable_protocol_exposed,
         per_turn_excluded_tools,
         room_purpose.as_deref(),
@@ -11652,6 +11701,10 @@ async fn process_channel_message_body(
     // rebuilding the channels. The channels resolve it live as well; this read
     // only decides whether the runtime emits reasoning deltas for the turn.
     let stream_reasoning = stream_reasoning_for_config(&ctx.live_config.read(), &msg);
+    // Tool-round progress (including per-tool start/completion lines) follows
+    // the same canonical live config the tool loop reads at turn start, so a
+    // published change reaches the next draft without rebuilding channels.
+    let tool_status_mode = ctx.live_config.read().channels.tool_status_mode;
     let mut matrix_single_message_typing_scope = if matrix_single_message_streaming {
         target_channel.as_ref().map(|channel| {
             start_matrix_single_message_typing_scope(Arc::clone(channel), msg.reply_target.clone())
@@ -12052,6 +12105,7 @@ async fn process_channel_message_body(
                         stream_draft_lines,
                         matrix_config,
                         matrix_alias,
+                        tool_status_mode,
                     )
                     .await;
                 }))
@@ -12088,6 +12142,7 @@ async fn process_channel_message_body(
                         outbound_channel,
                         Some(draft_routing),
                         stream_reasoning,
+                        tool_status_mode,
                         rx,
                     )
                     .await;
@@ -12226,7 +12281,7 @@ async fn process_channel_message_body(
         }
     });
     let mut loop_knobs = LoopKnobs {
-        tool_status_mode: ctx.live_config.read().channels.tool_status_mode,
+        tool_status_mode,
         ..LoopKnobs::default()
     };
     if matrix_single_message_streaming {
@@ -19018,6 +19073,34 @@ fn collect_configured_channels_with_authority(
         );
     }
 
+    #[cfg(feature = "channel-speech-to-speech")]
+    for (alias, s2s) in &config.channels.speech_to_speech {
+        if !active_channel_aliases.contains(&format!("speech_to_speech.{alias}")) {
+            continue;
+        }
+        if !s2s.enabled {
+            continue;
+        }
+        channels.push(ConfiguredChannel {
+            display_name: "Speech-to-Speech",
+            alias: Some(alias.clone()),
+            channel: Arc::new(crate::speech_to_speech::SpeechToSpeechChannel::new(
+                alias.clone(),
+            )),
+        });
+    }
+
+    #[cfg(not(feature = "channel-speech-to-speech"))]
+    if !config.channels.speech_to_speech.is_empty() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            "Speech-to-Speech channel is configured but this build was compiled without \
+             `channel-speech-to-speech`; skipping Speech-to-Speech."
+        );
+    }
+
     #[cfg(feature = "channel-webhook")]
     for (alias, wh) in &config.channels.webhook {
         if !active_channel_aliases.contains(&format!("webhook.{alias}")) {
@@ -20181,37 +20264,73 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             &pinned_section,
         );
         let callable_protocol_exposed = native_tools || expose_text_tool_protocol;
-        let mut system_prompt = build_system_prompt_with_mode_and_effective_tools(
-            &workspace,
-            &model,
-            &tool_descs,
-            |name| callable_protocol_exposed && effective_tool_names.contains(name),
-            &skills,
-            Some(&agent.identity),
-            bootstrap_max_chars,
-            Some(&risk_profile),
-            native_tools,
-            config.effective_skills_prompt_mode(agent_alias),
-            agent.resolved.compact_context,
-            agent.resolved.max_system_prompt_chars,
-            true,
-            config.channels.show_tool_calls,
-            runtime.shell_profile().as_ref(),
-        );
+        // Sections that follow the rendered prompt and do not depend on
+        // workspace files.
+        let mut prompt_tail = String::new();
         if expose_text_tool_protocol {
-            system_prompt.push_str(&build_channel_text_tool_instructions(
+            prompt_tail.push_str(&build_channel_text_tool_instructions(
                 tools_registry.as_ref(),
                 &effective_tool_names,
             ));
         }
         if !deferred_section.is_empty() {
-            system_prompt.push('\n');
-            system_prompt.push_str(&deferred_section);
+            prompt_tail.push('\n');
+            prompt_tail.push_str(&deferred_section);
         }
         if agent.resolved.tool_receipts.enabled && agent.resolved.tool_receipts.inject_system_prompt
         {
-            system_prompt.push_str(zeroclaw_runtime::agent::tool_receipts::SYSTEM_PROMPT_ADDENDUM);
+            prompt_tail.push_str(zeroclaw_runtime::agent::tool_receipts::SYSTEM_PROMPT_ADDENDUM);
         }
+        let prompt_config = Arc::new(config.clone());
+        let render_system_prompt = {
+            let workspace = workspace.clone();
+            let model = model.clone();
+            let effective_tool_names: HashSet<String> = effective_tool_names
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect();
+            let identity = agent.identity.clone();
+            let risk_profile = risk_profile.clone();
+            let prompt_config = Arc::clone(&prompt_config);
+            let agent_alias = agent_alias.clone();
+            let compact_context = agent.resolved.compact_context;
+            let max_system_prompt_chars = agent.resolved.max_system_prompt_chars;
+            let shell_profile = runtime.shell_profile();
+            move |skills: &[zeroclaw_runtime::skills::Skill]| {
+                let mut prompt = build_system_prompt_with_mode_and_effective_tools(
+                    &workspace,
+                    &model,
+                    &tool_descs,
+                    |name| callable_protocol_exposed && effective_tool_names.contains(name),
+                    skills,
+                    Some(&identity),
+                    bootstrap_max_chars,
+                    Some(&risk_profile),
+                    native_tools,
+                    prompt_config.effective_skills_prompt_mode(&agent_alias),
+                    compact_context,
+                    max_system_prompt_chars,
+                    true,
+                    prompt_config.channels.show_tool_calls,
+                    shell_profile.as_ref(),
+                );
+                prompt.push_str(&prompt_tail);
+                prompt
+            }
+        };
+        let system_prompt = render_system_prompt(&skills);
+        let conversation_prompts = {
+            let workspace = workspace.clone();
+            let prompt_config = Arc::clone(&prompt_config);
+            let agent_alias = agent_alias.clone();
+            ConversationPrompts::new(move || {
+                render_system_prompt(&zeroclaw_runtime::skills::load_skills_for_agent(
+                    &workspace,
+                    &prompt_config,
+                    &agent_alias,
+                ))
+            })
+        };
 
         if channels_by_name_shared.is_none() {
             if !skills.is_empty() {
@@ -20454,13 +20573,14 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             model_provider_ref: Arc::new(provider_name.clone()),
             agent_alias: Arc::new(agent_alias.clone()),
             agent_cfg: Arc::new(agent.clone()),
-            prompt_config: Arc::new(config.clone()),
+            prompt_config,
             live_config: config_arc.clone(),
             memory: Arc::clone(&mem),
             memory_strategy,
             tools_registry: Arc::clone(&tools_registry),
             observer: Arc::clone(&observer),
             system_prompt: Arc::new(system_prompt),
+            conversation_prompts,
             model: Arc::new(model.clone()),
             temperature,
             auto_save_memory: config.memory.auto_save,
@@ -21281,6 +21401,7 @@ fn concurrent_persist_lock_serialization() {
         ),
         observer: Arc::new(NoopObserver),
         system_prompt: Arc::new(String::new()),
+        conversation_prompts: ConversationPrompts::default(),
         model: Arc::new("test".into()),
         temperature: Some(0.0),
         auto_save_memory: false,
@@ -21465,6 +21586,7 @@ fn test_channel_ctx_with_backend(
         ),
         observer: Arc::new(zeroclaw_runtime::observability::NoopObserver),
         system_prompt: Arc::new(String::new()),
+        conversation_prompts: ConversationPrompts::default(),
         model: Arc::new("test".into()),
         temperature: Some(0.0),
         auto_save_memory: false,
@@ -21590,6 +21712,7 @@ fn test_channel_ctx_with_backend_channel_and_provider(
         ),
         observer: Arc::new(zeroclaw_runtime::observability::NoopObserver),
         system_prompt: Arc::new(String::new()),
+        conversation_prompts: ConversationPrompts::default(),
         model: Arc::new("test".into()),
         temperature: Some(0.0),
         auto_save_memory: false,
@@ -25549,6 +25672,50 @@ fixture output",
     }
 
     #[test]
+    fn matrix_progress_text_off_suppresses_per_tool_progress() {
+        use zeroclaw_config::schema::ToolStatusMode;
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let config = Config::default();
+        let tool_start = StreamDelta::ToolStart {
+            tool: "shell".to_string(),
+            arguments: Arc::new(serde_json::json!({"command": "pwd"})),
+            tool_provenance: None,
+        };
+        let tool_complete = StreamDelta::ToolComplete {
+            tool: "shell".to_string(),
+            arguments: Arc::new(serde_json::json!({"command": "pwd"})),
+            tool_provenance: None,
+            secs: 2,
+            success: true,
+            error: None,
+        };
+        let status = StreamDelta::Status("Thinking...\n".to_string());
+
+        assert!(
+            matrix_progress_text_for_mode(&tool_start, &config, "missing", ToolStatusMode::Off)
+                .is_none()
+        );
+        assert!(
+            matrix_progress_text_for_mode(&tool_complete, &config, "missing", ToolStatusMode::Off)
+                .is_none()
+        );
+        assert!(
+            matrix_progress_text_for_mode(
+                &tool_start,
+                &config,
+                "missing",
+                ToolStatusMode::Thinking
+            )
+            .is_some()
+        );
+        assert!(
+            matrix_progress_text_for_mode(&status, &config, "missing", ToolStatusMode::Off)
+                .is_some()
+        );
+    }
+
+    #[test]
     fn matrix_tool_progress_uses_the_same_subject_for_start_and_completion() {
         use zeroclaw_api::attribution::ToolProvenance;
         use zeroclaw_runtime::agent::loop_::StreamDelta;
@@ -26066,6 +26233,7 @@ fixture output",
             5,
             Arc::new(Config::default()),
             "test".to_string(),
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
         ));
 
         for idx in 0..20 {
@@ -27229,6 +27397,7 @@ temperature = 0.3
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new(String::new()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -28253,6 +28422,7 @@ temperature = 0.3
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("system".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new(model.to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -28904,6 +29074,7 @@ api_key = "anthropic-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("system".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -29012,6 +29183,7 @@ api_key = "anthropic-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("system".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -29548,6 +29720,7 @@ api_key = "anthropic-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("system".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -29680,6 +29853,7 @@ api_key = "anthropic-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("system".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -32171,6 +32345,7 @@ api_key = "anthropic-key"
             ),
             observer,
             system_prompt: Arc::new("You are a helpful assistant.".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -32816,6 +32991,7 @@ api_key = "anthropic-key"
             ),
             observer,
             system_prompt: Arc::new("You are a helpful assistant.".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -33356,7 +33532,7 @@ runtime_profile = "hinted"
     }
 
     #[tokio::test]
-    async fn process_channel_message_off_mode_flushes_narration_before_tool_progress() {
+    async fn process_channel_message_off_mode_flushes_narration_and_suppresses_tool_progress() {
         use zeroclaw_config::schema::ToolStatusMode;
 
         let channel_impl = Arc::new(DraftRecordingChannel {
@@ -33384,27 +33560,72 @@ runtime_profile = "hinted"
         process_channel_message(runtime_ctx, msg, CancellationToken::new()).await;
 
         let events = channel_impl.narration_boundary_events.lock().await.clone();
-        let narration_flush = events
-            .iter()
-            .position(|(kind, text)| {
-                *kind == "flush" && text.contains("Понял, запускаю инструмент")
-            })
-            .unwrap_or_else(|| {
-                panic!("off mode must still flush completed pre-tool narration: events={events:?}")
-            });
-        let tool_progress = events
-            .iter()
-            .position(|(kind, text)| *kind == "progress" && text.contains("mock_price"))
-            .unwrap_or_else(|| panic!("tool progress should still be emitted: events={events:?}"));
         assert!(
-            narration_flush < tool_progress,
-            "narration flush ({narration_flush}) must occur before tool progress ({tool_progress}): events={events:?}"
+            events
+                .iter()
+                .any(|(kind, text)| *kind == "flush" && text.contains("Понял, запускаю инструмент")),
+            "off mode must still flush completed pre-tool narration at the narration boundary: events={events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|(kind, text)| *kind == "progress" && text.contains("mock_price")),
+            "off mode must suppress the per-tool start/completion progress line: events={events:?}"
         );
         assert!(
             !events
                 .iter()
                 .any(|(_, text)| text.contains("Got 1 tool call(s)")),
             "off mode must suppress the tool-round status text: events={events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_thinking_mode_flushes_narration_before_tool_progress() {
+        use zeroclaw_config::schema::ToolStatusMode;
+
+        let channel_impl = Arc::new(DraftRecordingChannel {
+            turn_flush_capable: true,
+            ..DraftRecordingChannel::new(false, false)
+        });
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.tool_status_mode = ToolStatusMode::Thinking;
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            channel,
+            Arc::new(NarratingNativeToolProvider {
+                calls: AtomicUsize::new(0),
+            }),
+            config,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(MockPriceTool)],
+        );
+        let mut msg = message_sent_hook_test_message();
+        msg.content = "run the tool".to_string();
+
+        process_channel_message(runtime_ctx, msg, CancellationToken::new()).await;
+
+        let events = channel_impl.narration_boundary_events.lock().await.clone();
+        let narration_flush = events
+            .iter()
+            .position(|(kind, text)| {
+                *kind == "flush" && text.contains("Понял, запускаю инструмент")
+            })
+            .unwrap_or_else(|| {
+                panic!("completed pre-tool narration must flush: events={events:?}")
+            });
+        let tool_progress = events
+            .iter()
+            .position(|(kind, text)| *kind == "progress" && text.contains("mock_price"))
+            .unwrap_or_else(|| {
+                panic!("tool progress should be emitted in thinking mode: events={events:?}")
+            });
+        assert!(
+            narration_flush < tool_progress,
+            "narration flush ({narration_flush}) must occur before tool progress ({tool_progress}): events={events:?}"
         );
     }
 
@@ -37254,6 +37475,7 @@ BTC is currently around $65,000 based on latest tool output."#
             tools_registry,
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -37833,6 +38055,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -38012,6 +38235,7 @@ BTC is currently around $65,000 based on latest tool output."#
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -38060,6 +38284,7 @@ BTC is currently around $65,000 based on latest tool output."#
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -38120,6 +38345,7 @@ BTC is currently around $65,000 based on latest tool output."#
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -38266,6 +38492,7 @@ BTC is currently around $65,000 based on latest tool output."#
             "discord".to_string(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -38339,6 +38566,7 @@ BTC is currently around $65,000 based on latest tool output."#
             "discord".to_string(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -38417,6 +38645,7 @@ BTC is currently around $65,000 based on latest tool output."#
             "discord".to_string(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -38472,6 +38701,7 @@ BTC is currently around $65,000 based on latest tool output."#
             "discord".to_string(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -38564,6 +38794,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -38774,6 +39005,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -38964,6 +39196,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -39166,6 +39399,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -39750,6 +39984,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -39903,6 +40138,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -40301,6 +40537,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -40463,6 +40700,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -40781,6 +41019,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -40919,6 +41158,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -41079,6 +41319,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -41238,6 +41479,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -41366,6 +41608,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -41512,6 +41755,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -42085,6 +42329,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -42293,6 +42538,7 @@ api_key = "other-key"
             ),
             observer: observer.clone(),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -43394,6 +43640,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -43517,6 +43764,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -43650,6 +43898,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -45146,6 +45395,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -45358,6 +45608,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -45538,6 +45789,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -45781,6 +46033,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -45947,6 +46200,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -46120,6 +46374,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -46341,6 +46596,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -46573,6 +46829,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -46720,6 +46977,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -47420,6 +47678,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -47985,6 +48244,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -48129,6 +48389,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -48265,6 +48526,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -48401,6 +48663,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -48824,6 +49087,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -50866,6 +51130,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -58228,6 +58493,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -58436,6 +58702,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new(initial_system_prompt),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -58783,6 +59050,120 @@ api_key = "other-key"
         );
     }
 
+    async fn assert_new_session_reloads_workspace_files_and_keeps_them() {
+        let workspace = make_workspace();
+        let memory_file = workspace.path().join("MEMORY.md");
+        std::fs::write(&memory_file, "memory-at-startup").unwrap();
+        let sessions = TempDir::new().unwrap();
+
+        let render = {
+            let root = workspace.path().to_path_buf();
+            move || {
+                let skills =
+                    zeroclaw_runtime::skills::load_skills_with_config(&root, &Config::default());
+                build_system_prompt(&root, "test-model", &[], &skills, None, None)
+            }
+        };
+        let provider = Arc::new(HistoryCaptureModelProvider::default());
+        let base = test_runtime_ctx_with_config_agent_and_provider_ref(
+            Arc::new(TelegramRecordingChannel::default()),
+            provider.clone(),
+            Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        let ctx = Arc::new(ChannelRuntimeContext {
+            system_prompt: Arc::new(render()),
+            conversation_prompts: ConversationPrompts::new(render),
+            workspace_dir: Arc::new(workspace.path().to_path_buf()),
+            session_store: Some(Arc::new(
+                zeroclaw_infra::session_store::SessionStore::new(sessions.path()).unwrap(),
+            )),
+            ..base.as_ref().clone()
+        });
+
+        let send = |id: &str, content: &str| {
+            Box::pin(process_channel_message(
+                Arc::clone(&ctx),
+                zeroclaw_api::channel::ChannelMessage {
+                    id: id.to_string(),
+                    sender: "alice".to_string(),
+                    reply_target: "chat-reload".to_string(),
+                    content: content.to_string(),
+                    channel: "telegram".into(),
+                    timestamp: 1,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            ))
+        };
+
+        send("1", "hello").await;
+        std::fs::write(&memory_file, "memory-after-edit").unwrap();
+        let skill_dir = workspace.path().join("skills").join("added-later");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: added-later\ndescription: Added after startup\n---\nDo it.\n",
+        )
+        .unwrap();
+        send("2", "same conversation").await;
+        send("3", "/new").await;
+        send("4", "fresh conversation").await;
+        send("5", "second turn").await;
+        std::fs::write(&memory_file, "memory-second-edit").unwrap();
+        ctx.conversation_histories.lock().unwrap().clear();
+        send("6", "restored from the session store").await;
+        for other in 0..MAX_CONVERSATION_SENDERS {
+            ctx.conversation_prompts
+                .begin(&format!("other-{other}"), &ctx.system_prompt);
+        }
+        ctx.conversation_histories.lock().unwrap().clear();
+        send("7", "restored after its prompt was evicted").await;
+        std::fs::write(&memory_file, "memory-third-edit").unwrap();
+        send("8", "next turn").await;
+
+        let calls = provider.calls.lock().unwrap_or_else(|e| e.into_inner());
+        let prompts: Vec<&str> = calls.iter().map(|call| call[0].1.as_str()).collect();
+        assert_eq!(prompts.len(), 7);
+        assert!(prompts[0].contains("memory-at-startup"));
+        assert_eq!(
+            prompts[1], prompts[0],
+            "an edit must not change the prompt of a running conversation"
+        );
+        assert!(prompts[2].contains("memory-after-edit"));
+        assert!(!prompts[2].contains("memory-at-startup"));
+        assert!(prompts[2].contains("added-later"));
+        assert_eq!(
+            prompts[3], prompts[2],
+            "the reloaded prompt must last for the whole conversation"
+        );
+        assert!(calls[4].len() > 2, "the transcript must be restored");
+        assert_eq!(
+            prompts[4], prompts[2],
+            "a restored conversation must keep the prompt it started with"
+        );
+        assert!(calls[5].len() > 2, "the transcript must be restored");
+        assert!(
+            prompts[5].contains("memory-second-edit"),
+            "an evicted prompt must be rendered from the current files"
+        );
+        assert!(!prompts[5].contains("memory-at-startup"));
+        assert!(prompts[5].contains("added-later"));
+        assert_eq!(
+            prompts[6], prompts[5],
+            "the prompt rendered after an eviction must be kept"
+        );
+    }
+
+    #[test]
+    fn new_session_reloads_workspace_files_and_keeps_them() {
+        run_channel_dispatch_test(|| {
+            Box::pin(assert_new_session_reloads_workspace_files_and_keeps_them())
+        });
+    }
+
     #[test]
     fn process_channel_message_refreshes_available_skills_after_new_session() {
         run_channel_dispatch_test(|| {
@@ -59024,6 +59405,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new(system_prompt),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -59523,6 +59905,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -59705,6 +60088,7 @@ api_key = "other-key"
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -61382,6 +61766,25 @@ This is an example JSON object for profile settings."#;
                 .iter()
                 .any(|entry| entry.display_name == "Voice Call"),
             "enabled Voice Call must not be collected while production send/listen are unimplemented"
+        );
+    }
+
+    #[cfg(feature = "channel-speech-to-speech")]
+    #[test]
+    fn build_channel_map_includes_enabled_speech_to_speech() {
+        let mut config = Config::default();
+        config.channels.speech_to_speech.insert(
+            "desk".to_string(),
+            zeroclaw_config::schema::SpeechToSpeechConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+
+        let map = build_channel_map(&config);
+        assert!(
+            map.contains_key("speech_to_speech.desk"),
+            "enabled Speech-to-Speech alias must be collected into the channel map"
         );
     }
 
@@ -63938,6 +64341,7 @@ This is an example JSON object for profile settings."#;
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("You are a helpful assistant.".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -64076,6 +64480,7 @@ This is an example JSON object for profile settings."#;
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("You are a helpful assistant.".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -64254,6 +64659,7 @@ This is an example JSON object for profile settings."#;
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("You are a helpful assistant.".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -64424,6 +64830,8 @@ This is an example JSON object for profile settings."#;
     fn compiled_channel_keys_have_intentional_one_shot_builder_support() {
         let config_arc = zeroclaw_config::live::LiveConfig::new(Config::default()).handle();
         let intentionally_unsupported = HashSet::from([
+            "speech-to-speech",
+            "speech_to_speech",
             "nextcloud",
             "feishu",
             "nostr",
@@ -64603,6 +65011,7 @@ This is an example JSON object for profile settings."#;
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -64769,6 +65178,7 @@ This is an example JSON object for profile settings."#;
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -64927,6 +65337,7 @@ This is an example JSON object for profile settings."#;
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -65105,6 +65516,7 @@ This is an example JSON object for profile settings."#;
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("default-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -66556,6 +66968,7 @@ This is an example JSON object for profile settings."#;
             ),
             observer: Arc::new(NoopObserver),
             system_prompt: Arc::new("test-system-prompt".to_string()),
+            conversation_prompts: ConversationPrompts::default(),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -68470,6 +68883,7 @@ Done."#;
             "telegram".into(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         ));
         for chunk in [
@@ -68527,6 +68941,7 @@ Done."#;
             "telegram".into(),
             Some((draft_routing, None)),
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         ));
         for (arguments, allowed, forced) in [
@@ -68603,6 +69018,7 @@ Done."#;
                 hooks,
                 zeroclaw_config::schema::LeakDetectionConfig::default(),
                 String::new(),
+                zeroclaw_config::schema::ToolStatusMode::Thinking,
                 rx,
             )
             .await;
@@ -68659,6 +69075,7 @@ Done."#;
             None,
             zeroclaw_config::schema::LeakDetectionConfig::default(),
             String::new(),
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -68930,6 +69347,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -69012,6 +69430,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -69104,6 +69523,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -69177,6 +69597,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -69250,6 +69671,7 @@ Done."#;
                 String::new(),
                 None,
                 zeroclaw_config::schema::StreamReasoningMode::Off,
+                zeroclaw_config::schema::ToolStatusMode::Thinking,
                 rx,
             )
             .await;
@@ -69364,6 +69786,7 @@ Done."#;
                 String::new(),
                 None,
                 zeroclaw_config::schema::StreamReasoningMode::Off,
+                zeroclaw_config::schema::ToolStatusMode::Thinking,
                 rx,
             )
             .await;
@@ -69482,6 +69905,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -69635,6 +70059,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -69724,6 +70149,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -69811,6 +70237,7 @@ Done."#;
             None,
             zeroclaw_config::schema::LeakDetectionConfig::default(),
             String::new(),
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -69819,6 +70246,73 @@ Done."#;
             channel_impl.progress_messages.lock().await.as_slice(),
             ["⏳ shell: pwd".to_string(), "✅ shell (2s)".to_string()],
             "ordinary draft channels preserve the established structured-tool presentation"
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_updater_off_mode_suppresses_tool_progress_on_single_draft_stream() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        // Lark's `stream_mode = "partial"` is a single editable-card draft:
+        // it supports draft updates but not multi-message streaming or turn
+        // flush narration, and both `update_draft` and `update_draft_progress`
+        // land on the same card. `off` must keep the per-tool ⏳/✅ line off
+        // that card without disturbing the accumulated narration.
+        let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(StreamDelta::Text("Summarizing the file.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::ToolStart {
+            tool: "shell".to_string(),
+            arguments: Arc::new(serde_json::json!({"command": "pwd"})),
+            tool_provenance: None,
+        })
+        .await
+        .unwrap();
+        tx.send(StreamDelta::ToolComplete {
+            tool: "shell".to_string(),
+            arguments: Arc::new(serde_json::json!({"command": "pwd"})),
+            tool_provenance: None,
+            secs: 2,
+            success: true,
+            error: None,
+        })
+        .await
+        .unwrap();
+        tx.send(StreamDelta::Text("\nDone.".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            false,
+            None,
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            "lark".to_string(),
+            zeroclaw_config::schema::ToolStatusMode::Off,
+            rx,
+        )
+        .await;
+
+        assert!(
+            channel_impl.progress_messages.lock().await.is_empty(),
+            "off mode must render no per-tool start/completion progress on a single-draft stream"
+        );
+        assert_eq!(
+            channel_impl
+                .draft_updates
+                .lock()
+                .await
+                .last()
+                .map(String::as_str),
+            Some("Summarizing the file.\nDone."),
+            "the single draft must carry the accumulated narration, not the tool line"
         );
     }
 
@@ -69853,6 +70347,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Full,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -69908,6 +70403,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -69955,6 +70451,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Full,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -70033,6 +70530,7 @@ Done."#;
                 None,
                 zeroclaw_config::schema::LeakDetectionConfig::default(),
                 String::new(),
+                zeroclaw_config::schema::ToolStatusMode::Thinking,
                 rx,
             )
             .await;
@@ -70104,6 +70602,7 @@ Done."#;
                 None,
                 zeroclaw_config::schema::LeakDetectionConfig::default(),
                 String::new(),
+                zeroclaw_config::schema::ToolStatusMode::Thinking,
                 rx,
             )
             .await;
@@ -70162,6 +70661,7 @@ Done."#;
                 None,
                 zeroclaw_config::schema::LeakDetectionConfig::default(),
                 "telegram.test".to_string(),
+                zeroclaw_config::schema::ToolStatusMode::Thinking,
                 rx,
             )
             .await;
@@ -70217,6 +70717,7 @@ Done."#;
             None,
             zeroclaw_config::schema::LeakDetectionConfig::default(),
             "telegram.test".to_string(),
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -70261,6 +70762,7 @@ Done."#;
             None,
             zeroclaw_config::schema::LeakDetectionConfig::default(),
             String::new(),
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -71196,6 +71698,8 @@ Done."#;
             .expect("announcement dispatch boundary must remain identifiable")
             .0;
         let intentionally_unsupported = HashSet::from([
+            "speech-to-speech",
+            "speech_to_speech",
             "mattermost",
             "imessage",
             "matrix",
