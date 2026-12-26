@@ -22,17 +22,13 @@ fn entry_matches_filter(entry: &zeroclaw_memory::MemoryEntry, filter: &ExportFil
     {
         return false;
     }
-    if let Some(ref since) = filter.since
-        && entry.timestamp.as_str() < since.as_str()
-    {
-        return false;
-    }
-    if let Some(ref until) = filter.until
-        && entry.timestamp.as_str() > until.as_str()
-    {
-        return false;
-    }
-    true
+    // Stored timestamps keep the writer's UTC offset, so compare instants
+    // rather than strings.
+    zeroclaw_memory::timestamp_in_range(
+        &entry.timestamp,
+        filter.since.as_deref(),
+        filter.until.as_deref(),
+    )
 }
 
 #[async_trait]
@@ -265,6 +261,56 @@ mod tests {
         let arr = parsed.as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["key"], "k1");
+    }
+
+    #[tokio::test]
+    async fn export_time_bounds_compare_instants_across_utc_offsets() {
+        let tmp = TempDir::new().unwrap();
+        let sqlite = SqliteMemory::new("test", tmp.path()).unwrap();
+        // `store` writes `Local::now().to_rfc3339()`, so rows carry the host
+        // offset while callers usually pass UTC bounds.
+        let rows = [
+            ("a", "2026-09-26T12:00:00+08:00"), // 04:00Z, the since bound
+            ("b", "2026-09-26T04:30:00.123456789+00:00"), // inside
+            ("c", "2026-09-26T01:00:00-04:00"), // 05:00Z, the until bound
+            ("d", "2026-09-26T04:30:00+08:00"), // 20:30Z the day before
+            ("e", "2026-09-26T05:00:00.001Z"),  // 1ms after the window
+        ];
+        for (key, _) in rows {
+            sqlite
+                .store(key, &format!("meeting {key}"), MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        }
+        {
+            let conn = sqlite.connection().lock();
+            for (key, created_at) in rows {
+                conn.execute(
+                    "UPDATE memories SET created_at = ?1 WHERE key = ?2",
+                    (created_at, key),
+                )
+                .unwrap();
+            }
+        }
+
+        let tool = MemoryExportTool::new(Arc::new(sqlite));
+        let result = tool
+            .execute(json!({
+                "since": "2026-09-26T04:00:00Z",
+                "until": "2026-09-26T05:00:00Z"
+            }))
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        let parsed: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        let mut keys: Vec<_> = parsed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["key"].as_str().unwrap().to_string())
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["a", "b", "c"]);
     }
 
     #[tokio::test]
