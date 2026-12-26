@@ -5222,7 +5222,7 @@ mod streaming_fallback_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn non_stream_cancellation_keeps_prior_rejected_reliable_attempt() {
         let provider = ReliableModelProvider::new(
             "test",
