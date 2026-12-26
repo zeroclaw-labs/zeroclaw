@@ -5537,6 +5537,10 @@ fn channel_history_before_turn_delta<'a>(
 /// entry for `sender_key`, so a caller that appended anyway would just
 /// recreate an unreconciled entry from its own working buffer instead of
 /// letting the next turn reload from the backend.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each value is one input of the single trim decision"
+)]
 fn resync_history_after_trim_or_evict_cache(
     ctx: &ChannelRuntimeContext,
     sender_key: &str,
