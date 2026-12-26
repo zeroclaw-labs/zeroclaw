@@ -381,6 +381,37 @@ async fn lark_files_dir(workspace_dir: &Path) -> std::io::Result<PathBuf> {
     Ok(save_dir)
 }
 
+/// Removes an unfinished inbound save unless the guard is disarmed.
+///
+/// Attachment downloads run under `tokio::time::timeout`. If the deadline
+/// fires while writing or flushing, the future is dropped instead of reaching
+/// the error branch, so cleanup has to happen in `Drop`.
+struct PendingLarkSave {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl PendingLarkSave {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            committed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PendingLarkSave {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Persist inbound attachment bytes under `{workspace_dir}/lark_files/`,
 /// never overwriting an existing file. Returns `(canonical_path, safe_name)`.
 async fn save_inbound_lark_bytes(
@@ -421,6 +452,7 @@ async fn save_inbound_lark_bytes(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        let mut pending = PendingLarkSave::new(path.clone());
         let mut file = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -428,8 +460,14 @@ async fn save_inbound_lark_bytes(
             .await
         {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                pending.disarm();
+                continue;
+            }
+            Err(e) => {
+                pending.disarm();
+                return Err(e);
+            }
         };
         let written = async {
             file.write_all(data).await?;
@@ -438,9 +476,9 @@ async fn save_inbound_lark_bytes(
         .await;
         if let Err(e) = written {
             drop(file);
-            let _ = fs::remove_file(&path).await;
             return Err(e);
         }
+        pending.disarm();
         return Ok((path, safe_name));
     }
     Err(std::io::Error::new(
@@ -9023,6 +9061,40 @@ mod tests {
             .mount(&server)
             .await;
         server
+    }
+
+    #[test]
+    fn pending_lark_save_guard_removes_unfinished_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("partial.pdf");
+        std::fs::write(&path, b"partial").expect("write partial file");
+
+        {
+            let _pending = PendingLarkSave::new(path.clone());
+            assert!(path.exists());
+        }
+
+        assert!(
+            !path.exists(),
+            "dropping an uncommitted save guard must remove the partial file"
+        );
+    }
+
+    #[test]
+    fn pending_lark_save_guard_keeps_committed_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("complete.pdf");
+        std::fs::write(&path, b"complete").expect("write complete file");
+
+        {
+            let mut pending = PendingLarkSave::new(path.clone());
+            pending.disarm();
+        }
+
+        assert_eq!(
+            std::fs::read(&path).expect("committed file should remain"),
+            b"complete"
+        );
     }
 
     #[tokio::test]
