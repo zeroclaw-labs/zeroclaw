@@ -417,7 +417,16 @@ impl SessionStore {
     /// trim breadcrumb. Respects the migration fence: fails if the JSONL
     /// store has been migrated to SQLite.
     pub fn set_trim_breadcrumb(&self, session_key: &str, present: bool) -> std::io::Result<()> {
-        let _guard = self.mutation_guard()?;
+        let guard = self.mutation_guard()?;
+        self.set_trim_breadcrumb_locked(&guard, session_key, present)
+    }
+
+    fn set_trim_breadcrumb_locked(
+        &self,
+        _guard: &parking_lot::MutexGuard<'_, MutationState>,
+        session_key: &str,
+        present: bool,
+    ) -> std::io::Result<()> {
         std::fs::write(
             self.trim_breadcrumb_path(session_key),
             if present { b"1" as &[u8] } else { b"0" },
@@ -978,6 +987,57 @@ impl SessionBackend for SessionStore {
         // in-process failure converges back to the last known-good state.
         let guard = self.mutation_guard()?;
         self.replace_locked(&guard, session_key, messages, breadcrumb_present)
+    }
+
+    /// Holds the mutation guard across the read, the decision and the write.
+    /// The guard is shared by every store over this directory in this process;
+    /// it does not serialize another process.
+    fn reconcile_conversation_state(
+        &self,
+        session_key: &str,
+        decide: &mut crate::session_backend::ConversationDecision<'_>,
+    ) -> std::io::Result<()> {
+        use crate::session_backend::ConversationReconciliation;
+        // A first look without the guard: a transcript that needs no
+        // correction neither blocks writers nor needs a writable directory.
+        let messages = self.try_load(session_key)?;
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let breadcrumb = self.get_trim_breadcrumb(session_key)?;
+        if matches!(
+            decide(messages, breadcrumb),
+            ConversationReconciliation::Unchanged
+        ) {
+            return Ok(());
+        }
+        let guard = self.mutation_guard()?;
+        let messages = self.try_load(session_key)?;
+        if messages.is_empty() {
+            // Gone since the first look: say so, and write nothing.
+            decide(messages, None);
+            return Ok(());
+        }
+        let breadcrumb = self.get_trim_breadcrumb(session_key)?;
+        match decide(messages, breadcrumb) {
+            ConversationReconciliation::Unchanged => Ok(()),
+            ConversationReconciliation::Amend {
+                append,
+                breadcrumb_present,
+            } => {
+                if let Some(message) = append {
+                    self.append_unlocked(session_key, &message)?;
+                }
+                match breadcrumb_present {
+                    Some(present) => self.set_trim_breadcrumb_locked(&guard, session_key, present),
+                    None => Ok(()),
+                }
+            }
+            ConversationReconciliation::Replace {
+                messages,
+                breadcrumb_present,
+            } => self.replace_locked(&guard, session_key, &messages, breadcrumb_present),
+        }
     }
 
     fn replace_conversation_state_if_exists(
@@ -2385,5 +2445,101 @@ mod tests {
         let messages = backend.load("s1");
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].content, "pre-replace turn");
+    }
+
+    #[test]
+    fn reconcile_holds_off_a_second_writer_until_it_has_written() {
+        use crate::session_backend::{ConversationReconciliation, SessionBackend};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        let other = SessionStore::new(tmp.path()).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("old")).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::assistant("kept")).unwrap();
+
+        let mut calls = 0;
+        store
+            .reconcile_conversation_state("s", &mut |messages, _| {
+                calls += 1;
+                if calls == 2 {
+                    assert!(
+                        other.mutation_lock.try_lock().is_none(),
+                        "no writer may get in between the read and the write"
+                    );
+                }
+                ConversationReconciliation::Replace {
+                    messages: messages[1..].to_vec(),
+                    breadcrumb_present: false,
+                }
+            })
+            .unwrap();
+
+        assert_eq!(calls, 2);
+        assert_eq!(SessionBackend::try_load(&store, "s").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reconcile_leaves_the_transcript_when_its_write_fails() {
+        use crate::session_backend::{ConversationReconciliation, SessionBackend};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("old")).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::assistant("kept")).unwrap();
+
+        let mut calls = 0;
+        let outcome = store.reconcile_conversation_state("s", &mut |messages, _| {
+            calls += 1;
+            if calls == 2 {
+                // A directory where the flag file goes makes its write fail.
+                std::fs::create_dir(store.trim_breadcrumb_path("s")).unwrap();
+            }
+            ConversationReconciliation::Replace {
+                messages: messages[1..].to_vec(),
+                breadcrumb_present: false,
+            }
+        });
+
+        assert!(outcome.is_err());
+        assert_eq!(SessionBackend::try_load(&store, "s").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn reconcile_reports_a_transcript_deleted_after_its_first_look() {
+        use crate::session_backend::{ConversationReconciliation, SessionBackend};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        let other = SessionStore::new(tmp.path()).unwrap();
+        SessionBackend::append(&store, "s", &ChatMessage::user("old")).unwrap();
+
+        let mut seen = Vec::new();
+        store
+            .reconcile_conversation_state("s", &mut |messages, _| {
+                if seen.is_empty() {
+                    SessionBackend::delete_session(&other, "s").unwrap();
+                }
+                seen.push(messages.len());
+                ConversationReconciliation::Replace {
+                    messages,
+                    breadcrumb_present: false,
+                }
+            })
+            .unwrap();
+
+        assert_eq!(seen, [1, 0]);
+        assert!(SessionBackend::try_load(&store, "s").unwrap().is_empty());
+    }
+
+    #[test]
+    fn reconcile_creates_nothing_for_a_missing_session() {
+        use crate::session_backend::SessionBackend;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+
+        store
+            .reconcile_conversation_state("absent", &mut |_, _| {
+                panic!("there is nothing to decide about")
+            })
+            .unwrap();
+
+        assert!(SessionBackend::list_sessions(&store).is_empty());
     }
 }
