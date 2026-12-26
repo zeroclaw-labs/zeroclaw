@@ -2069,6 +2069,7 @@ channel-approval-opt-allow-always = Always allow
 channel-approval-opt-reject = Reject
 channel-approval-opt-reject-with-edit = Reject with edit
 # ── Peer-agent delivery ──
+peer-delivery-injected-agent-forbidden = A turn started by sessions_prompt cannot start a detached peer agent turn.
 peer-delivery-control-plane-unavailable = in-process peer delivery requires an available durable task store: {$error}
 peer-delivery-registration-failed = peer delivery rejected: {$error}
 peer-delivery-route-required = target {$target} is an external peer on {$channel} with no route, so this send cannot be delivered: {$channel} identifies external peers by user, not by a place to post. Configure where messages to this peer are posted with a route in a peer group that lists this agent, [peer_groups.<name>.routes."<peer>"] destination = "<where to post>", or post where the peer can read it and mention the peer there

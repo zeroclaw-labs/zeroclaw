@@ -1514,7 +1514,10 @@ mod tests {
             axum::Json(body): axum::Json<serde_json::Value>,
         ) -> axum::Json<serde_json::Value> {
             received.lock().unwrap().push((headers, body));
-            axum::Json(json!({"choices": [{"message": {"content": "done"}}]}))
+            axum::Json(json!({
+                "choices": [{"message": {"content": "done"}}],
+                "usage": {"prompt_tokens": 13, "completion_tokens": 5, "total_tokens": 18}
+            }))
         }
 
         let received: Received = Arc::default();
@@ -1594,6 +1597,50 @@ mod tests {
             .execute(json!({"prompt": "list the changed files", "model_hint": "light"}))
             .await
             .expect("execute returns a structured result")
+    }
+
+    #[tokio::test]
+    async fn injected_session_prompt_subagent_bills_origin_without_inflating_target_usage() {
+        use crate::agent::cost::{
+            TOOL_LOOP_COST_TRACKING_CONTEXT, TOOL_LOOP_TURN_USAGE, ToolLoopCostTrackingContext,
+        };
+        use crate::cost::{CostTracker, types::CostRecord};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (uri, _, server) = recording_provider().await;
+        let mut config = routed_dispatch_config(tmp.path(), &uri, &uri);
+        authorize_model_switch(&mut config);
+        let tracker = CostTracker::new(
+            zeroclaw_config::schema::CostConfig {
+                track_per_agent: true,
+                ..Default::default()
+            },
+            tmp.path(),
+        )
+        .unwrap();
+        let target = ToolLoopCostTrackingContext::new(Arc::new(tracker), Default::default())
+            .with_agent_alias("origin-agent")
+            .with_conversation_id("origin-session");
+        let usage = Arc::clone(&target.turn_usage);
+        let result = zeroclaw_tools::sessions_prompt::scope_injected_from_session(
+            Some("origin-session".into()),
+            zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(
+                Some("target-session".into()),
+                TOOL_LOOP_TURN_USAGE.scope(
+                    Some(Arc::clone(&usage)),
+                    TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(target), spawn_routed(config)),
+                ),
+            ),
+        )
+        .await;
+        server.abort();
+        assert!(result.success, "{result:?}");
+        assert!(usage.lock().is_zero(), "child usage leaked into target");
+        let ledger = std::fs::read_to_string(tmp.path().join("state/costs.jsonl")).unwrap();
+        let record: CostRecord = serde_json::from_str(ledger.trim()).unwrap();
+        assert_eq!(record.agent_alias.as_deref(), Some("origin-agent"));
+        assert_eq!(record.conversation_id.as_deref(), Some("origin-session"));
+        assert_eq!(record.usage.total_tokens, 18);
     }
 
     /// Through production dispatch: an authorized route sends the child's
