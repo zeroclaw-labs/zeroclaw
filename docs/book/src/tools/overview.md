@@ -166,7 +166,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, Perplexity, DeepSeek, Context.dev (no key required), Exa, or Codex (opt-in subscription) |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, TinyFish, Perplexity, DeepSeek, Context.dev (no key required), Exa, or Codex (opt-in subscription) |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -447,6 +447,33 @@ and snippet of an organic Google result; some links are Google redirect URLs
 Google has no results for is reported as no results, not as an error. Selecting
 this provider sends search queries to a third-party service. It does not change
 the default provider and is not used as an automatic fallback.
+
+### TinyFish provider
+
+[TinyFish Search](https://docs.tinyfish.ai/tinysearch/api/search) is an explicit,
+opt-in backend for `web_search_tool` that returns ranked web results with title,
+URL, and snippet:
+
+```toml
+[web_search]
+search_provider = "tinyfish"
+tinyfish_api_key = "..."
+```
+
+Search queries (at most 2,000 characters) are sent to
+`https://api.search.tinyfish.ai`. ZeroClaw sends the key only in the `X-API-Key`
+header, plus an `X-TF-Client-Name: zeroclaw` header that carries no user data.
+The API has no result-count parameter, so results are trimmed locally to
+`max_results`. Selecting this provider sends search queries to a third-party
+service. It does not change the default provider and is not used as an
+automatic fallback.
+
+Live check, with `TINYFISH_API_KEY` exported:
+
+```bash
+cargo test -p zeroclaw-tools --features tools-external --lib tinyfish_live -- --ignored --nocapture
+```
+
 ### Perplexity provider
 
 Perplexity is an explicit, opt-in backend for `web_search_tool`:

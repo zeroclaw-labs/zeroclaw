@@ -642,6 +642,10 @@ mod tests {
             workspace_dir,
             data_dir: Some(base.to_owned()),
             autonomy: AutonomyLevel::Supervised,
+            // `SOUL.md` is a default write guardrail; an operator
+            // who lets the agent edit it lists it as an exception, which is
+            // the only configuration where its history is captured.
+            guardrail_exceptions: vec!["SOUL.md".into()],
             ..SecurityPolicy::default()
         }
     }
@@ -831,6 +835,25 @@ mod tests {
         assert!(stale.restore(&p).is_err());
         assert_eq!(fs::read_to_string(path)?, "external");
         assert!(!status(&p)?.enrolled);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn soul_md_stays_guardrailed_without_an_operator_exception() -> Result<()> {
+        // Under the default guardrails the agent cannot write
+        // `SOUL.md`, so there is nothing to capture; `AGENTS.md` is not a
+        // guardrail and keeps its history.
+        let tmp = tempfile::tempdir()?;
+        let mut p = policy(tmp.path());
+        p.guardrail_exceptions.clear();
+        enable(&p, &generate_key())?;
+        assert!(write(&p, "SOUL.md", "first").await.is_err());
+        assert!(!p.workspace_dir.join("SOUL.md").exists());
+        write(&p, "AGENTS.md", "first").await?;
+        write(&p, "AGENTS.md", "second").await?;
+        let versions = status(&p)?.versions;
+        assert!(!versions.is_empty());
+        assert!(versions.iter().all(|(_, file, _)| *file == "AGENTS.md"));
         Ok(())
     }
 

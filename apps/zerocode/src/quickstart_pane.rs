@@ -3516,6 +3516,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn memory_options_exclude_mariadb() {
+        let options = memory_options();
+        assert!(
+            !options.iter().any(|option| option.value == "mariadb"),
+            "MariaDB must stay out of fresh onboarding: {:?}",
+            options
+                .iter()
+                .map(|option| option.value.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+
     /// A FormState with every real selector satisfied.
     fn complete_form() -> FormState {
         let mut f = FormState::default_form();

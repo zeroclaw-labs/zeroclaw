@@ -1181,6 +1181,10 @@ mod tests {
                 autonomy: AutonomyLevel::Supervised,
                 workspace_dir: workspace.clone(),
                 data_dir: Some(dir.path().to_owned()),
+                // `SOUL.md` is a default write guardrail; the
+                // operator must list it as an exception for the agent to
+                // write it at all.
+                guardrail_exceptions: vec!["SOUL.md".into()],
                 ..crate::security::SecurityPolicy::default()
             });
             use zeroclaw_tools::identity_history;

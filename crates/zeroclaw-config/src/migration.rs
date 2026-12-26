@@ -960,6 +960,9 @@ pub(crate) const ALIASED_KEYS: &[(&[&str], &str, &str)] = &[
     (&["storage", "postgres", ANY_KEY], "dbURL", "db_url"),
     (&["storage", "postgres", ANY_KEY], "database_url", "db_url"),
     (&["storage", "postgres", ANY_KEY], "databaseUrl", "db_url"),
+    (&["storage", "mariadb", ANY_KEY], "dbURL", "db_url"),
+    (&["storage", "mariadb", ANY_KEY], "database_url", "db_url"),
+    (&["storage", "mariadb", ANY_KEY], "databaseUrl", "db_url"),
     (&["observability"], "runtime_trace_mode", "log_persistence"),
     (
         &["observability"],
@@ -1836,7 +1839,7 @@ fn encrypt_in_place(value: &mut toml::Value, store: &crate::secrets::SecretStore
     Ok(())
 }
 
-/// Versioned TOML → validated V3 `Config`, strict: any defect errors.
+/// Versioned TOML → V3 `Config`, strict: any parse or schema defect errors.
 /// Used by repair tooling (`zeroclaw config migrate`, `model_routing_config`)
 /// that needs the precise failure. Daemon load uses the resilient path.
 pub fn migrate_to_current(input: &str) -> Result<Config> {
@@ -1852,6 +1855,23 @@ pub fn migrate_to_current(input: &str) -> Result<Config> {
             anyhow::Error::new(e.into_inner()).context(field)
         })
         .context("migrated config failed to deserialize as current schema")
+}
+
+/// Versioned TOML → validated V3 `Config`, strict: any defect errors.
+///
+/// Persistence boundaries use this helper so validation resolves paths and
+/// environment overrides exactly as a load from `target_path` would.
+pub fn validate_migrated_at_path(input: &str, target_path: &Path) -> Result<Config> {
+    let mut config = migrate_to_current(input)?;
+    config.config_path = target_path.to_path_buf();
+    let overrides = crate::env_overrides::apply_env_overrides(&mut config)
+        .context("failed to apply env overrides to migrated config")?;
+    config.env_overridden_paths = overrides.paths;
+    config.pre_override_snapshots = overrides.snapshots;
+    config
+        .validate()
+        .context("migrated config failed validation")?;
+    Ok(config)
 }
 
 /// Daemon load path: versioned TOML → usable `Config`, never failing.
@@ -2307,6 +2327,7 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
         Some(migrated) => migrated,
         None => return Ok(None),
     };
+    validate_migrated_at_path(&migrated, path)?;
     // The `.backup` slot below is replaced by every migration, including a
     // later retirement-only one of a current file. Keep the pre-upgrade
     // original as well, once per version, where nothing replaces it.
@@ -3912,6 +3933,23 @@ mod tests {
             "schema_version = {CURRENT_SCHEMA_VERSION}\nmetric = nan\n[tools]\noptional = []\n"
         );
         assert!(migrate_file(&raw).unwrap().is_none());
+    }
+
+    struct EnvVarGuard(&'static str);
+
+    impl EnvVarGuard {
+        fn set(name: &'static str, value: &str) -> Self {
+            // SAFETY: tests serialize environment access with env_test_lock().
+            unsafe { std::env::set_var(name, value) };
+            Self(name)
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            // SAFETY: tests serialize environment access with env_test_lock().
+            unsafe { std::env::remove_var(self.0) };
+        }
     }
 
     #[test]
@@ -6000,6 +6038,70 @@ enabled = "not-a-bool"
     }
 
     #[test]
+    fn strict_migration_rejects_deserializable_but_invalid_config() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let raw = format!(
+            "schema_version = {CURRENT_SCHEMA_VERSION}\n\
+             [gateway]\n\
+             websocket_ping_interval_secs = {}\n",
+            crate::schema::GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS + 1
+        );
+
+        let err = validate_migrated_at_path(&raw, &config_path)
+            .expect_err("strict migration must run the current config validation contract");
+
+        assert!(
+            err.to_string()
+                .contains("migrated config failed validation"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            format!("{err:#}").contains("gateway.websocket_ping_interval_secs"),
+            "validation chain must name the invalid field: {err:#}"
+        );
+    }
+
+    #[test]
+    fn validated_migration_uses_target_path_for_skill_bundle_validation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let skill_dir = dir.path().join("shared/skills/proof");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let raw = format!(
+            "schema_version = {CURRENT_SCHEMA_VERSION}\n\
+             [skill_bundles.proof]\n\
+             directory = {:?}\n",
+            skill_dir.display().to_string()
+        );
+
+        validate_migrated_at_path(&raw, &config_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn validated_migration_uses_env_only_channel_credential_without_persisting_it() {
+        let _lock = crate::env_overrides::env_test_lock().await;
+        let _token = EnvVarGuard::set("ZEROCLAW_channels__telegram__main__bot_token", "test-token");
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let raw = r#"
+schema_version = 2
+
+[channels.telegram.main]
+enabled = true
+"#;
+        std::fs::write(&config_path, raw).unwrap();
+
+        validate_migrated_at_path(raw, &config_path).unwrap();
+        migrate_file_in_place(&config_path)
+            .expect("env-backed migration must validate")
+            .expect("schema v2 migration must run");
+
+        let migrated = std::fs::read_to_string(config_path).unwrap();
+        assert!(!migrated.contains("test-token"));
+    }
+
+    #[test]
     fn future_schema_version_falls_back_to_defaults() {
         // A schema newer than this binary can't be migrated, but the daemon
         // must still start rather than refuse to boot.
@@ -6268,7 +6370,65 @@ enabled = "not-a-bool"
     }
 
     #[test]
+    fn migrate_file_in_place_rejects_invalid_result_without_touching_disk() {
+        let dir = setup_temp_config_dir();
+        let path = dir.path().join("config.toml");
+        let original = format!(
+            "[gateway]\nwebsocket_ping_interval_secs = {}\n",
+            crate::schema::GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS + 1
+        );
+        std::fs::write(&path, &original).unwrap();
+        let entries = || {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = entries();
+
+        let err = migrate_file_in_place(&path)
+            .expect_err("an invalid migrated config must not reach the write boundary");
+
+        assert!(
+            format!("{err:#}").contains("gateway.websocket_ping_interval_secs"),
+            "validation chain must name the invalid field: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original,
+            "validation failure must leave the source bytes unchanged"
+        );
+        assert_eq!(
+            entries(),
+            before,
+            "validation failure must not create a backup (including a versioned one) or temp file"
+        );
+    }
+
+    #[test]
     fn migrate_file_in_place_noop_when_current_and_selector_is_explicit() {
+        let dir = setup_temp_config_dir();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!("schema_version = {CURRENT_SCHEMA_VERSION}\n[tools]\noptional = []\n"),
+        )
+        .unwrap();
+
+        let report = migrate_file_in_place(&path).expect("idempotent on current schema");
+        assert!(
+            report.is_none(),
+            "no migration should run when the file is already at CURRENT_SCHEMA_VERSION"
+        );
+        let backup = path.with_file_name("config.toml.backup");
+        assert!(
+            !backup.exists(),
+            "no `.backup` should be created on the no-op path"
+        );
+    }
+
+    #[test]
+    fn migrate_file_in_place_noop_when_already_current() {
         let dir = setup_temp_config_dir();
         let path = dir.path().join("config.toml");
         std::fs::write(
@@ -8380,6 +8540,14 @@ mention_only = false
     /// Serde aliases in this crate that are not keys of the file, with why.
     const ALIASES_THAT_ARE_NOT_FILE_KEYS: &[(&str, &str)] = &[
         (
+            "allowed_roots",
+            "a compat spelling of `sandbox_policy.allow_read`, not a file key",
+        ),
+        (
+            "forbidden_paths",
+            "a compat spelling of `sandbox_policy.deny_read`, not a file key",
+        ),
+        (
             "http_allowed",
             "a legacy field inside encrypted ScopedHttpCredential JSON, not a TOML file key",
         ),
@@ -8391,6 +8559,7 @@ mention_only = false
         ("noop", "a value of `ObservabilityBackend`"),
         ("opentelemetry", "a value of `ObservabilityBackend`"),
         ("otlp", "a value of `ObservabilityBackend`"),
+        ("mysql", "a value of `MemoryBackendKind`"),
         ("sandbox-exec", "a value of `SandboxBackend`"),
         ("task_id", "a field of `CostRecord`, which is not config"),
     ];
