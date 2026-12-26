@@ -2,6 +2,7 @@
 members = [
   ".",
   "crates/zeroclaw-api",
+  "crates/zeroclaw-gemini-live",
   "crates/zeroclaw-buildinfo",
   "crates/zeroclaw-desktop-proto",
   "crates/zeroclaw-rpc-proto",
@@ -69,6 +70,13 @@ rust-version = "1.96.0"
 
 [workspace.dependencies]
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+# A vendored client for someone else's API, published under the ZeroClaw name
+# because the plain `gemini-live` name on crates.io belongs to an unrelated
+# implementation. The version requirement is what keeps `zeroclaw-channels`
+# packageable — cargo refuses a path-only dependency when publishing, optional
+# or not — and the workspace version is what puts the client in the
+# coordinated release ahead of the channel that uses it.
+zeroclaw-gemini-live = { path = "crates/zeroclaw-gemini-live", version = "0.9.1" }
 zeroclaw-api = { path = "crates/zeroclaw-api", version = "0.9.1" }
 zeroclaw-buildinfo = { path = "crates/zeroclaw-buildinfo", version = "0.9.1" }
 zeroclaw-infra = { path = "crates/zeroclaw-infra", version = "0.9.1" }
@@ -412,7 +420,7 @@ channels-full = [
     "channel-twitter", "channel-reddit", "channel-notion", "channel-mqtt", "channel-amqp",
     "channel-linq", "channel-sendblue", "channel-nextcloud",
     "channel-mochat", "channel-wecom", "channel-wecom-ws", "channel-clawdtalk",
-    "channel-whatsapp-cloud", "channel-voice-call",
+    "channel-whatsapp-cloud", "channel-voice-call", "channel-speech-to-speech",
 ]
 
 # Native adapters are opt-in for Cargo-default source builds. Standard
@@ -503,6 +511,7 @@ channel-webhook = ["zeroclaw-channels/channel-webhook"]
 channel-acp-server = ["zeroclaw-channels/channel-acp-server", "zeroclaw-gateway?/channel-acp-server"]
 channel-whatsapp-cloud = ["zeroclaw-channels/channel-whatsapp-cloud", "zeroclaw-gateway?/channel-whatsapp-cloud"]
 channel-voice-call = ["zeroclaw-channels/channel-voice-call"]
+channel-speech-to-speech = ["zeroclaw-channels/channel-speech-to-speech"]
 channel-line = ["zeroclaw-channels/channel-line"]
 # Feishu uses the same channel implementation as Lark; `use_feishu = true`
 # selects Feishu endpoints at runtime.

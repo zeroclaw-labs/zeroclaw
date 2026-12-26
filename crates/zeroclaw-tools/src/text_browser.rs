@@ -111,10 +111,11 @@ impl TextBrowserTool {
 
     fn truncate_response(&self, text: &str) -> String {
         if text.len() > self.max_response_size {
-            let mut truncated = text
-                .chars()
-                .take(self.max_response_size)
-                .collect::<String>();
+            // The limit is in bytes; cut at the last character boundary that
+            // fits instead of counting characters, which lets multi-byte text
+            // run past the limit (or come back whole with a truncation marker).
+            let end = text.floor_char_boundary(self.max_response_size);
+            let mut truncated = text.get(..end).unwrap_or_default().to_string();
             truncated.push_str("\n\n... [Response truncated due to size limit] ...");
             truncated
         } else {
@@ -734,6 +735,20 @@ mod tests {
         let text = "hello world this is long";
         let truncated = tool.truncate_response(text);
         assert!(truncated.contains("[Response truncated"));
+    }
+
+    #[test]
+    fn truncate_counts_the_limit_in_bytes_for_multibyte_text() {
+        let mut tool = test_tool();
+        tool.max_response_size = 10;
+        // 13 characters, 39 bytes: over the 10-byte limit.
+        let text = "日本語のテキストを読み込む";
+        let truncated = tool.truncate_response(text);
+        let body = truncated
+            .strip_suffix("\n\n... [Response truncated due to size limit] ...")
+            .expect("over-limit text must end with the truncation marker");
+        assert_eq!(body, "日本語");
+        assert!(body.len() <= 10);
     }
 
     #[test]
