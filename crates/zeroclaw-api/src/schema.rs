@@ -82,12 +82,24 @@ pub const GEMINI_UNSUPPORTED_KEYWORDS: &[&str] = &[
     // Object constraints
     "minProperties",
     "maxProperties",
+    // Conditional subschemas (JSON Schema Draft-07+)
+    "if",
+    "then",
+    "else",
+    "dependentRequired",
+    "dependentSchemas",
+    "dependencies",
     // Non-standard
     "examples", // OpenAPI keyword, not JSON Schema
 ];
 
 /// Keywords that should be preserved during cleaning (metadata).
 const SCHEMA_META_KEYS: &[&str] = &["description", "title", "default"];
+
+/// Keywords whose values are literal instance data, not subschemas. The cleaner
+/// copies them verbatim, so keys such as `if` or `dependencies` inside them
+/// survive.
+const SCHEMA_DATA_KEYS: &[&str] = &["default", "enum", "const", "examples", "example"];
 
 /// Non-validating siblings may be dropped by the existing union adaptations.
 const SCHEMA_NON_VALIDATING_KEYS: &[&str] = &[
@@ -194,10 +206,19 @@ impl SchemaCleanr {
     /// False positives are allowed (a flagged schema may clean to an equal
     /// value); false negatives are not — `!needs_cleaning(s)` must imply
     /// `clean(s) == s`. The triggers mirror every rewrite path in
-    /// `clean_object`: strategy-specific keyword removal, plus the
-    /// strategy-independent rewrites (`$ref` resolution, `const` → `enum`,
-    /// `anyOf`/`oneOf` simplification, and
-    /// null-stripping in `type` arrays).
+    /// `clean_object`:
+    ///
+    /// - strategy-specific keyword removal;
+    /// - `$ref` resolution, `const` → `enum`, and null-stripping in `type`
+    ///   arrays;
+    /// - any `anyOf`/`oneOf`, which covers union simplification and Gemini's
+    ///   empty-branch pruning or combinator removal;
+    /// - Gemini only: an `allOf` that is empty or has a `{}` branch. A branch
+    ///   that only becomes `{}` through cleaning is flagged by the recursion.
+    ///
+    /// Like the cleaner, the scan treats `properties` keys as names and looks
+    /// only at their values, and never looks inside data-valued keywords
+    /// (`default`, `enum`, `examples`, `example`; `const` is always flagged).
     pub fn needs_cleaning(schema: &Value, strategy: CleaningStrategy) -> bool {
         match schema {
             Value::Object(obj) => {
@@ -208,7 +229,24 @@ impl SchemaCleanr {
                     }
                     match key.as_str() {
                         "$ref" | "const" | "anyOf" | "oneOf" => return true,
+                        "allOf"
+                            if strategy == CleaningStrategy::Gemini
+                                && value.as_array().is_some_and(|arr| {
+                                    arr.is_empty() || arr.iter().any(Self::is_empty_schema_object)
+                                }) =>
+                        {
+                            return true;
+                        }
+                        "properties" if value.is_object() => {
+                            if let Value::Object(props) = value
+                                && props.values().any(|v| Self::needs_cleaning(v, strategy))
+                            {
+                                return true;
+                            }
+                            continue;
+                        }
                         "type" if value.is_array() => return true,
+                        key if SCHEMA_DATA_KEYS.contains(&key) => continue,
                         _ => {}
                     }
                     if Self::needs_cleaning(value, strategy) {
@@ -327,6 +365,7 @@ impl SchemaCleanr {
 
         // Build cleaned object
         let mut cleaned = Map::new();
+        let mut dropped_combinator = false;
         let unsupported: HashSet<&str> = strategy.unsupported_keywords().iter().copied().collect();
 
         for (key, value) in obj {
@@ -362,9 +401,37 @@ impl SchemaCleanr {
                     let cleaned_value =
                         match cleaned_union.take_if(|(union_key, _)| *union_key == key) {
                             Some((_, variants)) => Value::Array(variants),
-                            None => Self::clean_union(value, defs, strategy, ref_stack),
+                            None => Self::clean_union(value.clone(), defs, strategy, ref_stack),
                         };
-                    cleaned.insert(key, cleaned_value);
+                    if strategy == CleaningStrategy::Gemini
+                        && let Value::Array(mut variants) = cleaned_value
+                    {
+                        // Gemini's `v1beta` `FunctionDeclaration.parameters`
+                        // Schema lists `anyOf` but neither `allOf` nor `oneOf`
+                        // (https://ai.google.dev/api/caching). Non-empty ones
+                        // are still passed through, as before: removing them
+                        // outright would discard the types and `required`
+                        // lists inside, and merging them is a separate change.
+                        let keep = if key == "allOf" {
+                            // Empty `{}` is logical true, so dropping it from
+                            // `allOf` is exact (`A AND true == A`).
+                            variants.retain(|v| !Self::is_empty_schema_object(v));
+                            !variants.is_empty()
+                        } else {
+                            Self::prune_gemini_union(&value, &mut variants)
+                        };
+                        if keep {
+                            cleaned.insert(key, Value::Array(variants));
+                        } else {
+                            dropped_combinator = true;
+                        }
+                    } else {
+                        cleaned.insert(key, cleaned_value);
+                    }
+                }
+                // Literal data: copy verbatim.
+                data_key if SCHEMA_DATA_KEYS.contains(&data_key) => {
+                    cleaned.insert(key, value);
                 }
                 // Keep all other keys, cleaning nested objects/arrays recursively.
                 _ => {
@@ -377,6 +444,17 @@ impl SchemaCleanr {
                     cleaned.insert(key, cleaned_value);
                 }
             }
+        }
+
+        // If a sibling combinator (`allOf`, `anyOf`, or `oneOf`) collapsed away
+        // under Gemini, retry union simplification once so single-pass cleaning
+        // stays idempotent.
+        if dropped_combinator
+            && (cleaned.contains_key("anyOf") || cleaned.contains_key("oneOf"))
+            && let UnionSimplification::Simplified(simplified) =
+                Self::try_simplify_union(&cleaned, defs, strategy, ref_stack)
+        {
+            return simplified;
         }
 
         Value::Object(cleaned)
@@ -507,10 +585,17 @@ impl SchemaCleanr {
         };
 
         // Clean all variants first
-        let cleaned_variants: Vec<Value> = variants
+        let mut cleaned_variants: Vec<Value> = variants
             .iter()
             .map(|v| Self::clean_with_defs(v.clone(), defs, strategy, ref_stack))
             .collect();
+        // Prune before simplifying so one pass reaches the final form. A union
+        // Gemini must drop stays unsimplified for `clean_object` to omit.
+        if strategy == CleaningStrategy::Gemini
+            && !Self::prune_gemini_union(&obj[union_key], &mut cleaned_variants)
+        {
+            return UnionSimplification::Kept(Some((union_key, cleaned_variants)));
+        }
 
         // Strip null variants. Decide on borrowed variants, so a union that
         // stays can hand all of them back to the caller unchanged.
@@ -658,6 +743,44 @@ impl SchemaCleanr {
         } else {
             value
         }
+    }
+
+    fn is_empty_schema_object(value: &Value) -> bool {
+        value.as_object().is_some_and(Map::is_empty)
+    }
+
+    /// Remove the `{}` branches Gemini cleaning left in an `anyOf`/`oneOf`.
+    /// Returns `false` when the whole combinator must be dropped instead,
+    /// leaving `cleaned` unchanged.
+    ///
+    /// - A branch written as `{}` accepts anything. For `anyOf` the union is
+    ///   then unconstrained, so dropping it is exact. `oneOf` requires exactly
+    ///   one match (`[A, {}]` means "not A"), so dropping it is a deliberate
+    ///   lossy widening.
+    /// - A branch that only became `{}` (stripped constraints or an
+    ///   unexpandable `$ref`) is removed if every remaining branch has a
+    ///   `type` and at least one is not null. This keeps the type information
+    ///   but can narrow the union.
+    /// - Otherwise the remaining branches are null-only, which would reject
+    ///   every non-null value, or fragments such as `required` lists, which
+    ///   must not become mandatory, so the union is dropped.
+    fn prune_gemini_union(original: &Value, cleaned: &mut Vec<Value>) -> bool {
+        if original
+            .as_array()
+            .is_some_and(|branches| branches.iter().any(Self::is_empty_schema_object))
+        {
+            return false;
+        }
+        if !cleaned.iter().any(Self::is_empty_schema_object) {
+            return !cleaned.is_empty();
+        }
+        let mut remaining = cleaned.iter().filter(|v| !Self::is_empty_schema_object(v));
+        let keep = remaining.clone().all(|v| v.get("type").is_some())
+            && remaining.any(|v| !Self::is_null_schema(v));
+        if keep {
+            cleaned.retain(|v| !Self::is_empty_schema_object(v));
+        }
+        keep
     }
 
     /// Clean union (anyOf/oneOf/allOf).
@@ -2052,12 +2175,17 @@ mod tests {
         } else {
             json!({"type": "integer", "minimum": 1, "maximum": 65535, "default": null})
         };
-        for (index, mode) in ["named", "keyed"].into_iter().enumerate() {
-            expected["allOf"][index]["if"]["properties"]["mode"] = json!({"enum": [mode]});
-        }
         if strategy == CleaningStrategy::Gemini {
+            expected
+                .as_object_mut()
+                .expect("schema object")
+                .remove("allOf");
             expected["anyOf"][0]["properties"]["target_alias"] = json!({"type": "string"});
             expected["anyOf"][1]["properties"]["target"] = json!({"type": "string"});
+        } else {
+            for (index, mode) in ["named", "keyed"].into_iter().enumerate() {
+                expected["allOf"][index]["if"]["properties"]["mode"] = json!({"enum": [mode]});
+            }
         }
         expected
     }
@@ -2276,6 +2404,430 @@ mod tests {
             expected_composition_sibling_schema(CleaningStrategy::Gemini)
         );
         assert_eq!(*schema, composition_sibling_schema());
+    }
+
+    #[test]
+    fn test_clean_for_gemini_strips_conditional_keywords() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["get", "set"] },
+                "value": { "type": "string" },
+                "nested": {
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string" }
+                    },
+                    "if": { "properties": { "mode": { "enum": ["a"] } } },
+                    "then": { "required": ["mode"] },
+                    "else": { "required": [] }
+                }
+            },
+            "required": ["action"],
+            "if": {
+                "required": ["action"],
+                "properties": { "action": { "enum": ["set"] } }
+            },
+            "then": { "required": ["value"] },
+            "else": { "required": [] }
+        });
+
+        assert!(SchemaCleanr::needs_cleaning(
+            &schema,
+            CleaningStrategy::Gemini
+        ));
+
+        let gemini = SchemaCleanr::clean_for_gemini(schema.clone());
+        assert_eq!(gemini["type"], "object");
+        assert_eq!(gemini["required"], json!(["action"]));
+        assert!(gemini.get("properties").is_some());
+        for keyword in ["if", "then", "else"] {
+            assert!(
+                gemini.get(keyword).is_none(),
+                "root {keyword} must be stripped"
+            );
+            assert!(
+                gemini["properties"]["nested"].get(keyword).is_none(),
+                "nested {keyword} must be stripped"
+            );
+        }
+        assert!(
+            !SchemaCleanr::needs_cleaning(&gemini, CleaningStrategy::Gemini),
+            "cleaned Gemini schema must not need further cleaning"
+        );
+
+        for other in [
+            SchemaCleanr::clean_for_openai(schema.clone()),
+            SchemaCleanr::clean_for_anthropic(schema.clone()),
+            SchemaCleanr::clean(schema, CleaningStrategy::Conservative),
+        ] {
+            for keyword in ["if", "then", "else"] {
+                assert!(
+                    other.get(keyword).is_some(),
+                    "root {keyword} must be preserved"
+                );
+                assert!(
+                    other["properties"]["nested"].get(keyword).is_some(),
+                    "nested {keyword} must be preserved"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_clean_for_gemini_strips_dependent_keywords_and_preserves_property_names() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "if": { "type": "string" },
+                "then": { "type": "string" },
+                "else": { "type": "string" },
+                "dependentRequired": { "type": "boolean" },
+                "dependentSchemas": { "type": "boolean" },
+                "dependencies": { "type": "boolean" },
+                "a": { "type": "string" },
+                "b": { "type": "string" }
+            },
+            "dependentRequired": { "a": ["b"] },
+            "dependentSchemas": { "a": { "required": ["b"] } },
+            "dependencies": { "a": ["b"] }
+        });
+
+        assert!(SchemaCleanr::needs_cleaning(
+            &schema,
+            CleaningStrategy::Gemini
+        ));
+        let gemini = SchemaCleanr::clean_for_gemini(schema.clone());
+        for keyword in [
+            "if",
+            "then",
+            "else",
+            "dependentRequired",
+            "dependentSchemas",
+            "dependencies",
+        ] {
+            assert!(
+                gemini["properties"].get(keyword).is_some(),
+                "property literally named {keyword} must be preserved"
+            );
+        }
+        for keyword in ["dependentRequired", "dependentSchemas", "dependencies"] {
+            assert!(
+                gemini.get(keyword).is_none(),
+                "root {keyword} must be stripped for Gemini"
+            );
+        }
+        assert!(!SchemaCleanr::needs_cleaning(
+            &gemini,
+            CleaningStrategy::Gemini
+        ));
+
+        for strategy in [
+            CleaningStrategy::OpenAI,
+            CleaningStrategy::Anthropic,
+            CleaningStrategy::Conservative,
+        ] {
+            let cleaned = SchemaCleanr::clean(schema.clone(), strategy);
+            for keyword in ["dependentRequired", "dependentSchemas", "dependencies"] {
+                assert!(
+                    cleaned.get(keyword).is_some(),
+                    "{keyword} must be preserved for {strategy:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_clean_for_gemini_prunes_empty_combinators_and_nested_conditionals() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "items_list": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": { "k": { "type": "string" } },
+                        "if": { "required": ["k"] },
+                        "then": { "required": ["k"] },
+                        "else": { "required": [] }
+                    }
+                },
+                "mixed_all_of": {
+                    "type": "object",
+                    "allOf": [
+                        { "if": { "required": ["a"] }, "then": { "required": ["b"] } },
+                        { "allOf": [{ "if": { "required": ["c"] } }] },
+                        { "required": ["a"] }
+                    ]
+                },
+                "only_empty_any_of": {
+                    "anyOf": [
+                        { "if": { "required": ["a"] }, "then": { "required": ["b"] } },
+                        { "dependencies": { "a": ["b"] } }
+                    ]
+                },
+                "widening_any_of": {
+                    "anyOf": [
+                        { "type": "string" },
+                        { "if": { "required": ["a"] }, "then": { "required": ["b"] } }
+                    ]
+                },
+                "widening_typed_any_of": {
+                    "type": "string",
+                    "anyOf": [
+                        { "enum": ["auto"] },
+                        { "minLength": 5 }
+                    ]
+                },
+                "literal_empty_any_of": {
+                    "anyOf": [
+                        { "type": "string" },
+                        {}
+                    ]
+                },
+                "widening_one_of_with_sibling": {
+                    "type": "object",
+                    "properties": { "x": { "type": "string" } },
+                    "oneOf": [
+                        { "required": ["x"] },
+                        { "maxProperties": 0 }
+                    ]
+                },
+                "nullable_with_vacuous_all_of": {
+                    "anyOf": [
+                        { "type": "string" },
+                        { "type": "null" }
+                    ],
+                    "allOf": [
+                        { "if": { "required": ["a"] }, "then": { "required": ["b"] } }
+                    ]
+                },
+                "nullable_with_vacuous_sibling_union": {
+                    "anyOf": [
+                        { "if": { "required": ["a"] }, "then": { "required": ["b"] } },
+                        { "required": ["a"] }
+                    ],
+                    "oneOf": [
+                        { "type": "string" },
+                        { "type": "null" }
+                    ]
+                }
+            }
+        });
+
+        let gemini = SchemaCleanr::clean_for_gemini(schema);
+        let item = &gemini["properties"]["items_list"]["items"];
+        for keyword in ["if", "then", "else"] {
+            assert!(item.get(keyword).is_none());
+        }
+        assert_eq!(
+            gemini["properties"]["mixed_all_of"]["allOf"],
+            json!([{ "required": ["a"] }])
+        );
+        assert_eq!(gemini["properties"]["only_empty_any_of"], json!({}));
+        assert_eq!(
+            gemini["properties"]["widening_any_of"],
+            json!({ "type": "string" })
+        );
+        assert_eq!(
+            gemini["properties"]["widening_typed_any_of"],
+            json!({ "type": "string" })
+        );
+        assert_eq!(gemini["properties"]["literal_empty_any_of"], json!({}));
+        assert_eq!(
+            gemini["properties"]["widening_one_of_with_sibling"],
+            json!({
+                "type": "object",
+                "properties": { "x": { "type": "string" } }
+            })
+        );
+        assert_eq!(
+            gemini["properties"]["nullable_with_vacuous_all_of"],
+            json!({ "type": "string" })
+        );
+        assert_eq!(
+            gemini["properties"]["nullable_with_vacuous_sibling_union"],
+            json!({ "type": "string" })
+        );
+        assert_eq!(
+            SchemaCleanr::clean_for_gemini(gemini.clone()),
+            gemini,
+            "single-pass Gemini cleaning must be idempotent"
+        );
+
+        assert!(SchemaCleanr::needs_cleaning(
+            &json!({ "allOf": [] }),
+            CleaningStrategy::Gemini
+        ));
+        assert!(SchemaCleanr::needs_cleaning(
+            &json!({ "allOf": [{}] }),
+            CleaningStrategy::Gemini
+        ));
+        assert_eq!(
+            SchemaCleanr::clean_for_gemini(json!({ "allOf": [] })),
+            json!({})
+        );
+        assert_eq!(
+            SchemaCleanr::clean_for_gemini(json!({ "allOf": [{}] })),
+            json!({})
+        );
+    }
+
+    fn data_valued_keyword_schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "a": { "type": "object", "default": { "if": "x", "then": "y" } },
+                "b": { "enum": [{ "else": 1 }] },
+                "c": { "type": "object", "examples": [{ "dependencies": {} }] },
+                "d": { "type": "object", "example": { "if": true, "type": ["null"] } }
+            }
+        })
+    }
+
+    #[test]
+    fn test_data_valued_keywords_are_not_cleaned_as_schemas() {
+        let schema = data_valued_keyword_schema();
+        for strategy in ALL_STRATEGIES {
+            let mut expected = schema.clone();
+            if strategy == CleaningStrategy::Gemini {
+                // `examples` is itself unsupported by this strategy.
+                expected["properties"]["c"] = json!({ "type": "object" });
+            }
+            assert_eq!(
+                SchemaCleanr::clean(schema.clone(), strategy),
+                expected,
+                "{strategy:?}"
+            );
+            assert_eq!(
+                SchemaCleanr::clean(json!({ "const": { "dependencies": {} } }), strategy),
+                json!({ "enum": [{ "dependencies": {} }] }),
+                "{strategy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_clean_for_gemini_keeps_typed_union_branches() {
+        let cases = [
+            (
+                json!({"anyOf": [{"type": "string", "enum": ["auto"]}, {"multipleOf": 5}]}),
+                json!({"type": "string", "enum": ["auto"]}),
+            ),
+            (
+                json!({"oneOf": [{"type": "integer"}, {"type": "string"}, {"maxProperties": 0}]}),
+                json!({"oneOf": [{"type": "integer"}, {"type": "string"}]}),
+            ),
+            (
+                json!({"anyOf": [{"type": "string"}, {"type": "null"}, {"uniqueItems": true}]}),
+                json!({"type": "string"}),
+            ),
+            (
+                json!({
+                    "anyOf": [{"type": "integer"}, {"$ref": "#/$defs/Loop"}],
+                    "$defs": {"Loop": {"$ref": "#/$defs/Loop"}}
+                }),
+                json!({"type": "integer"}),
+            ),
+            (
+                json!({"title": "t", "properties": {}, "anyOf": [{"type": "integer"}, {"minimum": 0}]}),
+                json!({"title": "t", "properties": {}, "anyOf": [{"type": "integer"}]}),
+            ),
+            (json!({"oneOf": [{"type": "string"}, {}]}), json!({})),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                SchemaCleanr::clean_for_gemini(input.clone()),
+                expected,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_clean_for_gemini_drops_nullable_union_with_collapsed_branch() {
+        let cases = [
+            json!({
+                "anyOf": [{"$ref": "#/$defs/Loop"}, {"type": "null"}],
+                "$defs": {"Loop": {"$ref": "#/$defs/Loop"}}
+            }),
+            json!({"anyOf": [
+                {"if": {"required": ["a"]}, "then": {"required": ["b"]}},
+                {"type": "null"}
+            ]}),
+            json!({"oneOf": [{"maxProperties": 0}, {"type": ["null"]}]}),
+        ];
+        for input in cases {
+            let cleaned = SchemaCleanr::clean_for_gemini(input.clone());
+            assert_eq!(cleaned, json!({}), "{input}");
+            assert!(
+                !SchemaCleanr::needs_cleaning(&cleaned, CleaningStrategy::Gemini),
+                "{input}"
+            );
+            assert_eq!(
+                SchemaCleanr::clean_for_gemini(cleaned.clone()),
+                cleaned,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_clean_for_gemini_simplifies_union_beside_conditional_keywords_in_one_pass() {
+        let siblings = [
+            ("if", json!({"required": ["a"]})),
+            ("then", json!({"required": ["b"]})),
+            ("else", json!({"required": ["c"]})),
+            ("dependentRequired", json!({"a": ["b"]})),
+            ("dependentSchemas", json!({"a": {"required": ["b"]}})),
+            ("dependencies", json!({"a": ["b"]})),
+        ];
+        for union_key in ["anyOf", "oneOf"] {
+            for (keyword, value) in &siblings {
+                let mut input = json!({});
+                input[union_key] = json!([{"type": "string"}, {"type": "null"}]);
+                input[*keyword] = value.clone();
+
+                let cleaned = SchemaCleanr::clean_for_gemini(input.clone());
+                assert_eq!(cleaned, json!({"type": "string"}), "{input}");
+                assert_eq!(
+                    SchemaCleanr::clean_for_gemini(cleaned.clone()),
+                    cleaned,
+                    "{input}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_needs_cleaning_contract_and_idempotence_across_union_and_data_shapes() {
+        let schemas = [
+            data_valued_keyword_schema(),
+            json!({"const": {"dependencies": {}}}),
+            json!({"type": "object", "default": {"$ref": "x", "const": 1}}),
+            json!({"properties": {"default": {"type": "string", "minLength": 1}}}),
+            json!({"allOf": []}),
+            json!({"allOf": [{}]}),
+            json!({"allOf": [{"required": ["a"]}]}),
+            json!({"allOf": [{"multipleOf": 2}]}),
+            json!({"anyOf": [{"type": "string"}, {}]}),
+            json!({"anyOf": [{"type": "integer"}, {"minimum": 0}]}),
+            json!({"oneOf": [{"required": ["a"]}, {"maxProperties": 0}]}),
+            json!({"anyOf": [{"type": "string"}, {"type": "null"}], "allOf": [{"if": {}}]}),
+        ];
+        for strategy in ALL_STRATEGIES {
+            for schema in &schemas {
+                let cleaned = SchemaCleanr::clean(schema.clone(), strategy);
+                if !SchemaCleanr::needs_cleaning(schema, strategy) {
+                    assert_eq!(cleaned, *schema, "{strategy:?}: {schema}");
+                }
+                assert_eq!(
+                    SchemaCleanr::clean(cleaned.clone(), strategy),
+                    cleaned,
+                    "{strategy:?}: {schema}"
+                );
+            }
+        }
     }
 
     #[test]

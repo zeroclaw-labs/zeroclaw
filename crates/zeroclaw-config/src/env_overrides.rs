@@ -271,15 +271,70 @@ fn resolve_path(tail: &str, config: &mut Config) -> Result<String> {
         })
 }
 
+/// Use the same longest matching alias as the setter. Resolve before
+/// mutating the map so deleting a dotted name cannot reassign its references.
+pub(crate) fn model_profile_field<'a>(
+    source: &Config,
+    path: &'a str,
+) -> Option<(&'a str, &'a str, String)> {
+    let profile = path.strip_prefix("providers.models.")?;
+    let (family, _) = profile.split_once('.')?;
+    let (alias, field) = crate::helpers::route_hashmap_path(
+        profile,
+        "",
+        family,
+        "",
+        source.providers.models.aliases_of(family),
+    )?;
+    Some((family, alias, field))
+}
+
 pub(crate) fn raw_value_for_path(source: &Config, path: &str) -> Option<String> {
+    if let Some((family, alias, field)) = model_profile_field(source, path) {
+        let models = toml::Value::try_from(&source.providers.models).ok()?;
+        return raw_table_value(models.get(family)?.get(alias)?, &field);
+    }
+    // Model routes serialize as an array, but their property paths use the
+    // route hint. Match the same (possibly dotted) hint as the config setter.
+    if path.starts_with("model_routes.") {
+        let crate::helpers::VecRoute::Hit { index, inner_name } = crate::helpers::route_vec_path(
+            path,
+            "",
+            "model_routes",
+            "",
+            source
+                .model_routes
+                .iter()
+                .enumerate()
+                .map(|(i, route)| (i, route.hint.as_str())),
+        ) else {
+            return None;
+        };
+        return raw_table_value(source.model_routes.get(index)?, &inner_name);
+    }
+    raw_table_value(source, path)
+}
+
+fn raw_table_value(source: &impl serde::Serialize, path: &str) -> Option<String> {
     let table = toml::Value::try_from(source).ok()?;
     let mut current: &toml::Value = &table;
-    for segment in path.split('.') {
+    let mut rest = Some(path);
+    while let Some(path) = rest {
         let tbl = current.as_table()?;
+        // The setter keeps everything after a map such as `extra_headers` as
+        // one key, dots included, so a value stored under the whole remainder
+        // comes first. A table there is another entry whose name contains it.
+        let (segment, tail) = match path.split_once('.') {
+            Some((segment, tail)) if tbl.get(path).is_none_or(toml::Value::is_table) => {
+                (segment, Some(tail))
+            }
+            _ => (path, None),
+        };
         current = match tbl.get(segment) {
             Some(v) => v,
             None => tbl.get(&segment.replace('-', "_"))?,
         };
+        rest = tail;
     }
     Some(match current {
         toml::Value::String(s) => s.clone(),
@@ -362,6 +417,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn raw_profile_keys_match_every_typed_provider_family() {
+        let mut config = Config::default();
+        let families = crate::providers::ModelProviders::slot_names();
+        for family in families {
+            config
+                .providers
+                .models
+                .ensure(family, "a.b")
+                .unwrap()
+                .api_key = Some("op://test/fixture/key".into());
+        }
+        let fields = config
+            .prop_fields()
+            .into_iter()
+            .filter(|p| {
+                p.is_secret
+                    && p.name.starts_with("providers.models.")
+                    && p.name.ends_with(".a.b.api_key")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(fields.len(), families.len());
+        for p in fields {
+            assert_eq!(
+                raw_value_for_path(&config, &p.name).as_deref(),
+                Some("op://test/fixture/key"),
+                "{}",
+                p.name
+            );
+        }
+    }
+
+    #[test]
+    fn raw_profile_values_use_the_same_dotted_alias_as_the_setter() {
+        let mut config: Config = toml::from_str(
+            r#"
+[providers.models.anthropic.fable]
+api_key = "op://test/short/key"
+
+[providers.models.anthropic."fable.52"]
+api_key = "op://test/long/key"
+
+[providers.models.anthropic."fable.52".extra_headers]
+"X-User.Name" = "op://test/long/header"
+"#,
+        )
+        .unwrap();
+        let path = "providers.models.anthropic.fable.52.api_key";
+        let header = "providers.models.anthropic.fable.52.extra_headers.X-User.Name";
+        assert_eq!(
+            raw_value_for_path(&config, path).as_deref(),
+            Some("op://test/long/key")
+        );
+        assert_eq!(
+            raw_value_for_path(&config, header).as_deref(),
+            Some("op://test/long/header")
+        );
+        config.set_prop(path, "replacement").unwrap();
+        assert_eq!(
+            raw_value_for_path(&config, path).as_deref(),
+            Some("replacement")
+        );
+        assert_eq!(
+            raw_value_for_path(&config, "providers.models.anthropic.fable.api_key").as_deref(),
+            Some("op://test/short/key")
+        );
+    }
+
+    #[test]
+    fn a_raw_value_is_read_from_the_entry_the_setter_writes() {
+        let config: Config = toml::from_str(
+            r#"
+[providers.models.custom.a]
+api_key = "key-a"
+provider_extra = { nested = "kept" }
+
+[providers.models.custom.a.extra_headers]
+"X-Foo" = "plain"
+"X-Foo.bar" = "dotted"
+
+[providers.models.custom."a.api_key"]
+api_key = "key-b"
+"#,
+        )
+        .unwrap();
+        let read =
+            |path: &str| raw_value_for_path(&config, &format!("providers.models.custom.{path}"));
+
+        assert_eq!(read("a.extra_headers.X-Foo").as_deref(), Some("plain"));
+        assert_eq!(read("a.extra_headers.X-Foo.bar").as_deref(), Some("dotted"));
+        assert_eq!(read("a.extra_headers.X-Foo.other"), None);
+        assert_eq!(
+            read("a.provider_extra").as_deref(),
+            Some(r#"{"nested":"kept"}"#)
+        );
+        // Another profile whose name contains the path is a different entry.
+        assert_eq!(read("a.api_key").as_deref(), Some("key-a"));
     }
 
     #[tokio::test]

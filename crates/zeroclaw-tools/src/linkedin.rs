@@ -230,7 +230,25 @@ impl Tool for LinkedInTool {
 
                 let article_url = args.get("article_url").and_then(|v| v.as_str());
                 let article_title = args.get("article_title").and_then(|v| v.as_str());
-                let scheduled_at = args.get("scheduled_at").and_then(|v| v.as_str());
+                // Anything other than an RFC 3339 string used to be dropped or
+                // half-applied: a number published the post right away, and an
+                // unparseable string created an unscheduled draft that was still
+                // reported as "scheduled".
+                let scheduled_at = match args.get("scheduled_at") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => match value.as_str() {
+                        Some(ts) if chrono::DateTime::parse_from_rfc3339(ts).is_ok() => Some(ts),
+                        _ => {
+                            return Ok(ToolResult {
+                                success: false,
+                                output: ToolOutput::default(),
+                                error: Some(crate::i18n::get_required_tool_string(
+                                    "tool-linkedin-scheduled-at-argument",
+                                )),
+                            });
+                        }
+                    },
+                };
 
                 if article_title.is_some() && article_url.is_none() {
                     return Ok(ToolResult {
@@ -683,6 +701,38 @@ mod tests {
             .unwrap();
         assert!(!result.success);
         assert!(result.error.as_ref().unwrap().contains("article_url"));
+    }
+
+    #[tokio::test]
+    async fn create_post_rejects_scheduled_at_that_is_not_rfc3339() {
+        let tool = make_tool(AutonomyLevel::Full, 100);
+        let expected = crate::i18n::get_required_tool_string("tool-linkedin-scheduled-at-argument");
+
+        for scheduled_at in [
+            json!(1_773_734_400),
+            json!("2026-03-17T08:00:00"),
+            json!("2026-03-17 08:00"),
+            json!("next Monday 9am"),
+        ] {
+            let result = tool
+                .execute(json!({
+                    "action": "create_post",
+                    "text": "Hello world",
+                    "scheduled_at": scheduled_at
+                }))
+                .await;
+            match result {
+                Ok(r) => {
+                    assert!(!r.success, "scheduled_at {scheduled_at} should be rejected");
+                    assert_eq!(
+                        r.error.as_deref(),
+                        Some(expected.as_str()),
+                        "unexpected error for scheduled_at {scheduled_at}"
+                    );
+                }
+                Err(e) => panic!("scheduled_at {scheduled_at} reached the LinkedIn client: {e}"),
+            }
+        }
     }
 
     #[tokio::test]
