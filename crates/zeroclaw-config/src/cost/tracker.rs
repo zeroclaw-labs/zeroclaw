@@ -212,10 +212,7 @@ impl CostTracker {
         let (storage_path, generation) =
             zeroclaw_infra::cost_ledger::resolve_storage(workspace_dir, session_backend)?;
         let storage = CostStorage::new(&storage_path, generation).with_context(|| {
-            format!(
-                "Failed to open cost storage at {}",
-                storage_path.display().to_string()
-            )
+            format!("Failed to open cost storage at {}", storage_path.display())
         })?;
 
         Ok(Self {
@@ -1868,7 +1865,7 @@ mod tests {
         let expected = vec![spend("model/b", 4.0), spend("model/a", 2.0)];
         assert_eq!(appended.daily, expected);
         assert_eq!(appended.monthly, expected);
-        let fresh = tracker(tmp.path());
+        let fresh = CostTracker::new(enabled_config(), tmp.path(), "jsonl").unwrap();
         assert_eq!(fresh.get_period_model_costs().unwrap(), appended);
     }
 
@@ -3115,6 +3112,7 @@ mod tests {
                 ..Default::default()
             },
             tmp.path(),
+            "jsonl",
         )
         .unwrap();
         base.record_usage_with_agent(
