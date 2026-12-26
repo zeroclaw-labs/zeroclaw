@@ -231,6 +231,7 @@ export function AgentChatInner({
     availableModels,
     switchModel,
     checkCodexUsage,
+    codexUsageAvailable,
     modelInfoVersion,
     modelLoading,
     deleteMessage,
@@ -924,7 +925,7 @@ export function AgentChatInner({
           {!conversationPerSocket && <SessionPicker agentAlias={agentAlias} />}
 
           {/* Operator-only: the shared server account's usage, on demand. */}
-          {operator && visible && !conversationPerSocket && (
+          {operator && visible && !conversationPerSocket && codexUsageAvailable && (
             <CodexUsage
               agentAlias={agentAlias}
               modelInfoVersion={modelInfoVersion}

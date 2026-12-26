@@ -28,7 +28,7 @@ use zeroclaw_api::jsonrpc::OUTBOUND_ID_PREFIX;
 use zeroclaw_api::jsonrpc::error_codes::{
     FORBIDDEN, INVALID_REQUEST, SESSION_BUSY, SESSION_NOT_FOUND,
 };
-use zeroclaw_channels::orchestrator::acp_server::{AcpServer, AcpServerConfig};
+use zeroclaw_channels::orchestrator::acp_server::{AcpServer, AcpServerConfig, CodexUsageProbe};
 use zeroclaw_infra::acp_session_store::AcpSessionStore;
 use zeroclaw_infra::session_queue::{SessionActorQueue, SessionGuard, SessionQueueError};
 use zeroclaw_rpc_proto::MAX_FRAME_BYTES;
@@ -107,13 +107,14 @@ impl AcpTurnAttachment {
         }
         let sid = sid.to_owned();
         let wire = wire.clone();
+        let replay_server = Arc::clone(socket_server);
         *reader = Some(zeroclaw_spawn::spawn!(async move {
             let mut last_seq = self.after_seq;
             for event in self.replay {
                 last_seq = last_seq.max(event.seq);
                 let done = event.is_terminal;
                 if wire
-                    .send(replay_payload(&sid, self.turn_id, event))
+                    .send(replay_payload(&sid, self.turn_id, event, &replay_server).await)
                     .await
                     .is_err()
                     || done
@@ -131,7 +132,7 @@ impl AcpTurnAttachment {
                         last_seq = event.seq;
                         let done = event.is_terminal;
                         if wire
-                            .send(replay_payload(&sid, self.turn_id, event))
+                            .send(replay_payload(&sid, self.turn_id, event, &replay_server).await)
                             .await
                             .is_err()
                             || done
@@ -785,6 +786,20 @@ async fn handle_socket(
             );
         })
         .ok();
+    // The same live operator boundary as `_zeroclaw/session/codex_usage`;
+    // anyone else gets no availability field at all.
+    let codex_usage_probe: Option<CodexUsageProbe> = scoped.is_none().then(|| {
+        let pairing = Arc::clone(&state.pairing);
+        let auth_subject = auth_subject.clone();
+        let admin_check = session_watch
+            .as_ref()
+            .map(crate::dashboard_session::SessionWatch::operator_check);
+        Arc::new(move |agent: &zeroclaw_runtime::agent::Agent| {
+            let admin = admin_check.as_ref().is_some_and(|check| check());
+            crate::api_codex_usage::operator(&pairing, auth_subject.as_deref(), admin)
+                .then(|| crate::codex_usage_route::supports_installed(agent))
+        }) as CodexUsageProbe
+    });
     let title_store = store.clone().filter(|_| operator_cutover);
     let title_config = state.config.clone();
     let title_events = state.event_tx.clone();
@@ -804,6 +819,7 @@ async fn handle_socket(
             .with_allow_webchat_policy(true)
             .with_principal_id(principal_id.clone())
             .with_scoped_grants(scoped_grants)
+            .with_codex_usage_probe(codex_usage_probe.clone())
             .with_connection_default_agent(default_agent),
         )
     } else {
@@ -820,6 +836,7 @@ async fn handle_socket(
             .with_allow_webchat_policy(true)
             .with_principal_id(principal_id.clone())
             .with_scoped_grants(scoped_grants)
+            .with_codex_usage_probe(codex_usage_probe)
             .with_connection_default_agent(default_agent),
         )
     };
@@ -1427,12 +1444,39 @@ fn turn_metadata(sid: &str, turn_id: uuid::Uuid, seq: u64) -> serde_json::Value 
     serde_json::json!({"sessionId":sid,"turnId":turn_id.to_string(),"seq":seq})
 }
 
-fn replay_payload(sid: &str, turn_id: uuid::Uuid, event: AcpTurnEventFrame) -> String {
+async fn replay_payload(
+    sid: &str,
+    turn_id: uuid::Uuid,
+    event: AcpTurnEventFrame,
+    server: &AcpServer,
+) -> String {
     if !event.is_terminal {
         return event.payload;
     }
-    let response: serde_json::Value =
+    let mut response: serde_json::Value =
         serde_json::from_str(&event.payload).expect("hub stores encoded JSON");
+    // Never replay a pre-stamped flag: the route or the caller's operator
+    // standing may have changed since the originating turn completed.
+    if response
+        .get("result")
+        .is_some_and(serde_json::Value::is_object)
+    {
+        restamp_codex_usage(server, sid, &mut response["result"]).await;
+    } else if let Some(error) = response
+        .get_mut("error")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let mut data = error
+            .remove("data")
+            .unwrap_or_else(|| serde_json::json!({}));
+        if data.is_object() {
+            restamp_codex_usage(server, sid, &mut data).await;
+        }
+        // Stripping the flag can empty `data`; leave it off as the live error does.
+        if data.as_object().is_none_or(|data| !data.is_empty()) {
+            error.insert("data".to_owned(), data);
+        }
+    }
     serde_json::json!({
         "jsonrpc":"2.0",
         "method":"_zeroclaw/turn_complete",
@@ -1444,6 +1488,27 @@ fn replay_payload(sid: &str, turn_id: uuid::Uuid, event: AcpTurnEventFrame) -> S
         }
     })
     .to_string()
+}
+
+/// Replace a replayed `_meta.zeroclaw.codexUsageAvailable` with `server`'s own,
+/// dropping the containers if that leaves them empty.
+async fn restamp_codex_usage(server: &AcpServer, sid: &str, body: &mut serde_json::Value) {
+    if let Some(body) = body.as_object_mut()
+        && let Some(meta) = body
+            .get_mut("_meta")
+            .and_then(serde_json::Value::as_object_mut)
+        && let Some(zeroclaw) = meta
+            .get_mut("zeroclaw")
+            .and_then(serde_json::Value::as_object_mut)
+        && zeroclaw.remove("codexUsageAvailable").is_some()
+        && zeroclaw.is_empty()
+    {
+        meta.remove("zeroclaw");
+        if meta.is_empty() {
+            body.remove("_meta");
+        }
+    }
+    server.stamp_codex_usage(sid, body).await;
 }
 
 fn extract_ws_token<'a>(headers: &'a HeaderMap, query_token: Option<&'a str>) -> Option<&'a str> {
@@ -1745,6 +1810,13 @@ mod tests {
                         panic!("session request returned an error: {err}");
                     }
                     assert!(value.get("result").is_some());
+                    // Without pairing no caller is the operator.
+                    assert!(
+                        value["result"]["_meta"]["zeroclaw"]
+                            .get("codexUsageAvailable")
+                            .is_none(),
+                        "{value}"
+                    );
                     return value["result"]["workspaceDir"].as_str().map(String::from);
                 }
                 if value["method"] == "session/update"
