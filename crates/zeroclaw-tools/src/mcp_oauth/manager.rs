@@ -38,7 +38,7 @@ use super::policy::OAuthClientFactory;
 use super::refresh::RefreshCoordinator;
 use super::registration::register_client;
 use super::resource::CanonicalResource;
-use super::store::McpTokenStore;
+use super::store::{GrantKey, McpTokenStore};
 use super::tokens::{TokenErrorKind, TokenSet, bearer_header_value, exchange_code, refresh_tokens};
 
 /// A token set with fewer than this many seconds of life left is refreshed
@@ -284,10 +284,11 @@ impl std::fmt::Debug for Grant {
     }
 }
 
-/// Per-canonical-resource live state. Keyed by the canonical RFC 8707
-/// resource: two configured servers sharing a resource share tokens, and a
-/// server rename (same URL) keeps working while a URL change starts fresh.
-/// The per-resource policy snapshot: the CURRENT `McpServerConfig` for the
+/// Per-grant live state. Keyed by the canonical RFC 8707 resource plus the
+/// optional `oauth_account`: aliases with the same resource and account share
+/// tokens, different accounts are isolated, a server rename keeps working,
+/// and a URL change starts fresh.
+/// The per-grant policy snapshot: the CURRENT `McpServerConfig` for the
 /// resource and the client factory derived from it. `state_for` refreshes
 /// this on every assembly, so an operator edit of `oauth_client_id`,
 /// `oauth_scopes` or `tls_ca_cert_path` takes effect on the next connect
@@ -300,7 +301,7 @@ struct ServerPolicy {
 }
 
 struct ServerState {
-    canonical: CanonicalResource,
+    key: GrantKey,
     /// C12: the caller-side wall this connect runs under (the MCP tool-call
     /// deadline). Captured from the effective per-server configuration;
     /// consulted only to bound how long the caller keeps waiting on a
@@ -488,6 +489,13 @@ impl McpOAuthManager {
             &Url::parse(raw_url).with_context(|| format!("MCP url {raw_url:?} is unparseable"))?,
         )
         .context("MCP url is not a valid canonical OAuth resource")?;
+        if let Some(account) = config.oauth_account.as_deref()
+            && let Err(err) = zeroclaw_config::helpers::validate_alias_key(account)
+        {
+            bail!("MCP server `{}`: invalid oauth_account: {err}", config.name);
+        }
+        let key = GrantKey::new(canonical, config.oauth_account.clone());
+        let state_key = key.state_key().to_string();
         let mut states = self.states.lock();
         // C12: an existing state may carry a deadline from a previous
         // configured timeout (daemon reload). Re-clamp only when the
@@ -500,7 +508,7 @@ impl McpOAuthManager {
         // ping-pong the stored budget per assembly; benign, the join
         // bound is call-relative and read once per exchange, so the
         // server that assembled last simply bounds its own call.
-        let deadline = states.get(canonical.resource()).map_or_else(
+        let deadline = states.get(&state_key).map_or_else(
             || Arc::clone(&deadline),
             |state| {
                 let mut current = state.deadline.lock();
@@ -518,7 +526,7 @@ impl McpOAuthManager {
                 Arc::clone(&current)
             },
         );
-        if let Some(state) = states.get(canonical.resource()) {
+        if let Some(state) = states.get(&state_key) {
             // Refresh the live policy snapshot if the operator changed this
             // server's config since the resource was first seen.
             let mut policy = state
@@ -537,7 +545,7 @@ impl McpOAuthManager {
             return Ok(Arc::clone(state));
         }
         let state = Arc::new(ServerState {
-            canonical,
+            key,
             deadline: Mutex::new(deadline),
             policy: std::sync::Mutex::new(ServerPolicy {
                 config: config.clone(),
@@ -550,7 +558,7 @@ impl McpOAuthManager {
             grant: tokio::sync::RwLock::new(None),
             stale_retry_taken: std::sync::atomic::AtomicBool::new(false),
         });
-        states.insert(state.canonical.resource().to_string(), Arc::clone(&state));
+        states.insert(state_key, Arc::clone(&state));
         Ok(state)
     }
 
@@ -562,7 +570,7 @@ impl McpOAuthManager {
     /// cached). With a live grant present the reload costs nothing.
     async fn ready(&self, state: &Arc<ServerState>, www_authenticate: Option<&str>) -> Result<()> {
         if state.grant.read().await.is_none() {
-            match self.store.load_authorization(&state.canonical).await {
+            match self.store.load_authorization_for_key(&state.key).await {
                 Ok(Some(authorization)) => {
                     // Greptile C8: the store load spans await points, so a
                     // concurrent connect may already have committed a
@@ -592,7 +600,7 @@ impl McpOAuthManager {
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
                             .with_attrs(::serde_json::json!({
                                 "mcp_oauth": "store-load",
-                                "resource": state.canonical.resource(),
+                                "resource": state.key.canonical.resource(),
                             })),
                         &format!("MCP OAuth store load failed; treating as unauthorized: {err:#}")
                     );
@@ -607,7 +615,11 @@ impl McpOAuthManager {
             // stall every later server behind it.
             let discovered = tokio::time::timeout(
                 super::discovery::DISCOVERY_BUDGET,
-                discover_oauth(&state.policy().factory, &state.canonical, www_authenticate),
+                discover_oauth(
+                    &state.policy().factory,
+                    &state.key.canonical,
+                    www_authenticate,
+                ),
             )
             .await
             .map_err(|_| {
@@ -615,7 +627,7 @@ impl McpOAuthManager {
                     "MCP OAuth metadata discovery for {} exceeded the {} s budget (no server \
                      may block the sequential connect queue; check the server's well-known \
                      endpoints and 401 challenge)",
-                    state.canonical.resource(),
+                    state.key.canonical.resource(),
                     super::discovery::DISCOVERY_BUDGET.as_secs()
                 ))
             })??;
@@ -679,7 +691,7 @@ impl McpOAuthManager {
                     })
                     .with_attrs(::serde_json::json!({
                         "mcp_oauth": "issuer-drift",
-                        "resource": state.canonical.resource(),
+                        "resource": state.key.canonical.resource(),
                         "stored_issuer": stale.issuer.as_str(),
                         "discovered_issuer": discovery.auth_server.issuer.as_str(),
                         "stored_removal": removal.attr(),
@@ -745,9 +757,10 @@ impl McpOAuthManager {
             .and_then(|raw| Url::parse(raw).ok())
             .and_then(|url| CanonicalResource::from_configured(&url).ok())
             .expect("canonical resource");
+        let key = GrantKey::new(canonical, config.oauth_account.clone());
         let states = self.states.lock();
         let state = states
-            .get(canonical.resource())
+            .get(key.state_key())
             .expect("server state must exist for a connected server");
         let policy = state
             .policy
@@ -790,7 +803,7 @@ impl McpOAuthManager {
         // one DCR registration instead of each opening their own. No §12
         // nesting: `authorize` never re-enters `run_exclusive`.
         self.refresh
-            .run_exclusive(state.canonical.resource(), async {
+            .run_exclusive(state.key.state_key(), async {
                 // Re-check inside the section: the predecessor may have
                 // just completed the very sign-in we came to run.
                 if let Some(grant) = state.grant.read().await.as_ref() {
@@ -815,7 +828,7 @@ impl McpOAuthManager {
         let state = self.state_for(config)?;
         self.ready(&state, www_authenticate).await?;
         self.refresh
-            .run_exclusive(state.canonical.resource(), async {
+            .run_exclusive(state.key.state_key(), async {
                 // No live-grant short-circuit on purpose: `signin` means
                 // "re-mint it now". No §12 nesting either: `authorize`
                 // never re-enters `run_exclusive`.
@@ -834,7 +847,7 @@ impl McpOAuthManager {
         let state = self.state_for(config)?;
         Ok(self
             .store
-            .load_authorization(&state.canonical)
+            .load_authorization_for_key(&state.key)
             .await?
             .map(|grant| GrantSummary {
                 client_id: grant.client_id,
@@ -854,8 +867,8 @@ impl McpOAuthManager {
     pub async fn signout(&self, config: &McpServerConfig) -> Result<bool> {
         let state = self.state_for(config)?;
         self.refresh
-            .run_exclusive(state.canonical.resource(), async {
-                let removed = self.store.remove_authorization(&state.canonical).await?;
+            .run_exclusive(state.key.state_key(), async {
+                let removed = self.store.remove_authorization_for_key(&state.key).await?;
                 *state.grant.write().await = None;
                 Ok(removed)
             })
@@ -952,13 +965,13 @@ impl McpOAuthManager {
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
                             .with_attrs(::serde_json::json!({
                                 "mcp_oauth": "stale-reshuffle",
-                                "resource": state.canonical.resource(),
+                                "resource": state.key.canonical.resource(),
                                 "restored": restored,
                             })),
                         &format!(
                             "RFC 9728 5.2 reshuffle for {} failed; {} and retrying on it: \
                              {err:#}",
-                            state.canonical.resource(),
+                            state.key.canonical.resource(),
                             if restored {
                                 "keeping the previously cached metadata"
                             } else {
@@ -1015,7 +1028,7 @@ impl McpOAuthManager {
 
         let decided = self
             .refresh
-            .run_exclusive(state.canonical.resource(), async {
+            .run_exclusive(state.key.state_key(), async {
                 // Re-check inside the section: the predecessor may have
                 // rotated or cleared exactly what we came to fix. Decide on
                 // one atomic read, then DROP the guard before any await
@@ -1137,7 +1150,7 @@ impl McpOAuthManager {
         // and adopts this exchange through the same re-check.
         let exchange_deadline = state.deadline_wall();
         let server_name = state.policy().config.name.clone();
-        let resource = state.canonical.resource().to_string();
+        let resource = state.key.state_key().to_string();
         let store = self.store.clone();
         let refresh = self.refresh.clone();
         let state_for_exchange = Arc::clone(&state);
@@ -1148,6 +1161,38 @@ impl McpOAuthManager {
             .await?;
         let handle = zeroclaw_spawn::spawn!(refresh.run_exclusive(&resource, async move {
                 let state = state_for_exchange;
+                match McpOAuthManager::prepare_legacy_grant_for_refresh(&store, &state).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let current_access = state.grant.read().await.as_ref().map(|grant| {
+                            grant.tokens.access_token.clone()
+                        });
+                        if let Some(access) = current_access {
+                            if access != used_token {
+                                return Exchange::Bearer(bearer_header_value(&access));
+                            }
+                            // The 401 disproved this exact live token. Clear it
+                            // and adopt a replacement stored by another process,
+                            // rather than returning the same failing bearer.
+                            McpOAuthManager::clear_spent_grant(&store, &state, &used_token).await;
+                            match McpOAuthManager::reload_stored_grant(&store, &state).await {
+                                Ok(true) => {
+                                    let current_access = state.grant.read().await.as_ref().map(
+                                        |grant| grant.tokens.access_token.clone(),
+                                    );
+                                    if let Some(access) = current_access {
+                                        return Exchange::Bearer(bearer_header_value(&access));
+                                    }
+                                }
+                                Ok(false) => {}
+                                Err(err) => return Exchange::Failed(err),
+                            }
+                        }
+                        // No live grant: let the existing recheck below produce
+                        // its detailed sign-in decision.
+                    }
+                    Err(err) => return Exchange::Failed(err),
+                }
                 // Re-verify under the lock: a predecessor inside the
                 // handoff window may have rotated, cleared, or
                 // re-discovered under another issuer since the decision;
@@ -1172,14 +1217,14 @@ impl McpOAuthManager {
                             "MCP OAuth refresh token for {} changed or its issuer drifted \
                              before the deferred refresh ran; run `zeroclaw mcp signin {server_name}` \
                              from an interactive terminal to sign in again",
-                            state.canonical.resource()
+                            state.key.canonical.resource()
                         );
                         ::zeroclaw_log::record!(
                             WARN,
                             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
                                 .with_attrs(::serde_json::json!({
                                     "mcp_oauth": "refresh-drift",
-                                    "resource": state.canonical.resource(),
+                                    "resource": state.key.canonical.resource(),
                                 })),
                             &message
                         );
@@ -1197,7 +1242,7 @@ impl McpOAuthManager {
                             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
                                 .with_attrs(::serde_json::json!({
                                     "mcp_oauth": "grant-cleared",
-                                    "resource": state.canonical.resource(),
+                                    "resource": state.key.canonical.resource(),
                                 })),
                             &message
                         );
@@ -1208,7 +1253,7 @@ impl McpOAuthManager {
                 match refresh_tokens(
                     &token_client,
                     &discovery.auth_server,
-                    &state.canonical,
+                    &state.key.canonical,
                     &client_id,
                     &refresh_token,
                 )
@@ -1297,7 +1342,7 @@ impl McpOAuthManager {
                                 TokenErrorKind::Permanent => {
                                     let message = format!(
                                         "MCP OAuth token refresh for {} failed permanently: {err:#}",
-                                        state.canonical.resource()
+                                        state.key.canonical.resource()
                                     );
                                     ::zeroclaw_log::record!(
                                         WARN,
@@ -1305,7 +1350,7 @@ impl McpOAuthManager {
                                             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                                             .with_attrs(::serde_json::json!({
                                                 "mcp_oauth": "refresh-permanent",
-                                                "resource": state.canonical.resource(),
+                                                "resource": state.key.canonical.resource(),
                                             })),
                                         &message
                                     );
@@ -1338,7 +1383,7 @@ impl McpOAuthManager {
                 // predecessor's fresh grant instead of re-signing.
                 let retry = self
                     .refresh
-                    .run_exclusive(state.canonical.resource(), async {
+                    .run_exclusive(state.key.state_key(), async {
                         let grant = state.grant.read().await;
                         if grant
                             .as_ref()
@@ -1367,7 +1412,7 @@ impl McpOAuthManager {
             Join::Done(Err(join_err)) => {
                 let message = format!(
                     "MCP OAuth deferred token refresh for {} did not complete: {join_err}",
-                    state.canonical.resource()
+                    state.key.canonical.resource()
                 );
                 ::zeroclaw_log::record!(
                     WARN,
@@ -1375,7 +1420,7 @@ impl McpOAuthManager {
                         .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                         .with_attrs(::serde_json::json!({
                             "mcp_oauth": "refresh-task-failed",
-                            "resource": state.canonical.resource(),
+                            "resource": state.key.canonical.resource(),
                         })),
                     &message
                 );
@@ -1440,13 +1485,13 @@ impl McpOAuthManager {
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_attrs(::serde_json::json!({
                         "mcp_oauth": "live-grant-kept",
-                        "resource": state.canonical.resource(),
+                        "resource": state.key.canonical.resource(),
                     })),
                 "MCP OAuth found a live grant this verdict did not disprove while \
                  retiring a spent token; keeping it"
             );
         }
-        let removal = match store.load_authorization(&state.canonical).await {
+        let removal = match store.load_authorization_for_key(&state.key).await {
             Ok(Some(stored)) => {
                 if stored.tokens.access_token == dead_access {
                     SpentRemoval::Removed
@@ -1461,7 +1506,7 @@ impl McpOAuthManager {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Retry)
                         .with_attrs(::serde_json::json!({
                             "mcp_oauth": "store-clear",
-                            "resource": state.canonical.resource(),
+                            "resource": state.key.canonical.resource(),
                         })),
                     &format!(
                         "MCP OAuth dropped the live spent grant but could not inspect the \
@@ -1473,7 +1518,7 @@ impl McpOAuthManager {
         };
         if matches!(removal, SpentRemoval::Removed) {
             match store
-                .clear_if_access_matches(&state.canonical, dead_access)
+                .clear_if_access_matches_for_key(&state.key, dead_access)
                 .await
             {
                 Ok(true) => {}
@@ -1488,7 +1533,7 @@ impl McpOAuthManager {
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                             .with_attrs(::serde_json::json!({
                                 "mcp_oauth": "store-clear-declined",
-                                "resource": state.canonical.resource(),
+                                "resource": state.key.canonical.resource(),
                             })),
                         "MCP OAuth found a stored profile this verdict did not disprove \
                          while retiring the spent grant; leaving it in place"
@@ -1501,7 +1546,7 @@ impl McpOAuthManager {
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
                             .with_attrs(::serde_json::json!({
                                 "mcp_oauth": "store-clear",
-                                "resource": state.canonical.resource(),
+                                "resource": state.key.canonical.resource(),
                             })),
                         &format!("MCP OAuth could not clear a dead grant: {err:#}")
                     );
@@ -1522,7 +1567,8 @@ impl McpOAuthManager {
     /// write lock because a concurrent connect may have committed a live
     /// grant while the store was being read.
     async fn adopt_newer_sign_in(&self, state: &Arc<ServerState>, issuer: &Url) -> bool {
-        let Ok(Some(authorization)) = self.store.load_authorization(&state.canonical).await else {
+        let Ok(Some(authorization)) = self.store.load_authorization_for_key(&state.key).await
+        else {
             return false;
         };
         if !super::metadata::issuer_matches(&authorization.issuer, issuer) {
@@ -1556,6 +1602,155 @@ impl McpOAuthManager {
     ) -> Result<String> {
         McpOAuthManager::clear_spent_grant(&self.store, state, dead_access).await;
         self.authorize(state, interactive, false).await
+    }
+
+    /// Reload a stored grant after the live spent grant was cleared. If the
+    /// cached discovery names another issuer, refresh it and require the stored
+    /// grant to match before installing it. A newer live grant is never replaced.
+    async fn reload_stored_grant(store: &McpTokenStore, state: &Arc<ServerState>) -> Result<bool> {
+        let Some(authorization) = store.load_authorization_for_key(&state.key).await? else {
+            return Ok(false);
+        };
+        let previous_discovery = state.discovery.read().await.clone();
+        let needs_refresh = previous_discovery.as_ref().is_none_or(|discovery| {
+            !super::metadata::issuer_matches(&authorization.issuer, &discovery.auth_server.issuer)
+        });
+        if needs_refresh {
+            let previous_issuer = previous_discovery
+                .as_ref()
+                .map(|discovery| discovery.auth_server.issuer.clone());
+            let discovered = tokio::time::timeout(
+                super::discovery::DISCOVERY_BUDGET,
+                discover_oauth(&state.policy().factory, &state.key.canonical, None),
+            )
+            .await
+            .map_err(|_| {
+                anyhow::Error::msg(format!(
+                    "MCP OAuth metadata refresh for {} exceeded the discovery budget",
+                    state.key.canonical.resource()
+                ))
+            })??;
+            let mut cached = state.discovery.write().await;
+            if cached.is_none()
+                || cached
+                    .as_ref()
+                    .map(|discovery| discovery.auth_server.issuer.clone())
+                    == previous_issuer
+            {
+                *cached = Some(discovered);
+            }
+        }
+        let discovery = state
+            .discovery
+            .read()
+            .await
+            .clone()
+            .context("OAuth discovery vanished unexpectedly")?;
+        if !super::metadata::issuer_matches(&authorization.issuer, &discovery.auth_server.issuer) {
+            return Ok(false);
+        }
+        let mut live = state.grant.write().await;
+        if live.is_some() {
+            return Ok(true);
+        }
+        *live = Some(Grant {
+            tokens: authorization.tokens,
+            client_id: authorization.client_id,
+            issuer: authorization.issuer,
+            grant_id: authorization.grant_id,
+            minted_at: None,
+        });
+        Ok(true)
+    }
+
+    /// Prepare a legacy live grant for refresh by giving its stored row a
+    /// stable identity before the refresh token can be spent. The store checks
+    /// both current tokens and the grant party, and the live recheck prevents a
+    /// concurrent sign-in from being relabeled. `Ok(false)` tells the caller to
+    /// re-evaluate the live grant instead of starting a legacy refresh. If the
+    /// stored row already has another identity, the stored grant is reloaded and
+    /// installed instead of relabeling the old live tokens.
+    async fn prepare_legacy_grant_for_refresh(
+        store: &McpTokenStore,
+        state: &Arc<ServerState>,
+    ) -> Result<bool> {
+        let snapshot = {
+            let grant = state.grant.read().await;
+            let Some(grant) = grant.as_ref() else {
+                return Ok(false);
+            };
+            if grant.grant_id.is_some() {
+                return Ok(true);
+            }
+            grant.clone()
+        };
+        let grant_id = match store
+            .adopt_legacy_grant_id_for_key(
+                &state.key,
+                &snapshot.client_id,
+                &snapshot.issuer,
+                &snapshot.tokens.access_token,
+                snapshot.tokens.refresh_token.as_deref(),
+            )
+            .await?
+        {
+            Some(grant_id) => grant_id,
+            None => {
+                // Another writer may already have given the row an identity,
+                // or may have replaced the legacy grant. Reload and use that
+                // stored grant instead of relabeling the old live tokens.
+                let stored = store.load_authorization_for_key(&state.key).await?;
+                let Some(stored) = stored else {
+                    return Ok(false);
+                };
+                if stored.client_id != snapshot.client_id
+                    || !super::metadata::issuer_matches(&stored.issuer, &snapshot.issuer)
+                {
+                    return Ok(false);
+                }
+                let Some(stored_id) = stored.grant_id.clone() else {
+                    return Ok(false);
+                };
+                let mut live = state.grant.write().await;
+                let Some(current) = live.as_mut() else {
+                    return Ok(false);
+                };
+                if current.tokens.access_token != snapshot.tokens.access_token
+                    || current.tokens.refresh_token != snapshot.tokens.refresh_token
+                    || current.client_id != snapshot.client_id
+                    || !super::metadata::issuer_matches(&current.issuer, &snapshot.issuer)
+                {
+                    return Ok(false);
+                }
+                *current = Grant {
+                    tokens: stored.tokens,
+                    client_id: stored.client_id,
+                    issuer: stored.issuer,
+                    grant_id: Some(stored_id),
+                    minted_at: None,
+                };
+                return Ok(true);
+            }
+        };
+        let mut live = state.grant.write().await;
+        let Some(current) = live.as_mut() else {
+            return Ok(false);
+        };
+        if current.tokens.access_token != snapshot.tokens.access_token
+            || current.tokens.refresh_token != snapshot.tokens.refresh_token
+            || current.client_id != snapshot.client_id
+            || !super::metadata::issuer_matches(&current.issuer, &snapshot.issuer)
+        {
+            return Ok(false);
+        }
+        match current.grant_id.as_deref() {
+            None => {
+                current.grant_id = Some(grant_id);
+                Ok(true)
+            }
+            Some(existing) if existing == grant_id.as_str() => Ok(true),
+            Some(_) => Ok(false),
+        }
     }
 
     /// Commit a successful refresh exactly one way (shared by the forced
@@ -1601,7 +1796,7 @@ impl McpOAuthManager {
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_attrs(::serde_json::json!({
                         "mcp_oauth": "live-grant-superseded",
-                        "resource": state.canonical.resource(),
+                        "resource": state.key.canonical.resource(),
                     })),
                 "MCP OAuth refreshed a grant whose live slot a newer sign-in or \
                  rotation had already taken; keeping that grant and using its bearer"
@@ -1635,8 +1830,8 @@ impl McpOAuthManager {
         });
         drop(live);
         match store
-            .save_refreshed_tokens(
-                &state.canonical,
+            .save_refreshed_tokens_for_key(
+                &state.key,
                 store_copy,
                 &minted_by_client_id,
                 &minted_by_issuer,
@@ -1656,7 +1851,7 @@ impl McpOAuthManager {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_attrs(::serde_json::json!({
                             "mcp_oauth": "store-rotate-foreign",
-                            "resource": state.canonical.resource(),
+                            "resource": state.key.canonical.resource(),
                         })),
                     "MCP OAuth rotated the live grant but the stored profile now belongs to \
                      a different sign-in; leaving that profile untouched"
@@ -1670,7 +1865,7 @@ impl McpOAuthManager {
                         .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                         .with_attrs(::serde_json::json!({
                             "mcp_oauth": "store-rotate",
-                            "resource": state.canonical.resource(),
+                            "resource": state.key.canonical.resource(),
                         })),
                     &format!(
                         "MCP OAuth refreshed the live grant but could not persist it; \
@@ -1698,7 +1893,7 @@ impl McpOAuthManager {
         let store = self.store.clone();
         let decided: Option<(String, String, OAuthDiscovery)> = self
             .refresh
-            .run_exclusive(state.canonical.resource(), async {
+            .run_exclusive(state.key.state_key(), async {
                 // Double check: a concurrent refresh may already have fixed
                 // the expiry we observed outside the lock. Capture under
                 // one read guard; the dead-grant clear below must wait
@@ -1794,7 +1989,7 @@ impl McpOAuthManager {
                             )
                             .with_attrs(::serde_json::json!({
                                 "mcp_oauth": "dead-grant",
-                                "resource": state.canonical.resource(),
+                                "resource": state.key.canonical.resource(),
                                 "stored_removal": removal.attr(),
                             })),
                             format!(
@@ -1823,7 +2018,7 @@ impl McpOAuthManager {
         // the exchange fails the still-live grant 401s and the forced
         // path reacts with full information.
         let exchange_deadline = state.deadline_wall();
-        let resource = state.canonical.resource().to_string();
+        let resource = state.key.state_key().to_string();
         let refresh = self.refresh.clone();
         let state_for_exchange = Arc::clone(&state);
         let token_client = state
@@ -1833,6 +2028,26 @@ impl McpOAuthManager {
             .await?;
         let handle = zeroclaw_spawn::spawn!(refresh.run_exclusive(&resource, async move {
             let state = state_for_exchange;
+            match McpOAuthManager::prepare_legacy_grant_for_refresh(&store, &state).await {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(err) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Retry)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "mcp_oauth": "proactive-legacy-identity",
+                                "resource": state.key.canonical.resource(),
+                            })),
+                        &format!(
+                            "MCP OAuth could not prepare a legacy grant for proactive refresh; \
+                             using the current token: {err:#}"
+                        )
+                    );
+                    return None;
+                }
+            }
             // Triple check under the lock: the section between the
             // decision and this point is exactly where a concurrent
             // refresh lands; adopt its result instead of redeeming a
@@ -1865,7 +2080,7 @@ impl McpOAuthManager {
             match refresh_tokens(
                 &token_client,
                 &discovery.auth_server,
-                &state.canonical,
+                &state.key.canonical,
                 &client_id,
                 &refresh_token,
             )
@@ -1939,7 +2154,7 @@ impl McpOAuthManager {
                             )
                             .with_attrs(::serde_json::json!({
                                 "mcp_oauth": "proactive-refresh-terminal",
-                                "resource": state.canonical.resource(),
+                                "resource": state.key.canonical.resource(),
                                 "token_error": rejected_grant
                                     .and_then(|e| e.code.as_deref())
                                     .unwrap_or("token_error"),
@@ -1949,7 +2164,7 @@ impl McpOAuthManager {
                                 "MCP OAuth proactive refresh was rejected for {}; \
                                  retiring the spent grant so the sign-in runs in the \
                                  sign-in window, {}",
-                                state.canonical.resource(),
+                                state.key.canonical.resource(),
                                 removal.sentence()
                             )
                         );
@@ -1963,7 +2178,7 @@ impl McpOAuthManager {
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Retry)
                             .with_attrs(::serde_json::json!({
                                 "mcp_oauth": "proactive-refresh",
-                                "resource": state.canonical.resource(),
+                                "resource": state.key.canonical.resource(),
                             })),
                         &format!(
                             "MCP OAuth proactive refresh failed; using current token: {err:#}"
@@ -1986,7 +2201,7 @@ impl McpOAuthManager {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Retry)
                         .with_attrs(::serde_json::json!({
                             "mcp_oauth": "proactive-task",
-                            "resource": state.canonical.resource(),
+                            "resource": state.key.canonical.resource(),
                         })),
                     &format!(
                         "MCP OAuth proactive refresh task did not complete; using current \
@@ -2076,7 +2291,7 @@ impl McpOAuthManager {
 
         let authorize_url = build_authorization_url(
             &discovery,
-            &state.canonical,
+            &state.key.canonical,
             &client_id,
             &redirect_uri,
             &pkce,
@@ -2095,7 +2310,7 @@ impl McpOAuthManager {
                 ::serde_json::json!({
                     "mcp_oauth": "browser-flow",
                     "mcp_server": &policy.config.name,
-                    "resource": state.canonical.resource(),
+                    "resource": state.key.canonical.resource(),
                     // The full URL embeds the ephemeral state + PKCE
                     // challenge: enough for a log reader to resume or replay
                     // the flow, so the structured attrs name only the origin
@@ -2103,7 +2318,7 @@ impl McpOAuthManager {
                     // authorization service). The operator gets the complete
                     // URL on stderr above, and this DEBUG message carries it
                     // for diagnostics runs.
-                    "authorize_origin": super::policy::origin_key(&discovery.auth_server.authorization_endpoint).unwrap_or_else(|_| state.canonical.origin_prefix()).as_str(),
+                    "authorize_origin": super::policy::origin_key(&discovery.auth_server.authorization_endpoint).unwrap_or_else(|_| state.key.canonical.origin_prefix()).as_str(),
                 })
             ),
             &format!(
@@ -2173,7 +2388,7 @@ impl McpOAuthManager {
                         return std::future::pending::<Result<String>>().await;
                     }
                     let (tx, rx) = mpsc::channel(8);
-                    _paste_guard = Some(super::paste::spawn_stdin_reader(tx));
+                    _paste_guard = Some(super::paste::spawn_stdin_reader(tx)?);
                     tty_rx = Some(rx);
                 }
                 loop {
@@ -2185,7 +2400,7 @@ impl McpOAuthManager {
                     } else if let Some(rx) = tty_rx.as_mut() {
                         match rx.recv().await {
                             Some(super::paste::PasteEvent::Line(line)) => line,
-                            #[cfg(unix)]
+                            #[cfg(any(unix, windows))]
                             Some(super::paste::PasteEvent::Interrupted) => {
                                 bail!("MCP OAuth sign-in interrupted");
                             }
@@ -2245,7 +2460,7 @@ impl McpOAuthManager {
         let tokens = exchange_code(
             &token_client,
             &discovery.auth_server,
-            &state.canonical,
+            &state.key.canonical,
             &client_id,
             &redirect_uri,
             &code,
@@ -2256,8 +2471,8 @@ impl McpOAuthManager {
 
         let grant_id = self
             .store
-            .save_authorization_with_id(
-                &state.canonical,
+            .save_authorization_for_key_with_id(
+                &state.key,
                 &client_id,
                 &discovery.auth_server.issuer,
                 tokens.clone(),
@@ -2388,7 +2603,9 @@ mod tests {
     use tempfile::TempDir;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-    use zeroclaw_providers::auth::profiles::TokenSet;
+    use zeroclaw_providers::auth::profiles::{AuthProfilesStore, TokenSet, profile_id};
+
+    use crate::mcp_oauth::store::META_GRANT_ID;
 
     /// `minted_at` for a grant minted before the tested decision: outside
     /// the fresh-grace window, so the plain skew rule applies to it.
@@ -3065,6 +3282,351 @@ mod tests {
             state.policy().config.oauth_client_id.as_deref(),
             Some("two"),
             "edited config refreshes the snapshot in place"
+        );
+    }
+
+    #[tokio::test]
+    async fn account_slots_isolate_live_grants_and_admin_operations() {
+        let stub = stub(None, vec![]).await;
+        let manager = manager_with(&stub, Arc::new(NeverLaunch));
+        let canonical = CanonicalResource::from_configured(
+            &Url::parse(stub.store.url.as_deref().expect("url")).expect("url"),
+        )
+        .expect("canonical");
+        let issuer = Url::parse(&stub.as_.uri()).expect("issuer");
+        let home_key = GrantKey::new(canonical.clone(), Some("home".to_string()));
+        let work_key = GrantKey::new(canonical, Some("work".to_string()));
+        let make_tokens = |access: &str| TokenSet {
+            dpop_private_key_pkcs8: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            access_token: access.to_string(),
+            refresh_token: Some(format!("refresh-{access}")),
+            id_token: None,
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            token_type: Some("Bearer".to_string()),
+            scope: Some("mcp:tools".to_string()),
+        };
+        manager
+            .store
+            .save_authorization_for_key(&home_key, "cid", &issuer, make_tokens("at-home"))
+            .await
+            .expect("seed home");
+        manager
+            .store
+            .save_authorization_for_key(&work_key, "cid", &issuer, make_tokens("at-work"))
+            .await
+            .expect("seed work");
+
+        let mut home_config = stub.store.clone();
+        home_config.name = "silpo_home".to_string();
+        home_config.oauth_account = Some("home".to_string());
+        home_config.oauth_client_id = Some("cid".to_string());
+        let mut work_config = home_config.clone();
+        work_config.name = "silpo_work".to_string();
+        work_config.oauth_account = Some("work".to_string());
+
+        let home_state = manager.state_for(&home_config).expect("home state");
+        let work_state = manager.state_for(&work_config).expect("work state");
+        assert!(
+            !Arc::ptr_eq(&home_state, &work_state),
+            "different accounts must not share live state"
+        );
+        let alias_config = McpServerConfig {
+            name: "silpo_home_alias".to_string(),
+            ..home_config.clone()
+        };
+        assert!(
+            Arc::ptr_eq(
+                &home_state,
+                &manager.state_for(&alias_config).expect("alias state")
+            ),
+            "same resource and account retain the shared state"
+        );
+
+        assert_eq!(
+            manager
+                .bearer_for(&home_config, None, false)
+                .await
+                .expect("home bearer"),
+            "Bearer at-home"
+        );
+        assert_eq!(
+            manager
+                .bearer_for(&work_config, None, false)
+                .await
+                .expect("work bearer"),
+            "Bearer at-work"
+        );
+        let work_summary = manager
+            .stored_grant_summary(&work_config)
+            .await
+            .expect("work summary")
+            .expect("stored work grant");
+        assert_eq!(work_summary.client_id, "cid");
+        assert_eq!(work_summary.scope.as_deref(), Some("mcp:tools"));
+
+        assert!(manager.signout(&home_config).await.expect("sign out home"));
+        assert!(
+            manager
+                .stored_grant_summary(&home_config)
+                .await
+                .expect("home summary after signout")
+                .is_none()
+        );
+        assert!(
+            manager
+                .stored_grant_summary(&work_config)
+                .await
+                .expect("work summary after home signout")
+                .is_some(),
+            "home signout must not remove work's stored grant"
+        );
+        let work_stored = manager
+            .store
+            .load_authorization_for_key(&work_key)
+            .await
+            .expect("load work after home signout")
+            .expect("work grant after home signout");
+        assert_eq!(work_stored.tokens.access_token, "at-work");
+        assert_eq!(
+            work_stored.tokens.refresh_token.as_deref(),
+            Some("refresh-at-work")
+        );
+        assert_eq!(
+            manager
+                .bearer_for(&work_config, None, false)
+                .await
+                .expect("work bearer after home signout"),
+            "Bearer at-work"
+        );
+    }
+
+    #[tokio::test]
+    async fn account_slots_refresh_only_the_matching_grant() {
+        let stub = stub(
+            None,
+            vec![
+                (
+                    200,
+                    serde_json::json!({
+                        "access_token": "at-home-2",
+                        "refresh_token": "refresh-home-2",
+                        "expires_in": 3600,
+                        "token_type": "Bearer"
+                    }),
+                ),
+                (
+                    200,
+                    serde_json::json!({
+                        "access_token": "at-work-2",
+                        "refresh_token": "refresh-work-2",
+                        "expires_in": 3600,
+                        "token_type": "Bearer"
+                    }),
+                ),
+            ],
+        )
+        .await;
+        let manager = manager_with(&stub, Arc::new(NeverLaunch));
+        let canonical = CanonicalResource::from_configured(
+            &Url::parse(stub.store.url.as_deref().expect("url")).expect("url"),
+        )
+        .expect("canonical");
+        let issuer = Url::parse(&stub.as_.uri()).expect("issuer");
+        let home_key = GrantKey::new(canonical.clone(), Some("home".to_string()));
+        let work_key = GrantKey::new(canonical, Some("work".to_string()));
+        let make_expired = |access: &str| TokenSet {
+            dpop_private_key_pkcs8: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            access_token: access.to_string(),
+            refresh_token: Some(format!("refresh-{access}")),
+            id_token: None,
+            expires_at: Some(chrono::Utc::now() - chrono::Duration::minutes(1)),
+            token_type: Some("Bearer".to_string()),
+            scope: Some("mcp:tools".to_string()),
+        };
+        manager
+            .store
+            .save_authorization_for_key(&home_key, "cid", &issuer, make_expired("home"))
+            .await
+            .expect("seed home");
+        manager
+            .store
+            .save_authorization_for_key(&work_key, "cid", &issuer, make_expired("work"))
+            .await
+            .expect("seed work");
+
+        let mut home_config = stub.store.clone();
+        home_config.name = "silpo_home".to_string();
+        home_config.oauth_account = Some("home".to_string());
+        home_config.oauth_client_id = Some("cid".to_string());
+        let mut work_config = home_config.clone();
+        work_config.name = "silpo_work".to_string();
+        work_config.oauth_account = Some("work".to_string());
+
+        assert_eq!(
+            manager
+                .bearer_for(&home_config, None, false)
+                .await
+                .expect("refresh home"),
+            "Bearer at-home-2"
+        );
+        assert_eq!(
+            manager
+                .bearer_for(&work_config, None, false)
+                .await
+                .expect("refresh work"),
+            "Bearer at-work-2"
+        );
+        assert_eq!(
+            manager
+                .store
+                .load_authorization_for_key(&home_key)
+                .await
+                .expect("load refreshed home")
+                .expect("home grant")
+                .tokens
+                .access_token,
+            "at-home-2"
+        );
+        assert_eq!(
+            manager
+                .store
+                .load_authorization_for_key(&work_key)
+                .await
+                .expect("load refreshed work")
+                .expect("work grant")
+                .tokens
+                .access_token,
+            "at-work-2"
+        );
+        let requests = stub.as_.received_requests().await.expect("received");
+        let token_bodies: Vec<String> = requests
+            .iter()
+            .filter(|request| request.url.path() == "/token")
+            .map(|request| String::from_utf8(request.body.clone()).expect("utf8"))
+            .collect();
+        assert_eq!(token_bodies.len(), 2, "one refresh per account");
+        let parse_form = |body: &str| -> Vec<(String, String)> {
+            url::form_urlencoded::parse(body.as_bytes())
+                .into_owned()
+                .collect()
+        };
+        let home_form = parse_form(&token_bodies[0]);
+        let work_form = parse_form(&token_bodies[1]);
+        let expected_resource = home_key.canonical().resource();
+        for (form, expected_refresh) in [(&home_form, "refresh-home"), (&work_form, "refresh-work")]
+        {
+            let refresh_values: Vec<&str> = form
+                .iter()
+                .filter(|(key, _)| key == "refresh_token")
+                .map(|(_, value)| value.as_str())
+                .collect();
+            let resource_values: Vec<&str> = form
+                .iter()
+                .filter(|(key, _)| key == "resource")
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(
+                refresh_values,
+                vec![expected_refresh],
+                "refresh_token must occur exactly once with the expected value"
+            );
+            assert_eq!(
+                resource_values,
+                vec![expected_resource],
+                "resource must occur exactly once with the expected value"
+            );
+            assert!(
+                !form
+                    .iter()
+                    .any(|(key, _)| key == "account" || key == "oauth_account")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn account_slots_issuer_drift_adopts_only_matching_signin() {
+        let stub = stub(None, vec![]).await;
+        let manager = manager_with(&stub, Arc::new(NeverLaunch));
+        let canonical = CanonicalResource::from_configured(
+            &Url::parse(stub.store.url.as_deref().expect("url")).expect("url"),
+        )
+        .expect("canonical");
+        let issuer = Url::parse(&stub.as_.uri()).expect("issuer");
+        let old_issuer = Url::parse("https://old-issuer.example").expect("old issuer");
+        let home_key = GrantKey::new(canonical.clone(), Some("home".to_string()));
+        let work_key = GrantKey::new(canonical, Some("work".to_string()));
+        let make_tokens = |access: &str| TokenSet {
+            dpop_private_key_pkcs8: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            access_token: access.to_string(),
+            refresh_token: Some(format!("refresh-{access}")),
+            id_token: None,
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            token_type: Some("Bearer".to_string()),
+            scope: Some("mcp:tools".to_string()),
+        };
+        manager
+            .store
+            .save_authorization_for_key(&home_key, "cid", &issuer, make_tokens("at-home-new"))
+            .await
+            .expect("seed replacement home");
+        manager
+            .store
+            .save_authorization_for_key(&work_key, "cid", &issuer, make_tokens("at-work"))
+            .await
+            .expect("seed work");
+
+        let mut home_config = stub.store.clone();
+        home_config.name = "silpo_home".to_string();
+        home_config.oauth_account = Some("home".to_string());
+        home_config.oauth_client_id = Some("cid".to_string());
+        let home_state = manager.state_for(&home_config).expect("home state");
+        *home_state.grant.write().await = Some(Grant {
+            tokens: make_tokens("at-home-old"),
+            client_id: "cid".to_string(),
+            issuer: old_issuer,
+            grant_id: None,
+            minted_at: aged_mint(),
+        });
+
+        manager.ready(&home_state, None).await.expect("ready");
+        assert_eq!(
+            home_state
+                .grant
+                .read()
+                .await
+                .as_ref()
+                .expect("adopted home grant")
+                .tokens
+                .access_token,
+            "at-home-new"
+        );
+        assert_eq!(
+            manager
+                .store
+                .load_authorization_for_key(&home_key)
+                .await
+                .expect("load home")
+                .expect("home grant")
+                .tokens
+                .access_token,
+            "at-home-new"
+        );
+        assert_eq!(
+            manager
+                .store
+                .load_authorization_for_key(&work_key)
+                .await
+                .expect("load work")
+                .expect("work grant")
+                .tokens
+                .access_token,
+            "at-work"
         );
     }
 
@@ -4182,6 +4744,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_refresh_repairs_stale_disk_after_identity_adoption() {
+        let stub = stub(None, vec![]).await;
+        let manager = manager_with(&stub, Arc::new(NeverLaunch));
+        let canonical = CanonicalResource::from_configured(
+            &Url::parse(stub.store.url.as_deref().expect("url")).expect("canonical"),
+        )
+        .expect("canonical");
+        let issuer = Url::parse(&stub.as_.uri()).expect("issuer");
+        let make_tokens = |access: &str| TokenSet {
+            dpop_private_key_pkcs8: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            access_token: access.to_string(),
+            refresh_token: Some(format!("rt-{access}")),
+            id_token: None,
+            expires_at: None,
+            token_type: Some("Bearer".to_string()),
+            scope: None,
+        };
+        let key = GrantKey::new(canonical.clone(), None);
+        manager
+            .store
+            .save_authorization(&canonical, "cid", &issuer, make_tokens("at-old"))
+            .await
+            .expect("seed legacy grant");
+        let profiles = AuthProfilesStore::new(stub.tmp.path(), true);
+        profiles
+            .update_profile(&profile_id("mcp", key.profile_name()), |profile| {
+                profile.metadata.remove(META_GRANT_ID);
+                Ok(())
+            })
+            .await
+            .expect("make a pre-grant-id row");
+
+        let state = manager.state_for(&stub.store).expect("state");
+        *state.grant.write().await = Some(Grant {
+            tokens: make_tokens("at-old"),
+            client_id: "cid".to_string(),
+            issuer: issuer.clone(),
+            grant_id: None,
+            minted_at: aged_mint(),
+        });
+        assert!(
+            McpOAuthManager::prepare_legacy_grant_for_refresh(&manager.store, &state)
+                .await
+                .expect("adopt legacy identity"),
+            "the legacy row must be prepared before refresh"
+        );
+        let grant_id = state
+            .grant
+            .read()
+            .await
+            .as_ref()
+            .and_then(|grant| grant.grant_id.clone())
+            .expect("stable grant id");
+        let stored = manager
+            .store
+            .load_authorization(&canonical)
+            .await
+            .expect("load adopted grant")
+            .expect("adopted grant present");
+        assert_eq!(stored.grant_id.as_deref(), Some(grant_id.as_str()));
+
+        // Model the state left by a failed first disk write: the live grant
+        // rotated, while disk still has the original tokens and the same id.
+        *state.grant.write().await = Some(Grant {
+            tokens: make_tokens("at-new"),
+            client_id: "cid".to_string(),
+            issuer: issuer.clone(),
+            grant_id: Some(grant_id.clone()),
+            minted_at: aged_mint(),
+        });
+        let access = McpOAuthManager::commit_refreshed_tokens(
+            &manager.store,
+            &state,
+            make_tokens("at-next"),
+            "cid".to_string(),
+            issuer.clone(),
+            Some(grant_id),
+            "at-new",
+        )
+        .await;
+        assert_eq!(access, "at-next");
+        let stored = manager
+            .store
+            .load_authorization(&canonical)
+            .await
+            .expect("load repaired grant")
+            .expect("repaired grant present");
+        assert_eq!(stored.tokens.access_token, "at-next");
+        assert_eq!(stored.tokens.refresh_token.as_deref(), Some("rt-at-next"));
+
+        // If another writer already persisted an id while the live view was
+        // stale, preparation reloads that stored grant instead of replacing its
+        // identity with a pending one.
+        *state.grant.write().await = Some(Grant {
+            tokens: make_tokens("at-next"),
+            client_id: "cid".to_string(),
+            issuer,
+            grant_id: None,
+            minted_at: aged_mint(),
+        });
+        assert!(
+            McpOAuthManager::prepare_legacy_grant_for_refresh(&manager.store, &state)
+                .await
+                .expect("existing identity verdict")
+        );
+        manager
+            .ready(&state, None)
+            .await
+            .expect("reload stored grant");
+        let reloaded_id = state
+            .grant
+            .read()
+            .await
+            .as_ref()
+            .and_then(|grant| grant.grant_id.clone())
+            .expect("reloaded grant id");
+        assert_eq!(Some(reloaded_id.as_str()), stored.grant_id.as_deref());
+    }
+
+    #[tokio::test]
     async fn refresh_commit_does_not_overwrite_a_replacement_with_the_same_client_and_issuer() {
         let stub = stub(None, vec![]).await;
         let manager = manager_with(&stub, Arc::new(NeverLaunch));
@@ -4325,6 +5009,149 @@ mod tests {
         assert!(err.to_string().contains("interactive"), "got: {err}");
         // And the error carries the server name for actionability.
         assert!(err.to_string().contains("mgr-test"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn forced_legacy_refresh_adopts_a_replacement_after_401() {
+        let stub = stub(None, vec![]).await;
+        let manager = manager_with(&stub, Arc::new(NeverLaunch));
+        let canonical = CanonicalResource::from_configured(
+            &Url::parse(stub.store.url.as_deref().expect("url")).expect("canonical"),
+        )
+        .expect("canonical");
+        let issuer = Url::parse(&stub.as_.uri()).expect("issuer");
+        let make_tokens = |access: &str| TokenSet {
+            dpop_private_key_pkcs8: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            access_token: access.to_string(),
+            refresh_token: Some(format!("rt-{access}")),
+            id_token: None,
+            expires_at: None,
+            token_type: Some("Bearer".to_string()),
+            scope: None,
+        };
+        let state = manager.state_for(&stub.store).expect("state");
+        *state.grant.write().await = Some(Grant {
+            tokens: make_tokens("at-old"),
+            client_id: "old-cid".to_string(),
+            issuer: issuer.clone(),
+            grant_id: None,
+            minted_at: aged_mint(),
+        });
+        manager
+            .store
+            .save_authorization_with_id(&canonical, "new-cid", &issuer, make_tokens("at-new"))
+            .await
+            .expect("seed replacement sign-in");
+
+        let bearer = manager
+            .on_unauthorized(&stub.store, None, "at-old", false)
+            .await
+            .expect("replacement bearer");
+        assert_eq!(bearer, "Bearer at-new");
+        let live = state
+            .grant
+            .read()
+            .await
+            .as_ref()
+            .map(|grant| (grant.tokens.access_token.clone(), grant.client_id.clone()))
+            .expect("live replacement");
+        assert_eq!(live, ("at-new".to_string(), "new-cid".to_string()));
+        let requests = stub.as_.received_requests().await.expect("requests");
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.url.path() == "/token"),
+            "the replacement must be used without another refresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn forced_legacy_reload_refreshes_discovery_before_adopting_replacement() {
+        let stub = stub(None, vec![]).await;
+        let manager = manager_with(&stub, Arc::new(NeverLaunch));
+        let state = manager.state_for(&stub.store).expect("state");
+        manager.ready(&state, None).await.expect("warm discovery");
+        let issuer_a = Url::parse("https://issuer-a.example").expect("issuer a");
+        let issuer_b = Url::parse(&stub.as_.uri()).expect("issuer b");
+        let mut cached_a = state
+            .discovery
+            .read()
+            .await
+            .clone()
+            .expect("warm discovery document");
+        cached_a.auth_server.issuer = issuer_a.clone();
+        cached_a.auth_server.token_endpoint =
+            Url::parse(&format!("{}/token", stub.as_.uri())).expect("cached token endpoint");
+        *state.discovery.write().await = Some(cached_a);
+
+        let make_tokens = |access: &str| TokenSet {
+            dpop_private_key_pkcs8: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            access_token: access.to_string(),
+            refresh_token: Some(format!("rt-{access}")),
+            id_token: None,
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            token_type: Some("Bearer".to_string()),
+            scope: None,
+        };
+        *state.grant.write().await = Some(Grant {
+            tokens: make_tokens("at-old"),
+            client_id: "old-cid".to_string(),
+            issuer: issuer_a,
+            grant_id: None,
+            minted_at: aged_mint(),
+        });
+        manager
+            .store
+            .save_authorization_with_id(
+                &state.key.canonical,
+                "new-cid",
+                &issuer_b,
+                make_tokens("at-new"),
+            )
+            .await
+            .expect("seed replacement at issuer B");
+
+        let bearer = manager
+            .on_unauthorized(&stub.store, None, "at-old", false)
+            .await
+            .expect("replacement after discovery refresh");
+        assert_eq!(bearer, "Bearer at-new");
+        let cached_issuer = state
+            .discovery
+            .read()
+            .await
+            .as_ref()
+            .map(|discovery| discovery.auth_server.issuer.clone())
+            .expect("refreshed discovery");
+        assert_eq!(cached_issuer, issuer_b);
+
+        // The next bearer lookup must not mistake the fresh grant for issuer
+        // drift and delete it from both memory and disk.
+        let bearer = manager
+            .bearer_for(&stub.store, None, false)
+            .await
+            .expect("replacement remains usable");
+        assert_eq!(bearer, "Bearer at-new");
+        assert!(
+            manager
+                .store
+                .load_authorization_for_key(&state.key)
+                .await
+                .expect("load replacement")
+                .is_some(),
+            "the fresh sign-in must survive the next ready pass"
+        );
+        let requests = stub.as_.received_requests().await.expect("requests");
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.url.path() == "/token"),
+            "adopting the replacement must not redeem another refresh token"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6606,7 +7433,7 @@ mod tests {
             };
             manager
                 .store
-                .save_authorization(&state.canonical, "cid", &issuer_a, tokens.clone())
+                .save_authorization_for_key(&state.key, "cid", &issuer_a, tokens.clone())
                 .await
                 .expect("seed the winning sign-in");
             *state.grant.write().await = Some(Grant {
@@ -6634,7 +7461,7 @@ mod tests {
             .map(|grant| grant.tokens.access_token.clone());
         let stored = manager
             .store
-            .load_authorization(&state.canonical)
+            .load_authorization_for_key(&state.key)
             .await
             .expect("load");
         let stored_token = stored
@@ -6755,7 +7582,7 @@ mod tests {
         manager
             .store
             .save_authorization(
-                &state.canonical,
+                &state.key.canonical,
                 "cid",
                 &Url::parse(&stub.as_.uri()).expect("issuer b"),
                 TokenSet {
@@ -6780,7 +7607,7 @@ mod tests {
         assert_eq!(bearer, "Bearer at-b");
         let stored = manager
             .store
-            .load_authorization(&state.canonical)
+            .load_authorization_for_key(&state.key)
             .await
             .expect("load")
             .expect("the newer sign-in must survive the drift verdict");
@@ -6843,7 +7670,7 @@ mod tests {
         );
         let stored = manager
             .store
-            .load_authorization(&state.canonical)
+            .load_authorization_for_key(&state.key)
             .await
             .expect("load")
             .expect("a profile this process never disproved must not be deleted");
