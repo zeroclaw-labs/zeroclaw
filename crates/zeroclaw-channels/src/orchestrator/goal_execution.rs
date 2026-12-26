@@ -1652,8 +1652,11 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                 matrix_goal_control_plane(self.context.as_ref(), &self.session_key.durable_id())
                     .context("Matrix Goal foreground control plane is unavailable")?;
             let host_prompt = if restriction.is_empty() {
-                Arc::clone(&self.context.system_prompt)
+                self.context
+                    .conversation_prompts
+                    .current(&history_key, &self.context.system_prompt)
             } else {
+                // Never reuse or replace the ordinary prompt with a restricted tool set.
                 Arc::new(super::render_restricted_goal_host_prompt(
                     &self.context,
                     &restriction,
@@ -12277,6 +12280,46 @@ mod tests {
             first.assert_offered(false, 1, false);
             first.assert_offered(false, 2, true);
             assert!(first.system().contains(H6_OBJECTIVE));
+        }
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_unrestricted_prompt_follows_conversation() {
+        let workspace = tempfile::tempdir().unwrap();
+        let memory = workspace.path().join("MEMORY.md");
+        let prompts = super::super::conversation_prompts::ConversationPrompts::new({
+            let memory = memory.clone();
+            move || std::fs::read_to_string(&memory).unwrap()
+        });
+        let key = "matrix_goal_policy_fixture";
+        let startup = Arc::new("daemon-start".to_owned());
+        std::fs::write(&memory, "before-reset").unwrap();
+        prompts.begin(key, &startup);
+        std::fs::write(&memory, "after-reset").unwrap();
+        for (reset, restricted, expected) in [
+            (false, false, "before-reset"),
+            (false, true, "before-reset"),
+            (true, false, "after-reset"),
+        ] {
+            if reset {
+                // The ordinary conversation boundary after /new.
+                prompts.begin(key, &startup);
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let excluded: &[&str] = if restricted { &["shell"] } else { &[] };
+            let mut fixture = matrix_h6_context(tmp.path(), true, &[], excluded);
+            Arc::get_mut(&mut fixture.context)
+                .unwrap()
+                .conversation_prompts = prompts.clone();
+            run_matrix_h6_goal(fixture.context).await.unwrap();
+            let requests = fixture.provider.requests.lock().unwrap();
+            if restricted {
+                requests[0].assert_offered(true, 0, false);
+                assert!(!requests[0].system().contains(expected));
+            } else {
+                assert!(requests[0].system().contains(expected));
+            }
+            assert_eq!(prompts.current(key, &startup).as_str(), expected);
         }
     }
 
