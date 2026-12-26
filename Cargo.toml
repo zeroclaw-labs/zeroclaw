@@ -29,6 +29,7 @@ members = [
   "crates/zeroclaw-tools",
   "crates/zeroclaw-sop-graph",
   "crates/zeroclaw-kernel",
+  "crates/zeroclaw-session-host",
   "crates/zeroclaw-runtime",
   "crates/zeroclaw-goal",
   "crates/zeroclaw-eval",
@@ -58,6 +59,7 @@ members = [
   "tests/fixtures/runtime-composition-consumer",
 ]
 exclude = ["vendor/crossterm-0.29.0", "vendor/xmpp-parsers-0.23.0"]
+
 resolver = "2"
 
 [workspace.package]
@@ -102,6 +104,7 @@ zeroclaw-tools = { path = "crates/zeroclaw-tools", version = "0.9.1" }
 zeroclaw-a2a = { path = "crates/zeroclaw-a2a", version = "0.9.1" }
 zeroclaw-sop-graph = { path = "crates/zeroclaw-sop-graph", version = "0.9.1", default-features = false }
 zeroclaw-kernel = { path = "crates/zeroclaw-kernel", version = "0.9.1", default-features = false }
+zeroclaw-session-host = { path = "crates/zeroclaw-session-host", version = "0.9.1" }
 zeroclaw-runtime = { path = "crates/zeroclaw-runtime", version = "0.9.1", default-features = false }
 zeroclaw-eval = { path = "crates/zeroclaw-eval", version = "0.9.1" }
 zeroclaw-plugins = { path = "crates/zeroclaw-plugins", version = "0.9.1" }
@@ -111,6 +114,7 @@ zeroclaw-hardware = { path = "crates/zeroclaw-hardware", version = "0.9.1" }
 zeroclaw-tool-call-parser = { path = "crates/zeroclaw-tool-call-parser", version = "0.9.1" }
 zeroclaw-macros = { path = "crates/zeroclaw-macros", version = "0.9.1" }
 zerocode = { path = "apps/zerocode", version = "0.9.1" }
+
 directories = "6.0"
 sys-locale = "0.3"
 hmac = "0.12"
@@ -173,6 +177,7 @@ zeroclaw-memory.workspace = true
 zeroclaw-channels = { workspace = true, optional = true }
 zeroclaw-tools = { workspace = true, optional = true }
 zeroclaw-runtime = { workspace = true, optional = true }
+zeroclaw-session-host = { workspace = true, optional = true }
 zeroclaw-tls = { workspace = true }
 zeroclaw-eval = { workspace = true, optional = true }
 zeroclaw-plugins = { workspace = true, optional = true }
@@ -388,7 +393,7 @@ default = [
 # or individual `channel-*` features.
 agent-runtime = [
     "dep:zeroclaw-i18n", "dep:similar", "dep:zeroize",
-    "dep:zeroclaw-runtime", "dep:zeroclaw-eval", "dep:zeroclaw-channels", "dep:zeroclaw-tools",
+    "dep:zeroclaw-runtime", "dep:zeroclaw-session-host", "dep:zeroclaw-eval", "dep:zeroclaw-channels", "dep:zeroclaw-tools",
     "dep:rusqlite",
     "dep:which",
     "dep:shell-words",

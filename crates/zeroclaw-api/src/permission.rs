@@ -293,9 +293,9 @@ pub struct TrustedConfirmation {
     pub trusted_route: RouteId,
     /// Canonical principal of the approver, when known.
     pub approver_identity: Option<PrincipalId>,
-    /// Originating session key bound to the request so a confirmation from one
+    /// Originating session ID bound to the request so a confirmation from one
     /// session can never satisfy another.
-    pub session_key: String,
+    pub session_id: String,
 }
 
 impl TrustedConfirmation {
@@ -309,7 +309,7 @@ impl TrustedConfirmation {
         approver_kind: ApproverKind,
         trusted_route: RouteId,
         approver_identity: Option<PrincipalId>,
-        session_key: impl Into<String>,
+        session_id: impl Into<String>,
     ) -> Self {
         Self {
             confirmation_id: confirmation_id.into(),
@@ -319,7 +319,7 @@ impl TrustedConfirmation {
             approver_kind,
             trusted_route,
             approver_identity,
-            session_key: session_key.into(),
+            session_id: session_id.into(),
         }
     }
 }

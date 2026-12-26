@@ -4537,6 +4537,7 @@ mod tests {
             in_reply_to: None,
             merged_in_reply_to: Vec::new(),
             references: Vec::new(),
+            locations: Vec::new(),
             suppress_voice: false,
             force_voice: false,
             inline_attachments: true,

@@ -36,6 +36,45 @@ pub enum MediaKind {
     Unknown,
 }
 
+/// The structured attachment reference carried by a chat message or a
+/// session-history projection. Providers and channels may render it into a
+/// native media part or a textual marker at their boundary; the core never
+/// reconstructs this value by parsing message text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentReference {
+    pub target: String,
+    pub kind: AttachmentKind,
+}
+
+/// A native geographic pin supplied by a delivery tool, never inferred from
+/// message text.  It remains a structured channel/API field; it is unrelated
+/// to the provider-facing attachment marker compatibility removed by the
+/// session stack.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocationAttachment {
+    pub lat: f64,
+    pub lng: f64,
+    pub name: Option<String>,
+    pub address: Option<String>,
+}
+
+impl LocationAttachment {
+    pub fn is_valid(&self) -> bool {
+        (-90.0..=90.0).contains(&self.lat) && (-180.0..=180.0).contains(&self.lng)
+    }
+}
+
+/// The provider-facing kind of a structured attachment reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentKind {
+    Image,
+    Audio,
+    Video,
+    Document,
+}
+
 /// The disposition a receiving channel chose when it rendered an attachment's
 /// marker into the message text.
 ///
@@ -88,6 +127,46 @@ pub struct RenderedMarker {
     pub target: String,
     /// The disposition the channel chose when it rendered the marker.
     pub kind: MarkerKind,
+}
+
+impl From<&RenderedMarker> for AttachmentReference {
+    fn from(marker: &RenderedMarker) -> Self {
+        Self {
+            target: marker.target.clone(),
+            kind: match marker.kind {
+                MarkerKind::Image => AttachmentKind::Image,
+                MarkerKind::Audio => AttachmentKind::Audio,
+                MarkerKind::Video => AttachmentKind::Video,
+                MarkerKind::Document => AttachmentKind::Document,
+            },
+        }
+    }
+}
+
+impl From<RenderedMarker> for AttachmentReference {
+    fn from(marker: RenderedMarker) -> Self {
+        Self::from(&marker)
+    }
+}
+
+impl From<&AttachmentReference> for RenderedMarker {
+    fn from(reference: &AttachmentReference) -> Self {
+        Self {
+            target: reference.target.clone(),
+            kind: match reference.kind {
+                AttachmentKind::Image => MarkerKind::Image,
+                AttachmentKind::Audio => MarkerKind::Audio,
+                AttachmentKind::Video => MarkerKind::Video,
+                AttachmentKind::Document => MarkerKind::Document,
+            },
+        }
+    }
+}
+
+impl From<AttachmentReference> for RenderedMarker {
+    fn from(reference: AttachmentReference) -> Self {
+        Self::from(&reference)
+    }
 }
 
 /// Identify an MP4 container header. This does not validate codecs or playback.

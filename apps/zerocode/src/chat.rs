@@ -2042,12 +2042,10 @@ impl Chat {
             return;
         };
         for entry in list.sessions {
-            // Gateway rows can have the same stripped ID as an RPC chat.
             if entry.channel_id.is_none()
-                && entry.session_key.strip_prefix("rpc_") == Some(entry.session_id.as_str())
                 && let Some(state) = self.state_for_session_mut(&entry.session_id)
             {
-                state.session_name = entry.name;
+                state.session_name = entry.title;
             }
         }
     }
@@ -5739,8 +5737,8 @@ impl Chat {
         // The active state is borrowed throughout the request. Only publish
         // the confirmed name for this exact session.
         match rpc.session_rename(&state.session_id, name).await {
-            Ok(reply) if reply.session_id == state.session_id && reply.name == name => {
-                state.session_name = Some(reply.name);
+            Ok(reply) if reply.session_id == state.session_id && reply.title == name => {
+                state.session_name = Some(reply.title);
                 state.mark_dirty_full();
                 state.set_info_notice(crate::i18n::t("zc-chat-rename-done"));
             }
@@ -5750,10 +5748,9 @@ impl Chat {
 
     /// The persisted sessions this pane may load, from the pane's own store.
     ///
-    /// ACP and Chat live in separate stores and must not cross-pick:
-    ///  • Chat → unified session_backend (filter out channel-backed
-    ///    sessions; those are owned by the channels pane).
-    ///  • ACP  → dedicated acp-sessions.db, listed by a separate RPC.
+    /// Both panes read the canonical session catalog. Chat filters out
+    /// channel-owned sessions, while ACP keeps its compatibility list method
+    /// but uses the same backend and session identities.
     async fn list_pane_sessions(
         rpc: &RpcClient,
         pane_kind: PaneKind,
@@ -5822,7 +5819,7 @@ impl Chat {
     /// focused session stays live in `background` (no `session/close`).
     async fn switch_to_session_entry(&mut self, entry: crate::client::SessionEntry) {
         let new_sid = entry.session_id;
-        let new_name = entry.name;
+        let new_name = entry.title;
 
         // Dismiss the overlay on the currently focused state first.
         let (active_sid, fallback_alias) = match &mut self.phase {
@@ -10335,7 +10332,7 @@ fn render_session_list_overlay(
     let items: Vec<ListItem> = sessions
         .iter()
         .map(|s| {
-            let name = s.name.as_deref().unwrap_or(&s.session_id);
+            let name = s.title.as_deref().unwrap_or(&s.session_id);
             let agent = s.agent_alias.as_deref().unwrap_or("?");
             let label = format!("{name}  ({agent}, {} msgs)", s.message_count);
             ListItem::new(Span::styled(label, theme::body_style()))
@@ -21080,13 +21077,12 @@ mod tests {
 
         chat.switch_to_session_entry(crate::client::SessionEntry {
             session_id: "sess-b".to_string(),
-            session_key: "sess-b".to_string(),
             created_at: "2026-09-06T00:00:00Z".to_string(),
             last_activity: "2026-09-06T00:00:00Z".to_string(),
             message_count: 0,
             agent_alias: Some("beta".to_string()),
             channel_id: None,
-            name: None,
+            title: None,
         })
         .await;
 
@@ -21750,13 +21746,12 @@ mod tests {
 
         let entry = crate::client::SessionEntry {
             session_id: "sess-9".to_string(),
-            session_key: "sess-9".to_string(),
             created_at: "2026-07-07T00:00:00Z".to_string(),
             last_activity: "2026-07-07T00:05:00Z".to_string(),
             message_count: 0,
             agent_alias: Some("myagent".to_string()),
             channel_id: None,
-            name: Some("Other work".to_string()),
+            title: Some("Other work".to_string()),
         };
 
         let switch = tokio::spawn(async move {
@@ -26503,23 +26498,21 @@ mod tests {
                 "sessions": [
                     {
                         "session_id": "sess-ghost",
-                        "session_key": "sess-ghost",
                         "created_at": "2026-07-07T00:00:00Z",
                         "last_activity": "2026-07-07T00:10:00Z",
                         "message_count": 1,
                         "agent_alias": "ghost",
                         "channel_id": null,
-                        "name": "Ghost"
+                        "title": "Ghost"
                     },
                     {
                         "session_id": "sess-beta",
-                        "session_key": "sess-beta",
                         "created_at": "2026-07-07T00:00:00Z",
                         "last_activity": "2026-07-07T00:05:00Z",
                         "message_count": 2,
                         "agent_alias": "beta",
                         "channel_id": null,
-                        "name": "Beta work"
+                        "title": "Beta work"
                     }
                 ]
             }),
@@ -26577,13 +26570,12 @@ mod tests {
                 "sessions": [
                     {
                         "session_id": "sess-beta",
-                        "session_key": "sess-beta",
                         "created_at": "2026-07-07T00:00:00Z",
                         "last_activity": "2026-07-07T00:05:00Z",
                         "message_count": 2,
                         "agent_alias": "beta",
                         "channel_id": null,
-                        "name": "Beta work"
+                        "title": "Beta work"
                     }
                 ]
             }),
@@ -26686,13 +26678,12 @@ mod tests {
                 "sessions": [
                     {
                         "session_id": "sess-beta",
-                        "session_key": "sess-beta",
                         "created_at": "2026-07-07T00:00:00Z",
                         "last_activity": "2026-07-07T00:05:00Z",
                         "message_count": 2,
                         "agent_alias": "beta",
                         "channel_id": null,
-                        "name": "Beta work"
+                        "title": "Beta work"
                     }
                 ]
             }),
@@ -26850,13 +26841,12 @@ mod tests {
     fn listed_session(id: &str, name: Option<&str>, channel: Option<&str>) -> serde_json::Value {
         serde_json::json!({
             "session_id": id,
-            "session_key": id,
             "created_at": "2026-10-27T00:00:00Z",
             "last_activity": "2026-10-27T00:05:00Z",
             "message_count": 2,
             "agent_alias": "alpha",
             "channel_id": channel,
-            "name": name,
+            "title": name,
         })
     }
 
@@ -27321,7 +27311,7 @@ mod tests {
         assert_eq!(request["method"], "session/rename");
         assert_eq!(
             request["params"],
-            serde_json::json!({"session_id":"session-a","name":"Release audit"})
+            serde_json::json!({"session_id":"session-a","title":"Release audit"})
         );
         respond_ok(&rpc, &request, request["params"].clone());
         let mut chat = task.await.unwrap();
@@ -27399,12 +27389,9 @@ mod tests {
             }
             let list = next_rpc_request(&mut rx, "reload both names").await;
             assert_eq!(list["method"], method::SESSION_LIST);
-            let mut a = listed_session("session-a", Some("Release audit"), None);
-            a["session_key"] = serde_json::json!("rpc_session-a");
-            let mut b = listed_session("session-b", Some("Second"), None);
-            b["session_key"] = serde_json::json!("rpc_session-b");
-            let mut other = listed_session("session-a", Some("Unrelated"), None);
-            other["session_key"] = serde_json::json!("gw_session-a");
+            let a = listed_session("session-a", Some("Release audit"), None);
+            let b = listed_session("session-b", Some("Second"), None);
+            let other = listed_session("session-a", Some("Unrelated"), None);
             respond_ok(&rpc, &list, serde_json::json!({"sessions":[b,a,other]}));
             let mut rebuilt = task.await.unwrap();
             assert_eq!(
@@ -27449,7 +27436,7 @@ mod tests {
                 respond_ok(
                     &rpc,
                     &request,
-                    serde_json::json!({"session_id":"session-b","name":"New"}),
+                    serde_json::json!({"session_id":"session-b","title":"New"}),
                 );
             }
             state = task.await.unwrap();
@@ -29771,13 +29758,12 @@ mod tests {
                 }
                 let entry = SessionEntry {
                     session_id: "picker-saved".into(),
-                    session_key: "picker-saved".into(),
                     created_at: "2026-01-01T00:00:00Z".into(),
                     last_activity: "2026-01-01T00:00:00Z".into(),
                     message_count: 3,
                     agent_alias: Some("beta".into()),
                     channel_id: None,
-                    name: None,
+                    title: None,
                 };
                 let task = tokio::spawn(async move {
                     if startup_picker {
@@ -30394,13 +30380,12 @@ mod tests {
         let sessions: Vec<SessionEntry> = (0..24)
             .map(|i| SessionEntry {
                 session_id: format!("saved-{i:02}"),
-                session_key: format!("saved-{i:02}"),
                 created_at: "2026-07-07T00:00:00Z".into(),
                 last_activity: "2026-07-07T00:00:00Z".into(),
                 message_count: 1,
                 agent_alias: Some("test".into()),
                 channel_id: None,
-                name: None,
+                title: None,
             })
             .collect();
         let mut active = state();
@@ -30469,13 +30454,12 @@ mod tests {
         state.session_overlay = SessionOverlay::List {
             sessions: vec![crate::client::SessionEntry {
                 session_id: "sess-new".to_string(),
-                session_key: "sess-new".to_string(),
                 created_at: "2026-07-07T00:00:00Z".to_string(),
                 last_activity: "2026-07-07T00:01:00Z".to_string(),
                 message_count: 1,
                 agent_alias: Some("beta".to_string()),
                 channel_id: None,
-                name: Some("Beta work".to_string()),
+                title: Some("Beta work".to_string()),
             }],
             list_state,
         };
@@ -30566,13 +30550,12 @@ mod tests {
         state.session_overlay = SessionOverlay::List {
             sessions: vec![crate::client::SessionEntry {
                 session_id: "sess-dead".to_string(),
-                session_key: "sess-dead".to_string(),
                 created_at: "2026-07-07T00:00:00Z".to_string(),
                 last_activity: "2026-07-07T00:01:00Z".to_string(),
                 message_count: 1,
                 agent_alias: Some("beta".to_string()),
                 channel_id: None,
-                name: Some("Dead work".to_string()),
+                title: Some("Dead work".to_string()),
             }],
             list_state,
         };
@@ -30640,13 +30623,12 @@ mod tests {
         state.session_overlay = SessionOverlay::List {
             sessions: vec![crate::client::SessionEntry {
                 session_id: "sess-broken".to_string(),
-                session_key: "sess-broken".to_string(),
                 created_at: "2026-07-07T00:00:00Z".to_string(),
                 last_activity: "2026-07-07T00:01:00Z".to_string(),
                 message_count: 1,
                 agent_alias: Some("beta".to_string()),
                 channel_id: None,
-                name: Some("Broken work".to_string()),
+                title: Some("Broken work".to_string()),
             }],
             list_state,
         };
@@ -30958,7 +30940,7 @@ mod tests {
             &rpc,
             &request,
             serde_json::json!({"sessions": [{
-                "session_id": "sess-b", "session_key": "sess-b", "agent_alias": "beta",
+                "session_id": "sess-b", "agent_alias": "beta",
                 "created_at": "2026-09-05T00:00:00Z", "last_activity": "2026-09-05T00:00:00Z", "message_count": 0
             }]}),
         );
@@ -36801,12 +36783,11 @@ mod tests {
 
         let sessions = vec![SessionEntry {
             session_id: "session-1".to_string(),
-            session_key: "session-1".to_string(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             last_activity: "2026-01-01T00:00:00Z".to_string(),
             agent_alias: Some("agent".to_string()),
             channel_id: None,
-            name: Some("first prompt".to_string()),
+            title: Some("first prompt".to_string()),
             message_count: 1,
         }];
         let mut list_state = ListState::default();
@@ -37057,12 +37038,11 @@ mod tests {
         let _theme_guard = theme::set_active_for_test(theme::default_theme());
         let sessions = vec![SessionEntry {
             session_id: "session-1".to_string(),
-            session_key: "session-1".to_string(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             last_activity: "2026-01-01T00:00:00Z".to_string(),
             agent_alias: Some("agent".to_string()),
             channel_id: None,
-            name: Some("first prompt".to_string()),
+            title: Some("first prompt".to_string()),
             message_count: 1,
         }];
         let mut list_state = ListState::default();
@@ -37108,12 +37088,11 @@ mod tests {
         let _theme_guard = theme::set_active_for_test(theme::default_theme());
         let sessions = vec![SessionEntry {
             session_id: "session-1".to_string(),
-            session_key: "session-1".to_string(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             last_activity: "2026-01-01T00:00:00Z".to_string(),
             agent_alias: Some("agent".to_string()),
             channel_id: None,
-            name: Some("first prompt".to_string()),
+            title: Some("first prompt".to_string()),
             message_count: 1,
         }];
         let mut list_state = ListState::default();
@@ -37154,12 +37133,11 @@ mod tests {
         let _theme_guard = theme::set_active_for_test(theme::default_theme());
         let sessions = vec![SessionEntry {
             session_id: "session-1".to_string(),
-            session_key: "session-1".to_string(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             last_activity: "2026-01-01T00:00:00Z".to_string(),
             agent_alias: Some("agent".to_string()),
             channel_id: None,
-            name: Some("first prompt".to_string()),
+            title: Some("first prompt".to_string()),
             message_count: 1,
         }];
         let mut list_state = ListState::default();
@@ -37788,12 +37766,11 @@ mod tests {
         let sessions: Vec<SessionEntry> = (0..30)
             .map(|i| SessionEntry {
                 session_id: format!("session-{i}"),
-                session_key: format!("session-{i}"),
                 created_at: "2026-01-01T00:00:00Z".to_string(),
                 last_activity: "2026-01-01T00:00:00Z".to_string(),
                 agent_alias: Some("agent".to_string()),
                 channel_id: None,
-                name: Some(format!("prompt {i}")),
+                title: Some(format!("prompt {i}")),
                 message_count: 1,
             })
             .collect();
@@ -37853,12 +37830,11 @@ mod tests {
         let sessions: Vec<SessionEntry> = (0..40)
             .map(|i| SessionEntry {
                 session_id: format!("sess-{i}"),
-                session_key: format!("sess-{i}"),
                 created_at: "2026-01-01T00:00:00Z".to_string(),
                 last_activity: "2026-01-01T00:00:00Z".to_string(),
                 agent_alias: Some("agent".to_string()),
                 channel_id: None,
-                name: Some(format!("prompt {i}")),
+                title: Some(format!("prompt {i}")),
                 message_count: 1,
             })
             .collect();

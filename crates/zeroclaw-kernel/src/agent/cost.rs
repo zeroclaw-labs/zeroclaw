@@ -25,25 +25,6 @@ pub struct TurnUsage {
     pub output_tokens: u64,
     pub cost_usd: f64,
     pub last_input_tokens: u64,
-    /// Token subset that could not be priced. When non-zero, `cost_usd` is
-    /// an incomplete total and must not be published as a complete cost.
-    pub unpriced_tokens: u64,
-}
-
-impl TurnUsage {
-    /// True when no tokens were billed and no cost was recorded. Used to
-    /// skip emitting empty `AgentEnd` annotations when the turn produced
-    /// no observable usage (e.g. a turn that returned early on error).
-    pub fn is_zero(&self) -> bool {
-        self.input_tokens == 0 && self.output_tokens == 0 && self.cost_usd == 0.0
-    }
-
-    /// The turn's cost, or `None` when any token-bearing usage could not be
-    /// priced and `cost_usd` is therefore an incomplete total. Preserves
-    /// `Some(0.0)` for fully priced, genuinely free usage.
-    pub fn complete_cost(&self) -> Option<f64> {
-        (self.unpriced_tokens == 0).then_some(self.cost_usd)
-    }
 }
 
 pub fn build_model_provider_pricing(config: &Config) -> ModelProviderPricing {
@@ -64,8 +45,12 @@ pub fn tool_loop_cost_tracking_context_for_agent(
     config: &Config,
     agent_alias: &str,
 ) -> Option<ToolLoopCostTrackingContext> {
-    CostTracker::get_or_init_global(config.cost.clone(), &config.data_dir)
-        .map(|tracker| tool_loop_cost_tracking_context_from_tracker(config, agent_alias, tracker))
+    CostTracker::get_or_init_global(
+        config.cost.clone(),
+        &config.data_dir,
+        &config.channels.session_backend,
+    )
+    .map(|tracker| tool_loop_cost_tracking_context_from_tracker(config, agent_alias, tracker))
 }
 
 pub fn tool_loop_cost_tracking_context_from_tracker(
@@ -452,7 +437,7 @@ fn price_usage(
         cache_creation_input_tokens,
         output_tokens,
     );
-    let mut cost_usage = CostTokenUsage::new_with_cache_write(
+    let cost_usage = CostTokenUsage::new_with_cache_write(
         model,
         input_tokens,
         cached_input_tokens,
@@ -463,11 +448,6 @@ fn price_usage(
         rates.cache_write_per_mtok.unwrap_or(0.0),
         rates.output_per_mtok.unwrap_or(0.0),
     );
-    // Preserve provider-reported totals without changing rate-sheet pricing or
-    // the recomputed `total_tokens = input + output` contract.
-    cost_usage.reasoning_tokens = usage.reasoning_tokens;
-    cost_usage.provider_total_tokens = usage.provider_total_tokens;
-    cost_usage.provider_cost_usd = usage.provider_cost_usd;
     Some((cost_usage, unpriced))
 }
 
@@ -522,36 +502,6 @@ pub(crate) fn settle_provider_attempts(
     }
 }
 
-/// Settles the attempts a provider call had already finished when the call is
-/// dropped before its owner settles them: a caller's timeout or an aborted task
-/// drops the call first, and the scope's report must be taken even then. The
-/// owner disarms it once it takes the report itself. Settling reads the cost
-/// task-local, which tokio keeps set while it drops a future scoped under it,
-/// so a timeout outside that scope still bills. Only the ledger and the turn's
-/// totals see these attempts: the owner's caller is gone, so no per-attempt
-/// usage summary or usage event reports them.
-pub(crate) struct SettleIfDropped<'a>(Option<&'a zeroclaw_providers::dispatch::AccountedChatScope>);
-
-impl<'a> SettleIfDropped<'a> {
-    pub(crate) fn new(scope: &'a zeroclaw_providers::dispatch::AccountedChatScope) -> Self {
-        Self(Some(scope))
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for SettleIfDropped<'_> {
-    fn drop(&mut self) {
-        if let Some(scope) = self.0.take() {
-            // An attempt still in flight closes as unknown and is billed only for
-            // usage already observed.
-            settle_provider_attempts(scope.take().attempts(), None);
-        }
-    }
-}
-
 fn record_tool_loop_cost_usage_inner(
     model_provider_name: &str,
     model: &str,
@@ -599,7 +549,6 @@ fn record_tool_loop_cost_usage_inner_with_live(
             usage.input_tokens = usage.input_tokens.saturating_add(input_tokens);
             usage.output_tokens = usage.output_tokens.saturating_add(output_tokens);
             usage.cost_usd += cost_usage.cost_usd;
-            usage.unpriced_tokens = usage.unpriced_tokens.saturating_add(unpriced.tokens);
             if updates_context_window_fill {
                 // Replace (not accumulate) last_input_tokens with the absolute
                 // accepted provider-reported prompt size — this is the accurate
@@ -616,7 +565,6 @@ fn record_tool_loop_cost_usage_inner_with_live(
         turn_usage.input_tokens = turn_usage.input_tokens.saturating_add(input_tokens);
         turn_usage.output_tokens = turn_usage.output_tokens.saturating_add(output_tokens);
         turn_usage.cost_usd += cost_usage.cost_usd;
-        turn_usage.unpriced_tokens = turn_usage.unpriced_tokens.saturating_add(unpriced.tokens);
         if updates_context_window_fill {
             // Replace (not accumulate) last_input_tokens with the absolute
             // accepted provider-reported prompt size.
@@ -624,25 +572,17 @@ fn record_tool_loop_cost_usage_inner_with_live(
         }
     }
 
-    // External attribution retains the caller-visible conversation ID even
-    // when persistence namespaces its key. Other surfaces keep their scoped
-    // key; the tracker's own id is daemon-lifetime scoped.
-    let conversation_id = zeroclaw_api::TOOL_LOOP_SESSION_ID
+    // Resolve the actual session from the current turn scope.
+    let session_id = zeroclaw_api::TOOL_LOOP_SESSION_ID
         .try_with(Clone::clone)
         .ok()
-        .flatten()
-        .or_else(|| {
-            zeroclaw_api::TOOL_LOOP_SESSION_KEY
-                .try_with(Clone::clone)
-                .ok()
-                .flatten()
-        });
+        .flatten();
     if let Some(tracker) = &ctx.tracker
         && let Err(error) = tracker.record_usage_attributed(
             cost_usage.clone(),
             ctx.agent_alias.as_deref(),
             None,
-            conversation_id,
+            session_id,
         )
     {
         ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_category(::zeroclaw_log::EventCategory::Provider).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": model_provider_name, "model": model, "error": format!("{}", error)})), "Failed to record cost tracking usage: ");
@@ -743,170 +683,6 @@ mod tests {
     use zeroclaw_config::schema::{Config, DeepseekModelProviderConfig, ModelProviderConfig};
     use zeroclaw_providers::ProviderDispatch;
     use zeroclaw_providers::dispatch::{AccountedChatScope, with_exact_dispatch_route};
-
-    #[test]
-    fn turn_usage_is_zero_skips_empty_usage() {
-        assert!(TurnUsage::default().is_zero());
-
-        let token_only = TurnUsage {
-            input_tokens: 1,
-            ..TurnUsage::default()
-        };
-        assert!(!token_only.is_zero());
-
-        let cost_only = TurnUsage {
-            cost_usd: 0.001,
-            ..TurnUsage::default()
-        };
-        assert!(!cost_only.is_zero());
-    }
-
-    #[test]
-    fn turn_usage_complete_cost_preserves_pricing_completeness() {
-        // Fully priced, known non-zero cost.
-        let known = TurnUsage {
-            cost_usd: 0.042,
-            ..TurnUsage::default()
-        };
-        assert_eq!(known.complete_cost(), Some(0.042));
-
-        // Fully priced but genuinely free usage stays Some(0.0).
-        let free = TurnUsage::default();
-        assert_eq!(free.complete_cost(), Some(0.0));
-
-        // Missing pricing: tokens recorded but no price → None, not Some(0.0).
-        let missing = TurnUsage {
-            input_tokens: 100,
-            unpriced_tokens: 100,
-            ..TurnUsage::default()
-        };
-        assert_eq!(missing.complete_cost(), None);
-
-        // Mixed/partial pricing: some tokens priced, some not → None.
-        let partial = TurnUsage {
-            input_tokens: 200,
-            cost_usd: 0.01,
-            unpriced_tokens: 100,
-            ..TurnUsage::default()
-        };
-        assert_eq!(partial.complete_cost(), None);
-    }
-
-    #[derive(Default)]
-    struct CapturingObserver {
-        events: parking_lot::Mutex<Vec<zeroclaw_api::observability_traits::ObserverEvent>>,
-    }
-
-    impl zeroclaw_api::observability_traits::Observer for CapturingObserver {
-        fn record_event(&self, event: &zeroclaw_api::observability_traits::ObserverEvent) {
-            self.events.lock().push(event.clone());
-        }
-        fn record_metric(&self, _metric: &zeroclaw_api::observability_traits::ObserverMetric) {}
-        fn name(&self) -> &str {
-            "capturing"
-        }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-    }
-
-    #[test]
-    fn agent_end_cost_reflects_pricing_completeness() {
-        // Drive usage through the production recorder, then emit AgentEnd the
-        // way the runtime/channel call sites do, and assert the emitted cost.
-        // Known pricing → Some(cost); fully priced free → Some(0.0); missing
-        // or partial pricing → None.
-        type Case = (
-            &'static str,
-            &'static str,
-            HashMap<String, f64>,
-            Option<f64>,
-        );
-        let cases: Vec<Case> = vec![
-            (
-                "known",
-                "known-model",
-                pricing_with_cache("known-model", 2.0, 0.0, 5.0),
-                Some((100.0 * 2.0 + 20.0 * 5.0) / 1_000_000.0),
-            ),
-            (
-                "free",
-                "free-model",
-                pricing_with_cache("free-model", 0.0, 0.0, 0.0),
-                Some(0.0),
-            ),
-            ("missing", "missing-model", HashMap::new(), None),
-            (
-                "partial",
-                "partial-model",
-                HashMap::from([("partial-model.input".to_string(), 2.0)]),
-                None,
-            ),
-        ];
-
-        for (provider, model, pricing, expected_cost) in cases {
-            let workspace = tempfile::TempDir::new().unwrap();
-            let tracker = Arc::new(
-                CostTracker::new(
-                    zeroclaw_config::schema::CostConfig::default(),
-                    workspace.path(),
-                )
-                .unwrap(),
-            );
-            let ctx = ToolLoopCostTrackingContext::new(
-                Arc::clone(&tracker),
-                Arc::new(HashMap::from([(provider.to_string(), pricing)])),
-            );
-            let usage = zeroclaw_providers::traits::TokenUsage {
-                input_tokens: Some(100),
-                output_tokens: Some(20),
-                cached_input_tokens: Some(0),
-                cache_creation_input_tokens: None,
-                ..Default::default()
-            };
-
-            tokio::runtime::Runtime::new()
-                .unwrap()
-                .block_on(
-                    TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(ctx.clone()), async {
-                        record_tool_loop_cost_usage(provider, model, &usage)
-                    }),
-                )
-                .expect("usage recorded");
-
-            // Emit AgentEnd exactly as the runtime/channel call sites do.
-            let observer = CapturingObserver::default();
-            let turn_usage = ctx.snapshot_turn_usage();
-            let tokens_used = (!turn_usage.is_zero()).then_some({
-                zeroclaw_api::observability_traits::TurnTokenUsage {
-                    input_tokens: turn_usage.input_tokens,
-                    output_tokens: turn_usage.output_tokens,
-                }
-            });
-            let mut guard = crate::observability::AgentTurnGuard::start(
-                &observer, provider, model, None, None, None,
-            );
-            guard.set_usage(tokens_used, turn_usage.complete_cost());
-            guard.finish();
-
-            let cost = observer.events.lock().iter().find_map(|event| match event {
-                zeroclaw_api::observability_traits::ObserverEvent::AgentEnd {
-                    cost_usd, ..
-                } => *cost_usd,
-                _ => None,
-            });
-            match (cost, expected_cost) {
-                (Some(actual), Some(expected)) => assert!(
-                    (actual - expected).abs() < 1e-12,
-                    "{provider}/{model}: {actual} != {expected}"
-                ),
-                (None, None) => {}
-                (actual, expected) => {
-                    panic!("{provider}/{model}: got {actual:?}, expected {expected:?}")
-                }
-            }
-        }
-    }
 
     struct ResetGlobalPricingCatalog;
 
@@ -1028,6 +804,7 @@ mod tests {
             CostTracker::new(
                 zeroclaw_config::schema::CostConfig::default(),
                 workspace.path(),
+                "jsonl",
             )
             .unwrap(),
         );
@@ -1043,7 +820,6 @@ mod tests {
             output_tokens: Some(20),
             cached_input_tokens: Some(0),
             cache_creation_input_tokens: None,
-            ..Default::default()
         };
 
         let (_, cost_usd) = tokio::runtime::Runtime::new()
@@ -1055,8 +831,11 @@ mod tests {
 
         let expected = (100.0 * 2.0 + 20.0 * 5.0) / 1_000_000.0;
         assert!((cost_usd - expected).abs() < 1e-12);
-        let stored = std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
-            .expect("costs.jsonl should be written");
+        let stored = std::fs::read_to_string(
+            zeroclaw_infra::cost_ledger::resolve_path(workspace.path(), "jsonl")
+                .expect("cost ledger path"),
+        )
+        .expect("cost ledger should be written");
         let record: zeroclaw_config::cost::types::CostRecord =
             serde_json::from_str(stored.lines().next().expect("one record")).unwrap();
         assert!(record.usage.pricing_available);
@@ -1073,6 +852,7 @@ mod tests {
                     ..Default::default()
                 },
                 workspace.path(),
+                "jsonl",
             )
             .unwrap(),
         );
@@ -1108,7 +888,6 @@ mod tests {
                                     ChatRequest {
                                         messages: &messages,
                                         tools: None,
-                                        thinking_level: None,
                                         thinking: None,
                                     },
                                     "ignored",
@@ -1126,7 +905,6 @@ mod tests {
                                     ChatRequest {
                                         messages: &messages,
                                         tools: None,
-                                        thinking_level: None,
                                         thinking: None,
                                     },
                                     "ignored",
@@ -1143,13 +921,14 @@ mod tests {
             })
             .await;
 
-        let records = std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
-            .unwrap()
-            .lines()
-            .map(|line| {
-                serde_json::from_str::<zeroclaw_config::cost::types::CostRecord>(line).unwrap()
-            })
-            .collect::<Vec<_>>();
+        let records = std::fs::read_to_string(
+            zeroclaw_infra::cost_ledger::resolve_path(workspace.path(), "jsonl")
+                .expect("cost ledger path"),
+        )
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<zeroclaw_config::cost::types::CostRecord>(line).unwrap())
+        .collect::<Vec<_>>();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].usage.model, "model-a");
         assert_eq!(records[1].usage.model, "model-b");
@@ -1167,6 +946,7 @@ mod tests {
                     ..Default::default()
                 },
                 workspace.path(),
+                "jsonl",
             )
             .unwrap(),
         );
@@ -1199,7 +979,6 @@ mod tests {
                                 ChatRequest {
                                     messages: &messages,
                                     tools: None,
-                                    thinking_level: None,
                                     thinking: None,
                                 },
                                 "ignored",
@@ -1218,7 +997,6 @@ mod tests {
                                     ChatRequest {
                                         messages: &messages,
                                         tools: None,
-                                        thinking_level: None,
                                         thinking: None,
                                     },
                                     "ignored",
@@ -1281,6 +1059,7 @@ mod tests {
             _temperature: Option<f64>,
         ) -> anyhow::Result<ChatResponse> {
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
@@ -1288,7 +1067,6 @@ mod tests {
                     output_tokens: Some(0),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
-                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -1328,6 +1106,7 @@ mod tests {
             _temperature: Option<f64>,
         ) -> anyhow::Result<ChatResponse> {
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("fail".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
@@ -1335,7 +1114,6 @@ mod tests {
                     output_tokens: Some(0),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
-                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -1375,6 +1153,7 @@ mod tests {
             _temperature: Option<f64>,
         ) -> anyhow::Result<ChatResponse> {
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -1876,6 +1655,7 @@ mod tests {
             CostTracker::new(
                 zeroclaw_config::schema::CostConfig::default(),
                 workspace.path(),
+                "jsonl",
             )
             .unwrap(),
         );
@@ -1891,7 +1671,6 @@ mod tests {
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
             cache_creation_input_tokens: Some(1_000),
-            ..Default::default()
         };
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1907,71 +1686,15 @@ mod tests {
         assert_eq!(total_tokens, 5_200);
         assert!((cost_usd - expected).abs() < 1e-12);
 
-        let stored = std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
-            .expect("costs.jsonl should be written");
+        let stored = std::fs::read_to_string(
+            zeroclaw_infra::cost_ledger::resolve_path(workspace.path(), "jsonl")
+                .expect("cost ledger path"),
+        )
+        .expect("cost ledger should be written");
         let record: zeroclaw_config::cost::types::CostRecord =
             serde_json::from_str(stored.lines().next().expect("one record")).unwrap();
         assert_eq!(record.usage.cached_input_tokens, 4_000);
         assert_eq!(record.usage.billable_input_tokens(), 1_000);
-    }
-
-    #[test]
-    fn record_tool_loop_cost_usage_preserves_provider_optional_carriers() {
-        let workspace = tempfile::TempDir::new().unwrap();
-        let tracker = Arc::new(
-            CostTracker::new(
-                zeroclaw_config::schema::CostConfig::default(),
-                workspace.path(),
-            )
-            .unwrap(),
-        );
-        let ctx = ToolLoopCostTrackingContext::new(
-            Arc::clone(&tracker),
-            Arc::new(HashMap::from([(
-                "deepseek".to_string(),
-                pricing_with_cache("deepseek-chat", 0.27, 0.027, 1.10),
-            )])),
-        );
-        let usage = zeroclaw_providers::traits::TokenUsage {
-            input_tokens: Some(5_000),
-            output_tokens: Some(200),
-            cached_input_tokens: Some(4_000),
-            cache_creation_input_tokens: Some(1_000),
-            reasoning_tokens: Some(0),
-            provider_total_tokens: Some(5_350),
-            provider_cost_usd: Some(0.0123),
-        };
-
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let (total_tokens, cost_usd) = runtime
-            .block_on(TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(ctx), async {
-                record_tool_loop_cost_usage("deepseek", "deepseek-chat", &usage)
-            }))
-            .expect("cost usage");
-
-        let expected = (1_000.0 * 0.27 / 1_000_000.0)
-            + (4_000.0 * 0.027 / 1_000_000.0)
-            + (200.0 * 1.10 / 1_000_000.0);
-        assert_eq!(total_tokens, 5_200);
-        assert!((cost_usd - expected).abs() < 1e-12);
-
-        let stored = std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
-            .expect("costs.jsonl should be written");
-        let record: zeroclaw_config::cost::types::CostRecord =
-            serde_json::from_str(stored.lines().next().expect("one record")).unwrap();
-        assert_eq!(record.usage.total_tokens, 5_200);
-        assert!((record.usage.cost_usd - expected).abs() < 1e-12);
-        assert_eq!(record.usage.reasoning_tokens, Some(0));
-        assert_eq!(record.usage.provider_total_tokens, Some(5_350));
-        assert_eq!(record.usage.provider_cost_usd, Some(0.0123));
-
-        // Older ledger rows without the new optional fields remain readable.
-        let legacy = r#"{"id":"legacy","usage":{"model":"deepseek-chat","input_tokens":10,"output_tokens":2,"total_tokens":12,"cost_usd":0.0,"timestamp":"2024-01-01T00:00:00Z"},"session_id":"s"}"#;
-        let legacy_record: zeroclaw_config::cost::types::CostRecord =
-            serde_json::from_str(legacy).unwrap();
-        assert_eq!(legacy_record.usage.reasoning_tokens, None);
-        assert_eq!(legacy_record.usage.provider_total_tokens, None);
-        assert_eq!(legacy_record.usage.provider_cost_usd, None);
     }
 
     #[test]
@@ -1981,6 +1704,7 @@ mod tests {
             CostTracker::new(
                 zeroclaw_config::schema::CostConfig::default(),
                 workspace.path(),
+                "jsonl",
             )
             .unwrap(),
         );
@@ -1996,49 +1720,38 @@ mod tests {
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
             cache_creation_input_tokens: None,
-            ..Default::default()
         };
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        for (storage_key, caller_id) in [
-            ("chat-session-a", None),
-            ("chat-session-b", None),
-            ("rpc_chat-session-a", Some("chat-session-a")),
-            ("rpc_rpc_alpha", Some("rpc_alpha")),
-        ] {
+        for session in ["chat-session-a", "chat-session-b"] {
             let ctx = ctx.clone();
             let usage = usage.clone();
+            let session = session.to_string();
             runtime.block_on(zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(
-                caller_id.map(str::to_owned),
-                zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
-                    Some(storage_key.to_owned()),
-                    TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(ctx), async {
-                        record_tool_loop_cost_usage("deepseek", "deepseek-chat", &usage)
-                            .expect("cost usage")
-                    }),
-                ),
+                Some(session),
+                TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(ctx), async {
+                    record_tool_loop_cost_usage("deepseek", "deepseek-chat", &usage)
+                        .expect("cost usage")
+                }),
             ));
         }
 
-        let stored = std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
-            .expect("costs.jsonl should be written");
-        let mut conversation_ids = Vec::new();
+        let stored = std::fs::read_to_string(
+            zeroclaw_infra::cost_ledger::resolve_path(workspace.path(), "jsonl")
+                .expect("cost ledger path"),
+        )
+        .expect("cost ledger should be written");
+        let mut session_ids = Vec::new();
         for line in stored.lines() {
             let record: zeroclaw_config::cost::types::CostRecord =
                 serde_json::from_str(line).unwrap();
-            assert_eq!(record.session_id, tracker.session_id());
-            conversation_ids.push(record.conversation_id.expect("conversation id"));
+            session_ids.push(record.session_id.expect("session id"));
         }
-        conversation_ids.sort();
+        session_ids.sort();
         assert_eq!(
-            conversation_ids,
-            vec![
-                "chat-session-a".to_string(),
-                "chat-session-a".to_string(),
-                "chat-session-b".to_string(),
-                "rpc_alpha".to_string(),
-            ],
-            "conversation attribution must preserve public IDs across storage namespacing"
+            session_ids,
+            vec!["chat-session-a".to_string(), "chat-session-b".to_string()],
+            "two chat sessions on one daemon must stay separable in the ledger"
         );
     }
 
@@ -2049,6 +1762,7 @@ mod tests {
             CostTracker::new(
                 zeroclaw_config::schema::CostConfig::default(),
                 workspace.path(),
+                "jsonl",
             )
             .unwrap(),
         );
@@ -2064,7 +1778,6 @@ mod tests {
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
             cache_creation_input_tokens: Some(1_000),
-            ..Default::default()
         };
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2082,8 +1795,11 @@ mod tests {
         assert_eq!(total_tokens, 5_200);
         assert!((cost_usd - expected).abs() < 1e-12);
 
-        let stored = std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
-            .expect("costs.jsonl should be written");
+        let stored = std::fs::read_to_string(
+            zeroclaw_infra::cost_ledger::resolve_path(workspace.path(), "jsonl")
+                .expect("cost ledger path"),
+        )
+        .expect("cost ledger should be written");
         let record: zeroclaw_config::cost::types::CostRecord =
             serde_json::from_str(stored.lines().next().expect("one record")).unwrap();
         assert_eq!(record.usage.cache_creation_input_tokens, 1_000);
@@ -2096,6 +1812,7 @@ mod tests {
             CostTracker::new(
                 zeroclaw_config::schema::CostConfig::default(),
                 workspace.path(),
+                "jsonl",
             )
             .unwrap(),
         );
@@ -2111,7 +1828,6 @@ mod tests {
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
             cache_creation_input_tokens: Some(1_000),
-            ..Default::default()
         };
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2164,6 +1880,7 @@ mod tests {
             CostTracker::new(
                 zeroclaw_config::schema::CostConfig::default(),
                 workspace.path(),
+                "jsonl",
             )
             .unwrap(),
         );
@@ -2182,7 +1899,6 @@ mod tests {
             output_tokens: Some(500),
             cached_input_tokens: Some(200),
             cache_creation_input_tokens: Some(300),
-            ..Default::default()
         };
 
         let (_, cost_usd) = tokio::runtime::Runtime::new()
@@ -2194,8 +1910,11 @@ mod tests {
 
         let expected = (700.0 * 10.0 + 300.0 * 12.5 + 200.0 * 1.0 + 500.0 * 15.0) / 1e6;
         assert!((cost_usd - expected).abs() < 1e-12);
-        let stored = std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
-            .expect("costs.jsonl should be written");
+        let stored = std::fs::read_to_string(
+            zeroclaw_infra::cost_ledger::resolve_path(workspace.path(), "jsonl")
+                .expect("cost ledger path"),
+        )
+        .expect("cost ledger should be written");
         let record: zeroclaw_config::cost::types::CostRecord =
             serde_json::from_str(stored.lines().next().expect("one record")).unwrap();
         assert!(record.usage.pricing_available);
@@ -2209,6 +1928,7 @@ mod tests {
             CostTracker::new(
                 zeroclaw_config::schema::CostConfig::default(),
                 workspace.path(),
+                "jsonl",
             )
             .unwrap(),
         );
@@ -2226,7 +1946,6 @@ mod tests {
             output_tokens: Some(500),
             cached_input_tokens: Some(200),
             cache_creation_input_tokens: Some(300),
-            ..Default::default()
         };
         let live = ModelRates {
             cache_write_per_mtok: Some(12.5),
@@ -2248,8 +1967,11 @@ mod tests {
 
         let expected = (700.0 * 10.0 + 300.0 * 12.5 + 200.0 * 1.0 + 500.0 * 15.0) / 1e6;
         assert!((cost_usd - expected).abs() < 1e-12);
-        let stored = std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
-            .expect("costs.jsonl should be written");
+        let stored = std::fs::read_to_string(
+            zeroclaw_infra::cost_ledger::resolve_path(workspace.path(), "jsonl")
+                .expect("cost ledger path"),
+        )
+        .expect("cost ledger should be written");
         let record: zeroclaw_config::cost::types::CostRecord =
             serde_json::from_str(stored.lines().next().expect("one record")).unwrap();
         assert!(record.usage.pricing_available);
@@ -2263,6 +1985,7 @@ mod tests {
             CostTracker::new(
                 zeroclaw_config::schema::CostConfig::default(),
                 workspace.path(),
+                "jsonl",
             )
             .unwrap(),
         );
@@ -2278,7 +2001,6 @@ mod tests {
             output_tokens: Some(50),
             cached_input_tokens: Some(0),
             cache_creation_input_tokens: None,
-            ..Default::default()
         };
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2301,8 +2023,11 @@ mod tests {
                 .expect("unpriced usage");
         });
 
-        let stored = std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
-            .expect("costs.jsonl should be written");
+        let stored = std::fs::read_to_string(
+            zeroclaw_infra::cost_ledger::resolve_path(workspace.path(), "jsonl")
+                .expect("cost ledger path"),
+        )
+        .expect("cost ledger should be written");
         let records: Vec<zeroclaw_config::cost::types::CostRecord> = stored
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -2322,6 +2047,7 @@ mod tests {
             CostTracker::new(
                 zeroclaw_config::schema::CostConfig::default(),
                 workspace.path(),
+                "jsonl",
             )
             .unwrap(),
         );
@@ -2355,7 +2081,6 @@ mod tests {
             output_tokens: Some(20),
             cached_input_tokens: Some(0),
             cache_creation_input_tokens: None,
-            ..Default::default()
         };
 
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -2372,8 +2097,11 @@ mod tests {
             }
         });
 
-        let stored = std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
-            .expect("costs.jsonl should be written");
+        let stored = std::fs::read_to_string(
+            zeroclaw_infra::cost_ledger::resolve_path(workspace.path(), "jsonl")
+                .expect("cost ledger path"),
+        )
+        .expect("cost ledger should be written");
         let records: Vec<zeroclaw_config::cost::types::CostRecord> = stored
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -2395,6 +2123,7 @@ mod tests {
             CostTracker::new(
                 zeroclaw_config::schema::CostConfig::default(),
                 workspace.path(),
+                "jsonl",
             )
             .unwrap(),
         );
@@ -2410,7 +2139,6 @@ mod tests {
             output_tokens: Some(0),
             cached_input_tokens: Some(0),
             cache_creation_input_tokens: None,
-            ..Default::default()
         };
 
         let result = tokio::runtime::Runtime::new()
@@ -2421,8 +2149,11 @@ mod tests {
             .expect("extreme-rate usage must remain observable");
         assert_eq!(result, (10_000_000, 0.0));
 
-        let stored = std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
-            .expect("the safety record must not be dropped");
+        let stored = std::fs::read_to_string(
+            zeroclaw_infra::cost_ledger::resolve_path(workspace.path(), "jsonl")
+                .expect("cost ledger path"),
+        )
+        .expect("the safety record must not be dropped");
         let record: zeroclaw_config::cost::types::CostRecord =
             serde_json::from_str(stored.lines().next().expect("one record")).unwrap();
         assert!(record.usage.cost_usd.is_finite());
@@ -2443,11 +2174,15 @@ mod tests {
             CostTracker::new(
                 zeroclaw_config::schema::CostConfig::default(),
                 workspace.path(),
+                "jsonl",
             )
             .unwrap(),
         );
-        std::fs::create_dir_all(workspace.path().join("state").join("costs.jsonl"))
-            .expect("make costs.jsonl path unwritable as a directory");
+        let ledger_path = zeroclaw_infra::cost_ledger::resolve_path(workspace.path(), "jsonl")
+            .expect("cost ledger path");
+        std::fs::remove_file(&ledger_path).expect("remove initialized cost ledger file");
+        std::fs::create_dir_all(&ledger_path)
+            .expect("make cost ledger path unwritable as a directory");
         let ctx = ToolLoopCostTrackingContext::new(
             Arc::clone(&tracker),
             Arc::new(HashMap::from([(
@@ -2461,7 +2196,6 @@ mod tests {
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
             cache_creation_input_tokens: Some(1_000),
-            ..Default::default()
         };
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2494,14 +2228,12 @@ mod tests {
             output_tokens: Some(5),
             cached_input_tokens: Some(0),
             cache_creation_input_tokens: None,
-            ..Default::default()
         };
         let accepted = zeroclaw_providers::traits::TokenUsage {
             input_tokens: Some(80),
             output_tokens: Some(7),
             cached_input_tokens: Some(0),
             cache_creation_input_tokens: None,
-            ..Default::default()
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(TOOL_LOOP_TURN_USAGE.scope(
@@ -2544,6 +2276,7 @@ mod tests {
                     ..zeroclaw_config::schema::CostConfig::default()
                 },
                 workspace.path(),
+                "jsonl",
             )
             .unwrap(),
         );

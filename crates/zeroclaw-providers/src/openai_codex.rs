@@ -2,7 +2,6 @@ use crate::ModelProviderRuntimeOptions;
 use crate::auth::AuthService;
 use crate::auth::openai_oauth::extract_account_id_from_jwt;
 use crate::multimodal;
-use crate::stream_guard::AbortOnDrop;
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
     ModelProvider, ProviderCapabilities, StreamChunk, StreamError, StreamEvent, StreamOptions,
@@ -29,9 +28,6 @@ const DEFAULT_CODEX_INSTRUCTIONS: &str =
 const WIRE_API: &str = "responses";
 const RESPONSES_HISTORY_PROVIDER: &str = "openai_codex";
 const RESPONSES_HISTORY_KIND: &str = "responses_output_items";
-/// Domain-separation tag for the keyed conversation digest sent as the prompt
-/// cache key.
-const PROMPT_CACHE_KEY_DOMAIN: &str = "zeroclaw.openai_codex.prompt_cache_key.v1";
 
 #[derive(Clone)]
 pub struct OpenAiCodexModelProvider {
@@ -68,7 +64,6 @@ impl OpenAiCodexModelProvider {
         has_tools: bool,
         call: super::openai_reasoning::ReasoningCall,
         creds: &ResolvedCodexCredentials,
-        turn_effort: Option<&'static str>,
     ) -> String {
         let catalog_efforts = if level.is_some()
             && !self.custom_endpoint
@@ -82,8 +77,9 @@ impl OpenAiCodexModelProvider {
         } else {
             None
         };
-        let fallback =
-            resolve_reasoning_effort(model, turn_effort.or(self.reasoning_effort.as_deref()));
+        let configured_effort =
+            zeroclaw_api::reasoning_effort_override().or(self.reasoning_effort.as_deref());
+        let fallback = resolve_reasoning_effort(model, configured_effort);
         super::openai_reasoning::ReasoningContext {
             surface: self.reasoning_surface,
             api: super::openai_reasoning::ReasoningApi::Responses,
@@ -95,7 +91,7 @@ impl OpenAiCodexModelProvider {
         }
         .resolve_with_catalog(
             level,
-            self.reasoning_effort.as_deref(),
+            configured_effort,
             Some(&fallback),
             catalog_efforts.as_deref(),
         )
@@ -151,6 +147,13 @@ struct ResponsesReasoningOptions {
 #[derive(Debug, Deserialize)]
 struct ResponsesResponse {
     #[serde(default)]
+    model: Option<String>,
+
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    incomplete_details: Option<Value>,
+    #[serde(default)]
     output: Vec<Value>,
     #[serde(default)]
     output_text: Option<String>,
@@ -160,15 +163,29 @@ struct ResponsesResponse {
 
 #[derive(Debug, Default)]
 pub(crate) struct ResponsesStreamState {
-    pub(crate) saw_text_delta: bool,
+    // This decoding cursor records which protocol text components have
+    // already crossed the output boundary; it never retains their bytes.
+    emitted_text_parts: HashMap<(String, usize), Vec<std::ops::Range<usize>>>,
     pub(crate) saw_completion: bool,
     pub(crate) text_accumulator: String,
     pub(crate) fallback_text: Option<String>,
     pub(crate) tool_calls: HashMap<String, PendingToolCall>,
     pub(crate) emitted_tool_call_ids: HashSet<String>,
     pub(crate) collected_tool_calls: Vec<ProviderToolCall>,
-    pub(crate) output_items: Vec<Value>,
+    output_items: Vec<ResponsesOutputItem>,
     pub(crate) usage: Option<TokenUsage>,
+}
+
+impl ResponsesStreamState {
+    pub(crate) fn saw_text_delta(&self) -> bool {
+        !self.emitted_text_parts.is_empty()
+    }
+}
+
+#[derive(Debug)]
+struct ResponsesOutputItem {
+    output_index: Option<u64>,
+    item: Value,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -181,6 +198,7 @@ pub(crate) struct PendingToolCall {
 
 #[derive(Debug, Default)]
 pub(crate) struct ResponsesTurnResult {
+    pub(crate) output_blocks: Vec<zeroclaw_api::model_provider::ProviderOutputBlock>,
     pub(crate) text: Option<String>,
     pub(crate) tool_calls: Vec<ProviderToolCall>,
     pub(crate) reasoning_content: Option<String>,
@@ -224,32 +242,6 @@ impl OpenAiCodexModelProvider {
         self
     }
 
-    /// Read-idle bound for this provider's requests:
-    /// `max(STREAM_IDLE_TIMEOUT, timeout_secs)`.
-    fn stream_idle_bound(&self) -> crate::StreamIdleBound {
-        crate::stream_idle_timeout(self.timeout_secs)
-    }
-
-    /// Cache-affinity key for the calling conversation. `None` outside a
-    /// conversation, on a custom endpoint, and on an install with no secret key.
-    ///
-    /// The Codex backend picks a prompt cache per request unless the request
-    /// says which conversation it belongs to. A tool loop re-sends the same
-    /// prefix every few seconds, so without that identity a large share of
-    /// those calls land on a cache that has never seen the prefix and are
-    /// billed as uncached input. The key is sent the way the Codex CLI sends
-    /// its session identity: as `prompt_cache_key` in the body and as the
-    /// `session-id` header.
-    ///
-    /// The value is derived from the conversation scope with the install
-    /// secret, so it is neither the scope nor something the backend can test a
-    /// guessed scope against; see [`crate::conversation_affinity`]. It is sent
-    /// only to the ChatGPT Codex backend: an operator-configured endpoint has
-    /// not been shown to accept the extra field, and has no claim on a
-    /// per-conversation identifier.
-    ///
-    /// The scope is a task-local that does not cross a spawn, so the streaming
-    /// path must call this before entering `zeroclaw_spawn::spawn!`.
     fn prompt_cache_key(&self) -> Option<String> {
         if self.custom_endpoint {
             return None;
@@ -257,9 +249,15 @@ impl OpenAiCodexModelProvider {
         let scope = crate::conversation_affinity::scope()?;
         crate::conversation_affinity::keyed_token(
             self.auth.install_secrets(),
-            PROMPT_CACHE_KEY_DOMAIN,
+            "zeroclaw.openai_codex.prompt_cache_key.v1",
             &scope,
         )
+    }
+
+    /// Read-idle bound for this provider's requests:
+    /// `max(STREAM_IDLE_TIMEOUT, timeout_secs)`.
+    fn stream_idle_bound(&self) -> crate::StreamIdleBound {
+        crate::stream_idle_timeout(self.timeout_secs)
     }
 
     fn http_client(&self) -> Client {
@@ -500,7 +498,7 @@ fn responses_tool_output(value: &Value) -> Value {
         zeroclaw_api::tool_carrier::native_attachments(value.get("attachments"))
             .into_iter()
             .flatten()
-            .filter(|marker| marker.kind == zeroclaw_api::media::MarkerKind::Image)
+            .filter(|marker| marker.kind == zeroclaw_api::media::AttachmentKind::Image)
             .map(|marker| {
                 serde_json::json!({
                     "type": "input_image",
@@ -585,8 +583,7 @@ pub(crate) fn build_responses_input(
         match msg.role.as_str() {
             "system" => system_parts.push(&msg.content),
             "user" => {
-                let (cleaned_text, image_refs) =
-                    multimodal::parse_user_message_image_refs(&msg.content);
+                let (cleaned_text, image_refs) = multimodal::parse_user_message(msg);
 
                 let mut content_items = Vec::new();
 
@@ -614,7 +611,7 @@ pub(crate) fn build_responses_input(
                 input.push(response_message_item("user", content_items));
             }
             "assistant" => {
-                if let Ok(value) = serde_json::from_str::<Value>(&msg.content)
+                if let Some(value) = crate::request_payload::tool_message_value(msg)
                     && let Some(tool_calls_value) = value.get("tool_calls")
                     && let Ok(parsed_calls) =
                         serde_json::from_value::<Vec<ProviderToolCall>>(tool_calls_value.clone())
@@ -675,7 +672,7 @@ pub(crate) fn build_responses_input(
                 }
             }
             "tool" => {
-                if let Ok(value) = serde_json::from_str::<Value>(&msg.content) {
+                if let Some(value) = crate::request_payload::tool_message_value(msg) {
                     if let Some(call_id) = value
                         .get("tool_call_id")
                         .and_then(Value::as_str)
@@ -775,24 +772,24 @@ pub(crate) fn nonempty_preserve(text: Option<&str>) -> Option<String> {
 }
 
 fn extract_responses_text(response: &ResponsesResponse) -> Option<String> {
-    if let Some(text) = first_nonempty(response.output_text.as_deref()) {
+    if let Some(text) = nonempty_preserve(response.output_text.as_deref()) {
         return Some(text);
     }
-
-    for item in &response.output {
-        if response_item_type(item) != Some("message") {
-            continue;
-        }
-
-        if let Some(parts) = item.get("content").and_then(Value::as_array) {
-            for content in parts {
-                if response_item_type(content) == Some("output_text")
-                    && let Some(text) = first_nonempty(content.get("text").and_then(Value::as_str))
-                {
-                    return Some(text);
-                }
-            }
-        }
+    let text = response
+        .output
+        .iter()
+        .filter(|item| response_item_type(item) == Some("message"))
+        .flat_map(|item| {
+            item.get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .filter(|part| matches!(response_item_type(part), Some("text" | "output_text")))
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<String>();
+    if !text.is_empty() {
+        return Some(text);
     }
 
     for item in &response.output {
@@ -812,27 +809,29 @@ fn extract_responses_tool_calls(response: &ResponsesResponse) -> Vec<ProviderToo
     response
         .output
         .iter()
-        .filter(|item| response_item_type(item) == Some("function_call"))
-        .filter_map(|item| {
-            let name = item.get("name").and_then(Value::as_str)?.to_string();
-            let arguments = item
-                .get("arguments")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            Some(ProviderToolCall {
-                id: item
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .or_else(|| item.get("id").and_then(Value::as_str))
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                name,
-                arguments,
-                extra_content: None,
-            })
-        })
+        .filter_map(responses_tool_call)
         .collect()
+}
+
+fn responses_tool_call(item: &Value) -> Option<ProviderToolCall> {
+    if response_item_type(item) != Some("function_call") {
+        return None;
+    }
+    Some(ProviderToolCall {
+        id: item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("id").and_then(Value::as_str))
+            .map(ToString::to_string)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        name: item.get("name").and_then(Value::as_str)?.to_string(),
+        arguments: item
+            .get("arguments")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        extra_content: None,
+    })
 }
 
 fn responses_turn_from_response(response: &ResponsesResponse) -> ResponsesTurnResult {
@@ -840,7 +839,20 @@ fn responses_turn_from_response(response: &ResponsesResponse) -> ResponsesTurnRe
     let reasoning_content =
         encode_responses_history_items(&response.output, !tool_calls.is_empty());
 
+    let mut output_blocks = crate::output::responses_blocks(&response.output);
+    if let Some(model) = &response.model {
+        output_blocks.push(zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {metadata:serde_json::json!({"kind":"served_attribution","protocol":"responses","model":model})});
+    }
+    output_blocks.push(
+        zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+            metadata: serde_json::json!({
+                "kind":"finish", "protocol":"responses", "status":response.status,
+                "incomplete_details":response.incomplete_details,
+            }),
+        },
+    );
     ResponsesTurnResult {
+        output_blocks,
         text: extract_responses_text(response),
         tool_calls,
         reasoning_content,
@@ -879,58 +891,234 @@ pub(crate) fn parse_responses_usage(usage: Option<&Value>) -> Option<TokenUsage>
     })
 }
 
-fn record_responses_output_item(state: &mut ResponsesStreamState, item: Value) {
-    if !is_replayable_responses_output_item(&item) {
-        return;
-    }
-
+fn record_responses_output_item(
+    state: &mut ResponsesStreamState,
+    output_index: Option<u64>,
+    item: Value,
+) -> Option<Value> {
     let item_id = item
         .get("id")
         .and_then(Value::as_str)
         .or_else(|| item.get("call_id").and_then(Value::as_str));
-    if let Some(item_id) = item_id
-        && state.output_items.iter().any(|existing| {
-            existing
-                .get("id")
-                .and_then(Value::as_str)
-                .or_else(|| existing.get("call_id").and_then(Value::as_str))
-                == Some(item_id)
-        })
-    {
-        return;
+    // A protocol coordinate identifies the item even if a compatible server
+    // changes or omits its ID. Bind unidentified done items only once when
+    // their terminal coordinate becomes available.
+    if let Some(existing) = state.output_items.iter_mut().find(|existing| {
+        if let (Some(left), Some(right)) = (existing.output_index, output_index) {
+            return left == right;
+        }
+        let existing_id = existing
+            .item
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| existing.item.get("call_id").and_then(Value::as_str));
+        match (existing_id, item_id) {
+            (Some(left), Some(right)) => left == right,
+            _ => existing.output_index.is_none() && output_index.is_some() && existing.item == item,
+        }
+    }) {
+        if existing.output_index.is_none() {
+            existing.output_index = output_index;
+        }
+        return Some(std::mem::replace(&mut existing.item, item));
     }
-
-    state.output_items.push(item);
+    state
+        .output_items
+        .push(ResponsesOutputItem { output_index, item });
+    None
 }
 
 fn replace_responses_output_items(state: &mut ResponsesStreamState, items: &[Value]) {
-    let replay_items = items
-        .iter()
-        .filter(|item| is_replayable_responses_output_item(item))
-        .cloned()
-        .collect::<Vec<_>>();
-
-    if !replay_items.is_empty() {
-        state.output_items = replay_items;
+    if !items.is_empty() {
+        state.output_items = items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| ResponsesOutputItem {
+                output_index: u64::try_from(index).ok(),
+                item: item.clone(),
+            })
+            .collect();
     }
 }
 
-fn response_output_text_from_event_item(item: &Value) -> Option<String> {
-    if item.get("type").and_then(Value::as_str) != Some("message") {
-        return None;
-    }
+fn text_part_key(
+    item_id: Option<&str>,
+    output_index: Option<u64>,
+    content_index: usize,
+) -> (String, usize) {
+    (
+        output_index
+            .map(|index| format!("output:{index}"))
+            .or_else(|| item_id.map(|id| format!("item:{id}")))
+            .unwrap_or_else(|| "unattributed".into()),
+        content_index,
+    )
+}
 
-    item.get("content")
-        .and_then(Value::as_array)
-        .and_then(|parts| {
-            parts.iter().find_map(|part| {
-                if part.get("type").and_then(Value::as_str) == Some("output_text") {
-                    first_nonempty(part.get("text").and_then(Value::as_str))
-                } else {
-                    None
-                }
+fn emit_content_position(
+    output_index: Option<u64>,
+    content_index: Option<u64>,
+    emitted: &mut Vec<StreamEvent>,
+) {
+    if let Some(output_index) = output_index {
+        emitted.push(StreamEvent::ContentPosition(
+            zeroclaw_api::model_provider::ProviderContentPosition {
+                output_index,
+                content_index,
+            },
+        ));
+    }
+}
+
+fn bind_responses_text_part(
+    item_id: Option<&str>,
+    output_index: Option<u64>,
+    content_index: usize,
+    state: &mut ResponsesStreamState,
+) -> (String, usize) {
+    let key = text_part_key(item_id, output_index, content_index);
+    if !state.emitted_text_parts.contains_key(&key) {
+        let prior = item_id
+            .and_then(|id| {
+                state
+                    .emitted_text_parts
+                    .remove(&(format!("item:{id}"), content_index))
             })
-        })
+            .or_else(|| {
+                // Older compatible streams omitted the component identity.
+                state
+                    .emitted_text_parts
+                    .remove(&("unattributed".into(), content_index))
+            });
+        if let Some(ranges) = prior {
+            state.emitted_text_parts.insert(key.clone(), ranges);
+        }
+    }
+    key
+}
+
+fn emit_responses_text_delta(
+    text: &str,
+    key: (String, usize),
+    output_index: Option<u64>,
+    state: &mut ResponsesStreamState,
+    emitted: &mut Vec<StreamEvent>,
+) {
+    let content_index = key.1;
+    let start = state.text_accumulator.len();
+    state.text_accumulator.push_str(text);
+    let end = state.text_accumulator.len();
+    let ranges = state.emitted_text_parts.entry(key).or_default();
+    if let Some(previous) = ranges.last_mut()
+        && previous.end == start
+    {
+        previous.end = end;
+    } else {
+        ranges.push(start..end);
+    }
+    emit_content_position(output_index, u64::try_from(content_index).ok(), emitted);
+    emitted.push(StreamEvent::TextDelta(StreamChunk::delta(text)));
+}
+
+fn emit_responses_text_part(
+    text: Option<&str>,
+    item_id: Option<&str>,
+    output_index: Option<u64>,
+    content_index: usize,
+    evidence: &Value,
+    state: &mut ResponsesStreamState,
+    emitted: &mut Vec<StreamEvent>,
+) -> anyhow::Result<()> {
+    let Some(text) = text else {
+        return Ok(());
+    };
+    let key = bind_responses_text_part(item_id, output_index, content_index, state);
+    let mut offset = 0;
+    // The cursor only indexes ranges in the existing canonical accumulator;
+    // a done frame can supply a suffix without retaining a second text copy.
+    for range in state.emitted_text_parts.get(&key).into_iter().flatten() {
+        let observed = state.text_accumulator.get(range.clone()).ok_or_else(|| {
+            StreamError::InvalidSse("invalid Responses text accumulator range".into())
+        })?;
+        if !text
+            .get(offset..)
+            .is_some_and(|remaining| remaining.starts_with(observed))
+        {
+            let detail = serde_json::json!({
+                "item_id":item_id,
+                "output_index":output_index,
+                "content_index":content_index,
+                "completion":evidence,
+            });
+            return Err(StreamError::InvalidSse(format!(
+                "Responses text completion contradicts previously observed text ({}): {detail}",
+                evidence
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("message")
+            ))
+            .into());
+        }
+        offset += observed.len();
+    }
+    if let Some(suffix) = text.get(offset..).filter(|suffix| !suffix.is_empty()) {
+        emit_responses_text_delta(suffix, key, output_index, state, emitted);
+    }
+    Ok(())
+}
+
+fn emit_responses_message_parts(
+    item: &Value,
+    output_index: Option<u64>,
+    previous_item: Option<&Value>,
+    state: &mut ResponsesStreamState,
+    emitted: &mut Vec<StreamEvent>,
+) -> anyhow::Result<()> {
+    let Some(parts) = item.get("content").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    if crate::output::message_metadata(item)
+        != previous_item.and_then(crate::output::message_metadata)
+        && let Some(metadata) = crate::output::message_metadata(item)
+    {
+        emit_content_position(output_index, None, emitted);
+        emitted.push(StreamEvent::ProtocolMetadata(metadata));
+    }
+    for (content_index, part) in parts.iter().enumerate() {
+        if matches!(
+            part.get("type").and_then(Value::as_str),
+            Some("text" | "output_text")
+        ) {
+            emit_responses_text_part(
+                part.get("text").and_then(Value::as_str),
+                item.get("id").and_then(Value::as_str),
+                output_index,
+                content_index,
+                item,
+                state,
+                emitted,
+            )?;
+        } else if previous_item
+            .and_then(|item| item.get("content"))
+            .and_then(Value::as_array)
+            .and_then(|parts| parts.get(content_index))
+            != Some(part)
+        {
+            emit_content_position(output_index, u64::try_from(content_index).ok(), emitted);
+            emitted.push(StreamEvent::OutputBlock(crate::output::content_block(part)));
+        }
+        if previous_item
+            .and_then(|item| item.get("content"))
+            .and_then(Value::as_array)
+            .and_then(|parts| parts.get(content_index))
+            != Some(part)
+            && let Some(metadata) = crate::output::content_metadata(part)
+        {
+            emit_content_position(output_index, u64::try_from(content_index).ok(), emitted);
+            emitted.push(StreamEvent::OutputBlock(metadata));
+        }
+    }
+    Ok(())
 }
 
 fn pending_tool_call_key(item_id: Option<&str>, output_index: Option<u64>) -> Option<String> {
@@ -951,42 +1139,112 @@ fn emit_tool_call(
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct ResponsesStreamApiError(pub(crate) String);
-
-impl std::fmt::Display for ResponsesStreamApiError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "OpenAI responses stream error: {}", self.0)
-    }
-}
-
-impl std::error::Error for ResponsesStreamApiError {}
+pub(crate) type ResponsesStreamApiError = crate::dispatch::ProviderProtocolFailure;
 
 pub(crate) fn process_responses_stream_event(
     event: Value,
     state: &mut ResponsesStreamState,
 ) -> anyhow::Result<Vec<StreamEvent>> {
-    if let Some(message) = extract_stream_error_message(&event) {
-        return Err(ResponsesStreamApiError(message).into());
+    if matches!(
+        event.get("type").and_then(Value::as_str),
+        Some("error" | "response.failed")
+    ) {
+        return Err(ResponsesStreamApiError::new(event).into());
     }
 
     let mut emitted = Vec::new();
+    if let Some(model) = event
+        .get("response")
+        .and_then(|r| r.get("model"))
+        .and_then(Value::as_str)
+    {
+        emitted.push(StreamEvent::ProtocolMetadata(
+            serde_json::json!({"kind":"served_attribution","protocol":"responses","model":model}),
+        ));
+    }
+    if matches!(
+        event.get("type").and_then(Value::as_str),
+        Some("response.output_text.delta" | "response.output_text.done")
+    ) {
+        let fields: serde_json::Map<String, Value> = ["annotations", "logprobs"]
+            .into_iter()
+            .filter_map(|key| event.get(key).map(|value| (key.into(), value.clone())))
+            .collect();
+        if !fields.is_empty() {
+            emit_content_position(
+                event.get("output_index").and_then(Value::as_u64),
+                event.get("content_index").and_then(Value::as_u64),
+                &mut emitted,
+            );
+            emitted.push(StreamEvent::ProtocolMetadata(serde_json::json!({"kind":"content_metadata","type_name":"output_text","fields":fields})));
+        }
+    }
     match event.get("type").and_then(Value::as_str) {
         Some("response.output_text.delta") => {
             if let Some(text) = nonempty_preserve(event.get("delta").and_then(Value::as_str)) {
-                state.saw_text_delta = true;
-                state.text_accumulator.push_str(&text);
-                emitted.push(StreamEvent::TextDelta(StreamChunk::delta(text)));
+                let output_index = event.get("output_index").and_then(Value::as_u64);
+                let key = bind_responses_text_part(
+                    event.get("item_id").and_then(Value::as_str),
+                    output_index,
+                    event
+                        .get("content_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|index| usize::try_from(index).ok())
+                        .unwrap_or(0),
+                    state,
+                );
+                emit_responses_text_delta(&text, key, output_index, state, &mut emitted);
             }
         }
-        Some("response.output_text.done") if !state.saw_text_delta => {
-            state.fallback_text = nonempty_preserve(event.get("text").and_then(Value::as_str));
+        Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => {
+            if let Some(text) = nonempty_preserve(event.get("delta").and_then(Value::as_str)) {
+                emit_content_position(
+                    event.get("output_index").and_then(Value::as_u64),
+                    None,
+                    &mut emitted,
+                );
+                emitted.push(StreamEvent::ThinkingDelta(text));
+            }
+        }
+        Some("response.output_text.done") => {
+            emit_responses_text_part(
+                event.get("text").and_then(Value::as_str),
+                event.get("item_id").and_then(Value::as_str),
+                event.get("output_index").and_then(Value::as_u64),
+                event
+                    .get("content_index")
+                    .and_then(Value::as_u64)
+                    .and_then(|index| usize::try_from(index).ok())
+                    .unwrap_or(0),
+                &event,
+                state,
+                &mut emitted,
+            )?;
         }
         Some("response.output_item.added") => {
             let item = event.get("item");
             let item_type = item
                 .and_then(|value| value.get("type"))
                 .and_then(Value::as_str);
+            if let Some(item) = item {
+                let metadata = if item_type == Some("message") {
+                    crate::output::message_metadata(item).map(|metadata| {
+                        zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                            metadata,
+                        }
+                    })
+                } else {
+                    crate::output::content_metadata(item)
+                };
+                if let Some(metadata) = metadata {
+                    emit_content_position(
+                        event.get("output_index").and_then(Value::as_u64),
+                        None,
+                        &mut emitted,
+                    );
+                    emitted.push(StreamEvent::OutputBlock(metadata));
+                }
+            }
             if item_type == Some("function_call") {
                 let key = pending_tool_call_key(
                     item.and_then(|value| value.get("id"))
@@ -1016,6 +1274,19 @@ pub(crate) fn process_responses_stream_event(
                 }
             }
         }
+        Some("response.output_text.annotation.added") => {
+            if let Some(annotation) = event.get("annotation") {
+                emit_content_position(
+                    event.get("output_index").and_then(Value::as_u64),
+                    event.get("content_index").and_then(Value::as_u64),
+                    &mut emitted,
+                );
+                emitted.push(StreamEvent::ProtocolMetadata(serde_json::json!({
+                    "kind":"content_metadata", "type_name":"output_text",
+                    "fields":{"annotations":[annotation]}, "annotation_index":event.get("annotation_index"),
+                })));
+            }
+        }
         Some("response.function_call_arguments.delta") => {
             if let Some(key) = pending_tool_call_key(
                 event.get("item_id").and_then(Value::as_str),
@@ -1032,6 +1303,11 @@ pub(crate) fn process_responses_stream_event(
                         .and_then(Value::as_str)
                         .unwrap_or_default(),
                 );
+                emitted.push(StreamEvent::ProtocolMetadata(serde_json::json!({
+                    "kind":"tool_arguments_delta", "protocol":"responses",
+                    "item_id":event.get("item_id"), "output_index":event.get("output_index"),
+                    "delta":event.get("delta"),
+                })));
             }
         }
         Some("response.function_call_arguments.done") => {
@@ -1076,65 +1352,173 @@ pub(crate) fn process_responses_stream_event(
                     extra_content: None,
                 };
                 if let Some(tool_call) = emit_tool_call(state, tool_call) {
+                    emit_content_position(
+                        event.get("output_index").and_then(Value::as_u64),
+                        None,
+                        &mut emitted,
+                    );
                     emitted.push(StreamEvent::ToolCall(tool_call));
                 }
             }
         }
         Some("response.output_item.done") => {
             if let Some(item) = event.get("item") {
-                record_responses_output_item(state, item.clone());
-                match item.get("type").and_then(Value::as_str) {
-                    Some("message") if !state.saw_text_delta && state.fallback_text.is_none() => {
-                        state.fallback_text = response_output_text_from_event_item(item);
+                let previous_item = record_responses_output_item(
+                    state,
+                    event.get("output_index").and_then(Value::as_u64),
+                    item.clone(),
+                );
+                let first_observation = previous_item.is_none();
+                if item.get("type").and_then(Value::as_str) == Some("function_call")
+                    && let Some(metadata) = crate::output::content_metadata(item)
+                {
+                    emit_content_position(
+                        event.get("output_index").and_then(Value::as_u64),
+                        None,
+                        &mut emitted,
+                    );
+                    emitted.push(StreamEvent::OutputBlock(metadata));
+                }
+                if item.get("type").and_then(Value::as_str) == Some("message") {
+                    emit_responses_message_parts(
+                        item,
+                        event.get("output_index").and_then(Value::as_u64),
+                        previous_item.as_ref(),
+                        state,
+                        &mut emitted,
+                    )?;
+                } else if first_observation
+                    && item.get("type").and_then(Value::as_str) != Some("function_call")
+                {
+                    for block in crate::output::content_blocks(item) {
+                        emit_content_position(
+                            event.get("output_index").and_then(Value::as_u64),
+                            None,
+                            &mut emitted,
+                        );
+                        emitted.push(StreamEvent::OutputBlock(block));
                     }
-                    Some("function_call") => {
-                        if let Some(name) = item.get("name").and_then(Value::as_str) {
-                            let tool_call = ProviderToolCall {
-                                id: item
-                                    .get("call_id")
-                                    .and_then(Value::as_str)
-                                    .or_else(|| item.get("id").and_then(Value::as_str))
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                name: name.to_string(),
-                                arguments: item
-                                    .get("arguments")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                extra_content: None,
-                            };
-                            if let Some(tool_call) = emit_tool_call(state, tool_call) {
-                                emitted.push(StreamEvent::ToolCall(tool_call));
-                            }
-                        }
-                    }
-                    _ => {}
+                }
+                if first_observation
+                    && let Some(tool_call) = responses_tool_call(item)
+                    && let Some(tool_call) = emit_tool_call(state, tool_call)
+                {
+                    emit_content_position(
+                        event.get("output_index").and_then(Value::as_u64),
+                        None,
+                        &mut emitted,
+                    );
+                    emitted.push(StreamEvent::ToolCall(tool_call));
                 }
             }
         }
         Some(event_type @ ("response.completed" | "response.done")) => {
             state.saw_completion = true;
+            emitted.push(StreamEvent::ProtocolMetadata(serde_json::json!({
+                "kind":"finish", "protocol":"responses", "event_type":event_type,
+                "status":event.get("response").and_then(|r|r.get("status")),
+                "incomplete_details":event.get("response").and_then(|r|r.get("incomplete_details")),
+            })));
             let is_completed = event_type == "response.completed";
             if let Some(response) = event
                 .get("response")
                 .and_then(|value| serde_json::from_value::<ResponsesResponse>(value.clone()).ok())
             {
-                if !state.saw_text_delta && state.fallback_text.is_none() {
+                if !state.saw_text_delta() && state.fallback_text.is_none() {
                     state.fallback_text = extract_responses_text(&response);
                 }
-                replace_responses_output_items(state, &response.output);
-                for tool_call in extract_responses_tool_calls(&response) {
-                    if let Some(tool_call) = emit_tool_call(state, tool_call) {
-                        emitted.push(StreamEvent::ToolCall(tool_call));
+                // Only done items have entered output_items. A terminal-only
+                // response must deliver semantic blocks that had no item.done
+                // frame; reuse that canonical parser state for deduplication.
+                for (output_index, item) in response.output.iter().enumerate() {
+                    let previous_item = record_responses_output_item(
+                        state,
+                        u64::try_from(output_index).ok(),
+                        item.clone(),
+                    );
+                    let first_observation = previous_item.is_none();
+                    if item.get("type").and_then(Value::as_str) == Some("message") {
+                        emit_responses_message_parts(
+                            item,
+                            u64::try_from(output_index).ok(),
+                            previous_item.as_ref(),
+                            state,
+                            &mut emitted,
+                        )?;
+                        continue;
+                    }
+                    if first_observation {
+                        if let Some(tool_call) = responses_tool_call(item) {
+                            if let Some(metadata) = crate::output::content_metadata(item) {
+                                emit_content_position(
+                                    u64::try_from(output_index).ok(),
+                                    None,
+                                    &mut emitted,
+                                );
+                                emitted.push(StreamEvent::OutputBlock(metadata));
+                            }
+                            if let Some(tool_call) = emit_tool_call(state, tool_call) {
+                                emit_content_position(
+                                    u64::try_from(output_index).ok(),
+                                    None,
+                                    &mut emitted,
+                                );
+                                emitted.push(StreamEvent::ToolCall(tool_call));
+                            }
+                            continue;
+                        }
+                        for block in crate::output::responses_blocks(std::slice::from_ref(item)) {
+                            if !matches!(
+                                block,
+                                zeroclaw_api::model_provider::ProviderOutputBlock::Text { .. }
+                                    | zeroclaw_api::model_provider::ProviderOutputBlock::ToolCall { .. }
+                            ) {
+                                emit_content_position(
+                                    u64::try_from(output_index).ok(),
+                                    None,
+                                    &mut emitted,
+                                );
+                                emitted.push(StreamEvent::OutputBlock(block));
+                            }
+                        }
                     }
                 }
+                replace_responses_output_items(state, &response.output);
                 if is_completed && let Some(usage) = parse_responses_usage(response.usage.as_ref())
                 {
                     state.usage = Some(usage.clone());
                     emitted.push(StreamEvent::Usage(usage));
                 }
             }
+        }
+        Some(kind)
+            if kind.starts_with("response.")
+                && (kind.contains("_call.") || kind.contains("_call_")) =>
+        {
+            emit_content_position(
+                event.get("output_index").and_then(Value::as_u64),
+                event.get("content_index").and_then(Value::as_u64),
+                &mut emitted,
+            );
+            emitted.push(StreamEvent::ProtocolMetadata(serde_json::json!({
+                "kind":"provider_tool_activity", "protocol":"responses", "activity":event,
+            })));
+        }
+        Some(kind)
+            if kind.starts_with("response.output_")
+                || kind.starts_with("response.content_part.")
+                || kind.starts_with("response.reasoning_") =>
+        {
+            emit_content_position(
+                event.get("output_index").and_then(Value::as_u64),
+                event.get("content_index").and_then(Value::as_u64),
+                &mut emitted,
+            );
+            emitted.push(StreamEvent::ProtocolMetadata(serde_json::json!({
+                "kind":"partial_content", "protocol":"responses", "type_name":kind,
+                "component": if kind.contains("reasoning") {"reasoning"} else {"opaque"},
+                "activity":event,
+            })));
         }
         _ => {}
     }
@@ -1190,8 +1574,8 @@ pub(crate) fn process_sse_chunk(
                     })),
                 "openai_codex: SSE data parse failed"
             );
-            anyhow::Error::msg(format!(
-                "OpenAI Codex SSE data parse failed: {err}. Payload: {sanitized}"
+            anyhow::Error::new(err).context(format!(
+                "OpenAI Codex SSE data parse failed. Payload: {sanitized}"
             ))
         })?;
         emitted.extend(process_responses_stream_event(event, state)?);
@@ -1200,12 +1584,31 @@ pub(crate) fn process_sse_chunk(
     Ok(emitted)
 }
 
+pub(crate) fn finish_responses_sse(
+    buffer: &str,
+    state: &mut ResponsesStreamState,
+) -> Result<(), StreamError> {
+    if buffer.trim().is_empty() {
+        return Ok(());
+    }
+    // The complete sentinel is unambiguous at EOF even without the last
+    // empty line. Do not extend this exception to unfinished JSON frames.
+    if buffer.trim().strip_prefix("data:").map(str::trim) == Some("[DONE]") {
+        state.saw_completion = true;
+        return Ok(());
+    }
+    let detail = super::scrub_secret_patterns(buffer);
+    Err(StreamError::InvalidSse(format!(
+        "Responses stream ended before an SSE frame delimiter: {detail}"
+    )))
+}
+
 fn parse_sse_turn(body: &str) -> anyhow::Result<ResponsesTurnResult> {
     let mut state = ResponsesStreamState::default();
     let mut remaining = body;
 
-    while let Some((chunk, rest)) = remaining.split_once("\n\n") {
-        remaining = rest;
+    while let Some((chunk, tail)) = remaining.split_once("\n\n") {
+        remaining = tail;
         process_sse_chunk(chunk, &mut state)?;
     }
 
@@ -1213,62 +1616,71 @@ fn parse_sse_turn(body: &str) -> anyhow::Result<ResponsesTurnResult> {
         process_sse_chunk(remaining, &mut state)?;
     }
 
-    Ok(ResponsesTurnResult {
-        text: if state.saw_text_delta {
+    Ok(responses_turn_from_state(state))
+}
+
+fn responses_turn_from_state(state: ResponsesStreamState) -> ResponsesTurnResult {
+    let saw_text_delta = state.saw_text_delta();
+    let mut output_items = state.output_items;
+    output_items.sort_by(
+        |left, right| match (left.output_index, right.output_index) {
+            (Some(left), Some(right)) => left.cmp(&right),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        },
+    );
+    let output_items: Vec<_> = output_items.into_iter().map(|entry| entry.item).collect();
+    ResponsesTurnResult {
+        output_blocks: crate::output::responses_blocks(&output_items),
+        text: if saw_text_delta {
             nonempty_preserve(Some(&state.text_accumulator))
         } else {
             state.fallback_text
         },
         reasoning_content: encode_responses_history_items(
-            &state.output_items,
+            &output_items,
             !state.collected_tool_calls.is_empty(),
         ),
         tool_calls: state.collected_tool_calls,
         usage: state.usage,
-    })
+    }
+}
+
+async fn observe_responses_sse_chunk(
+    chunk: &str,
+    state: &mut ResponsesStreamState,
+) -> anyhow::Result<()> {
+    let mut events = process_sse_chunk(chunk, state)?;
+    if state.saw_completion
+        && !state.saw_text_delta()
+        && let Some(text) = state.fallback_text.clone()
+    {
+        emit_responses_text_delta(&text, ("unattributed".into(), 0), None, state, &mut events);
+    }
+    for event in events {
+        crate::dispatch::capture::observe_adapter_event(&event).await?;
+    }
+    Ok(())
 }
 
 fn ensure_nonempty_responses_turn(
     result: ResponsesTurnResult,
     empty_error: impl FnOnce() -> anyhow::Error,
 ) -> anyhow::Result<ResponsesTurnResult> {
-    if result.text.as_deref().is_some_and(|text| !text.is_empty()) || !result.tool_calls.is_empty()
+    if result.text.as_deref().is_some_and(|text| !text.is_empty())
+        || !result.tool_calls.is_empty()
+        || result.output_blocks.iter().any(|block| {
+            matches!(
+                block,
+                zeroclaw_api::model_provider::ProviderOutputBlock::Media { .. }
+            )
+        })
     {
         Ok(result)
     } else {
         Err(empty_error())
     }
-}
-
-pub(crate) fn extract_stream_error_message(event: &Value) -> Option<String> {
-    let event_type = event.get("type").and_then(Value::as_str);
-
-    if event_type == Some("error") {
-        return first_nonempty(
-            event
-                .get("message")
-                .and_then(Value::as_str)
-                .or_else(|| event.get("code").and_then(Value::as_str))
-                .or_else(|| {
-                    event
-                        .get("error")
-                        .and_then(|error| error.get("message"))
-                        .and_then(Value::as_str)
-                }),
-        );
-    }
-
-    if event_type == Some("response.failed") {
-        return first_nonempty(
-            event
-                .get("response")
-                .and_then(|response| response.get("error"))
-                .and_then(|error| error.get("message"))
-                .and_then(Value::as_str),
-        );
-    }
-
-    None
 }
 
 pub(crate) fn append_utf8_stream_chunk(
@@ -1317,9 +1729,8 @@ pub(crate) fn append_utf8_stream_chunk(
                         })),
                     "openai_codex: response contained invalid UTF-8"
                 );
-                return Err(anyhow::Error::msg(format!(
-                    "OpenAI Codex response contained invalid UTF-8: {err}"
-                )));
+                return Err(anyhow::Error::new(err)
+                    .context("OpenAI Codex response contained invalid UTF-8"));
             }
 
             // `error_len == None` means we have a valid prefix and an incomplete
@@ -1361,8 +1772,8 @@ fn parse_responses_body(body: &str) -> anyhow::Result<ResponsesTurnResult> {
                 })),
             "openai_codex: JSON parse failed"
         );
-        anyhow::Error::msg(format!(
-            "OpenAI Codex JSON parse failed: {err}. Payload: {sanitized}"
+        anyhow::Error::new(err).context(format!(
+            "OpenAI Codex JSON parse failed. Payload: {sanitized}"
         ))
     })?;
     let result = responses_turn_from_response(&parsed);
@@ -1382,6 +1793,13 @@ fn parse_responses_body(body: &str) -> anyhow::Result<ResponsesTurnResult> {
 async fn decode_responses_body(response: reqwest::Response) -> anyhow::Result<ResponsesTurnResult> {
     let mut body = String::new();
     let mut pending_utf8 = Vec::new();
+    let mut state = ResponsesStreamState::default();
+    let mut is_sse = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
     let mut stream = response.bytes_stream();
 
     while let Some(chunk) = stream.next().await {
@@ -1396,9 +1814,36 @@ async fn decode_responses_body(response: reqwest::Response) -> anyhow::Result<Re
                     })),
                 "openai_codex: error reading response stream"
             );
-            anyhow::Error::msg(format!("error reading OpenAI Codex response stream: {err}"))
+            anyhow::Error::new(super::stream_read_error(
+                &err,
+                crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+            ))
+            .context("error reading OpenAI Codex response stream")
         })?;
-        append_utf8_stream_chunk(&mut body, &mut pending_utf8, &bytes)?;
+        let decode_result = append_utf8_stream_chunk(&mut body, &mut pending_utf8, &bytes);
+        if zeroclaw_api::session_events::capture::current_provider_admission().is_some() {
+            anyhow::ensure!(
+                body.len() <= 32 * 1024 * 1024,
+                "session_capture_wire_frame_limit_exceeded"
+            );
+        }
+        is_sse |= body.trim_start().starts_with("event:") || body.trim_start().starts_with("data:");
+        if is_sse {
+            body = body.replace("\r\n", "\n");
+            while let Some((chunk, _)) = body.split_once("\n\n") {
+                let chunk = chunk.to_owned();
+                body.drain(..chunk.len() + "\n\n".len());
+                observe_responses_sse_chunk(&chunk, &mut state).await?;
+                if state.saw_completion {
+                    body.clear();
+                    break;
+                }
+            }
+        }
+        decode_result?;
+        if state.saw_completion {
+            break;
+        }
     }
 
     if !pending_utf8.is_empty() {
@@ -1427,12 +1872,32 @@ async fn decode_responses_body(response: reqwest::Response) -> anyhow::Result<Re
                 .with_attrs(::serde_json::json!({"error": format!("{}", err)})),
             "openai_codex: response ended with incomplete UTF-8"
         );
-        return Err(anyhow::Error::msg(format!(
-            "OpenAI Codex response ended with incomplete UTF-8: {err}"
-        )));
+        return Err(
+            anyhow::Error::new(err).context("OpenAI Codex response ended with incomplete UTF-8")
+        );
     }
 
-    parse_responses_body(&body)
+    let result = if is_sse {
+        finish_responses_sse(&body, &mut state)?;
+        anyhow::ensure!(state.saw_completion, "stream_eof_without_final");
+        ensure_nonempty_responses_turn(responses_turn_from_state(state), || {
+            anyhow::Error::msg("codex_empty_sse_response")
+        })?
+    } else {
+        parse_responses_body(&body)?
+    };
+    crate::dispatch::capture::observe_adapter_response(
+        &ProviderChatResponse {
+            output_blocks: result.output_blocks.clone(),
+            text: result.text.clone(),
+            tool_calls: result.tool_calls.clone(),
+            usage: result.usage.clone(),
+            reasoning_content: result.reasoning_content.clone(),
+        },
+        is_sse,
+    )
+    .await?;
+    Ok(result)
 }
 
 struct ResolvedCodexCredentials {
@@ -1562,21 +2027,6 @@ impl OpenAiCodexModelProvider {
         })
     }
 
-    fn http_client_for_budget(
-        &self,
-        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
-    ) -> anyhow::Result<Client> {
-        match budget {
-            Some(_) => crate::bounded::client(
-                Client::builder()
-                    .read_timeout(self.stream_idle_bound().duration())
-                    .connect_timeout(std::time::Duration::from_secs(10)),
-                Some("model_provider.openai"),
-            ),
-            None => Ok(self.http_client()),
-        }
-    }
-
     fn responses_request_builder(
         &self,
         bearer_token: &str,
@@ -1585,26 +2035,8 @@ impl OpenAiCodexModelProvider {
         use_gateway_api_key_auth: bool,
         request: &ResponsesRequest,
     ) -> reqwest::RequestBuilder {
-        self.responses_request_builder_with_client(
-            bearer_token,
-            account_id,
-            access_token,
-            use_gateway_api_key_auth,
-            request,
-            self.http_client(),
-        )
-    }
-
-    fn responses_request_builder_with_client(
-        &self,
-        bearer_token: &str,
-        account_id: Option<&str>,
-        access_token: Option<&str>,
-        use_gateway_api_key_auth: bool,
-        request: &ResponsesRequest,
-        client: Client,
-    ) -> reqwest::RequestBuilder {
-        let mut request_builder = client
+        let mut request_builder = self
+            .http_client()
             .post(&self.responses_url)
             .header("Authorization", format!("Bearer {bearer_token}"))
             .header("OpenAI-Beta", "responses=experimental")
@@ -1619,7 +2051,6 @@ impl OpenAiCodexModelProvider {
             request_builder = request_builder.header("chatgpt-account-id", account_id);
         }
 
-        // The body field alone does not pin the backend's cache; the header does.
         if let Some(key) = request.prompt_cache_key.as_deref() {
             request_builder = request_builder.header("session-id", key);
         }
@@ -1644,7 +2075,6 @@ impl OpenAiCodexModelProvider {
         model: &str,
         thinking_level: Option<zeroclaw_api::model_provider::ThinkingLevel>,
         call: super::openai_reasoning::ReasoningCall,
-        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
     ) -> anyhow::Result<ResponsesTurnResult> {
         let creds = self.resolve_credentials().await?;
         let normalized_model = normalize_model_id(model);
@@ -1668,7 +2098,6 @@ impl OpenAiCodexModelProvider {
                         has_tools,
                         call,
                         &creds,
-                        zeroclaw_api::reasoning_effort_override(),
                     )
                     .await,
                 summary: "auto".to_string(),
@@ -1692,22 +2121,20 @@ impl OpenAiCodexModelProvider {
                         "tools_count": tools_count,
                         "tool_choice": request.tool_choice.as_deref(),
                         "parallel_tool_calls": request.parallel_tool_calls,
-                        "cache_affinity": request.prompt_cache_key.is_some(),
                     })),
                 "openai codex responses provider request prepared"
             );
         }
 
-        let request_builder = self.responses_request_builder_with_client(
+        let request_builder = self.responses_request_builder(
             &creds.bearer_token,
             creds.account_id.as_deref(),
             creds.access_token.as_deref(),
             creds.use_gateway_api_key_auth,
             &request,
-            self.http_client_for_budget(budget)?,
         );
 
-        let response = crate::bounded::send(request_builder.json(&request), budget, None).await?;
+        let response = request_builder.json(&request).send().await?;
 
         if !response.status().is_success() {
             return Err(super::api_error("OpenAI Codex", response).await);
@@ -1716,6 +2143,12 @@ impl OpenAiCodexModelProvider {
         match decode_responses_body(response).await {
             Ok(result) => Ok(result),
             Err(stream_err) => {
+                // Native dispatch owns one physical attempt. An unresolved
+                // response must reach its recorder before any new request;
+                // never hide a second effect in this decoder fallback.
+                if zeroclaw_api::session_events::capture::current_provider_admission().is_some() {
+                    return Err(stream_err);
+                }
                 if stream_err
                     .downcast_ref::<ResponsesStreamApiError>()
                     .is_some()
@@ -1745,20 +2178,18 @@ impl OpenAiCodexModelProvider {
                     "OpenAI Codex streaming response decode failed, retrying once"
                 );
 
-                let stream_detail = stream_err.to_string();
                 request.stream = retry_streaming;
-                let retry_request = self
-                    .responses_request_builder_with_client(
+                let retry_response = self
+                    .responses_request_builder(
                         &creds.bearer_token,
                         creds.account_id.as_deref(),
                         creds.access_token.as_deref(),
                         creds.use_gateway_api_key_auth,
                         &request,
-                        self.http_client_for_budget(budget)?,
                     )
-                    .json(&request);
-                let retry_response =
-                    crate::bounded::send(retry_request, budget, Some(stream_err)).await?;
+                    .json(&request)
+                    .send()
+                    .await?;
 
                 if !retry_response.status().is_success() {
                     return Err(super::api_error("OpenAI Codex", retry_response).await);
@@ -1772,56 +2203,18 @@ impl OpenAiCodexModelProvider {
                             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                                 .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                                 .with_attrs(::serde_json::json!({
-                                    "stream_err": stream_detail,
+                                    "stream_err": format!("{}", stream_err),
                                     "fallback_err": format!("{}", fallback_err),
                                     "retry": retry_label,
                                 })),
                             "openai_codex: stream decode and retry both failed"
                         );
                         anyhow::Error::msg(format!(
-                            "OpenAI Codex streaming response decode failed ({stream_detail}); {retry_label} failed ({fallback_err})"
+                            "OpenAI Codex streaming response decode failed ({stream_err}); {retry_label} failed ({fallback_err})"
                         ))
                     })
             }
         }
-    }
-}
-
-impl OpenAiCodexModelProvider {
-    async fn chat_inner(
-        &self,
-        request: ProviderChatRequest<'_>,
-        model: &str,
-        _temperature: Option<f64>,
-        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
-    ) -> anyhow::Result<ProviderChatResponse> {
-        if let Some(budget) = budget {
-            budget.ensure_available()?;
-        }
-        let prepared = crate::multimodal::prepare_messages_for_provider(
-            request.messages,
-            crate::multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
-        )
-        .await?;
-        let (instructions, input) = build_responses_input(&prepared.messages, model);
-        let response = self
-            .send_responses_request(
-                input,
-                instructions,
-                convert_tools(request.tools),
-                model,
-                request.thinking_level,
-                super::openai_reasoning::ReasoningCall::Turn,
-                budget,
-            )
-            .await?;
-
-        Ok(ProviderChatResponse {
-            text: response.text,
-            tool_calls: response.tool_calls,
-            usage: response.usage,
-            reasoning_content: response.reasoning_content,
-        })
     }
 }
 
@@ -1875,7 +2268,6 @@ impl ModelProvider for OpenAiCodexModelProvider {
             model,
             zeroclaw_api::current_one_shot_native_thinking_level(),
             super::openai_reasoning::ReasoningCall::OneShot,
-            None,
         )
         .await
         .map(|response| response.text.unwrap_or_default())
@@ -1887,7 +2279,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
         model: &str,
         _temperature: Option<f64>,
     ) -> anyhow::Result<String> {
-        // Normalize image markers: convert file paths to data URIs, under the
+        // Normalize image references: convert file paths to data URIs, under the
         // configured policy rather than defaults.
         let prepared = crate::multimodal::prepare_messages_for_provider(
             messages,
@@ -1903,7 +2295,6 @@ impl ModelProvider for OpenAiCodexModelProvider {
             model,
             None,
             super::openai_reasoning::ReasoningCall::OneShot,
-            None,
         )
         .await
         .map(|response| response.text.unwrap_or_default())
@@ -1915,19 +2306,30 @@ impl ModelProvider for OpenAiCodexModelProvider {
         model: &str,
         _temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
-        self.chat_inner(request, model, _temperature, None).await
-    }
+        let prepared = crate::multimodal::prepare_messages_for_provider(
+            request.messages,
+            crate::multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
+        )
+        .await?;
+        let (instructions, input) = build_responses_input(&prepared.messages, model);
+        let response = self
+            .send_responses_request(
+                input,
+                instructions,
+                convert_tools(request.tools),
+                model,
+                request.thinking_level,
+                super::openai_reasoning::ReasoningCall::Turn,
+            )
+            .await?;
 
-    async fn chat_with_attempt_budget(
-        &self,
-        request: crate::traits::ChatRequest<'_>,
-        model: &str,
-        temperature: Option<f64>,
-        _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
-        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
-    ) -> anyhow::Result<crate::traits::ChatResponse> {
-        self.chat_inner(request, model, temperature, Some(budget))
-            .await
+        Ok(ProviderChatResponse {
+            output_blocks: response.output_blocks,
+            text: response.text,
+            tool_calls: response.tool_calls,
+            usage: response.usage,
+            reasoning_content: response.reasoning_content,
+        })
     }
 
     fn supports_streaming(&self) -> bool {
@@ -1953,14 +2355,12 @@ impl ModelProvider for OpenAiCodexModelProvider {
         let messages = request.messages.to_vec();
         let tools = request.tools.map(|items| items.to_vec());
         let thinking_level = request.thinking_level;
+        let reasoning_effort = zeroclaw_api::reasoning_effort_override();
         let model = model.to_string();
         let count_tokens = options.count_tokens;
-        // Capture both task-local values before the stream crosses the spawn.
-        let turn_effort = zeroclaw_api::reasoning_effort_override();
-        let prompt_cache_key = provider.prompt_cache_key();
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
-        let handle = ::zeroclaw_spawn::spawn!(async move {
+        let parser = zeroclaw_api::REASONING_EFFORT_OVERRIDE.scope(reasoning_effort, async move {
             let prepared = match crate::multimodal::prepare_messages_for_provider(
                 &messages,
                 crate::multimodal::ImagePreparationPolicy::new(
@@ -2011,7 +2411,6 @@ impl ModelProvider for OpenAiCodexModelProvider {
                             has_tools,
                             super::openai_reasoning::ReasoningCall::Turn,
                             &creds,
-                            turn_effort,
                         )
                         .await,
                     summary: "auto".to_string(),
@@ -2020,7 +2419,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
                 tools,
                 tool_choice: has_tools.then(|| "auto".to_string()),
                 parallel_tool_calls: has_tools.then_some(true),
-                prompt_cache_key,
+                prompt_cache_key: provider.prompt_cache_key(),
             };
             if ::zeroclaw_log::debug_enabled() {
                 ::zeroclaw_log::record!(
@@ -2035,7 +2434,6 @@ impl ModelProvider for OpenAiCodexModelProvider {
                             "tools_count": tools_count,
                             "tool_choice": request.tool_choice.as_deref(),
                             "parallel_tool_calls": request.parallel_tool_calls,
-                            "cache_affinity": request.prompt_cache_key.is_some(),
                         })),
                     "openai codex responses streaming provider request prepared"
                 );
@@ -2060,11 +2458,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
             .await;
         });
 
-        let guard = AbortOnDrop::new(handle.abort_handle());
-        stream::unfold((rx, guard), |(mut rx, guard)| async move {
-            rx.recv().await.map(|event| (event, (rx, guard)))
-        })
-        .boxed()
+        crate::stream_guard::parser_stream(parser, rx)
     }
 }
 
@@ -2121,7 +2515,7 @@ mod tests {
         tempfile::TempDir,
         crate::RuntimeProxyTestGuard,
     ) {
-        use axum::http::{HeaderMap, header};
+        use axum::http::header;
         use axum::response::IntoResponse;
         use axum::{
             Json, Router,
@@ -2141,60 +2535,41 @@ mod tests {
         let app = Router::new()
             .route(
                 "/responses",
-                post(
-                    move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
-                        let captured = Arc::clone(&captured_clone);
-                        let replies = Arc::clone(&replies_clone);
-                        async move {
-                            let key = body.get("prompt_cache_key").and_then(Value::as_str);
-                            assert_eq!(
-                                headers
-                                    .get("session-id")
-                                    .map(|value| value.to_str().unwrap()),
-                                key,
-                                "the wire header must match the body key, including its absence"
-                            );
-                            if key.is_some() {
-                                assert_eq!(
-                                    headers.get("authorization").unwrap(),
-                                    "Bearer test-codex-oauth-token"
-                                );
-                                assert_eq!(
-                                    headers.get("chatgpt-account-id").unwrap(),
-                                    "test-account"
-                                );
-                                assert!(headers.get("x-openai-access-token").is_none());
-                            }
-                            let streaming = body["stream"] == true;
-                            captured.lock().unwrap().push(body);
-                            if stream_only && !streaming {
-                                return (
-                                    axum::http::StatusCode::BAD_REQUEST,
-                                    [(header::CONTENT_TYPE, "application/json")],
-                                    r#"{"detail":"Stream must be set to true"}"#.to_string(),
-                                )
-                                    .into_response();
-                            }
-                            match replies.lock().unwrap().pop_front().unwrap_or(
-                                MockCodexReply::Status(
-                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                                    "",
-                                ),
-                            ) {
-                                MockCodexReply::Sse(body) => (
-                                    axum::http::StatusCode::OK,
-                                    [(header::CONTENT_TYPE, "text/event-stream")],
-                                    body.to_string(),
-                                )
-                                    .into_response(),
-                                MockCodexReply::Json(body) => Json(body).into_response(),
-                                MockCodexReply::Status(status, body) => {
-                                    (status, body.to_string()).into_response()
-                                }
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let captured = Arc::clone(&captured_clone);
+                    let replies = Arc::clone(&replies_clone);
+                    async move {
+                        let streaming = body["stream"] == true;
+                        captured.lock().unwrap().push(body);
+                        if stream_only && !streaming {
+                            return (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                r#"{"detail":"Stream must be set to true"}"#.to_string(),
+                            )
+                                .into_response();
+                        }
+                        match replies
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or(MockCodexReply::Status(
+                                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                "",
+                            )) {
+                            MockCodexReply::Sse(body) => (
+                                axum::http::StatusCode::OK,
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                body.to_string(),
+                            )
+                                .into_response(),
+                            MockCodexReply::Json(body) => Json(body).into_response(),
+                            MockCodexReply::Status(status, body) => {
+                                (status, body.to_string()).into_response()
                             }
                         }
-                    },
-                ),
+                    }
+                }),
             )
             .route(
                 "/models",
@@ -2506,51 +2881,30 @@ mod tests {
 
     #[tokio::test]
     async fn codex_gpt62_non_streaming_retry_preserves_developer_prompt() {
-        use zeroclaw_api::model_provider::{GenerationAttemptBudget, ToolRoundPolicy};
-
+        let (provider, captured, server, _temp_dir, _proxy_guard) = mock_codex_provider(vec![
+            MockCodexReply::Sse("data: not-json\n\n"),
+            MockCodexReply::Json(serde_json::json!({"output_text": "ok", "output": []})),
+        ])
+        .await;
         let messages = [
             ChatMessage::system("PROMPT-UNIQUE"),
             ChatMessage::user("hi"),
         ];
-        for bounded in [false, true] {
-            let (provider, captured, server, _temp_dir, _proxy_guard) = mock_codex_provider(vec![
-                MockCodexReply::Sse("data: not-json\n\n"),
-                MockCodexReply::Json(serde_json::json!({"output_text": "ok", "output": []})),
-            ])
-            .await;
-            let request = ProviderChatRequest::new(&messages);
-            let result = if bounded {
-                let budget = GenerationAttemptBudget::new(2);
-                let result = provider
-                    .chat_with_attempt_budget(
-                        request,
-                        "gpt-6.2-astra",
-                        None,
-                        ToolRoundPolicy::Batch,
-                        &budget,
-                    )
-                    .await
-                    .expect("bounded non-streaming recovery");
-                assert_eq!(budget.remaining(), 0);
-                result
-            } else {
-                provider
-                    .chat(request, "gpt-6.2-astra", None)
-                    .await
-                    .expect("non-streaming recovery")
-            };
-            assert_eq!(result.text.as_deref(), Some("ok"));
-            server.abort();
+        let result = provider
+            .chat_with_history(&messages, "gpt-6.2-astra", None)
+            .await
+            .expect("non-streaming recovery");
+        assert_eq!(result, "ok");
+        server.abort();
 
-            let requests = captured.lock().unwrap();
-            assert_eq!(requests.len(), 2);
-            assert_eq!(requests[0]["stream"], true);
-            assert_eq!(requests[1]["stream"], false);
-            for body in requests.iter() {
-                assert_developer_shape(body, "PROMPT-UNIQUE");
-            }
-            assert_eq!(requests[0]["input"], requests[1]["input"]);
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["stream"], true);
+        assert_eq!(requests[1]["stream"], false);
+        for body in requests.iter() {
+            assert_developer_shape(body, "PROMPT-UNIQUE");
         }
+        assert_eq!(requests[0]["input"], requests[1]["input"]);
     }
 
     #[test]
@@ -2697,6 +3051,9 @@ mod tests {
     #[test]
     fn extracts_output_text_first() {
         let response = ResponsesResponse {
+            model: None,
+            status: None,
+            incomplete_details: None,
             output: vec![],
             output_text: Some("hello".into()),
             usage: None,
@@ -2707,6 +3064,9 @@ mod tests {
     #[test]
     fn extracts_nested_output_text() {
         let response = ResponsesResponse {
+            model: None,
+            status: None,
+            incomplete_details: None,
             output: vec![serde_json::json!({
                 "type": "message",
                 "role": "assistant",
@@ -2749,24 +3109,36 @@ mod tests {
     }
 
     #[test]
-    fn parses_responses_usage_reasoning_tokens() {
-        let usage = parse_responses_usage(Some(&serde_json::json!({
-            "input_tokens": 50,
-            "input_tokens_details": {"cached_tokens": 0},
-            "output_tokens": 400,
-            "output_tokens_details": {"reasoning_tokens": 320},
-            "total_tokens": 450
-        })))
-        .expect("valid usage should be reported");
-        assert_eq!(usage.output_tokens, Some(400));
-        assert_eq!(usage.reasoning_tokens, Some(320));
-
-        let no_details = parse_responses_usage(Some(&serde_json::json!({
-            "input_tokens": 5,
-            "output_tokens": 7
-        })))
-        .expect("valid usage should be reported");
-        assert_eq!(no_details.reasoning_tokens, None);
+    fn responses_stream_keeps_early_item_and_annotation_metadata() {
+        let mut state = ResponsesStreamState::default();
+        let mut metadata = Vec::new();
+        for frame in [
+            serde_json::json!({"type":"response.output_item.added","output_index":2,"item":{"type":"message","id":"msg_fixture","phase":"commentary","status":"in_progress","content":[]}}),
+            serde_json::json!({"type":"response.output_text.annotation.added","output_index":2,"content_index":0,"annotation_index":0,"annotation":{"type":"url_citation","url":"https://fixture.invalid"}}),
+            serde_json::json!({"type":"response.output_item.done","output_index":3,"item":{"type":"function_call","id":"fc_fixture","call_id":"call_fixture","namespace":"search","name":"lookup","arguments":"{}","status":"completed"}}),
+        ] {
+            for event in process_responses_stream_event(frame, &mut state).unwrap() {
+                match event {
+                    StreamEvent::ProtocolMetadata(value)
+                    | StreamEvent::OutputBlock(
+                        zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                            metadata: value,
+                        },
+                    ) => metadata.push(value),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(metadata.len(), 3);
+        assert_eq!(metadata[0]["fields"]["phase"], "commentary");
+        assert_eq!(metadata[0]["fields"]["status"], "in_progress");
+        assert!(metadata[0]["fields"].get("content").is_none());
+        assert_eq!(
+            metadata[1]["fields"]["annotations"][0]["type"],
+            "url_citation"
+        );
+        assert_eq!(metadata[2]["fields"]["id"], "fc_fixture");
+        assert_eq!(metadata[2]["fields"]["namespace"], "search");
     }
 
     #[test]
@@ -2780,13 +3152,16 @@ mod tests {
 
         assert!(matches!(
             events.as_slice(),
-            [StreamEvent::Usage(TokenUsage {
-                input_tokens: Some(120),
-                cached_input_tokens: Some(45),
-                cache_creation_input_tokens: None,
-                output_tokens: Some(30),
-                ..
-            })]
+            [
+                StreamEvent::ProtocolMetadata(_),
+                StreamEvent::Usage(TokenUsage {
+                    input_tokens: Some(120),
+                    cached_input_tokens: Some(45),
+                    cache_creation_input_tokens: None,
+                    output_tokens: Some(30),
+                    ..
+                })
+            ]
         ));
         assert_eq!(
             state.usage.as_ref().and_then(|usage| usage.input_tokens),
@@ -2803,7 +3178,10 @@ mod tests {
         )
         .expect("completed event should parse");
 
-        assert!(events.is_empty());
+        assert!(matches!(
+            events.as_slice(),
+            [StreamEvent::ProtocolMetadata(_)]
+        ));
         assert!(state.usage.is_none());
     }
 
@@ -2818,7 +3196,12 @@ mod tests {
 
         assert!(matches!(
             events.as_slice(),
-            [StreamEvent::ToolCall(_), StreamEvent::Usage(_)]
+            [
+                StreamEvent::ProtocolMetadata(_),
+                StreamEvent::ContentPosition(position),
+                StreamEvent::ToolCall(_),
+                StreamEvent::Usage(_)
+            ] if position.output_index == 0 && position.content_index.is_none()
         ));
     }
 
@@ -2831,7 +3214,10 @@ mod tests {
         )
         .expect("done alias should parse");
 
-        assert!(events.is_empty());
+        assert!(matches!(
+            events.as_slice(),
+            [StreamEvent::ProtocolMetadata(_)]
+        ));
         assert!(state.usage.is_none());
     }
 
@@ -3203,6 +3589,27 @@ mod tests {
         server_handle.abort();
     }
 
+    #[test]
+    fn eof_accepts_only_complete_terminal_sentinels_without_a_frame_delimiter() {
+        for tail in ["data: [DONE]", "data: [DONE]\n", "data: [DONE]\r\n"] {
+            let mut state = ResponsesStreamState::default();
+            finish_responses_sse(tail, &mut state).expect("complete EOF sentinel");
+            assert!(state.saw_completion, "{tail:?}");
+        }
+        for tail in [
+            "data: [DON",
+            "data: [DONE]extra",
+            "data: {\"type\":\"response.completed\"}",
+        ] {
+            let mut state = ResponsesStreamState::default();
+            assert!(matches!(
+                finish_responses_sse(tail, &mut state),
+                Err(StreamError::InvalidSse(_))
+            ));
+            assert!(!state.saw_completion, "{tail:?}");
+        }
+    }
+
     #[tokio::test]
     async fn codex_default_endpoint_reports_streaming_retry_failure() {
         let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
@@ -3339,11 +3746,7 @@ mod tests {
             .await
             .expect_err("stream API errors should not be retried");
 
-        assert!(
-            err.to_string()
-                .contains("OpenAI responses stream error: quota exceeded"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("quota exceeded"), "{err}");
         assert_eq!(captured.lock().unwrap().len(), 1);
 
         server_handle.abort();
@@ -3374,393 +3777,6 @@ mod tests {
             .expect_err("HTTP errors should not be retried");
 
         assert_eq!(captured.lock().unwrap().len(), 1);
-
-        server_handle.abort();
-    }
-
-    /// Construct the default backend with an isolated synthetic OAuth profile,
-    /// then redirect only the transport URL to the local server. The constructor's
-    /// endpoint policy and credential selection remain unchanged.
-    async fn mock_default_codex_provider(
-        replies: Vec<MockCodexReply>,
-    ) -> (
-        OpenAiCodexModelProvider,
-        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
-        tokio::task::JoinHandle<()>,
-        tempfile::TempDir,
-        crate::RuntimeProxyTestGuard,
-    ) {
-        let (mock, captured, server_handle, temp_dir, proxy_guard) =
-            mock_codex_provider(replies).await;
-        let options = ModelProviderRuntimeOptions {
-            zeroclaw_dir: Some(temp_dir.path().to_path_buf()),
-            secrets_encrypt: false,
-            ..ModelProviderRuntimeOptions::default()
-        };
-        let mut provider = OpenAiCodexModelProvider::new("test", &options, None).unwrap();
-        assert!(!provider.custom_endpoint);
-        provider.responses_url = mock.responses_url;
-        provider
-            .auth
-            .store_openai_tokens(
-                "default",
-                crate::auth::profiles::TokenSet {
-                    access_token: "test-codex-oauth-token".to_string(),
-                    refresh_token: None,
-                    id_token: None,
-                    expires_at: None,
-                    token_type: None,
-                    scope: None,
-                    dpop_private_key_pkcs8: None,
-                    oauth_client_id: None,
-                    oauth_client_secret: None,
-                },
-                Some("test-account".to_string()),
-                true,
-            )
-            .await
-            .expect("store the synthetic OAuth profile without provisioning an install key");
-        let credentials = provider.resolve_credentials().await.unwrap();
-        assert!(!credentials.use_gateway_api_key_auth);
-        assert_eq!(credentials.bearer_token, "test-codex-oauth-token");
-        assert_eq!(credentials.account_id.as_deref(), Some("test-account"));
-        assert!(!temp_dir.path().join(".secret_key").exists());
-        (provider, captured, server_handle, temp_dir, proxy_guard)
-    }
-
-    async fn mock_codex_provider_with_cache_affinity(
-        replies: Vec<MockCodexReply>,
-    ) -> (
-        OpenAiCodexModelProvider,
-        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
-        tokio::task::JoinHandle<()>,
-        tempfile::TempDir,
-        crate::RuntimeProxyTestGuard,
-    ) {
-        let (provider, captured, server_handle, temp_dir, proxy_guard) =
-            mock_default_codex_provider(replies).await;
-        provider
-            .auth
-            .install_secrets()
-            .keyed_digest_or_create(b"zeroclaw.test.provision", b"")
-            .expect("provision the install key");
-        (provider, captured, server_handle, temp_dir, proxy_guard)
-    }
-
-    fn expected_prompt_cache_key(provider: &OpenAiCodexModelProvider, session_key: &str) -> String {
-        crate::conversation_affinity::keyed_token(
-            provider.auth.install_secrets(),
-            PROMPT_CACHE_KEY_DOMAIN,
-            session_key,
-        )
-        .expect("the test install has a secret key")
-    }
-
-    fn ok_reply() -> MockCodexReply {
-        MockCodexReply::Json(serde_json::json!({
-            "output_text": "ok",
-            "output": []
-        }))
-    }
-
-    #[tokio::test]
-    async fn cache_affinity_is_on_for_the_chatgpt_backend_only() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let secrets = zeroclaw_config::secrets::SecretStore::new(temp_dir.path(), false);
-        secrets
-            .keyed_digest_or_create(b"zeroclaw.test.provision", b"")
-            .unwrap();
-        for endpoint in [
-            None,
-            Some(DEFAULT_CODEX_RESPONSES_URL),
-            Some("https://example.com/v1"),
-        ] {
-            let options = ModelProviderRuntimeOptions {
-                provider_api_url: endpoint.map(str::to_string),
-                zeroclaw_dir: Some(temp_dir.path().to_path_buf()),
-                secrets_encrypt: false,
-                ..ModelProviderRuntimeOptions::default()
-            };
-            let provider = OpenAiCodexModelProvider::new("test", &options, None).unwrap();
-            let key = zeroclaw_api::TOOL_LOOP_SESSION_KEY
-                .scope(Some("gw_one".to_string()), async {
-                    provider.prompt_cache_key()
-                })
-                .await;
-            let is_default = endpoint.is_none_or(|url| url == DEFAULT_CODEX_RESPONSES_URL);
-            assert_eq!(key.is_some(), is_default, "endpoint: {endpoint:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn custom_endpoint_sends_no_prompt_cache_key() {
-        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
-            mock_codex_provider(vec![ok_reply()]).await;
-        let messages = vec![ChatMessage::user("hello")];
-
-        zeroclaw_api::TOOL_LOOP_SESSION_KEY
-            .scope(
-                Some("gw_one".to_string()),
-                provider.chat(
-                    ProviderChatRequest {
-                        messages: &messages,
-                        tools: None,
-                        thinking: None,
-                        thinking_level: None,
-                    },
-                    "gpt-5-codex",
-                    None,
-                ),
-            )
-            .await
-            .expect("chat should succeed");
-
-        let requests = captured.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert!(
-            requests[0].get("prompt_cache_key").is_none(),
-            "an operator-configured endpoint must not receive a conversation key; got: {}",
-            requests[0]
-        );
-
-        server_handle.abort();
-    }
-
-    #[tokio::test]
-    async fn install_without_a_secret_key_sends_no_prompt_cache_key() {
-        let (provider, captured, server_handle, temp_dir, _proxy_guard) =
-            mock_default_codex_provider(vec![ok_reply()]).await;
-        let messages = vec![ChatMessage::user("hello")];
-
-        zeroclaw_api::TOOL_LOOP_SESSION_KEY
-            .scope(
-                Some("gw_one".to_string()),
-                provider.chat(
-                    ProviderChatRequest {
-                        messages: &messages,
-                        tools: None,
-                        thinking: None,
-                        thinking_level: None,
-                    },
-                    "gpt-5-codex",
-                    None,
-                ),
-            )
-            .await
-            .expect("chat should succeed");
-
-        let requests = captured.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert!(
-            requests[0].get("prompt_cache_key").is_none(),
-            "without an install key no conversation identifier may be sent; got: {}",
-            requests[0]
-        );
-        assert!(
-            !temp_dir.path().join(".secret_key").exists(),
-            "a request must not provision the install key"
-        );
-
-        server_handle.abort();
-    }
-
-    fn probe_request(prompt_cache_key: Option<String>) -> ResponsesRequest {
-        ResponsesRequest {
-            model: "gpt-5-codex".to_string(),
-            input: Vec::new(),
-            instructions: None,
-            store: false,
-            stream: true,
-            text: ResponsesTextOptions {
-                verbosity: "medium".to_string(),
-            },
-            reasoning: ResponsesReasoningOptions {
-                effort: "medium".to_string(),
-                summary: "auto".to_string(),
-            },
-            include: Vec::new(),
-            tools: None,
-            tool_choice: None,
-            parallel_tool_calls: None,
-            prompt_cache_key,
-        }
-    }
-
-    #[tokio::test]
-    async fn session_id_header_mirrors_the_prompt_cache_key() {
-        let (provider, _captured, server_handle, _temp_dir, _proxy_guard) =
-            mock_codex_provider(Vec::new()).await;
-
-        let keyed = probe_request(Some("0123456789abcdef".to_string()));
-        let with_key = provider
-            .responses_request_builder("test-key", None, None, true, &keyed)
-            .build()
-            .expect("request");
-        assert_eq!(
-            with_key
-                .headers()
-                .get("session-id")
-                .and_then(|value| value.to_str().ok()),
-            Some("0123456789abcdef")
-        );
-
-        let unkeyed = probe_request(None);
-        let without_key = provider
-            .responses_request_builder("test-key", None, None, true, &unkeyed)
-            .build()
-            .expect("request");
-        assert!(without_key.headers().get("session-id").is_none());
-
-        server_handle.abort();
-    }
-
-    #[tokio::test]
-    async fn chat_sends_one_prompt_cache_key_per_conversation() {
-        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
-            mock_codex_provider_with_cache_affinity(vec![
-                ok_reply(),
-                ok_reply(),
-                ok_reply(),
-                ok_reply(),
-            ])
-            .await;
-        let messages = vec![ChatMessage::user("hello")];
-        let chat = || {
-            provider.chat(
-                ProviderChatRequest {
-                    messages: &messages,
-                    tools: None,
-                    thinking: None,
-                    thinking_level: None,
-                },
-                "gpt-5-codex",
-                None,
-            )
-        };
-
-        // Session keys embed channel and user identifiers.
-        let one = "telegram_1001_user_a";
-        let two = "telegram_1002_user_b";
-        for session_key in [one, one, two] {
-            zeroclaw_api::TOOL_LOOP_SESSION_KEY
-                .scope(Some(session_key.to_string()), chat())
-                .await
-                .expect("chat should succeed");
-        }
-        chat().await.expect("chat should succeed");
-
-        let requests = captured.lock().unwrap();
-        assert_eq!(requests.len(), 4);
-        assert_eq!(
-            requests[0]["prompt_cache_key"],
-            expected_prompt_cache_key(&provider, one)
-        );
-        assert_eq!(
-            requests[1]["prompt_cache_key"], requests[0]["prompt_cache_key"],
-            "every call of one conversation must carry the same key"
-        );
-        assert_eq!(
-            requests[2]["prompt_cache_key"],
-            expected_prompt_cache_key(&provider, two)
-        );
-        assert_ne!(
-            requests[2]["prompt_cache_key"], requests[0]["prompt_cache_key"],
-            "conversations must not share a key"
-        );
-        assert!(
-            requests[3].get("prompt_cache_key").is_none(),
-            "a call outside a conversation must not send a key; got: {}",
-            requests[3]
-        );
-        // The identifiers inside a session key must not leave the process.
-        for body in requests.iter() {
-            let wire = body.to_string();
-            assert!(!wire.contains(one) && !wire.contains(two), "{wire}");
-            assert!(!wire.contains("user_a"), "{wire}");
-        }
-
-        server_handle.abort();
-    }
-
-    #[tokio::test]
-    async fn non_streaming_retry_keeps_the_prompt_cache_key() {
-        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
-            mock_codex_provider_with_cache_affinity(vec![
-                MockCodexReply::Sse("data: not-json\n\ndata: [DONE]\n"),
-                MockCodexReply::Json(serde_json::json!({
-                    "output_text": "fallback ok",
-                    "output": []
-                })),
-            ])
-            .await;
-        let messages = vec![ChatMessage::user("hello")];
-
-        zeroclaw_api::TOOL_LOOP_SESSION_KEY
-            .scope(
-                Some("gw_one".to_string()),
-                provider.chat(
-                    ProviderChatRequest {
-                        messages: &messages,
-                        tools: None,
-                        thinking: None,
-                        thinking_level: None,
-                    },
-                    "gpt-5-codex",
-                    None,
-                ),
-            )
-            .await
-            .expect("provider should retry with stream=false");
-
-        let requests = captured.lock().unwrap();
-        assert_eq!(requests.len(), 2, "expected one retry request");
-        assert_eq!(
-            requests[0]["prompt_cache_key"],
-            expected_prompt_cache_key(&provider, "gw_one")
-        );
-        assert_eq!(
-            requests[0]["prompt_cache_key"],
-            requests[1]["prompt_cache_key"]
-        );
-
-        server_handle.abort();
-    }
-
-    #[tokio::test]
-    async fn stream_chat_carries_the_conversation_prompt_cache_key() {
-        // The streaming path builds its request inside a spawned task, where
-        // the conversation scope is not visible. A key resolved there would
-        // silently be dropped, so assert the wire body.
-        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
-            mock_codex_provider_with_cache_affinity(vec![MockCodexReply::Sse(
-                "data: {\"type\":\"response.completed\",\"response\":{\"output_text\":\"done\"}}\n\ndata: [DONE]\n",
-            )])
-            .await;
-        let messages = vec![ChatMessage::user("hello")];
-
-        zeroclaw_api::TOOL_LOOP_SESSION_KEY
-            .scope(Some("gw_one".to_string()), async {
-                let mut events = provider.stream_chat(
-                    ProviderChatRequest {
-                        messages: &messages,
-                        tools: None,
-                        thinking: None,
-                        thinking_level: None,
-                    },
-                    "gpt-5-codex",
-                    None,
-                    StreamOptions::new(true),
-                );
-                while events.next().await.is_some() {}
-            })
-            .await;
-
-        let requests = captured.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(
-            requests[0]["prompt_cache_key"],
-            expected_prompt_cache_key(&provider, "gw_one")
-        );
 
         server_handle.abort();
     }
@@ -4040,22 +4056,10 @@ data: [DONE]
     #[test]
     fn build_responses_input_maps_content_types_by_role() {
         let messages = vec![
-            ChatMessage {
-                role: "system".into(),
-                content: "You are helpful.".into(),
-            },
-            ChatMessage {
-                role: "user".into(),
-                content: "Hi".into(),
-            },
-            ChatMessage {
-                role: "assistant".into(),
-                content: "Hello!".into(),
-            },
-            ChatMessage {
-                role: "user".into(),
-                content: "Thanks".into(),
-            },
+            ChatMessage::system("You are helpful."),
+            ChatMessage::user("Hi"),
+            ChatMessage::assistant("Hello!"),
+            ChatMessage::user("Thanks"),
         ];
         let (instructions, input) = build_responses_input(&messages, "gpt-5");
         assert_eq!(instructions.as_deref(), Some("You are helpful."));
@@ -4075,10 +4079,7 @@ data: [DONE]
 
     #[test]
     fn build_responses_input_uses_default_instructions_without_system() {
-        let messages = vec![ChatMessage {
-            role: "user".into(),
-            content: "Hello".into(),
-        }];
+        let messages = vec![ChatMessage::user("Hello")];
         let (instructions, input) = build_responses_input(&messages, "gpt-5");
         assert_eq!(instructions.as_deref(), Some(DEFAULT_CODEX_INSTRUCTIONS));
         assert_eq!(input.len(), 1);
@@ -4393,14 +4394,8 @@ data: [DONE]
     #[test]
     fn build_responses_input_maps_tool_outputs() {
         let messages = vec![
-            ChatMessage {
-                role: "tool".into(),
-                content: r#"{"tool_call_id":"call_123","content":"result"}"#.into(),
-            },
-            ChatMessage {
-                role: "user".into(),
-                content: "Go".into(),
-            },
+            ChatMessage::tool(r#"{"tool_call_id":"call_123","content":"result"}"#),
+            ChatMessage::user("Go"),
         ];
         let (instructions, input) = build_responses_input(&messages, "gpt-5");
         assert_eq!(instructions.as_deref(), Some(DEFAULT_CODEX_INSTRUCTIONS));
@@ -4413,10 +4408,7 @@ data: [DONE]
 
     #[test]
     fn build_responses_input_replays_plain_tool_text_without_synthetic_call_id() {
-        let messages = vec![ChatMessage {
-            role: "tool".into(),
-            content: "legacy plain text result".into(),
-        }];
+        let messages = vec![ChatMessage::tool("legacy plain text result")];
 
         let (_, input) = build_responses_input(&messages, "gpt-5");
 
@@ -4433,10 +4425,9 @@ data: [DONE]
 
     #[test]
     fn build_responses_input_replays_tool_json_without_call_id_as_text() {
-        let messages = vec![ChatMessage {
-            role: "tool".into(),
-            content: r#"{"content":"legacy result","status":"ok"}"#.into(),
-        }];
+        let messages = vec![ChatMessage::tool(
+            r#"{"content":"legacy result","status":"ok"}"#,
+        )];
 
         let (_, input) = build_responses_input(&messages, "gpt-5");
 
@@ -4455,14 +4446,13 @@ data: [DONE]
     #[test]
     fn build_responses_input_replays_blank_tool_call_id_as_legacy_text() {
         for raw_id in ["", "   "] {
-            let messages = vec![ChatMessage {
-                role: "tool".into(),
-                content: serde_json::json!({
+            let messages = vec![ChatMessage::tool(
+                serde_json::json!({
                     "tool_call_id": raw_id,
                     "content": "legacy result"
                 })
                 .to_string(),
-            }];
+            )];
 
             let (_, input) = build_responses_input(&messages, "gpt-5");
 
@@ -4613,6 +4603,22 @@ data: [DONE]
     }
 
     #[test]
+    fn responses_input_uses_declared_image_without_scanning_literal_marker_text() {
+        let text = "literal [IMAGE:data:image/png;base64,not-the-attachment]";
+        let image = "data:image/png;base64,cHJvdmlkZXItZml4dHVyZQ==";
+        let message = ChatMessage::user(text).with_attachments(vec![
+            zeroclaw_api::media::AttachmentReference {
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+                target: image.into(),
+            },
+        ]);
+        let (_, input) = build_responses_input(&[message], "gpt-5");
+        assert_eq!(input[0]["content"][0]["text"], text);
+        assert_eq!(input[0]["content"][1]["image_url"], image);
+        assert_eq!(input[0]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
     fn build_responses_input_preserves_text_only_messages() {
         let messages = vec![ChatMessage::user("Hello without images")];
         let (_, input) = build_responses_input(&messages, "gpt-5");
@@ -4640,35 +4646,6 @@ data: [DONE]
         assert_eq!(json[0]["type"], "input_text");
         assert_eq!(json[1]["type"], "input_image");
         assert_eq!(json[2]["type"], "input_image");
-    }
-
-    #[test]
-    fn stream_idle_bound_follows_configured_timeout_secs() {
-        let bound_for = |provider_timeout_secs| {
-            let options = ModelProviderRuntimeOptions {
-                provider_timeout_secs,
-                secrets_encrypt: false,
-                ..ModelProviderRuntimeOptions::default()
-            };
-            OpenAiCodexModelProvider::new("test", &options, None)
-                .expect("provider should initialize")
-                .stream_idle_bound()
-        };
-        let secs = |s| std::time::Duration::from_secs(s);
-
-        assert_eq!(
-            bound_for(Some(3600)),
-            crate::StreamIdleBound::Configurable(secs(3600))
-        );
-        // Unset or below the floor keeps the 300 s default.
-        assert_eq!(
-            bound_for(None),
-            crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT)
-        );
-        assert_eq!(
-            bound_for(Some(120)),
-            crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT)
-        );
     }
 
     #[test]
@@ -4726,83 +4703,5 @@ data: [DONE]
 
         let item = build_function_call_item(call);
         assert_eq!(item["arguments"], r#"{"command":"pwd"}"#);
-    }
-}
-
-#[cfg(test)]
-mod attempt_budget_tests {
-    use super::*;
-    use crate::bounded::tests as fixture;
-
-    #[tokio::test]
-    async fn codex_shares_budget_across_calls() {
-        let server = fixture::server(vec![
-            fixture::Reply::json(200, fixture::RESPONSES_OK),
-            fixture::Reply::json(200, fixture::RESPONSES_OK),
-        ])
-        .await;
-        let state = tempfile::tempdir().unwrap();
-        let options = ModelProviderRuntimeOptions {
-            provider_api_url: Some(server.url.clone()),
-            zeroclaw_dir: Some(state.path().to_owned()),
-            ..Default::default()
-        };
-        let provider =
-            OpenAiCodexModelProvider::new("fixture", &options, Some("fixture-key")).unwrap();
-        fixture::assert_two_requests(&provider, &server).await;
-    }
-
-    #[tokio::test]
-    async fn denied_stream_decode_recovery_preserves_the_cause() {
-        let server = fixture::server(vec![
-            fixture::Reply::stream("data: not-json\n\n"),
-            fixture::Reply::json(200, fixture::RESPONSES_OK),
-        ])
-        .await;
-        let state = tempfile::tempdir().unwrap();
-        let options = ModelProviderRuntimeOptions {
-            provider_api_url: Some(server.url.clone()),
-            zeroclaw_dir: Some(state.path().to_owned()),
-            ..Default::default()
-        };
-        let provider =
-            OpenAiCodexModelProvider::new("fixture", &options, Some("fixture-key")).unwrap();
-        let budget = crate::traits::GenerationAttemptBudget::new(1);
-        let error = fixture::at_endpoint(&server.url, fixture::call(&provider, &budget, None))
-            .await
-            .unwrap_err();
-        assert!(
-            error.is::<crate::traits::GenerationAttemptBudgetExhausted>(),
-            "{error:#}"
-        );
-        assert_ne!(
-            error.root_cause().to_string(),
-            crate::traits::GenerationAttemptBudgetExhausted::default().to_string()
-        );
-        assert_eq!(server.requests.lock().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn stream_decode_recovery_spends_the_second_slot() {
-        let server = fixture::server(vec![
-            fixture::Reply::stream("data: not-json\n\n"),
-            fixture::Reply::json(200, fixture::RESPONSES_OK),
-        ])
-        .await;
-        let state = tempfile::tempdir().unwrap();
-        let options = ModelProviderRuntimeOptions {
-            provider_api_url: Some(server.url.clone()),
-            zeroclaw_dir: Some(state.path().to_owned()),
-            ..Default::default()
-        };
-        let provider =
-            OpenAiCodexModelProvider::new("fixture", &options, Some("fixture-key")).unwrap();
-        let budget = crate::traits::GenerationAttemptBudget::new(2);
-        let response = fixture::at_endpoint(&server.url, fixture::call(&provider, &budget, None))
-            .await
-            .unwrap();
-        assert_eq!(response.text.as_deref(), Some("ok"));
-        assert_eq!(budget.remaining(), 0);
-        assert_eq!(server.requests.lock().len(), 2);
     }
 }

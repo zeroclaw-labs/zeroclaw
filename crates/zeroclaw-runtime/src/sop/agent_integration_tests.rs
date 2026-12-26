@@ -51,6 +51,7 @@ impl ModelProvider for MockModelProvider {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             });
         }
         Ok(guard.remove(0))

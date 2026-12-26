@@ -96,7 +96,7 @@ globalThis.fetch = async (input, init) => {
       ] : [] };
     }
   } else if (url.endsWith('/api/sessions')) body = { sessions: fixture?.stored ? [{
-    session_id: previousOps, session_key: `gw_${previousOps}`, name: 'Earlier conversation',
+    session_id: previousOps, title: 'Earlier conversation',
     message_count: 2, agent_alias: 'ops', channel_id: null,
   }] : [] };
   else if (url.endsWith('/api/agents/available')) body = { agents: [{ alias: 'ops', enabled: true }] };
@@ -212,7 +212,7 @@ async function mountChat(prompt: string | null, hydration?: Promise<void>) {
     },
     getState: async (sessionId) => ({ session_id: sessionId, state: 'idle' }),
     delete: async () => ({ deleted: true }),
-    rename: async (sessionId, name) => ({ session_id: sessionId, name }),
+    rename: async (sessionId, title) => ({ session_id: sessionId, title }),
     mintId: () => `${conversation}-new`,
   };
   let urlRequest = prompt === null ? undefined : { fresh: false, prompt, finish: () => { urlRequest = undefined; } };

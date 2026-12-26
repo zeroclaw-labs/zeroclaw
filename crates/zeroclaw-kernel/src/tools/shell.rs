@@ -1,9 +1,7 @@
 use crate::platform::RuntimeAdapter;
 use crate::security::SecurityPolicy;
 use crate::security::traits::Sandbox;
-use crate::tools::shell_env::{
-    ForwardedEnvironment, SAFE_SHELL_ENV_VARS, command_env_snapshot, reapply_command_env,
-};
+use crate::tools::shell_env::{ForwardedEnvironment, SAFE_SHELL_ENV_VARS};
 use async_trait::async_trait;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -11,20 +9,12 @@ use std::ffi::OsStr;
 use std::sync::Arc;
 use std::time::Duration;
 use zeroclaw_api::platform::is_android;
-use zeroclaw_api::runtime_traits::{ShellCommandCleanup, ShellDialect};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, with_ephemeral_workspace_warning};
 use zeroclaw_config::policy::ShellTarget;
-
-// Standalone MIT-licensed parser, copied from
-// https://github.com/Mattbusel/throng/blob/9714afbaeda2af2664eabe7be4f477238c3b626e/integrations/rust/throng_counts.rs
-mod throng_counts;
-mod throng_verification;
 
 /// Maximum output size in bytes (1MB).
 const MAX_OUTPUT_BYTES: usize = 1_048_576;
 const POST_EXIT_DRAIN: Duration = Duration::from_millis(250);
-const RUNTIME_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
-const CHILD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Drop guard that SIGKILLs the child's process group on cancel/timeout paths.
 /// Disarmed after `child.wait()` returns so it never signals a recycled PID.
@@ -67,30 +57,6 @@ impl Drop for ChildGroupGuard {
         unsafe {
             libc::kill(-pgid, libc::SIGKILL);
         }
-    }
-}
-
-// The host broker executes outside OS sandboxes. Never pass that capability
-// through a sandbox, including values supplied by passthrough/TUI overlays.
-pub(super) fn configure_task_ssh_environment(
-    cmd: &mut tokio::process::Command,
-    sandbox: &dyn Sandbox,
-    runtime_name: &str,
-    task: Option<zeroclaw_tools::task_ssh::SshTask>,
-) {
-    for name in [
-        "ZEROCLAW_SSH_TASK",
-        "ZEROCLAW_SSH_STATE_DIR",
-        "ZEROCLAW_SSH_TASK_HELPER",
-    ] {
-        cmd.env_remove(name);
-    }
-    if sandbox.name() == "none"
-        && runtime_name == "native"
-        && let Some(task) = task
-    {
-        cmd.env("ZEROCLAW_SSH_TASK", task.id);
-        cmd.env("ZEROCLAW_SSH_STATE_DIR", task.state_dir);
     }
 }
 
@@ -186,28 +152,6 @@ fn is_valid_env_var_name(name: &str) -> bool {
     chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-/// Copy the allowlisted shell environment into a child command that has just
-/// been cleared.
-fn apply_allowed_shell_env_vars(cmd: &mut tokio::process::Command, security: &SecurityPolicy) {
-    let names = collect_allowed_shell_env_vars(security);
-    apply_shell_env_vars(cmd, &names, |name| std::env::var(name).ok());
-}
-
-/// [`apply_allowed_shell_env_vars`] with the values supplied, so a test can
-/// prove what a real child receives for the Windows allowlist on every
-/// platform without mutating the test process environment.
-fn apply_shell_env_vars(
-    cmd: &mut tokio::process::Command,
-    names: &[String],
-    lookup: impl Fn(&str) -> Option<String>,
-) {
-    for name in names {
-        if let Some(value) = lookup(name) {
-            cmd.env(name, value);
-        }
-    }
-}
-
 fn collect_allowed_shell_env_vars(security: &SecurityPolicy) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -227,8 +171,8 @@ fn collect_allowed_shell_env_vars(security: &SecurityPolicy) -> Vec<String> {
     out
 }
 
-/// Name of the environment variable that carries the caller-visible session
-/// ID into shell tools.
+/// Name of the environment variable that carries the in-flight session ID
+/// into shell tools.
 pub(crate) const SESSION_ID_ENV_VAR: &str = "ZEROCLAW_SESSION_ID";
 
 fn get_session_id() -> Option<String> {
@@ -236,13 +180,7 @@ fn get_session_id() -> Option<String> {
         .try_with(Clone::clone)
         .ok()
         .flatten()
-        .or_else(|| {
-            zeroclaw_api::TOOL_LOOP_SESSION_KEY
-                .try_with(Clone::clone)
-                .ok()
-                .flatten()
-        })
-        .filter(|key| !key.is_empty())
+        .filter(|session_id| !session_id.is_empty())
 }
 
 #[async_trait]
@@ -302,23 +240,20 @@ impl Tool for ShellTool {
         // The policy reads the command in the grammar of the program this
         // runtime will resolve on that `PATH`. Nothing is built until the
         // policy accepts the command.
-        let target = ShellTarget::of(self.runtime.as_ref(), effective_path);
-        let shell = self.security.command_shell(target);
+        let shell = self
+            .security
+            .command_shell(ShellTarget::of(self.runtime.as_ref(), effective_path));
 
-        match self.security.validate_command_execution_in_dir(
-            command,
-            approved,
-            shell,
-            &self.security.workspace_dir,
-        ) {
+        match self
+            .security
+            .validate_command_execution_in(command, approved, shell)
+        {
             Ok(_) => {}
             Err(reason) => {
                 return Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
-                    error: Some(super::runtime_command_error::format_command_policy_error(
-                        reason,
-                    )),
+                    error: Some(reason),
                 });
             }
         }
@@ -338,33 +273,7 @@ impl Tool for ShellTool {
             });
         }
 
-        // A shared host broker must not be reachable from an OS sandbox,
-        // even by discovering its socket in a shared directory such as /tmp.
-        if self.sandbox.name() != "none"
-            && (super::task_ssh_sandbox::host_broker_configured()
-                || zeroclaw_tools::task_ssh::current().is_some())
-        {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(crate::i18n::get_required_cli_string(
-                    "tool-shell-ssh-broker-sandbox-unsupported",
-                )),
-            });
-        }
-
         // Execute with timeout to prevent hanging commands.
-        if let Some(error) = super::runtime_command_error::memory_watchdog_support_error(
-            self.security.shell_max_memory_mb,
-            self.runtime.name(),
-            self.sandbox.name(),
-        ) {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(error),
-            });
-        }
         // Clear the environment to prevent leaking API keys and other secrets
         // (CWE-200), then re-add only safe, functional variables.
         let mut cmd = match self.runtime.build_shell_command_with_effective_path(
@@ -397,48 +306,6 @@ impl Tool for ShellTool {
             });
         }
 
-        let cleanup = match self.runtime.shell_command_cleanup(&cmd) {
-            Ok(cleanup) => cleanup,
-            Err(error) => {
-                return Ok(ToolResult {
-                    success: false,
-                    output: ToolOutput::default(),
-                    error: Some(crate::i18n::get_required_cli_string_with_args(
-                        "tool-shell-cleanup-prepare-failed",
-                        &[("error", &error.to_string())],
-                    )),
-                });
-            }
-        };
-
-        // A runtime-owned resource needs its own cleanup protocol. It cannot
-        // use the native ManagedChild watchdog without losing that ownership.
-        if cleanup.is_some() && self.security.shell_max_memory_mb != 0 {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(crate::i18n::get_required_cli_string(
-                    "tool-shell-memory-unsupported",
-                )),
-            });
-        }
-
-        if cleanup.is_some() && !self.sandbox.allows_unwrapped_runtime_cleanup() {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(crate::i18n::get_required_cli_string(
-                    "tool-shell-cleanup-sandbox-unsupported",
-                )),
-            });
-        }
-
-        // `command_env_snapshot` explains why the runtime builder's own
-        // variables must survive. Capture them before the sandbox wrap and the
-        // environment reset below, and restore them once the child
-        // environment has been rebuilt.
-        let builder_env = command_env_snapshot(&cmd);
-
         // Apply sandbox wrapping before execution.
         // The Sandbox trait operates on std::process::Command, so use as_std_mut
         // to get a mutable reference to the underlying command.
@@ -456,7 +323,12 @@ impl Tool for ShellTool {
             })?;
 
         cmd.env_clear();
-        apply_allowed_shell_env_vars(&mut cmd, &self.security);
+
+        for var in collect_allowed_shell_env_vars(&self.security) {
+            if let Ok(val) = std::env::var(&var) {
+                cmd.env(&var, val);
+            }
+        }
 
         // Injected after env_clear so it survives; absent when the turn is unscoped.
         if let Some(session_id) = get_session_id() {
@@ -472,16 +344,6 @@ impl Tool for ShellTool {
             }
         }
 
-        // Restore after the client overlay. The task SSH boundary then
-        // sanitizes credentials before the command is spawned.
-        reapply_command_env(&mut cmd, builder_env);
-        configure_task_ssh_environment(
-            &mut cmd,
-            self.sandbox.as_ref(),
-            self.runtime.name(),
-            zeroclaw_tools::task_ssh::current(),
-        );
-
         // Android: platform tools (sh, getprop, am, dumpsys, content, pm, ...)
         // live in /system/bin and /system/xbin. The cleared+rebuilt PATH above
         // may omit them, leaving the shell unable to resolve any platform tool.
@@ -494,58 +356,170 @@ impl Tool for ShellTool {
             cmd.env("PATH", android_child_path(tui_path, &ambient));
         }
 
-        let mut result = if let Some(cleanup) = cleanup {
-            let timeout_secs = self.timeout_secs;
-            prepare_shell_command(&mut cmd);
-            let child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    return Ok(ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(format!("Failed to spawn command: {e}")),
-                    });
+        let timeout_secs = self.timeout_secs;
+        // A process group alone still inherits the daemon's controlling terminal.
+        // A new session detaches it and gives ChildGroupGuard the same child-owned PGID.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+
+            // SAFETY: setsid is async-signal-safe; the post-fork hook takes no
+            // locks and allocates nothing before exec.
+            unsafe {
+                cmd.as_std_mut().pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+        }
+        cmd.kill_on_drop(true);
+        // `output()` pipes stdio implicitly; `spawn()` does not.
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        cmd.stdin(std::process::Stdio::null());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(format!("Failed to spawn command: {e}")),
+                });
+            }
+        };
+
+        #[cfg(unix)]
+        let group_guard = ChildGroupGuard::new(child.id());
+
+        if let Some(observer) = zeroclaw_api::session_events::capture::current_tool_observation() {
+            use zeroclaw_api::session_events::*;
+            let evidence =
+                PayloadRecord::json("session.evidence/v1", &json!({"process_id":child.id()}))?;
+            let observation = PayloadRecord::json(
+                "session.tool-observation/v1",
+                &ToolObservationPayload {
+                    operations: vec![ToolObservation::ProcessStarted {
+                        origin: ObservationOrigin::RegisteredTool,
+                        execution_evidence_ref: StoredPayloadRef::from(&evidence),
+                    }],
+                },
+            )?;
+            observer
+                .observe(
+                    EventData::ToolEffectProgressObserved {
+                        observation_ref: StoredPayloadRef::from(&observation),
+                    },
+                    vec![evidence, observation],
+                )
+                .await?;
+        }
+
+        let stdout_handle = child.stdout.take();
+        let stderr_handle = child.stderr.take();
+        let (capture_failures, mut failure_notifications) = tokio::sync::mpsc::channel(2);
+
+        let stdout_drain = spawn_drain(
+            stdout_handle,
+            MAX_OUTPUT_BYTES,
+            zeroclaw_api::session_events::OutputStream::Stdout,
+            capture_failures.clone(),
+        );
+        let stderr_drain = spawn_drain(
+            stderr_handle,
+            MAX_OUTPUT_BYTES,
+            zeroclaw_api::session_events::OutputStream::Stderr,
+            capture_failures,
+        );
+
+        let wait = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()) => result,
+            Some(()) = failure_notifications.recv() => {
+                child.start_kill()?;
+                tokio::join!(abort_drain(stdout_drain), abort_drain(stderr_drain));
+                anyhow::bail!("shell_output_capture_failed");
+            }
+        };
+        let mut result = match wait {
+            Ok(Ok(status)) => {
+                #[cfg(unix)]
+                group_guard.disarm();
+                let (stdout_capture, stderr_capture) =
+                    tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
+                let stdout_capture = stdout_capture?;
+                let stderr_capture = stderr_capture?;
+
+                let mut stdout = decode_capture(&stdout_capture);
+                let mut stderr = decode_capture(&stderr_capture);
+
+                if stdout_capture.truncated || stdout.len() > MAX_OUTPUT_BYTES {
+                    append_truncation_marker(&mut stdout, "\n... [output truncated at 1MB]");
                 }
-            };
+                if stderr_capture.truncated || stderr.len() > MAX_OUTPUT_BYTES {
+                    append_truncation_marker(&mut stderr, "\n... [stderr truncated at 1MB]");
+                }
 
-            let (cancel, cancelled) = tokio::sync::oneshot::channel();
-            let execution = wait_for_shell_command(
-                child,
-                cmd,
-                timeout_secs,
-                cleanup,
-                cancelled,
-                (command.to_owned(), target.dialect),
-            );
-            // Dropping the caller closes `cancel`, but does not abort the
-            // resource owner. It removes the runtime resource before reaping
-            // the local launcher, including while Docker is still creating it.
-            let result = zeroclaw_spawn::spawn!(execution).await.map_err(|error| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(serde_json::json!({"error_key": "shell_execution_task_failed", "error": error.to_string()})),
-                    "shell execution task failed"
-                );
-                anyhow::Error::msg(crate::i18n::get_required_cli_string_with_args(
-                    "tool-shell-worker-failed",
-                    &[("error", &error.to_string())],
-                ))
-            })?;
-            // Keep `cancel` alive across `.await`; dropping the caller closes the
-            // channel and signals cancellation to the detached cleanup owner.
-            drop(cancel);
-
-            result
-        } else {
-            capture_shell_command(
-                cmd,
-                self.timeout_secs,
-                self.security.shell_max_memory_mb,
-                Some((command, target.dialect)),
-            )
-            .await
+                let success = status.success();
+                // On failure, put the exit status plus stderr (or stdout if
+                // stderr is empty) into `error`. Leaving `error` empty made
+                // run logs show `"error":""` and hid the command's diagnostic
+                // from the model. When stdout is used as the failure detail,
+                // clear `output` so the dispatcher does not fold a duplicate
+                // copy into the model-visible text.
+                let used_stdout_as_error =
+                    !success && stderr.trim_end().is_empty() && !stdout.trim_end().is_empty();
+                ToolResult {
+                    success,
+                    output: if used_stdout_as_error {
+                        ToolOutput::default()
+                    } else {
+                        stdout.clone().into()
+                    },
+                    error: if success {
+                        if stderr.is_empty() {
+                            None
+                        } else {
+                            Some(stderr)
+                        }
+                    } else {
+                        Some(format_shell_failure_error(status, &stderr, &stdout))
+                    },
+                }
+            }
+            Ok(Err(e)) => {
+                tokio::join!(abort_drain(stdout_drain), abort_drain(stderr_drain));
+                return Err(anyhow::Error::new(e).context("shell_process_wait_failed"));
+            }
+            Err(_) => {
+                observe_shell_cleanup(child.id()).await?;
+                // Request group cleanup while the owned child still anchors
+                // its identity; settle only after wait confirms it was reaped.
+                #[cfg(unix)]
+                drop(group_guard);
+                child.start_kill()?;
+                let termination = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                tokio::join!(abort_drain(stdout_drain), abort_drain(stderr_drain));
+                match termination {
+                    Ok(Ok(status)) => {
+                        if let Some(observer) =
+                            zeroclaw_api::session_events::capture::current_tool_observation()
+                        {
+                            observer.cancel_verified("shell_timeout_process_reaped",serde_json::json!({"source":"host_child_wait","cancellation_scope":"owned_shell_process","exit_status":status.to_string(),"kill_requested":true,"process_reaped":true,"descendant_cleanup":"best_effort_process_group_signal","external_effects_rolled_back":false})).await?;
+                        }
+                    }
+                    _ => anyhow::bail!("shell_termination_unverified_after_timeout"),
+                }
+                ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(format!(
+                        "Command timed out after {timeout_secs}s and was killed"
+                    )),
+                }
+            }
         };
 
         // The command ran inside an ephemeral workspace: any files it wrote are
@@ -563,322 +537,10 @@ impl Tool for ShellTool {
     }
 }
 
-/// Shared command boundary for built-in and skill shell tools. Output remains
-/// bounded independently of the child's resident-memory threshold.
-#[doc(hidden)]
-pub async fn run_shell_command(
-    cmd: tokio::process::Command,
-    timeout_secs: u64,
-    memory_mb: u64,
-) -> ToolResult {
-    capture_shell_command(cmd, timeout_secs, memory_mb, None).await
-}
-
-/// Runner counts for SOP bindings. Never infer command success from output.
-fn test_summary(command: &str, stdout: &str, stderr: &str) -> Option<serde_json::Value> {
-    if command.contains([';', '|', '&', '\n', '`', '$']) {
-        return None;
-    }
-    let mut words = command.split_whitespace();
-    let runner = match words.next()? {
-        "cargo" if words.next()? == "test" => "cargo test",
-        "python" | "python3" if words.next()? == "-m" => words.next()?,
-        "npx" | "pnpm" | "yarn" | "bunx" => words.next()?,
-        name => name,
-    };
-    let counts = throng_counts::parse_counts(runner, stdout, stderr)?;
-    Some(json!({"test_summary": {
-        "runner": runner, "passed": counts.passed, "failed": counts.failed,
-        "ignored": counts.ignored, "filtered": counts.filtered,
-    }}))
-}
-
-fn prepare_shell_command(cmd: &mut tokio::process::Command) {
-    // A process group alone still inherits the daemon's controlling terminal.
-    // A new session detaches it and gives ChildGroupGuard the same child-owned PGID.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-
-        // SAFETY: setsid is async-signal-safe; the post-fork hook takes no
-        // locks and allocates nothing before exec.
-        unsafe {
-            cmd.as_std_mut().pre_exec(|| {
-                if libc::setsid() == -1 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
-    }
-    cmd.kill_on_drop(true);
-    // `output()` pipes stdio implicitly; `spawn()` does not.
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    cmd.stdin(std::process::Stdio::null());
-}
-
-async fn capture_shell_command(
-    mut cmd: tokio::process::Command,
-    timeout_secs: u64,
-    memory_mb: u64,
-    command: Option<(&str, ShellDialect)>,
-) -> ToolResult {
-    prepare_shell_command(&mut cmd);
-
-    let mut child = match super::subprocess_memory::ManagedChild::spawn(cmd, memory_mb) {
-        Ok(child) => child,
-        Err(error) => {
-            return ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(format!("Failed to spawn command: {error}")),
-            };
-        }
-    };
-    #[cfg(unix)]
-    let group_guard = ChildGroupGuard::new(child.id());
-    let stdout_drain = spawn_drain(child.stdout().take(), MAX_OUTPUT_BYTES);
-    let stderr_drain = spawn_drain(child.stderr().take(), MAX_OUTPUT_BYTES);
-    let wait = tokio::time::timeout(
-        Duration::from_secs(timeout_secs),
-        child.wait_with_memory(memory_mb),
-    )
-    .await;
-
-    let error = match wait {
-        Ok(Ok(status)) => {
-            // Reaping invalidates group ownership. Never signal this PID again.
-            #[cfg(unix)]
-            group_guard.disarm();
-            let (stdout_capture, stderr_capture) =
-                tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
-            return completed_shell_result(status, stdout_capture, stderr_capture, command);
-        }
-        Ok(Err(error)) => super::runtime_command_error::format_memory_wait_error(&error),
-        Err(_) => format!("Command timed out after {timeout_secs}s and was killed"),
-    };
-    // Kill the still-owned group before reaping its leader. The Windows child
-    // wrapper terminates its owned Job Object through start_kill.
-    #[cfg(unix)]
-    drop(group_guard);
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(CHILD_CLEANUP_TIMEOUT, child.wait()).await;
-    let (stdout_capture, stderr_capture) =
-        tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
-    partial_shell_result(error, stdout_capture, stderr_capture)
-}
-
-fn completed_shell_result(
-    status: std::process::ExitStatus,
-    stdout_capture: DrainOutput,
-    stderr_capture: DrainOutput,
-    command: Option<(&str, ShellDialect)>,
-) -> ToolResult {
-    let stdout = decode_capture_with_marker(&stdout_capture, "\n... [output truncated at 1MB]");
-    let stderr = decode_capture_with_marker(&stderr_capture, "\n... [stderr truncated at 1MB]");
-    let success = status.success();
-    // On failure, put the exit status plus stderr (or stdout if
-    // stderr is empty) into `error`. Leaving `error` empty made
-    // run logs show `"error":""` and hid the command's diagnostic
-    // from the model. When stdout is used as the failure detail,
-    // clear `output` so the dispatcher does not fold a duplicate
-    // copy into the model-visible text.
-    let used_stdout_as_error =
-        !success && stderr.trim_end().is_empty() && !stdout.trim_end().is_empty();
-    let mut output = if used_stdout_as_error {
-        ToolOutput::default()
-    } else {
-        ToolOutput::text(stdout.clone())
-    };
-    let mut error = if success {
-        (!stderr.is_empty()).then_some(stderr.clone())
-    } else {
-        Some(format_shell_failure_error(status, &stderr, &stdout))
-    };
-    if stdout_capture.complete
-        && stderr_capture.complete
-        && !stdout_capture.truncated
-        && !stderr_capture.truncated
-        && stdout.len() <= MAX_OUTPUT_BYTES
-        && stderr.len() <= MAX_OUTPUT_BYTES
-        && let Some((command, dialect)) = command
-    {
-        let counts = test_summary(command, &stdout, &stderr);
-        let is_runner_summary = counts.is_some();
-        let observation = if let Some(mut data) = counts {
-            let hint = throng_verification::test_observation(&mut data, success);
-            Some((data, hint))
-        } else {
-            status.code().and_then(|code| {
-                throng_verification::proof_observation(command, dialect, &stdout, code)
-            })
-        };
-        if let Some((data, hint)) = observation {
-            let mut text = output.into_string();
-            if let Some(hint) = hint {
-                if !success {
-                    if let Some(detail) = &mut error {
-                        detail.push_str("\n\n");
-                        detail.push_str(&hint.message());
-                    }
-                } else if is_runner_summary {
-                    // Keep Throng's machine-readable JSONL stdout intact.
-                    text.push_str("\n\n");
-                    text.push_str(&hint.message());
-                }
-            }
-            output = ToolOutput::json_with_text(data, text);
-        }
-    }
-    ToolResult {
-        success,
-        output,
-        error,
-    }
-}
-
-fn partial_shell_result(
-    mut error: String,
-    stdout_capture: DrainOutput,
-    stderr_capture: DrainOutput,
-) -> ToolResult {
-    let stdout = decode_capture_with_marker(&stdout_capture, "\n... [output truncated at 1MB]");
-    let stderr = decode_capture_with_marker(&stderr_capture, "\n... [stderr truncated at 1MB]");
-    if !stderr.is_empty() {
-        error.push('\n');
-        error.push_str(&stderr);
-    }
-    ToolResult {
-        success: false,
-        output: stdout.into(),
-        error: Some(error),
-    }
-}
-
-enum ShellCommandExit {
-    Finished(std::io::Result<std::process::ExitStatus>),
-    TimedOut,
-    Cancelled,
-}
-
-async fn wait_for_shell_command(
-    mut child: tokio::process::Child,
-    process: tokio::process::Command,
-    timeout_secs: u64,
-    mut cleanup: Box<dyn ShellCommandCleanup>,
-    cancelled: tokio::sync::oneshot::Receiver<()>,
-    command: (String, ShellDialect),
-) -> ToolResult {
-    let stdout_drain = spawn_drain(child.stdout.take(), MAX_OUTPUT_BYTES);
-    let stderr_drain = spawn_drain(child.stderr.take(), MAX_OUTPUT_BYTES);
-    let exit = tokio::select! {
-        status = child.wait() => ShellCommandExit::Finished(status),
-        _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => ShellCommandExit::TimedOut,
-        _ = cancelled => ShellCommandExit::Cancelled,
-    };
-    let needs_cleanup =
-        !matches!(&exit, ShellCommandExit::Finished(Ok(status)) if status.success());
-
-    // Keep draining through resource cleanup and launcher termination; stopping
-    // the readers early both loses diagnostics and can obstruct a child exit.
-    let cleanup_error = if needs_cleanup {
-        let removal = tokio::time::timeout(
-            RUNTIME_CLEANUP_TIMEOUT,
-            cleanup.cleanup(&mut child, &process),
-        )
-        .await;
-        let error = match removal {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) => Some(error.to_string()),
-            Err(_) => Some(crate::i18n::get_required_cli_string_with_args(
-                "tool-shell-cleanup-timed-out",
-                &[("seconds", &RUNTIME_CLEANUP_TIMEOUT.as_secs().to_string())],
-            )),
-        };
-        if let Some(error) = &error {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(serde_json::json!({"error_key": "shell_runtime_cleanup_failed", "error": error})),
-                "shell runtime resource cleanup failed"
-            );
-        }
-        // Cleanup may have reaped the launcher. Resolve its still-owned
-        // PID now, and signal its host helpers before the final wait.
-        #[cfg(unix)]
-        drop(ChildGroupGuard::new(child.id()));
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(POST_EXIT_DRAIN, child.wait()).await;
-        error
-    } else {
-        None
-    };
-    let (stdout_capture, stderr_capture) =
-        tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
-
-    let (error, preserve_command_error) = match exit {
-        ShellCommandExit::Finished(Ok(status)) => {
-            let mut result = completed_shell_result(
-                status,
-                stdout_capture,
-                stderr_capture,
-                Some((&command.0, command.1)),
-            );
-            if let Some(error) = cleanup_error {
-                result.error = Some(format_cleanup_failure_error(
-                    true,
-                    result.error.take(),
-                    &error,
-                ));
-            }
-            return result;
-        }
-        ShellCommandExit::Finished(Err(error)) => {
-            (format!("Failed to execute command: {error}"), true)
-        }
-        ShellCommandExit::TimedOut => (
-            format!("Command timed out after {timeout_secs}s and was killed"),
-            false,
-        ),
-        ShellCommandExit::Cancelled => (
-            crate::i18n::get_required_cli_string("tool-shell-cancelled"),
-            false,
-        ),
-    };
-    // An unconfirmed removal must never claim the runtime-owned resource was
-    // killed. Attach bounded stderr after choosing the cleanup diagnostic.
-    let error = match cleanup_error {
-        Some(cleanup_error) => {
-            format_cleanup_failure_error(preserve_command_error, Some(error), &cleanup_error)
-        }
-        None => error,
-    };
-    partial_shell_result(error, stdout_capture, stderr_capture)
-}
-
-fn format_cleanup_failure_error(
-    preserve_command_error: bool,
-    previous_error: Option<String>,
-    cleanup_error: &str,
-) -> String {
-    let cleanup_message = crate::i18n::get_required_cli_string_with_args(
-        "tool-shell-cleanup-failed",
-        &[("error", cleanup_error)],
-    );
-    match (preserve_command_error, previous_error) {
-        (true, Some(existing)) if !existing.trim().is_empty() => {
-            format!("{existing}\n{cleanup_message}")
-        }
-        _ => cleanup_message,
-    }
-}
-
 struct DrainHandle {
-    task: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
     output: Arc<std::sync::Mutex<DrainOutput>>,
+    stop: tokio_util::sync::CancellationToken,
 }
 
 #[derive(Clone, Default)]
@@ -896,42 +558,74 @@ fn decode_capture(capture: &DrainOutput) -> String {
     }
 }
 
-fn decode_capture_with_marker(capture: &DrainOutput, marker: &str) -> String {
-    let mut output = decode_capture(capture);
-    if capture.truncated || output.len() > MAX_OUTPUT_BYTES {
-        append_truncation_marker(&mut output, marker);
-    }
-    output
-}
-
-fn spawn_drain<R>(reader: Option<R>, cap: usize) -> DrainHandle
+fn spawn_drain<R>(
+    reader: Option<R>,
+    cap: usize,
+    stream: zeroclaw_api::session_events::OutputStream,
+    failures: tokio::sync::mpsc::Sender<()>,
+) -> DrainHandle
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     let output = Arc::new(std::sync::Mutex::new(DrainOutput::default()));
     let shared = Arc::clone(&output);
+    let observer = zeroclaw_api::session_events::capture::current_tool_observation();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let stopping = stop.clone();
     let task = zeroclaw_spawn::spawn!(async move {
-        drain_capped_into(reader, cap, shared).await;
+        let result = drain_capped_into_observed(
+            reader,
+            cap,
+            shared,
+            observer.map(|observer| (observer, stream)),
+            stopping,
+        )
+        .await;
+        if result.is_err() {
+            let _ = failures.send(()).await;
+        }
+        result
     });
-    DrainHandle { task, output }
+    DrainHandle { task, output, stop }
 }
 
-async fn finish_drain(mut drain: DrainHandle) -> DrainOutput {
-    if tokio::time::timeout(POST_EXIT_DRAIN, &mut drain.task)
-        .await
-        .is_err()
-    {
-        drain.task.abort();
-        let _ = drain.task.await;
+impl Drop for DrainHandle {
+    fn drop(&mut self) {
+        // A cancelled tool future must not leave capture workers publishing
+        // after the invocation's observation window has been settled.
+        self.stop.cancel();
+        self.task.abort();
     }
+}
 
-    drain
+async fn finish_drain(mut drain: DrainHandle) -> anyhow::Result<DrainOutput> {
+    match tokio::time::timeout(POST_EXIT_DRAIN, &mut drain.task).await {
+        Ok(result) => result.map_err(|error| {
+            anyhow::Error::msg(format!("shell_output_worker_join_failed: {error}"))
+        })??,
+        Err(_) => {
+            // Capture workers may be committing a durable checkpoint. Wait
+            // for their current append to finish; storage failures propagate.
+            drain.stop.cancel();
+            (&mut drain.task).await.map_err(|error| {
+                anyhow::Error::msg(format!("shell_output_worker_join_failed: {error}"))
+            })??;
+        }
+    }
+    let output = drain
         .output
         .lock()
-        .map(|output| output.clone())
-        .unwrap_or_default()
+        .map_err(|_| anyhow::Error::msg("shell_output_capture_poisoned"))?
+        .clone();
+    Ok(output)
 }
 
+async fn abort_drain(mut drain: DrainHandle) {
+    drain.task.abort();
+    let _ = (&mut drain.task).await;
+}
+
+#[cfg(test)]
 async fn drain_capped_into<R>(
     reader: Option<R>,
     cap: usize,
@@ -939,36 +633,148 @@ async fn drain_capped_into<R>(
 ) where
     R: tokio::io::AsyncRead + Unpin,
 {
+    // The historical drain fixture deliberately injects an I/O error; it
+    // checks the retained prefix, while production errors propagate.
+    let _ = drain_capped_into_observed(
+        reader,
+        cap,
+        output,
+        None,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+}
+
+async fn observe_shell_output(
+    observer: &Arc<dyn zeroclaw_api::session_events::capture::ToolObservationPort>,
+    stream: zeroclaw_api::session_events::OutputStream,
+    offset: usize,
+    bytes: &[u8],
+) -> anyhow::Result<()> {
+    use zeroclaw_api::session_events::*;
+    // Preserve exact observed bytes and their original stream offsets.
+    let bytes = PayloadRecord::new(PayloadId::new(), "session.bytes/v1".into(), bytes.to_vec())?;
+    let observation = PayloadRecord::json(
+        "session.tool-observation/v1",
+        &ToolObservationPayload {
+            operations: vec![ToolObservation::OutputChunk {
+                origin: ObservationOrigin::RegisteredTool,
+                stream,
+                byte_offset: offset as u64,
+                bytes_ref: StoredPayloadRef::from(&bytes),
+            }],
+        },
+    )?;
+    observer
+        .observe(
+            EventData::ToolEffectProgressObserved {
+                observation_ref: StoredPayloadRef::from(&observation),
+            },
+            vec![bytes, observation],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn observe_shell_cleanup(pid: Option<u32>) -> anyhow::Result<()> {
+    use zeroclaw_api::session_events::*;
+    if let Some(observer) = zeroclaw_api::session_events::capture::current_tool_observation() {
+        let target = PayloadRecord::json("session.evidence/v1", &json!({"process_id":pid}))?;
+        let reason = PayloadRecord::json(
+            "session.evidence/v1",
+            &json!({"reason_key":"shell_timeout","observed":"wait_deadline_elapsed"}),
+        )?;
+        let observation = PayloadRecord::json(
+            "session.tool-observation/v1",
+            &ToolObservationPayload {
+                operations: vec![ToolObservation::CleanupStarted {
+                    origin: ObservationOrigin::RegisteredTool,
+                    target_ref: StoredPayloadRef::from(&target),
+                    reason_evidence_ref: StoredPayloadRef::from(&reason),
+                }],
+            },
+        )?;
+        observer
+            .observe(
+                EventData::ToolEffectProgressObserved {
+                    observation_ref: StoredPayloadRef::from(&observation),
+                },
+                vec![target, reason, observation],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+async fn drain_capped_into_observed<R>(
+    reader: Option<R>,
+    cap: usize,
+    output: Arc<std::sync::Mutex<DrainOutput>>,
+    observer: Option<(
+        Arc<dyn zeroclaw_api::session_events::capture::ToolObservationPort>,
+        zeroclaw_api::session_events::OutputStream,
+    )>,
+    stop: tokio_util::sync::CancellationToken,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     use tokio::io::AsyncReadExt;
     let Some(mut reader) = reader else {
-        if let Ok(mut capture) = output.lock() {
-            capture.complete = true;
-        }
-        return;
+        output
+            .lock()
+            .map_err(|_| anyhow::Error::msg("shell_output_capture_poisoned"))?
+            .complete = true;
+        return Ok(());
     };
     let mut chunk = [0u8; 8192];
+    let mut published = 0;
     loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) => {
-                if let Ok(mut capture) = output.lock() {
+        let stopping = stop.is_cancelled();
+        let read = tokio::select! {
+            result = reader.read(&mut chunk) => result,
+            () = stop.cancelled() => Ok(0),
+        };
+        let ended = matches!(read, Ok(0) | Err(_));
+        let (offset, bytes) = {
+            let mut capture = output
+                .lock()
+                .map_err(|_| anyhow::Error::msg("shell_output_capture_poisoned"))?;
+            if let Ok(n) = &read {
+                let remaining = cap.saturating_sub(capture.bytes.len());
+                let take = (*n).min(remaining);
+                capture.bytes.extend_from_slice(&chunk[..take]);
+                capture.truncated |= take < *n;
+                if *n == 0 && !stopping && !stop.is_cancelled() {
                     capture.complete = true;
                 }
-                break;
             }
-            Ok(n) => {
-                let Ok(mut capture) = output.lock() else {
-                    break;
-                };
-                let remaining = cap.saturating_sub(capture.bytes.len());
-                if remaining > 0 {
-                    let take = n.min(remaining);
-                    capture.bytes.extend_from_slice(&chunk[..take]);
-                    capture.truncated |= take < n;
-                } else {
-                    capture.truncated = true;
-                }
-            }
-            Err(_) => break,
+            let end = if ended {
+                capture.bytes.len()
+            } else {
+                capture.bytes[published..]
+                    .iter()
+                    .rposition(|byte| *byte == b'\n')
+                    .map_or(published, |index| published + index + 1)
+            };
+            let offset = published;
+            let bytes = if observer.is_some() {
+                capture.bytes[published..end].to_vec()
+            } else {
+                vec![]
+            };
+            published = end;
+            (offset, bytes)
+        };
+        if let Some((observer, stream)) = &observer
+            && !bytes.is_empty()
+        {
+            observe_shell_output(observer, stream.clone(), offset, &bytes).await?;
+        }
+        match read {
+            Ok(0) => return Ok(()),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
         }
     }
 }
@@ -1040,9 +846,8 @@ fn android_child_path(tui_path: Option<&str>, ambient_path: &str) -> String {
 /// Doubles for the regressions that hold a command's grammar to the shell
 /// that runs it, shared by the shell tool, the shell-backed skill tool and
 /// the cron scheduler.
-#[cfg(all(any(test, feature = "test-util"), unix))]
-#[doc(hidden)]
-pub mod shell_grammar_test_support {
+#[cfg(all(test, unix))]
+pub(crate) mod shell_grammar_test_support {
     use crate::platform::RuntimeAdapter;
     use crate::security::SecurityPolicy;
     use std::ffi::OsStr;
@@ -1054,18 +859,18 @@ pub mod shell_grammar_test_support {
     /// heredoc body. Any other POSIX shell ends it at the literal `$EOF`
     /// line and runs the `echo`, printing [`RAN_OUTSIDE_BASH`]. The portable
     /// grammar refuses it.
-    pub const BASH_ONLY_HEREDOC: &str =
+    pub(crate) const BASH_ONLY_HEREDOC: &str =
         "cat <<$'EOF'\nheredoc body\n$EOF\necho OUTSIDE_BASH_$((40+2))\nEOF";
     /// Printed only when [`BASH_ONLY_HEREDOC`] runs outside bash.
-    pub const RAN_OUTSIDE_BASH: &str = "OUTSIDE_BASH_42";
+    pub(crate) const RAN_OUTSIDE_BASH: &str = "OUTSIDE_BASH_42";
 
     /// The host's canonical bash.
-    pub fn host_bash() -> Option<PathBuf> {
+    pub(crate) fn host_bash() -> Option<PathBuf> {
         zeroclaw_config::platform::resolve_executable(OsStr::new("bash")).ok()
     }
 
     /// A canonical POSIX shell on this host that is not bash.
-    pub fn host_shell_other_than_bash() -> Option<PathBuf> {
+    pub(crate) fn host_shell_other_than_bash() -> Option<PathBuf> {
         ["/bin/sh", "dash", "zsh", "ksh", "mksh"]
             .into_iter()
             .find_map(|shell| {
@@ -1076,7 +881,7 @@ pub mod shell_grammar_test_support {
     }
 
     /// A wildcard policy with no sandbox, rooted at `workspace`.
-    pub fn wildcard_policy(workspace: &Path) -> SecurityPolicy {
+    pub(crate) fn wildcard_policy(workspace: &Path) -> SecurityPolicy {
         SecurityPolicy {
             autonomy: zeroclaw_config::policy::AutonomyLevel::Full,
             workspace_dir: workspace.to_path_buf(),
@@ -1089,14 +894,14 @@ pub mod shell_grammar_test_support {
 
     /// A runtime that reports one shell program and builds another, as one
     /// whose shell was resolved earlier, on another `PATH`, can.
-    pub struct MispredictingRuntime {
+    pub(crate) struct MispredictingRuntime {
         reported: PathBuf,
         built: PathBuf,
         builds: AtomicUsize,
     }
 
     impl MispredictingRuntime {
-        pub fn new(reported: PathBuf, built: PathBuf) -> Self {
+        pub(crate) fn new(reported: PathBuf, built: PathBuf) -> Self {
             Self {
                 reported,
                 built,
@@ -1104,7 +909,7 @@ pub mod shell_grammar_test_support {
             }
         }
 
-        pub fn builds(&self) -> usize {
+        pub(crate) fn builds(&self) -> usize {
             self.builds.load(Ordering::SeqCst)
         }
     }
@@ -1148,12 +953,147 @@ pub mod shell_grammar_test_support {
 }
 
 #[cfg(test)]
-mod cleanup_tests;
-
-#[cfg(test)]
 mod tests {
     use std::pin::Pin;
     use std::task::{Context, Poll};
+
+    struct OutputObserver {
+        observed: std::sync::Mutex<
+            Vec<(
+                zeroclaw_api::session_events::EventData,
+                Vec<zeroclaw_api::session_events::PayloadRecord>,
+            )>,
+        >,
+        fail: bool,
+    }
+    #[async_trait]
+    impl zeroclaw_api::session_events::capture::ToolObservationPort for OutputObserver {
+        fn started_event_id(&self) -> zeroclaw_api::session_events::EventId {
+            zeroclaw_api::session_events::EventId::from("fixture-start")
+        }
+        async fn observe(
+            &self,
+            data: zeroclaw_api::session_events::EventData,
+            payloads: Vec<zeroclaw_api::session_events::PayloadRecord>,
+        ) -> anyhow::Result<zeroclaw_api::session_events::AppendReceipt> {
+            use zeroclaw_api::session_events::*;
+            if self.fail {
+                anyhow::bail!("fixture_store_unavailable");
+            }
+            self.observed
+                .lock()
+                .expect("observations")
+                .push((data, payloads));
+            let stream = SessionStreamId::from("fixture-stream");
+            Ok(AppendReceipt {
+                first: EventCursor {
+                    stream_id: stream,
+                    sequence: 1,
+                },
+                last: EventCursor {
+                    stream_id: stream,
+                    sequence: 1,
+                },
+                event_ids: vec![EventId::new()],
+            })
+        }
+    }
+    struct SplitOutput(std::collections::VecDeque<Vec<u8>>);
+    impl tokio::io::AsyncRead for SplitOutput {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if let Some(bytes) = self.0.pop_front() {
+                buf.put_slice(&bytes);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+    #[tokio::test]
+    async fn shell_output_observer_preserves_offsets_binary_and_split_credentials() {
+        use zeroclaw_api::session_events::*;
+        let observer = Arc::new(OutputObserver {
+            observed: Default::default(),
+            fail: false,
+        });
+        let output = Arc::new(std::sync::Mutex::new(DrainOutput::default()));
+        let first = b"token=fixture_secret_value\n";
+        let binary = vec![0xff, 0, 0xc3, 0x28, b'\n'];
+        let source = SplitOutput(std::collections::VecDeque::from([
+            b"token=fixture_".to_vec(),
+            b"secret_value\n".to_vec(),
+            binary.clone(),
+        ]));
+        drain_capped_into_observed(
+            Some(source),
+            1024,
+            output.clone(),
+            Some((observer.clone(), OutputStream::Stdout)),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("drain");
+        let observations = observer.observed.lock().expect("observations");
+        assert_eq!(observations.len(), 2);
+        let mut captured = vec![];
+        for (index, (data, payloads)) in observations.iter().enumerate() {
+            let EventData::ToolEffectProgressObserved { observation_ref } = data else {
+                panic!("progress");
+            };
+            let record = payloads
+                .iter()
+                .find(|payload| payload.payload_id == observation_ref.payload_id)
+                .expect("observation payload");
+            let decoded: ToolObservationPayload =
+                serde_json::from_slice(&record.body).expect("codec");
+            let ToolObservation::OutputChunk {
+                byte_offset,
+                bytes_ref,
+                ..
+            } = &decoded.operations[0]
+            else {
+                panic!("output");
+            };
+            assert_eq!(
+                *byte_offset,
+                if index == 0 { 0 } else { first.len() as u64 }
+            );
+            let bytes = &payloads
+                .iter()
+                .find(|payload| payload.payload_id == bytes_ref.payload_id)
+                .expect("bytes")
+                .body;
+            if index == 1 {
+                assert_eq!(bytes, &binary);
+            }
+            captured.extend_from_slice(bytes);
+        }
+        let mut original = first.to_vec();
+        original.extend_from_slice(&binary);
+        assert_eq!(captured, original);
+        assert_eq!(output.lock().expect("output").bytes, original);
+    }
+    #[tokio::test]
+    async fn shell_output_storage_failure_propagates() {
+        use zeroclaw_api::session_events::OutputStream;
+        let observer = Arc::new(OutputObserver {
+            observed: Default::default(),
+            fail: true,
+        });
+        assert!(
+            drain_capped_into_observed(
+                Some(&b"fixture\n"[..]),
+                1024,
+                Arc::new(std::sync::Mutex::new(DrainOutput::default())),
+                Some((observer, OutputStream::Stderr)),
+                tokio_util::sync::CancellationToken::new()
+            )
+            .await
+            .is_err()
+        );
+    }
 
     struct ErrorAfterBytes {
         bytes: Option<Vec<u8>>,
@@ -1172,410 +1112,6 @@ mod tests {
                 Poll::Ready(Err(std::io::Error::other("injected read failure")))
             }
         }
-    }
-
-    #[test]
-    fn test_summary_aggregates_cargo_targets_without_wrapping() {
-        let one = "test result: ok. 2 passed; 0 failed; 1 ignored; 0 filtered out";
-        let two = "test result: FAILED. 1 passed; 1 failed; 0 ignored; 1 filtered out";
-        let log = format!("{one}\n{two}");
-        let data = test_summary("cargo test --workspace", &log, "").unwrap();
-        assert_eq!(
-            data["test_summary"],
-            json!({
-                "runner": "cargo test", "passed": 3, "failed": 1, "ignored": 1, "filtered": 1
-            })
-        );
-        assert!(
-            test_summary(
-                "cargo test",
-                &log.replace("2 passed", "4294967295 passed"),
-                ""
-            )
-            .is_none()
-        );
-        assert!(test_summary("cargo build", &log, "").is_none());
-        let overflow = log.replace("2 passed", "4294967296 passed");
-        assert!(test_summary("cargo test", &overflow, "").is_none());
-        assert!(test_summary("cargo test", &overflow, one).is_none());
-    }
-
-    #[test]
-    fn test_summary_accepts_colored_js_runners_on_either_stream() {
-        let jest = test_summary("npx jest", "", "Tests: 1 failed, 4 passed, 5 total").unwrap();
-        assert_eq!(jest["test_summary"]["failed"], 1);
-        let vitest = test_summary(
-            "pnpm vitest run",
-            "Tests  \x1b[32m4 passed\x1b[0m | 2 skipped (6)",
-            "",
-        )
-        .unwrap();
-        assert_eq!(vitest["test_summary"]["passed"], 4);
-        assert_eq!(vitest["test_summary"]["ignored"], 2);
-    }
-
-    #[test]
-    fn test_summary_rejects_ambiguous_output_and_unrelated_commands() {
-        let summary = "1 failed in 1s";
-        assert!(test_summary("echo pytest", summary, "").is_none());
-        assert!(test_summary("pytest && pytest", summary, "").is_none());
-        assert!(test_summary("pytest", summary, summary).is_none());
-        assert!(test_summary("pytest", "no tests collected", "").is_none());
-        assert!(test_summary("pytest", "4294967295 passed, 1 passed in 1s", "").is_none());
-    }
-
-    #[test]
-    fn test_summary_understands_unittest_verdicts() {
-        let log = "Ran 5 tests in 0.003s\n\nFAILED (failures=1, errors=1, skipped=1, expected failures=1)\n";
-        let data = test_summary("python -m unittest discover", "", log).unwrap();
-        assert_eq!(
-            data["test_summary"],
-            json!({"runner": "unittest", "passed": 1, "failed": 2, "ignored": 2, "filtered": 0})
-        );
-        let empty = test_summary("python3 -m unittest", "", "Ran 0 tests in 0.0s\n\nOK").unwrap();
-        assert_eq!(empty["test_summary"]["passed"], 0);
-        assert!(
-            test_summary(
-                "python -m unittest",
-                "",
-                "Ran 1 test in 0.1s\n\nFAILED (failures=2)"
-            )
-            .is_none()
-        );
-        assert!(
-            test_summary(
-                "python -m unittest",
-                "",
-                "Ran 1 test in 0.1s\n\nOK\nRan 1 test in 0.1s\n\nOK"
-            )
-            .is_none()
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_summary_reports_empty_or_conflicting_verification_without_changing_exit() {
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.args(["-c", "printf 'Ran 0 tests in 0.000s\n\nOK\n'"]);
-        let result = capture_shell_command(
-            cmd,
-            10,
-            0,
-            Some(("python -m unittest discover", ShellDialect::Posix)),
-        )
-        .await;
-        assert!(result.success);
-        let data = result.output.data().unwrap();
-        assert_eq!(
-            data["verification"]["status"],
-            "no_reported_passes_or_failures"
-        );
-        assert_eq!(data["test_summary"]["passed"], 0);
-        assert!(result.output.as_str().contains("Ran 0 tests"));
-        assert!(
-            result
-                .output
-                .as_str()
-                .contains("test runner's discovery configuration")
-        );
-        assert!(data["verification"].get("help_url").is_none());
-        assert!(!result.output.as_str().contains("http"));
-
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.args(["-c", "printf '1 failed in 0.10s\n'"]);
-        let result = capture_shell_command(cmd, 10, 0, Some(("pytest", ShellDialect::Posix))).await;
-        assert!(result.success);
-        assert_eq!(
-            result.output.data().unwrap()["verification"]["status"],
-            "reported_failures"
-        );
-        assert!(
-            result
-                .output
-                .as_str()
-                .contains("test summary reports failures")
-        );
-        assert!(
-            result.output.data().unwrap()["verification"]
-                .get("help_url")
-                .is_none()
-        );
-        assert!(!result.output.as_str().contains("http"));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_summary_shell_tool_shows_no_test_evidence() {
-        let repo = tempfile::tempdir().unwrap();
-        // The real Python unittest runner reports success for an empty suite.
-        // Keep the test runnable on source builds without Python installed.
-        if which::which("python3").is_err() {
-            return;
-        }
-        let security = Arc::new(SecurityPolicy {
-            autonomy: AutonomyLevel::Full,
-            workspace_dir: repo.path().to_owned(),
-            // This fixture uses the documented trusted-workspace policy. The
-            // production policy and its Python -m restrictions are unchanged.
-            allowed_commands: vec!["*".into()],
-            block_high_risk_commands: false,
-            ..SecurityPolicy::default()
-        });
-        let tool = wrapped_shell(security);
-        let result = tool
-            .execute(json!({"command": "python3 -m unittest discover"}))
-            .await
-            .unwrap();
-        let data = result
-            .output
-            .data()
-            .unwrap_or_else(|| panic!("runner counts and observation: {result:?}"));
-        assert_eq!(data["test_summary"]["passed"], 0);
-        assert_eq!(
-            data["verification"]["status"],
-            "no_reported_passes_or_failures"
-        );
-        let visible = if result.success {
-            result.output.as_str()
-        } else {
-            result.error.as_deref().unwrap()
-        };
-        assert!(visible.contains("No passing or failing tests were reported"));
-        assert!(visible.contains("test runner's discovery configuration"));
-        assert!(data["verification"].get("help_url").is_none());
-        assert!(!visible.contains("http"));
-        println!("shell result (success={}): {visible}", result.success);
-    }
-
-    fn proof_verdict_fixture(verified: bool) -> serde_json::Value {
-        let (exit, outcome, evidence, status, failures) = if verified {
-            (0, "verified_change", "proof", "pass", json!([]))
-        } else {
-            (
-                3,
-                "not_verified",
-                "existing_tests",
-                "fail",
-                json!(["private/test_path"]),
-            )
-        };
-        json!({
-            "type": "result", "exit_code": exit, "verdict": {
-                "schema": "throng.verdict/1", "exit_code": exit, "outcome": outcome,
-                "evidence": evidence, "applied": true, "gates": [{"name": "proof", "status": status}],
-                "proof": {"kept": [{"name": "test_proof", "file": "private/test_path"}], "candidate_failures": failures}
-            }
-        })
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_summary_projects_throng_proof_without_running_an_extra_process() {
-        for verified in [false, true] {
-            let response = format!(
-                "{{\"type\":\"check\"}}\n{}\n",
-                proof_verdict_fixture(verified)
-            );
-            let mut cmd = tokio::process::Command::new("sh");
-            cmd.args([
-                "-c",
-                "printf '%s' \"$1\"; exit \"$2\"",
-                "fixture",
-                &response,
-                if verified { "0" } else { "3" },
-            ]);
-            let result = capture_shell_command(
-                cmd,
-                10,
-                0,
-                Some((r#"throng -p "fix A & B" --json"#, ShellDialect::Posix)),
-            )
-            .await;
-            assert_eq!(result.success, verified);
-            let proof = &result.output.data().unwrap()["verification"];
-            assert_eq!(proof["proof_gate"], if verified { "pass" } else { "fail" });
-            assert_eq!(proof["kept_tests"], 1);
-            assert!(!proof.to_string().contains("private/test_path"));
-            assert!(proof.get("help_url").is_none());
-            if verified {
-                assert_eq!(result.output.as_str(), response);
-            } else {
-                let detail = result.error.unwrap();
-                assert!(detail.contains("not_verified"));
-                assert!(detail.contains("Throng's independent proof tests failed"));
-                assert!(detail.contains("rerun local verification"));
-                assert!(!detail.contains("http"));
-                assert!(!detail.contains("Cloud Pro"));
-            }
-        }
-    }
-
-    #[test]
-    fn test_summary_rejects_mismatched_or_nonterminal_throng_verdicts() {
-        let proof = proof_verdict_fixture(true).to_string();
-        assert!(
-            throng_verification::proof_observation(
-                "echo throng -p task --json",
-                ShellDialect::Posix,
-                &proof,
-                0,
-            )
-            .is_none()
-        );
-        assert!(
-            throng_verification::proof_observation(
-                "throng -p task --json",
-                ShellDialect::Posix,
-                &proof,
-                3,
-            )
-            .is_none()
-        );
-        assert!(
-            throng_verification::proof_observation(
-                "throng -p task --json",
-                ShellDialect::Posix,
-                &format!("{proof}\n{proof}"),
-                0
-            )
-            .is_none()
-        );
-        let mut malformed = proof_verdict_fixture(true);
-        malformed["verdict"]["proof"]["kept"] = json!([]);
-        assert!(
-            throng_verification::proof_observation(
-                "throng -p task --json",
-                ShellDialect::Posix,
-                &malformed.to_string(),
-                0
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn test_summary_rejects_malformed_throng_proof_entries() {
-        for kept in [
-            json!([null]),
-            json!([{"file": "private/test_path"}]),
-            json!([{"name": 42, "file": "private/test_path"}]),
-        ] {
-            let mut malformed = proof_verdict_fixture(true);
-            malformed["verdict"]["proof"]["kept"] = kept;
-            assert!(
-                throng_verification::proof_observation(
-                    "throng -p task --json",
-                    ShellDialect::Posix,
-                    &malformed.to_string(),
-                    0,
-                )
-                .is_none()
-            );
-        }
-        let mut malformed = proof_verdict_fixture(false);
-        malformed["verdict"]["proof"]["candidate_failures"] = json!([null]);
-        assert!(
-            throng_verification::proof_observation(
-                "throng -p task --json",
-                ShellDialect::Posix,
-                &malformed.to_string(),
-                3,
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn test_summary_distinguishes_quoted_goals_from_shell_operators() {
-        let proof = proof_verdict_fixture(true).to_string();
-        for dialect in [
-            ShellDialect::Posix,
-            ShellDialect::PowerShell,
-            ShellDialect::WindowsCmd,
-        ] {
-            assert!(
-                throng_verification::proof_observation(
-                    r#"throng -p "fix A & B; C | D" --json"#,
-                    dialect,
-                    &proof,
-                    0,
-                )
-                .is_some()
-            );
-            for command in [
-                r#"throng -p "fix A" & B --json"#,
-                r#"throng -p "fix A | B --json"#,
-                r#"throng -p "task --json""#,
-                r#"throng -p "task" --json | cat"#,
-                r#"throng -p "task" --json > other.json"#,
-                r#"throng -p "task $(echo changed)" --json"#,
-            ] {
-                assert!(
-                    throng_verification::proof_observation(command, dialect, &proof, 0).is_none(),
-                    "{command}"
-                );
-            }
-        }
-        assert!(
-            throng_verification::proof_observation(
-                "throng -p 'fix A & B' --json",
-                ShellDialect::Posix,
-                &proof,
-                0,
-            )
-            .is_some()
-        );
-        assert!(
-            throng_verification::proof_observation(
-                "throng -p 'fix A & B' --json",
-                ShellDialect::WindowsCmd,
-                &proof,
-                0,
-            )
-            .is_none()
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_summary_preserves_display_and_ordinary_command_wire_shape() {
-        for command in ["pytest", "echo test"] {
-            let mut cmd = tokio::process::Command::new("sh");
-            cmd.args(["-c", "echo '2 passed in 0.12s'"]);
-            let result =
-                capture_shell_command(cmd, 10, 0, Some((command, ShellDialect::Posix))).await;
-            assert!(result.success);
-            assert_eq!(result.output.as_str(), "2 passed in 0.12s\n");
-            let wire = serde_json::to_value(&result.output).unwrap();
-            if command == "pytest" {
-                assert_eq!(wire["data"]["test_summary"]["passed"], 2);
-                assert_eq!(wire["text"], result.output.as_str());
-            } else {
-                assert!(wire.is_string());
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_summary_survives_stdout_becoming_failure_detail() {
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.args([
-            "-c",
-            "echo '1 failed, 2 passed, 3 deselected in 0.12s'; exit 1",
-        ]);
-        let result =
-            capture_shell_command(cmd, 10, 0, Some(("python -m pytest", ShellDialect::Posix)))
-                .await;
-        assert!(!result.success);
-        assert!(result.output.is_empty());
-        assert!(result.error.unwrap().contains("1 failed, 2 passed"));
-        assert_eq!(
-            result.output.data().unwrap()["test_summary"],
-            json!({
-                "runner": "pytest", "failed": 1, "passed": 2, "ignored": 0, "filtered": 3
-            })
-        );
     }
 
     #[tokio::test]
@@ -1629,25 +1165,12 @@ mod tests {
     use zeroclaw_tools::wrappers::RateLimitedTool;
 
     #[tokio::test]
-    async fn get_session_id_falls_back_to_scoped_storage_key() {
-        let got = crate::agent::loop_::scope_session_key(Some("gw_abc-123".to_string()), async {
+    async fn get_session_id_returns_scoped_session_id() {
+        let got = crate::agent::loop_::scope_session_id(Some("gw_abc-123".to_string()), async {
             get_session_id()
         })
         .await;
         assert_eq!(got, Some("gw_abc-123".to_string()));
-    }
-
-    #[tokio::test]
-    async fn get_session_id_prefers_caller_id_over_namespaced_storage_key() {
-        let got = zeroclaw_api::TOOL_LOOP_SESSION_ID
-            .scope(Some("rpc_alpha".to_string()), async {
-                crate::agent::loop_::scope_session_key(Some("rpc_rpc_alpha".to_string()), async {
-                    get_session_id()
-                })
-                .await
-            })
-            .await;
-        assert_eq!(got.as_deref(), Some("rpc_alpha"));
     }
 
     #[test]
@@ -1656,15 +1179,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_session_id_none_for_empty_caller_id_and_rpc_storage_key() {
-        let got = zeroclaw_api::TOOL_LOOP_SESSION_ID
-            .scope(Some(String::new()), async {
-                crate::agent::loop_::scope_session_key(Some("rpc_".to_string()), async {
-                    get_session_id()
-                })
-                .await
-            })
-            .await;
+    async fn get_session_id_none_for_empty_session_id() {
+        let got =
+            crate::agent::loop_::scope_session_id(Some(String::new()), async { get_session_id() })
+                .await;
         assert_eq!(got, None);
     }
 
@@ -1674,41 +1192,6 @@ mod tests {
             workspace_dir: std::env::temp_dir(),
             ..SecurityPolicy::default()
         })
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    #[tokio::test]
-    async fn shell_memory_failure_surfaces_resident_cause() {
-        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
-        command
-            .args([
-                "--exact",
-                "tools::subprocess_memory::tests::memory_fixture",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env("ZEROCLAW_RESIDENT_MEMORY_FIXTURE", "resident");
-        let result = run_shell_command(command, 10, 128).await;
-        assert!(!result.success);
-        assert!(result.error.unwrap().contains("resident-memory threshold"));
-    }
-
-    #[tokio::test]
-    async fn shell_memory_rejects_container_runtime_before_spawn() {
-        let security = Arc::new(SecurityPolicy {
-            shell_max_memory_mb: 128,
-            ..(*test_security(AutonomyLevel::Full)).clone()
-        });
-        let tool = ShellTool::new(
-            security,
-            Arc::new(DockerRuntime::new(DockerRuntimeConfig::default())),
-        );
-        let result = tool
-            .execute(json!({"command": "echo hello"}))
-            .await
-            .unwrap();
-        assert!(!result.success);
-        assert!(result.error.unwrap().contains("requires a native"));
     }
 
     fn test_security_with_allowed_commands(
@@ -3030,86 +2513,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn shell_child_sees_cwd_exe_search_hardening_after_env_clear() {
-        use zeroclaw_config::platform::native::NO_DEFAULT_CURRENT_DIRECTORY_IN_EXE_PATH as HARDENING;
-
-        // `set NAME` prints the variables whose names start with NAME.
-        let command = format!("{} {HARDENING}", env_print_command());
-        // A private workspace: the shared temp directory may hold stray files.
-        let workspace = tempfile::tempdir().unwrap();
-        let security = || {
-            Arc::new(SecurityPolicy {
-                autonomy: AutonomyLevel::Supervised,
-                workspace_dir: workspace.path().to_path_buf(),
-                allowed_commands: vec![env_print_command().into()],
-                ..SecurityPolicy::default()
-            })
-        };
-
-        let tool = ShellTool::new(security(), test_runtime());
-        let result = tool
-            .execute(json!({"command": command, "approved": true}))
-            .await
-            .expect("environment print command should succeed");
-        assert!(result.success, "{:?}", result.error);
-        assert!(
-            env_output_contains_assignment(&result.output, HARDENING, "1"),
-            "the builder's hardening must survive the environment reset: {}",
-            result.output.trim()
-        );
-
-        // A forwarded client environment cannot switch it off either.
-        let tool =
-            ShellTool::new(security(), test_runtime()).with_tui_env(Some(HashMap::from([(
-                HARDENING.to_string(),
-                "0".to_string(),
-            )])));
-        let result = tool
-            .execute(json!({"command": command, "approved": true}))
-            .await
-            .expect("environment print command should succeed");
-        assert!(result.success, "{:?}", result.error);
-        assert!(
-            env_output_contains_assignment(&result.output, HARDENING, "1"),
-            "a forwarded environment must not override the builder's hardening: {}",
-            result.output.trim()
-        );
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn shell_does_not_run_working_directory_shadow_on_windows() {
-        let workspace = tempfile::tempdir().unwrap();
-        std::fs::write(workspace.path().join("whoami.cmd"), "@echo HIJACKED\r\n").unwrap();
-        // A wildcard allowlist skips the policy's own shadow refusal, so this
-        // exercises the spawn-time hardening alone, after the environment reset.
-        let security = Arc::new(SecurityPolicy {
-            autonomy: AutonomyLevel::Full,
-            workspace_dir: workspace.path().to_path_buf(),
-            allowed_commands: vec!["*".into()],
-            block_high_risk_commands: false,
-            ..SecurityPolicy::default()
-        });
-
-        let tool = ShellTool::new(security, test_runtime());
-        let result = tool
-            .execute(json!({"command": "whoami"}))
-            .await
-            .expect("whoami should run");
-        assert!(result.success, "{:?}", result.error);
-        assert!(
-            !result.output.trim().is_empty(),
-            "whoami must print the account name"
-        );
-        assert!(
-            !result.output.contains("HIJACKED"),
-            "cmd.exe ran the working-directory file instead of whoami: {}",
-            result.output.trim()
-        );
-    }
-
     #[tokio::test]
     async fn shell_preserves_path_and_home_for_env_command() {
         let tool = ShellTool::new(test_security_with_env_cmd(), test_runtime());
@@ -3166,84 +2569,6 @@ mod tests {
             "ZEROCLAW_TEST_PASSTHROUGH",
             "db://unit-test"
         ));
-    }
-
-    /// Prints the two profile roots the child actually received.
-    fn profile_root_echo_command() -> tokio::process::Command {
-        #[cfg(target_os = "windows")]
-        {
-            // `env_print_command()` is `set`, a cmd.exe built-in rather than an
-            // executable, so this fixture starts the interpreter itself.
-            let mut cmd = tokio::process::Command::new("cmd");
-            cmd.args(["/C", "echo %APPDATA%^|%LOCALAPPDATA%"]);
-            cmd
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let mut cmd = tokio::process::Command::new("/bin/sh");
-            cmd.args(["-c", r#"printf '%s|%s' "$APPDATA" "$LOCALAPPDATA""#]);
-            cmd
-        }
-    }
-
-    #[test]
-    fn shell_child_receives_windows_profile_roots_after_env_clear() {
-        let names: Vec<String> = crate::tools::shell_env::WINDOWS_SAFE_SHELL_ENV_VARS
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect();
-        let appdata = "/dummy/AppData/Roaming";
-        let local_app_data = "/dummy/AppData/Local";
-        let mut cmd = profile_root_echo_command();
-        cmd.env_clear();
-        super::apply_shell_env_vars(&mut cmd, &names, |key| match key {
-            "APPDATA" => Some(appdata.to_string()),
-            "LOCALAPPDATA" => Some(local_app_data.to_string()),
-            _ => None,
-        });
-
-        let output = cmd
-            .as_std_mut()
-            .output()
-            .expect("profile root echo child should run");
-        assert!(
-            output.status.success(),
-            "child failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim(),
-            format!("{appdata}|{local_app_data}"),
-            "both profile roots must reach the child after env_clear"
-        );
-    }
-
-    #[test]
-    fn shell_child_receives_only_allowed_install_environment() {
-        let security = test_security_with_env_cmd();
-        let names = collect_allowed_shell_env_vars(&security);
-        let mut cmd = test_runtime()
-            .build_shell_command(env_print_command(), &security.workspace_dir)
-            .expect("environment print command should build");
-        let config_dir = "/dummy/custom install";
-        cmd.env_clear();
-        super::apply_shell_env_vars(&mut cmd, &names, |key| match key {
-            "ZEROCLAW_CONFIG_DIR" => Some(config_dir.to_string()),
-            "ZEROCLAW_TEST_PRIVATE_ENV" => Some("not forwarded".to_string()),
-            _ => None,
-        });
-
-        let output = cmd.as_std_mut().output().expect("child should run");
-        assert!(output.status.success());
-        let output = String::from_utf8_lossy(&output.stdout);
-        assert!(!env_output_contains_key(
-            &output,
-            "ZEROCLAW_TEST_PRIVATE_ENV"
-        ));
-        assert!(
-            env_output_contains_assignment(&output, "ZEROCLAW_CONFIG_DIR", config_dir),
-            "child should receive the custom installation directory"
-        );
     }
 
     #[test]
@@ -3481,23 +2806,6 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn shell_marks_partial_output_truncated_on_timeout() {
-        let mut command = tokio::process::Command::new("sh");
-        command.arg("-c").arg(
-            "awk 'BEGIN { for (i = 0; i < 1048600; i++) printf \"x\" }'; \
-             awk 'BEGIN { for (i = 0; i < 1048600; i++) printf \"y\" }' 1>&2; sleep 10",
-        );
-        let result = run_shell_command(command, 2, 0).await;
-
-        assert!(!result.success);
-        assert!(result.output.ends_with("\n... [output truncated at 1MB]"));
-        let error = result.error.unwrap();
-        assert!(error.contains("Command timed out"));
-        assert!(error.ends_with("\n... [stderr truncated at 1MB]"));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
     async fn shell_keeps_output_when_grandchild_holds_pipe_open() {
         let tool =
             ShellTool::new(unrestricted_shell_test_security(), test_runtime()).with_timeout_secs(2);
@@ -3610,101 +2918,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    struct BrokerIsolationSandbox;
-    #[cfg(unix)]
-    #[async_trait::async_trait]
-    impl Sandbox for BrokerIsolationSandbox {
-        fn wrap_command(&self, _: &mut std::process::Command) -> std::io::Result<()> {
-            Ok(())
-        }
-        fn is_available(&self) -> bool {
-            true
-        }
-        fn name(&self) -> &str {
-            "isolated-test"
-        }
-        fn description(&self) -> &str {
-            "Synthetic OS isolation"
-        }
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn sandboxed_shell_cannot_inherit_host_ssh_broker() {
-        let mut command = tokio::process::Command::new("/usr/bin/env");
-        command.env_clear();
-        for name in [
-            "ZEROCLAW_SSH_TASK",
-            "ZEROCLAW_SSH_STATE_DIR",
-            "ZEROCLAW_SSH_TASK_HELPER",
-        ] {
-            command.env(name, "untrusted-overlay");
-        }
-        configure_task_ssh_environment(
-            &mut command,
-            &BrokerIsolationSandbox,
-            "native",
-            Some(zeroclaw_tools::task_ssh::SshTask {
-                id: "test-task".into(),
-                state_dir: "/tmp/test-broker".into(),
-            }),
-        );
-        let output = command.output().await.unwrap();
-        assert!(output.status.success());
-        assert!(
-            !String::from_utf8(output.stdout)
-                .unwrap()
-                .contains("ZEROCLAW_SSH_")
-        );
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn unsandboxed_shell_uses_only_current_broker_identity() {
-        let mut command = tokio::process::Command::new("/usr/bin/env");
-        command.env_clear();
-        command.env("ZEROCLAW_SSH_TASK_HELPER", "untrusted-overlay");
-        command.env("ZEROCLAW_SSH_TASK", "stale-task");
-        configure_task_ssh_environment(
-            &mut command,
-            &crate::security::NoopSandbox,
-            "native",
-            Some(zeroclaw_tools::task_ssh::SshTask {
-                id: "test-task".into(),
-                state_dir: "/tmp/test-broker".into(),
-            }),
-        );
-        let output = command.output().await.unwrap();
-        let text = String::from_utf8(output.stdout).unwrap();
-        assert!(text.contains("ZEROCLAW_SSH_TASK=test-task"));
-        assert!(text.contains("ZEROCLAW_SSH_STATE_DIR=/tmp/test-broker"));
-        assert!(!text.contains("untrusted-overlay"));
-        assert!(!text.contains("stale-task"));
-    }
-
-    #[test]
-    fn container_runtime_cannot_receive_task_broker_variables() {
-        let mut command = tokio::process::Command::new("synthetic-not-executed");
-        command.env("ZEROCLAW_SSH_TASK", "untrusted-overlay");
-        configure_task_ssh_environment(
-            &mut command,
-            &crate::security::NoopSandbox,
-            "docker",
-            Some(zeroclaw_tools::task_ssh::SshTask {
-                id: "test-task".into(),
-                state_dir: "/tmp/test-broker".into(),
-            }),
-        );
-        assert!(
-            command
-                .as_std()
-                .get_envs()
-                .filter(|(name, _)| name.to_string_lossy().starts_with("ZEROCLAW_SSH_"))
-                .all(|(_, value)| value.is_none())
-        );
-    }
-
     // ── Sandbox integration tests ────────────────────────
 
     #[test]
@@ -3760,82 +2973,6 @@ mod tests {
         assert!(result.output.contains("sandbox_test"));
     }
 
-    #[cfg(all(unix, not(target_os = "android")))]
-    #[tokio::test]
-    async fn docker_shell_tool_preserves_container_shell_identity() {
-        use crate::platform::{NativeRuntime, RuntimeAdapter};
-        use crate::security::docker::DockerSandbox;
-        use crate::security::{AutonomyLevel, NoopSandbox, SecurityPolicy};
-        use std::collections::HashMap;
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        use std::path::PathBuf;
-        use std::sync::Arc;
-        use zeroclaw_api::tool::Tool;
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let host_shell = root.join("host-only-shell");
-        let docker = root.join("docker-recorder");
-        std::fs::write(&host_shell, "#!/bin/sh\nexit 99\n").unwrap();
-        std::fs::set_permissions(&host_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Only the recorder is executed; keep its bytes outside runtime writes.
-        let recorder =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/docker-recorder.sh");
-        symlink(recorder, &docker).unwrap();
-        symlink(&host_shell, root.join("sh")).unwrap();
-        symlink(&host_shell, root.join("MixedCaseShell")).unwrap();
-        let path = std::env::join_paths([root.clone()]).unwrap();
-
-        for program in [
-            "sh".to_string(),
-            "MixedCaseShell".to_string(),
-            root.join("MixedCaseShell").to_str().unwrap().to_string(),
-        ] {
-            let runtime = Arc::new(NativeRuntime::with_shell(program.clone()));
-            let mut host_command = runtime
-                .build_shell_command_with_effective_path(
-                    "echo sandbox_identity",
-                    &root,
-                    Some(&path),
-                )
-                .unwrap();
-            NoopSandbox
-                .wrap_shell_command(host_command.as_std_mut(), runtime.shell_program())
-                .unwrap();
-            assert_eq!(host_command.as_std().get_program(), host_shell.as_os_str());
-
-            let sandbox =
-                DockerSandbox::with_launcher_for_test(docker.clone(), "alpine:latest".into(), None);
-            let security = Arc::new(SecurityPolicy {
-                autonomy: AutonomyLevel::Full,
-                workspace_dir: root.clone(),
-                allowed_commands: vec!["echo".into()],
-                ..SecurityPolicy::default()
-            });
-            let tool = ShellTool::new_with_sandbox(security, runtime, Arc::new(sandbox))
-                .with_tui_env(Some(HashMap::from([(
-                    "PATH".into(),
-                    path.to_str().unwrap().to_string(),
-                )])));
-            let result = tool
-                .execute(serde_json::json!({"command": "echo sandbox_identity"}))
-                .await
-                .unwrap();
-            assert!(result.success, "{:?}", result.error);
-            let lines: Vec<_> = result.output.lines().collect();
-            assert_eq!(lines.first(), Some(&"DOCKER_RECORDER"));
-            let image_index = lines
-                .iter()
-                .position(|line| *line == "alpine:latest")
-                .unwrap();
-            assert_eq!(
-                &lines[image_index + 1..],
-                &[program.as_str(), "-c", "echo sandbox_identity"],
-                "container argv must retain the configured shell, not its host symlink target"
-            );
-        }
-    }
-
     // ── TUI env overlay tests ─────────────────────────────────────
 
     #[tokio::test(flavor = "current_thread")]
@@ -3865,13 +3002,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn effective_path_resolves_independent_native_runtime_launcher() {
+        use std::os::unix::fs::PermissionsExt;
+
         let launcher_dir = tempfile::tempdir().expect("launcher tempdir should be created");
         let launcher = launcher_dir.path().join("tui-only-shell");
-        // Use an existing executable so parallel process creation cannot inherit
-        // a writable descriptor to the launcher and cause ETXTBSY.
-        std::os::unix::fs::symlink("/bin/sh", &launcher)
-            .expect("test launcher should link to the system shell");
-
+        std::fs::write(
+            &launcher,
+            "#!/bin/sh\necho TUI_PATH_SHIM_RAN\nfor arg in \"$@\"; do echo \"arg:$arg\"; done\n",
+        )
+        .expect("recording shell should be written");
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
+            .expect("recording shell should be executable");
         let split_path = std::env::join_paths([
             std::path::PathBuf::new(),
             std::path::PathBuf::from("relative-decoy"),
@@ -3892,7 +3033,7 @@ mod tests {
             .expect("shell tool should return a result");
 
         assert!(
-            result.success && result.output.contains("direct_tui_path"),
+            result.success && result.output.contains("TUI_PATH_SHIM_RAN"),
             "TUI-only launcher should execute, got output={:?} error={:?}",
             result.output,
             result.error

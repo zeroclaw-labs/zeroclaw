@@ -16,6 +16,7 @@ zeroclaw-api.workspace = true
 zeroclaw-commands.workspace = true
 zeroclaw-spawn.workspace = true
 zeroclaw-infra.workspace = true
+zeroclaw-kernel.workspace = true
 zeroclaw-i18n.workspace = true
 zeroclaw-observability.workspace = true
 zeroclaw-security.workspace = true
@@ -24,6 +25,7 @@ zeroclaw-log.workspace = true
 zeroclaw-memory.workspace = true
 zeroclaw-providers.workspace = true
 zeroclaw-runtime.workspace = true
+zeroclaw-session-host.workspace = true
 zeroclaw-tool-call-parser.workspace = true
 zeroclaw-tools = { workspace = true, optional = true }
 anyhow = "1.0"
@@ -188,7 +190,7 @@ zeroclaw-gemini-live = { workspace = true, optional = true }
 
 [features]
 default = ["default-channels"]
-test-util = []
+test-util = ["zeroclaw-infra/test-util"]
 default-channels = [
   "channel-acp-server",
   "channel-discord",
@@ -210,6 +212,7 @@ channels-full = [
   "channel-linq",
   "channel-sendblue",
   "channel-mattermost",
+  "channel-xmpp",
   "channel-zulip",
   "channel-mochat",
   "channel-msteams",
@@ -329,7 +332,21 @@ voice-wake = ["dep:cpal"]
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+sha2_11 = { package = "sha2", version = "0.11", optional = true }
+subtle = { version = "2.6", optional = true }
+roxmltree = { version = "0.20", optional = true }
+zeroize = { version = "1", optional = true }
+hkdf = { version = "0.13", optional = true }
+aes-gcm = { version = "0.11", optional = true }
+ed25519-dalek = { version = "3", optional = true }
+curve25519-dalek = { version = "5", features = ["digest"], optional = true }
+x25519-dalek = { version = "3", features = ["static_secrets"], optional = true }
+getrandom = { version = "0.4", optional = true }
+
 [dev-dependencies]
+zeroclaw-infra = { workspace = true, features = ["test-util"] }
+zeroclaw-session-host.workspace = true
 # Enables the runtime crate's test-only `ScopedToolRegistry::from_raw_for_test`
 # so channel test fixtures can mint the now-sealed `ChannelRuntimeContext`
 # tools registry. dev-dependency only: never enabled in the shipped channels lib.
@@ -356,6 +373,7 @@ matrix-sdk-base = { version = "0.20", default-features = false, features = ["e2e
 matrix-sdk-test = "0.20"
 rcgen = "0.14"
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
+tempfile = "3.26"
 toml = "1.0"
 wiremock = "0.6"
 # `test-util` is what `#[tokio::test(start_paused = true)]` needs, so a
@@ -365,18 +383,6 @@ wiremock = "0.6"
 tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "test-util"] }
 # Server side of the in-process NIP-42 relay in the Nostr channel tests.
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-sha2_11 = { package = "sha2", version = "0.11", optional = true }
-subtle = { version = "2.6", optional = true }
-roxmltree = { version = "0.20", optional = true }
-zeroize = { version = "1", optional = true }
-hkdf = { version = "0.13", optional = true }
-aes-gcm = { version = "0.11", optional = true }
-ed25519-dalek = { version = "3", optional = true }
-curve25519-dalek = { version = "5", features = ["digest"], optional = true }
-x25519-dalek = { version = "3", features = ["static_secrets"], optional = true }
-getrandom = { version = "0.4", optional = true }
 
 [lints.clippy]
 allow_attributes = "deny"

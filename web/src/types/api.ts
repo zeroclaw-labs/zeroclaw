@@ -1,5 +1,10 @@
 import type { components } from "../lib/api-generated";
 
+export interface AttachmentReference {
+  target: string;
+  kind: 'image' | 'audio' | 'video' | 'document';
+}
+
 export type StatusResponse = components["schemas"]["StatusResponse"];
 export type OpenRouterCredits = components["schemas"]["OpenRouterCreditsResponse"];
 
@@ -208,20 +213,13 @@ export interface CliTool {
 }
 
 export interface Session {
-  /** Display form: `gw_` stripped for gateway sessions, full composite for
-   * channel-driven sessions. */
+  /** Canonical session identifier used by all session APIs. */
   session_id: string;
-  /** Full DB key. Use this when calling DELETE / messages / abort
-   * endpoints — `session_id` is for display only. */
-  session_key: string;
   created_at: string;
   last_activity: string;
   message_count: number;
-  /** Name set by renaming. Always shown in preference to `title`. */
-  name?: string;
-  /** Topic title the gateway generated for an unnamed conversation. Absent
-   * until one is stored, and while `[gateway] session_titles` is off. */
   title?: string;
+  creation_source?: string | null;
   /** Alias of the agent that owned this session. `null` for legacy rows
    * with no attribution at all (channel_id null too). */
   agent_alias: string | null;
@@ -252,16 +250,10 @@ export interface ChannelDetail {
    * when the block is orphaned. */
   owning_agent: string | null;
   enabled: boolean;
-  /** `false` when this build was compiled without the channel type. */
-  compiled: boolean;
-  /** For a compiled, enabled, bound channel, `unknown` when authentication or
-   * listening readiness is unknown and neither is missing; `not_compiled` when
-   * `compiled` is false. */
-  status: "active" | "inactive" | "error" | "unknown" | "not_compiled";
+  status: "active" | "inactive" | "error";
   message_count: number;
   last_message_at: string | null;
-  /** `unavailable` when `compiled` is false. */
-  health: "healthy" | "degraded" | "down" | "unavailable";
+  health: "healthy" | "degraded" | "down";
   /** Per-alias readiness breakdown (present when the gateway computes it). */
   readiness?: ChannelReadiness;
 }
@@ -410,6 +402,8 @@ export interface PendingApproval {
 export interface SessionMessageRow {
   role: string;
   content: string;
+  files?: string[];
+  attachments?: AttachmentReference[];
   /** RFC 3339 timestamp recorded when the row was persisted. `null` for
    * backends that don't stamp per-row timestamps (JSONL / in-memory). */
   created_at: string | null;

@@ -12,49 +12,8 @@ use crate::config_application::{
     ConfigApplicationLedger, ConfigApplicationStatus, ConfigApplicationTarget,
 };
 
-/// The listening socket stays in the gateway crate. Its accept loop owns
-/// the socket lifetime. A retained commit cannot keep a retired port open.
-pub trait GatewayPortOwner: Send + Sync {
-    fn bound_port(&self) -> Option<u16>;
-    /// Bind the candidate while the current socket still serves. Returning
-    /// None means the existing explicit reload path is required. An error
-    /// refuses the edit, and its text goes to the log, not to the client.
-    /// Activation is synchronous and must return false if its listener was
-    /// retired.
-    fn prepare(self: Arc<Self>, config: &Config) -> Result<Option<GatewayPortActivation>>;
-}
-
-pub type GatewayPortActivation = Box<dyn FnOnce() -> bool + Send>;
-
-/// Whether the gateway port is all that differs. A mixed edit may require new
-/// middleware or authorization or may already retire this generation, so it
-/// waits for the reload as a whole.
-pub fn only_gateway_port_changed(current: &Config, candidate: &Config) -> bool {
-    current.gateway.port != candidate.gateway.port
-        && Config::semantic_changed_paths(current, candidate)
-            .is_ok_and(|paths| paths == [["gateway", "port"]])
-}
-
-/// The running gateway could not take over the requested port, so the edit was
-/// refused before saving. Every config writer returns this localized text to
-/// its client. The cause goes only to the log.
-#[derive(Debug)]
-pub struct GatewayPortUnavailable {
-    port: u16,
-}
-
-impl std::fmt::Display for GatewayPortUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&crate::i18n::get_required_cli_string_with_args(
-            "gateway-port-unavailable",
-            &[("port", &self.port.to_string())],
-        ))
-    }
-}
-
-impl std::error::Error for GatewayPortUnavailable {}
-
-type GatewayOwnerSlot = Arc<parking_lot::Mutex<Option<std::sync::Weak<dyn GatewayPortOwner>>>>;
+mod history;
+pub use history::{AgentHistoryAdmission, AgentHistoryAuthority};
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -100,9 +59,8 @@ impl LiveConfigAuthority {
     /// parallel runs queue timing-bounded tests behind unrelated ones.
     /// Clones of this authority still share its lock, as they do in
     /// production.
-    #[cfg(any(test, feature = "test-util"))]
-    #[doc(hidden)]
-    pub fn for_tests(config: Config) -> Self {
+    #[cfg(test)]
+    pub(crate) fn for_tests(config: Config) -> Self {
         Self {
             config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             ..Self::new(config)
@@ -113,9 +71,8 @@ impl LiveConfigAuthority {
     /// serializes on `writer`'s config write lock: another connection to the
     /// daemon `writer` belongs to, for a fixture that needs a different
     /// config than the first connection's.
-    #[cfg(any(test, feature = "test-util"))]
-    #[doc(hidden)]
-    pub fn for_tests_sharing_writer(config: Config, writer: &Self) -> Self {
+    #[cfg(test)]
+    pub(crate) fn for_tests_sharing_writer(config: Config, writer: &Self) -> Self {
         Self {
             config_write_lock: Arc::clone(&writer.config_write_lock),
             ..Self::new(config)
@@ -125,7 +82,6 @@ impl LiveConfigAuthority {
     /// Create an authority that exclusively owns this config across processes.
     pub fn new_owned(config: Config) -> Result<Self> {
         let ownership = ConfigOwnershipGuard::acquire(&config.data_dir)?;
-        ownership.recover_abandoned_turns_or_log();
         Ok(Self::new_with_ownership(config, ownership))
     }
 
@@ -196,8 +152,7 @@ impl LiveConfigAuthority {
 
     /// The caller holds the live-session map through this synchronous read.
     /// Visibility filtering must not retire another caller's live targets.
-    #[doc(hidden)]
-    pub fn application_status_for_sessions(
+    pub(crate) fn application_status_for_sessions(
         &self,
         current: impl Fn(&ConfigApplicationTarget) -> bool,
         visible: impl Fn(&ConfigApplicationTarget) -> bool,
@@ -207,8 +162,7 @@ impl LiveConfigAuthority {
         results.status(self.live.published_revision(), visible)
     }
 
-    #[doc(hidden)]
-    pub fn complete_application(
+    pub(crate) fn complete_application(
         &self,
         revision: zeroclaw_config::live::ConfigRevision,
         target: &ConfigApplicationTarget,
@@ -651,8 +605,6 @@ impl AgentExecutionAdmission {
 #[derive(Debug)]
 pub struct ConfigOwnershipGuard {
     _file: File,
-    /// The data directory this guard locked.
-    data_dir: PathBuf,
 }
 
 /// The data-directory entry that holds the config lifecycle lock.
@@ -986,10 +938,7 @@ impl ConfigOwnershipGuard {
                         )));
                     }
                 }
-                Ok(Self {
-                    _file: file,
-                    data_dir: data_dir.to_path_buf(),
-                })
+                Ok(Self { _file: file })
             }
             Err(TryLockError::WouldBlock) => Err(ConfigOwnershipError::AlreadyOwned { path }),
             Err(TryLockError::Error(error)) => Err(ConfigOwnershipError::Unavailable(
@@ -1000,31 +949,7 @@ impl ConfigOwnershipGuard {
     }
 }
 
-impl ConfigOwnershipGuard {
-    /// Settle the session turns a previous process left marked "running" in
-    /// the data directory this guard locked. Holding the guard is what makes
-    /// that safe; see [`zeroclaw_infra::recover_abandoned_session_turns`],
-    /// which does the work and acts once per process. Call it before the
-    /// process admits a turn of its own.
-    pub fn recover_abandoned_turns(&self) -> std::io::Result<usize> {
-        zeroclaw_infra::recover_abandoned_session_turns(&self.data_dir)
-    }
-
-    /// [`Self::recover_abandoned_turns`] for a startup path: a store that
-    /// cannot be settled is no reason to refuse to start, so the failure is
-    /// logged and startup goes on.
-    pub fn recover_abandoned_turns_or_log(&self) {
-        if let Err(error) = self.recover_abandoned_turns() {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({ "error": error.to_string() })),
-                "could not settle session turns left running by a previous process"
-            );
-        }
-    }
-}
+impl ConfigOwnershipGuard {}
 
 /// Detach retained lifecycle work without exposing it to request
 /// cancellation.
@@ -1387,8 +1312,7 @@ impl AgentLifecycleCoordinator {
         aliases
     }
 
-    #[doc(hidden)]
-    pub fn active_config_write_count(&self) -> usize {
+    pub(crate) fn active_config_write_count(&self) -> usize {
         self.state.lock().active_config_writes
     }
 
@@ -1580,43 +1504,7 @@ pub struct ConfigCommit {
 }
 
 impl ConfigCommit {
-    /// Bind the port of a port-only edit on the running gateway. `None` leaves
-    /// the edit to the next gateway start or the reload.
-    pub fn prepare_gateway_port(
-        &self,
-        candidate: &Config,
-    ) -> Result<Option<GatewayPortActivation>, GatewayPortUnavailable> {
-        if !only_gateway_port_changed(&self.live.handle().read(), candidate) {
-            return Ok(None);
-        }
-        // During supervisor backoff there may be no listener. Let the
-        // operator repair the saved port for the next start attempt.
-        let Some(owner) = self
-            .gateway
-            .lock()
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-        else {
-            return Ok(None);
-        };
-        owner.prepare(candidate).map_err(|error| {
-            let port = candidate.gateway.port;
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "port": port,
-                        "error": format!("{error:#}"),
-                    })),
-                "gateway port change refused; the saved config and the listener are unchanged"
-            );
-            GatewayPortUnavailable { port }
-        })
-    }
-
-    #[doc(hidden)]
-    pub fn register_application(
+    pub(crate) fn register_application(
         &mut self,
         target: ConfigApplicationTarget,
         paths: Vec<Vec<String>>,
@@ -2096,32 +1984,16 @@ mod tests {
         assert!(lifecycle.reserve_admission("alpha").is_ok());
     }
 
-    /// Takes the config lock again right after a test released it. Starting a
-    /// process copies every open descriptor into the child until it execs, and
-    /// tests anywhere in this binary start processes on other threads, so a
-    /// child can hold a lock released here for a moment. `AlreadyOwned` is
-    /// retried for a few seconds; any other error, or a lock still held after
-    /// that, fails the test.
-    fn take_again<T>(mut take: impl FnMut() -> Result<T>) -> T {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match take() {
-                Ok(taken) => return taken,
-                Err(error)
-                    if matches!(
-                        error.downcast_ref::<ConfigOwnershipError>(),
-                        Some(ConfigOwnershipError::AlreadyOwned { .. })
-                    ) && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(error) => panic!("taking the config lock again failed: {error:#}"),
-            }
-        }
-    }
+    /// Spawning a process copies every open descriptor into the child until
+    /// it execs, another test's config lock included. A test that re-acquires
+    /// the lock right after releasing it could then find it still held, so
+    /// those tests hold this for reading, and a test that spawns holds it for
+    /// writing while its child runs.
+    static SPAWN_VS_LOCK_REACQUIRE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
     #[test]
     fn config_ownership_is_exclusive_and_released_on_drop() {
+        let _no_spawn = SPAWN_VS_LOCK_REACQUIRE.blocking_read();
         let temp = tempfile::TempDir::new().unwrap();
         let first = ConfigOwnershipGuard::acquire(temp.path()).unwrap();
         assert!(matches!(
@@ -2129,7 +2001,7 @@ mod tests {
             Err(ConfigOwnershipError::AlreadyOwned { .. })
         ));
         drop(first);
-        take_again(|| Ok(ConfigOwnershipGuard::acquire(temp.path())?));
+        ConfigOwnershipGuard::acquire(temp.path()).unwrap();
     }
 
     #[cfg(unix)]
@@ -2153,6 +2025,7 @@ mod tests {
         // test subprocess so unrelated tests in the parent harness cannot
         // observe it.
         if std::env::var_os(CHILD_ENV).is_none() {
+            let _spawning = SPAWN_VS_LOCK_REACQUIRE.blocking_write();
             let output = std::process::Command::new(
                 std::env::current_exe().expect("test executable must be available"),
             )
@@ -2298,6 +2171,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
+        let _spawning = SPAWN_VS_LOCK_REACQUIRE.blocking_write();
         let temp = tempfile::TempDir::new().unwrap();
         let lock_dir = temp
             .path()
@@ -3039,6 +2913,7 @@ mod tests {
 
     #[tokio::test]
     async fn generation_drain_retains_process_ownership_until_cleanup_finishes() {
+        let _no_spawn = SPAWN_VS_LOCK_REACQUIRE.read().await;
         let temp = tempfile::TempDir::new().unwrap();
         let config = Config {
             data_dir: temp.path().to_path_buf(),
@@ -3068,11 +2943,12 @@ mod tests {
             authority.agent_lifecycle().reserve_turn("alpha").err(),
             Some(AgentAdmissionError::GenerationClosing)
         );
-        take_again(|| Ok(ConfigOwnershipGuard::acquire(temp.path())?));
+        ConfigOwnershipGuard::acquire(temp.path()).unwrap();
     }
 
     #[test]
     fn execution_capability_retains_process_ownership_after_authority_drop() {
+        let _no_spawn = SPAWN_VS_LOCK_REACQUIRE.blocking_read();
         let temp = tempfile::TempDir::new().unwrap();
         let config = Config {
             data_dir: temp.path().to_path_buf(),
@@ -3090,7 +2966,7 @@ mod tests {
             Err(ConfigOwnershipError::AlreadyOwned { .. })
         ));
         drop(capability);
-        take_again(|| Ok(ConfigOwnershipGuard::acquire(temp.path())?));
+        assert!(ConfigOwnershipGuard::acquire(temp.path()).is_ok());
     }
 
     #[test]
@@ -3165,6 +3041,7 @@ mod tests {
 
     #[tokio::test]
     async fn reload_transfers_process_ownership_without_release() {
+        let _no_spawn = SPAWN_VS_LOCK_REACQUIRE.read().await;
         let temp = tempfile::TempDir::new().unwrap();
         let config = Config {
             data_dir: temp.path().to_path_buf(),
@@ -3197,137 +3074,6 @@ mod tests {
         let next = LiveConfigAuthority::new_with_ownership(next_config, guard);
         assert!(next.agent_lifecycle().reserve_turn("alpha").is_ok());
         drop(next);
-        take_again(|| Ok(ConfigOwnershipGuard::acquire(temp.path())?));
-    }
-
-    fn store_with_running_turn(
-        data_dir: &Path,
-    ) -> Arc<dyn zeroclaw_infra::session_backend::SessionBackend> {
-        use zeroclaw_api::model_provider::ChatMessage;
-        let backend = zeroclaw_infra::make_session_backend(data_dir, "sqlite").unwrap();
-        backend.append("s1", &ChatMessage::user("hello")).unwrap();
-        backend
-            .set_session_state("s1", "running", Some("turn-1"))
-            .unwrap();
-        backend
-    }
-
-    fn owned_config(data_dir: &Path) -> Config {
-        Config {
-            data_dir: data_dir.to_path_buf(),
-            ..Config::default()
-        }
-    }
-
-    #[test]
-    fn fresh_owner_settles_turns_a_killed_process_left_running() {
-        let temp = tempfile::TempDir::new().unwrap();
-        // The previous process: it marked a turn running and never came back.
-        drop(store_with_running_turn(temp.path()));
-
-        let authority = LiveConfigAuthority::new_owned(owned_config(temp.path())).unwrap();
-
-        let store = zeroclaw_infra::make_session_backend(temp.path(), "sqlite").unwrap();
-        assert!(store.list_running_sessions().is_empty());
-        let state = store.get_session_state("s1").unwrap().unwrap();
-        assert_eq!(state.state, "error");
-        assert_eq!(state.turn_id.as_deref(), Some("turn-1"));
-        assert_eq!(store.load("s1").len(), 1, "the session's history is kept");
-        drop(authority);
-    }
-
-    #[test]
-    fn process_refused_ownership_settles_nothing() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let owner = LiveConfigAuthority::new_owned(owned_config(temp.path())).unwrap();
-        // The owner is running this turn right now.
-        let store = store_with_running_turn(temp.path());
-
-        assert!(LiveConfigAuthority::new_owned(owned_config(temp.path())).is_err());
-
-        assert_eq!(store.list_running_sessions().len(), 1);
-        assert_eq!(
-            store.get_session_state("s1").unwrap().unwrap().state,
-            "running"
-        );
-        drop(owner);
-    }
-
-    #[tokio::test]
-    async fn reload_leaves_live_turns_running() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let authority = LiveConfigAuthority::new_owned(owned_config(temp.path())).unwrap();
-        // A turn this process started after it took ownership, still
-        // draining while the daemon reloads.
-        let store = store_with_running_turn(temp.path());
-
-        authority.close_agent_lifecycle();
-        authority.drain_agent_lifecycle_retaining_ownership().await;
-        let guard = authority
-            .take_process_ownership()
-            .expect("reload drain retains ownership for transfer");
-        // The next generation starts up exactly as the first one did.
-        assert_eq!(guard.recover_abandoned_turns().unwrap(), 0);
-        let next = LiveConfigAuthority::new_with_ownership(owned_config(temp.path()), guard);
-
-        assert_eq!(
-            store.get_session_state("s1").unwrap().unwrap().state,
-            "running"
-        );
-        drop(next);
-    }
-
-    #[test]
-    fn taking_ownership_again_in_the_same_process_settles_nothing() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let first = LiveConfigAuthority::new_owned(owned_config(temp.path())).unwrap();
-        // A turn started under the first acquisition and detached from it:
-        // it is still running when the surface that admitted it is torn
-        // down and started again.
-        let store = store_with_running_turn(temp.path());
-        drop(first);
-
-        let second = take_again(|| LiveConfigAuthority::new_owned(owned_config(temp.path())));
-
-        assert_eq!(
-            store.get_session_state("s1").unwrap().unwrap().state,
-            "running"
-        );
-        drop(second);
-    }
-
-    /// Run state lives in the SQLite store whichever backend is configured:
-    /// a process started on JSONL can reload onto SQLite later, and must not
-    /// find turns from before it started still marked running.
-    #[test]
-    fn fresh_owner_settles_the_sqlite_store_when_jsonl_is_configured() {
-        let temp = tempfile::TempDir::new().unwrap();
-        drop(store_with_running_turn(temp.path()));
-        let mut config = owned_config(temp.path());
-        config.channels.session_backend = "jsonl".to_string();
-
-        let authority = LiveConfigAuthority::new_owned(config).unwrap();
-
-        let store = zeroclaw_infra::make_session_backend(temp.path(), "sqlite").unwrap();
-        assert!(store.list_running_sessions().is_empty());
-        drop(authority);
-    }
-
-    #[test]
-    fn unreadable_store_does_not_stop_startup_and_the_error_is_returned() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let db_path = zeroclaw_infra::session_sqlite::SqliteSessionBackend::db_path(temp.path());
-        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-        std::fs::write(&db_path, b"not a database").unwrap();
-
-        let guard = ConfigOwnershipGuard::acquire(temp.path()).unwrap();
-        assert!(guard.recover_abandoned_turns().is_err());
-        drop(guard);
-
-        let other = tempfile::TempDir::new().unwrap();
-        let db_path = zeroclaw_infra::session_sqlite::SqliteSessionBackend::db_path(other.path());
-        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-        std::fs::write(&db_path, b"not a database").unwrap();
-        assert!(LiveConfigAuthority::new_owned(owned_config(other.path())).is_ok());
+        assert!(ConfigOwnershipGuard::acquire(temp.path()).is_ok());
     }
 }

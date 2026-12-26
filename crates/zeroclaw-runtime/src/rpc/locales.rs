@@ -21,7 +21,7 @@ fn locale_span(tui_id: Option<&str>) -> ::zeroclaw_log::Span {
     ::zeroclaw_log::info_span!(
         target: "zeroclaw_log_internal_scope",
         "zeroclaw_scope",
-        session_key = %tui_id.unwrap_or("rpc"),
+        session_id = %tui_id.unwrap_or("rpc"),
         channel = "rpc",
     )
 }

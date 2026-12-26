@@ -20,10 +20,8 @@ use crate::agent::loop_::{
     register_eager_mcp_tool_if_allowed,
 };
 use crate::composition::RegistryConstruction;
-use crate::ports::skills::{
-    PreparedElevatedTool, PreparedSkillEntry, Skill, SlotId, TargetRef, composed_tool_name,
-    skill_port,
-};
+use crate::skills::Skill;
+use crate::tools::skill_tool::{PreparedSkill, PreparedSkillBuiltin, SlotId, TargetRef};
 use crate::tools::{
     self, ActivatedToolSet, AllToolsResult, DelegateParentToolsHandle, PerToolChannelHandle, Tool,
 };
@@ -48,7 +46,7 @@ enum BuildSlot {
     Ready(Arc<dyn Tool>),
     Pipeline(tools::PipelineTool),
     Elevated {
-        prepared: Box<dyn PreparedElevatedTool>,
+        prepared: PreparedSkillBuiltin,
         target: TargetRef,
     },
 }
@@ -58,7 +56,7 @@ impl BuildSlot {
         match self {
             Self::Ready(tool) => tool.name(),
             Self::Pipeline(tool) => tool.name(),
-            Self::Elevated { prepared, .. } => prepared.tool_name(),
+            Self::Elevated { prepared, .. } => &prepared.tool_name,
         }
     }
 
@@ -183,7 +181,7 @@ impl BuildRegistry {
         delegate_handle: Option<&DelegateParentToolsHandle>,
         origins: &tools::NativeMemoryOrigins,
     ) {
-        #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
         tools::late_tool_search_observer::record(
             "claim",
             "tool_search",
@@ -205,7 +203,7 @@ impl BuildRegistry {
                     _ => false,
                 };
             if retired {
-                #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+                #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
                 tools::late_tool_search_observer::record("claim-retire", "slot", 0, 0);
                 if entry.origin == EntryOrigin::Supplied
                     && let Some(tool) = entry.value.as_ref()
@@ -219,10 +217,7 @@ impl BuildRegistry {
             {
                 entry.value = Some(BuildSlot::Pipeline(tool.retain_context_tools(|child| {
                     let retired = is_search_guest(child);
-                    #[cfg(all(
-                        any(test, feature = "test-util"),
-                        feature = "plugins-wasm-cranelift"
-                    ))]
+                    #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
                     tools::late_tool_search_observer::record(
                         "pipeline-child",
                         if retired { "retire" } else { "keep" },
@@ -235,7 +230,7 @@ impl BuildRegistry {
         }
         unfiltered.retain(|tool| {
             let retired = is_search_guest(tool.as_ref());
-            #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+            #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
             tools::late_tool_search_observer::record(
                 "unfiltered-child",
                 if retired { "retire" } else { "keep" },
@@ -246,7 +241,7 @@ impl BuildRegistry {
         });
         context.retain(|tool| {
             let retired = is_search_guest(tool.as_ref());
-            #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+            #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
             tools::late_tool_search_observer::record(
                 "context-child",
                 if retired { "retire" } else { "keep" },
@@ -256,7 +251,7 @@ impl BuildRegistry {
             !retired
         });
         if let Some(parent) = delegate_handle {
-            #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+            #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
             tools::late_tool_search_observer::record(
                 "parent-handle",
                 "claim",
@@ -266,7 +261,7 @@ impl BuildRegistry {
             parent.write().retain(|tool| {
                 let retired = is_search_guest(tool.as_ref())
                     || (origins.is_supplied(tool) && tool.name() == "tool_search");
-                #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+                #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
                 tools::late_tool_search_observer::record(
                     "parent-child",
                     if retired { "retire" } else { "keep" },
@@ -307,7 +302,7 @@ impl BuildRegistry {
         let pipeline = pipeline_id.and_then(|id| match self.entries[id.0].value.take() {
             Some(BuildSlot::Pipeline(tool)) if pipeline_needed => {
                 let tool = Arc::new(tool);
-                #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+                #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
                 tools::late_tool_search_observer::record(
                     "pipeline-publish",
                     "sole",
@@ -326,7 +321,7 @@ impl BuildRegistry {
             if let Some((id, tool)) = &pipeline
                 && *id == SlotId(index)
             {
-                #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+                #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
                 tools::late_tool_search_observer::record(
                     "pipeline-top",
                     "same-arc",
@@ -369,7 +364,7 @@ impl BuildRegistry {
                         }),
                     };
                     if let Some(target) = target {
-                        tools.push(prepared.bind(target));
+                        tools.push(Box::new(prepared.bind(target)));
                     }
                 }
                 _ => {}
@@ -442,7 +437,7 @@ impl ScopedToolRegistry {
     }
 
     fn refresh_builtin_schemas(&self) {
-        #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
         tools::late_tool_search_observer::record("phase", "post-seal-refresh", 8, 0);
         let Some(state) = &self.1 else { return };
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -544,23 +539,6 @@ impl ScopedToolRegistry {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "test-util"))]
-    #[doc(hidden)]
-    pub fn retain_for_test(&mut self, f: impl FnMut(&Box<dyn Tool>) -> bool) {
-        self.retain(f);
-    }
-
-    #[cfg(any(test, feature = "test-util"))]
-    #[doc(hidden)]
-    pub fn rebind_memory_tools_for_test(
-        &mut self,
-        original: &Arc<dyn zeroclaw_memory::Memory>,
-        routed: Arc<dyn zeroclaw_memory::Memory>,
-        security: &Arc<SecurityPolicy>,
-    ) -> anyhow::Result<()> {
-        self.rebind_memory_tools(original, routed, security)
-    }
-
     /// Test-only constructor that mints a registry directly from raw tools,
     /// bypassing [`Self::assemble`]. Gated to `test` (this crate's own unit
     /// tests) OR the `test-util` feature (so OTHER crates' test builds -
@@ -579,37 +557,6 @@ impl ScopedToolRegistry {
             None,
         )
     }
-}
-
-/// Whether this process is attached to a human at a terminal: the ONLY
-/// shape in which opening a browser and blocking up to the callback timeout
-/// is sensible. Gateway requests, channel messages, eval runs, and ACP
-/// sessions assemble through this same path but have no terminal — for
-/// them a sign-in prompt would silently stall a random request for minutes,
-/// so they must get the fast background error instead. Both streams must be
-/// TTYs: a redirected stdin (or a piped stderr) with the other attached (or
-/// vice versa) is automation with eyes on the log, not a session.
-fn interactive_session() -> bool {
-    use std::io::IsTerminal;
-    interactive_for(
-        std::io::stdin().is_terminal(),
-        std::io::stderr().is_terminal(),
-    )
-}
-
-/// The pure decision, split out so the rule is unit-testable.
-fn interactive_for(stdin_tty: bool, stderr_tty: bool) -> bool {
-    stdin_tty && stderr_tty
-}
-
-/// Whether an MCP sign-in may run interactively: the entry point that owns
-/// a human must DECLARE the posture (`ScopedAssembly::interactive`), AND
-/// this process must actually be attached to a terminal. Entry declaration
-/// alone is not enough (a `--message` one-shot from a pipe runs the same
-/// code with no terminal); a terminal alone is not enough (a foreground
-/// gateway owns one but its turns answer channel messages).
-pub(crate) fn sign_in_interactive(entry_declared: bool) -> bool {
-    entry_declared && interactive_session()
 }
 
 /// Inputs to [`ScopedToolRegistry::assemble`]. The eager built-ins arrive already
@@ -636,16 +583,6 @@ pub struct ScopedAssembly<'a> {
     /// surfaces (the gateway's `/api/tools` registries) MUST pass `false` so they never
     /// hold devices the live turn paths need; execution surfaces pass `true`.
     pub connect_peripherals: bool,
-    /// Documented divergence: interactivity is DECLARED by the entry point
-    /// that owns the human, never probed from this assembly site. Only the
-    /// foreground CLI/zerocode `run` paths pass `true` (the browser sign-in
-    /// for an OAuth MCP server may then open on this machine); every
-    /// unattended surface - daemon workers, channel orchestrator, gateway,
-    /// ACP, delegate, eval, parity - passes `false` so an inbound message
-    /// can never start an interactive flow on a host that happens to own a
-    /// terminal. The assembly still ANDs the process TTY reality before an
-    /// interactive sign-in is attempted.
-    pub interactive: bool,
     /// Documented divergence: ACP excludes persistent memory tools.
     pub exclude_memory: bool,
     /// `deliver_file` hands the client a typed file attachment that only an
@@ -747,41 +684,9 @@ impl ScopedAssembled {
     }
 }
 
-#[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
-#[doc(hidden)]
-pub const TOOLS_SCOPED_SOURCE_FOR_TEST: &[u8] = include_bytes!("scoped.rs");
-
-#[cfg(any(test, feature = "test-util"))]
-#[doc(hidden)]
-pub fn tool_allowed_in_context_for_test(
-    name: &str,
-    exclude_memory: bool,
-    acp_delivery: bool,
-) -> bool {
-    tool_allowed_in_context(name, exclude_memory, acp_delivery)
-}
-
 fn tool_allowed_in_context(name: &str, exclude_memory: bool, acp_delivery: bool) -> bool {
     (!exclude_memory || !zeroclaw_tools::MEMORY_TOOL_NAMES.contains(&name))
         && (acp_delivery || name != "deliver_file")
-}
-
-/// MCP servers can withhold their tools from every delegated execution mode.
-/// `tool_search` is withheld too because it can enumerate and activate the same
-/// deferred tools; the aggregate MCP capability tools are withheld because they
-/// span every granted server.
-fn mcp_tool_reaches_delegated_agents(
-    name: &str,
-    denied_servers: &HashSet<String>,
-    any_denied_server: bool,
-    registry: Option<&tools::McpRegistry>,
-) -> bool {
-    if any_denied_server && matches!(name, "tool_search" | "mcp_resources" | "mcp_prompts") {
-        return false;
-    }
-    !denied_servers
-        .iter()
-        .any(|server| tools::mcp_tool_name_belongs_to_server(name, server, registry))
 }
 
 impl ScopedToolRegistry {
@@ -791,8 +696,7 @@ impl ScopedToolRegistry {
         Self::assemble_prepared(spec, RegistryConstruction::NativeCompat, 0..0).await
     }
 
-    #[doc(hidden)]
-    pub async fn assemble_prepared(
+    pub(crate) async fn assemble_prepared(
         spec: ScopedAssembly<'_>,
         construction: RegistryConstruction,
         supplied_tail: std::ops::Range<usize>,
@@ -864,7 +768,6 @@ impl ScopedToolRegistry {
             runtime,
             caller_allowed,
             connect_mcp,
-            interactive,
             connect_peripherals,
             exclude_memory,
             acp_delivery,
@@ -873,7 +776,7 @@ impl ScopedToolRegistry {
             mcp_registry: overrides_mcp_registry,
         } = spec;
 
-        #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
         tools::late_tool_search_observer::record("phase", "factory", 1, 0);
         let AllToolsResult {
             mut native_memory,
@@ -890,7 +793,7 @@ impl ScopedToolRegistry {
             capability_slots: _,
             // The Agent captures the concrete delegate before assembly, for owner
             // binding and to bind descendant registries to live RPC authority.
-            delegate_tool: bound_delegate_tool,
+            delegate_tool: _,
         } = built;
 
         // 1. Peripherals. Loading CONNECTS hardware (serial opens are exclusive for
@@ -944,7 +847,7 @@ impl ScopedToolRegistry {
             skill
                 .tools
                 .iter()
-                .map(|tool| composed_tool_name(&skill.name, &tool.name))
+                .map(|tool| tools::skill_tool::composed_tool_name(&skill.name, &tool.name))
         }));
         tools_registry.retain(|(tool, supplied, _, _)| {
             let taken = *supplied && host_tool_names.contains(tool.name());
@@ -1014,7 +917,7 @@ impl ScopedToolRegistry {
             .filter(|tool| tool_allowed_in_context(tool.name(), exclude_memory, acp_delivery))
             .cloned()
             .collect();
-        #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
         {
             tools::late_tool_search_observer::record(
                 "phase",
@@ -1034,7 +937,7 @@ impl ScopedToolRegistry {
         let pipeline_id = (config.pipeline.enabled
             && config.tools.is_enabled(tools::PipelineTool::NAME))
         .then(|| {
-            #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+            #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
             tools::late_tool_search_observer::record(
                 "constructor-enter",
                 "pipeline",
@@ -1054,7 +957,7 @@ impl ScopedToolRegistry {
                 Some(route) => tool.with_session_memory(Arc::clone(route)),
                 None => tool,
             };
-            #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+            #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
             tools::late_tool_search_observer::record("constructor-return", "pipeline", 0, 0);
             builtin_names.insert(tool.name().to_string());
             // A same-name source tool is already gone: the pipeline's name is
@@ -1113,21 +1016,14 @@ impl ScopedToolRegistry {
         // MCP-origin ground truth for the tool_filter_groups gates; see
         // the `ScopedAssembled::mcp_tool_names` field doc for the contract.
         let mut mcp_tool_names: HashSet<String> = HashSet::new();
-        let mut canonical_mcp_registry: Option<Arc<tools::McpRegistry>> = None;
 
-        #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
         tools::late_tool_search_observer::record("phase", "mcp", 3, 0);
         let agent_mcp_servers = if connect_mcp && config.mcp.enabled {
             config.mcp_servers_for_agent(agent_alias)
         } else {
             Vec::new()
         };
-        let denied_delegate_servers: HashSet<String> = agent_mcp_servers
-            .iter()
-            .filter(|server| server.deny_delegate_inheritance)
-            .map(|server| server.name.clone())
-            .collect();
-        let withholds_delegate_mcp = !denied_delegate_servers.is_empty();
         if !agent_mcp_servers.is_empty() {
             if emit_assembly_logs {
                 ::zeroclaw_log::record!(
@@ -1145,71 +1041,50 @@ impl ScopedToolRegistry {
             // tick so stdio MCP children live for the daemon lifetime.
             // Falling back to per-call `connect_all` keeps the legacy
             // CLI / one-shot / process_message path intact.
-            let shared_registry: Option<Arc<tools::McpRegistry>> = if let Some(shared) =
-                overrides_mcp_registry.as_ref()
-            {
-                #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
-                tools::late_tool_search_observer::record(
-                    "mcp-registry",
-                    "override",
-                    tools::late_tool_search_observer::arc_id(shared),
-                    0,
-                );
-                Some(Arc::clone(shared))
-            } else {
-                #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
-                tools::late_tool_search_observer::record(
-                    "mcp-connect",
-                    "actual",
-                    agent_mcp_servers.len(),
-                    0,
-                );
-                // Interactivity is DECLARED by the entry point that
-                // owns the human (assembly field), and only then checked
-                // against an actually attached terminal: a foreground
-                // CLI session may run the browser sign-in here, while
-                // gateway/channel/eval/ACP assemblies pass false even
-                // when the process owns a terminal, so an inbound
-                // message never starts an interactive flow on the host.
-                // The daemon worker paths pass false and never prompt.
-                let interactive = sign_in_interactive(interactive);
-                let oauth_manager = zeroclaw_tools::mcp_oauth::shared_oauth_manager(config);
-                match tools::McpRegistry::connect_all_with_oauth(
-                    &agent_mcp_servers,
-                    oauth_manager.as_ref(),
-                    interactive,
-                )
-                .await
-                {
-                    Ok(registry) => Some(Arc::new(registry)),
-                    Err(err) => {
-                        // Non-fatal (the assembly proceeds without MCP), but an ERROR
-                        // with structured attrs - parity with the run/process_message
-                        // connect-failure logging.
-                        ::zeroclaw_log::record!(
-                            ERROR,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Fail
-                            )
-                            .with_category(::zeroclaw_log::EventCategory::Tool)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({
-                                "agent_alias": agent_alias,
-                                "error": format!("{err}"),
-                            })),
-                            "MCP registry failed to initialize (assembly proceeds without MCP)"
-                        );
-                        None
+            let shared_registry: Option<Arc<tools::McpRegistry>> =
+                if let Some(shared) = overrides_mcp_registry.as_ref() {
+                    #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+                    tools::late_tool_search_observer::record(
+                        "mcp-registry",
+                        "override",
+                        tools::late_tool_search_observer::arc_id(shared),
+                        0,
+                    );
+                    Some(Arc::clone(shared))
+                } else {
+                    #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+                    tools::late_tool_search_observer::record(
+                        "mcp-connect",
+                        "actual",
+                        agent_mcp_servers.len(),
+                        0,
+                    );
+                    match tools::McpRegistry::connect_all(&agent_mcp_servers).await {
+                        Ok(registry) => Some(Arc::new(registry)),
+                        Err(err) => {
+                            // Non-fatal (the assembly proceeds without MCP), but an ERROR
+                            // with structured attrs - parity with the run/process_message
+                            // connect-failure logging.
+                            ::zeroclaw_log::record!(
+                                ERROR,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Fail
+                                )
+                                .with_category(::zeroclaw_log::EventCategory::Tool)
+                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "agent_alias": agent_alias,
+                                    "error": format!("{err}"),
+                                })),
+                                "MCP registry failed to initialize (assembly proceeds without MCP)"
+                            );
+                            None
+                        }
                     }
-                }
-            };
+                };
             if let Some(registry) = shared_registry {
-                if let Some(delegate_tool) = bound_delegate_tool.as_ref() {
-                    delegate_tool.bind_mcp_registry(Arc::clone(&registry));
-                }
-                canonical_mcp_registry = Some(Arc::clone(&registry));
-                #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+                #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
                 tools::late_tool_search_observer::record(
                     "mcp-registry",
                     "used",
@@ -1351,15 +1226,18 @@ impl ScopedToolRegistry {
                                 "MCP deferred: pre-activated tool(s) via tool_filter_groups mode=always"
                             );
                         }
-                        // Pre-activated tools stay listed so activation never changes the prompt.
-                        deferred_section = tools::build_deferred_tools_section_filtered(
+                        // Build the prompt section AFTER pre-activation and
+                        // exclude the just-activated names: the section tells
+                        // the model listed tools are "NOT yet loaded" and MUST
+                        // be fetched via tool_search — advertising a live tool
+                        // there would burn the exact first-turn round-trip
+                        // `mode = "always"` pre-activation exists to remove.
+                        deferred_section = tools::build_deferred_tools_section_excluding(
                             &filtered_deferred,
                             mcp_policy.as_ref(),
+                            &preactivated_names,
                         );
-                        #[cfg(all(
-                            any(test, feature = "test-util"),
-                            feature = "plugins-wasm-cranelift"
-                        ))]
+                        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
                         tools::late_tool_search_observer::record(
                             "constructor-enter",
                             "mcp-search",
@@ -1368,10 +1246,7 @@ impl ScopedToolRegistry {
                         );
                         let mut tool_search =
                             tools::ToolSearchTool::new(filtered_deferred, activated);
-                        #[cfg(all(
-                            any(test, feature = "test-util"),
-                            feature = "plugins-wasm-cranelift"
-                        ))]
+                        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
                         tools::late_tool_search_observer::record(
                             "constructor-return",
                             "mcp-search",
@@ -1395,17 +1270,7 @@ impl ScopedToolRegistry {
                         // delegate parent set, matching the run/process_message paths.
                         if let Some(ref handle) = delegate_handle {
                             let delegate_tools = Arc::clone(handle);
-                            let denied_delegate_servers = denied_delegate_servers.clone();
-                            let delegate_registry = Arc::clone(&registry);
                             tool_search = tool_search.with_activation_hook(Arc::new(move |tool| {
-                                if !mcp_tool_reaches_delegated_agents(
-                                    tool.name(),
-                                    &denied_delegate_servers,
-                                    false,
-                                    Some(delegate_registry.as_ref()),
-                                ) {
-                                    return;
-                                }
                                 let mut tools = delegate_tools.write();
                                 let already =
                                     tools.iter().any(|existing| existing.name() == tool.name());
@@ -1471,7 +1336,7 @@ impl ScopedToolRegistry {
 
         // 5. Skills (uniform: the gateway used to skip them). Registered under the same
         //    `SecurityPolicy`, resolving builtin elevation against context-filtered arcs.
-        #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
         tools::late_tool_search_observer::record("phase", "skills", 4, 0);
         let nat64_prefixes = match zeroclaw_infra::net_guard::parse_nat64_prefixes(
             &config.security.nat64_prefixes,
@@ -1491,74 +1356,71 @@ impl ScopedToolRegistry {
             }
         };
         if !skills.is_empty() {
-            let port = skill_port();
-            let skill_tools = port.prepare_skill_tools(
+            let skill_tools = crate::skills::prepare_skill_tools_with_runtime(
                 skills,
                 Arc::clone(security),
                 runtime,
                 nat64_prefixes.as_deref(),
-                &mut |skill_name, tool, kind_label| {
-                    port.resolve_skill_elevation(skill_name, tool, kind_label, &mut |target_name| {
-                        if let Some(target) = context_filtered_tool_arcs
-                            .iter()
-                            .chain(mcp_elevation_arcs.iter())
-                            .find(|target| target.name() == target_name)
-                        {
-                            #[cfg(all(
-                                any(test, feature = "test-util"),
-                                feature = "plugins-wasm-cranelift"
-                            ))]
-                            tools::late_tool_search_observer::record(
-                                "skill-target",
-                                "existing",
-                                tools::late_tool_search_observer::arc_id(target),
-                                0,
-                            );
-                            let target = Arc::clone(target);
-                            let prepared = port.prepare_elevated_tool(
-                                skill_name,
-                                tool,
-                                tool.locked_args.clone(),
-                                target.as_ref(),
-                            )?;
-                            return Some(PreparedSkillEntry::Elevated {
-                                prepared,
-                                target: TargetRef::Existing(target),
-                            });
-                        }
-                        pipeline_id.and_then(|id| {
-                            match tools_registry.entries[id.0].value.as_ref() {
-                                Some(BuildSlot::Pipeline(target))
-                                    if target.name() == target_name =>
-                                {
-                                    #[cfg(all(
-                                        any(test, feature = "test-util"),
-                                        feature = "plugins-wasm-cranelift"
-                                    ))]
-                                    tools::late_tool_search_observer::record(
-                                        "skill-target",
-                                        "pipeline",
-                                        id.0,
-                                        0,
-                                    );
-                                    let prepared = port.prepare_elevated_tool(
+                PreparedSkill::Ready,
+                |skill_name, tool, kind_label| {
+                    crate::skills::resolve_skill_elevation(
+                        skill_name,
+                        tool,
+                        kind_label,
+                        |target_name| {
+                            if let Some(target) = context_filtered_tool_arcs
+                                .iter()
+                                .chain(mcp_elevation_arcs.iter())
+                                .find(|target| target.name() == target_name)
+                            {
+                                #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+                                tools::late_tool_search_observer::record(
+                                    "skill-target",
+                                    "existing",
+                                    tools::late_tool_search_observer::arc_id(target),
+                                    0,
+                                );
+                                let target = Arc::clone(target);
+                                return Some(PreparedSkill::Elevated {
+                                    prepared: PreparedSkillBuiltin::prepare(
                                         skill_name,
                                         tool,
                                         tool.locked_args.clone(),
-                                        target,
-                                    )?;
-                                    Some(PreparedSkillEntry::Elevated {
-                                        prepared,
-                                        target: TargetRef::Pipeline(id),
-                                    })
-                                }
-                                _ => None,
+                                        target.as_ref(),
+                                    ),
+                                    target: TargetRef::Existing(target),
+                                });
                             }
-                        })
-                    })
+                            pipeline_id.and_then(|id| {
+                                match tools_registry.entries[id.0].value.as_ref() {
+                                    Some(BuildSlot::Pipeline(target))
+                                        if target.name() == target_name =>
+                                    {
+                                        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+                                        tools::late_tool_search_observer::record(
+                                            "skill-target",
+                                            "pipeline",
+                                            id.0,
+                                            0,
+                                        );
+                                        Some(PreparedSkill::Elevated {
+                                            prepared: PreparedSkillBuiltin::prepare(
+                                                skill_name,
+                                                tool,
+                                                tool.locked_args.clone(),
+                                                target,
+                                            ),
+                                            target: TargetRef::Pipeline(id),
+                                        })
+                                    }
+                                    _ => None,
+                                }
+                            })
+                        },
+                    )
                 },
             );
-            #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+            #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
             tools::late_tool_search_observer::record(
                 "phase",
                 "skills-prepared",
@@ -1576,12 +1438,12 @@ impl ScopedToolRegistry {
                 skills,
                 security,
                 |tool| match tool {
-                    PreparedSkillEntry::Ready(tool) => tool.name(),
-                    PreparedSkillEntry::Elevated { prepared, .. } => prepared.tool_name(),
+                    PreparedSkill::Ready(tool) => tool.name(),
+                    PreparedSkill::Elevated { prepared, .. } => &prepared.tool_name,
                 },
                 |tool| match tool {
-                    PreparedSkillEntry::Ready(tool) => tools_registry.push_ready(tool),
-                    PreparedSkillEntry::Elevated { prepared, target } => {
+                    PreparedSkill::Ready(tool) => tools_registry.push_ready(tool),
+                    PreparedSkill::Elevated { prepared, target } => {
                         tools_registry.push(BuildSlot::Elevated { prepared, target });
                     }
                 },
@@ -1604,17 +1466,6 @@ impl ScopedToolRegistry {
         if caller_allowed.is_some_and(|allowed| !allowed.iter().any(|name| name == "tool_search")) {
             tools_registry.retain(|tool| tool.name() != "tool_search");
             deferred_section.clear();
-        }
-
-        if let Some(parent) = delegate_handle.as_ref() {
-            parent.write().retain(|tool| {
-                mcp_tool_reaches_delegated_agents(
-                    tool.name(),
-                    &denied_delegate_servers,
-                    withholds_delegate_mcp,
-                    canonical_mcp_registry.as_deref(),
-                )
-            });
         }
 
         // This is prompt visibility, not ownership or admission. The basic
@@ -1640,7 +1491,7 @@ impl ScopedToolRegistry {
         let search_admitted = search_policy
             .as_ref()
             .is_none_or(|policy| policy.is_tool_allowed("tool_search"));
-        #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
         tools::late_tool_search_observer::record("phase", "specs", 6, 0);
         let mut builtin_schema_handle = None;
         if builtin_deferral && search_admitted {
@@ -1649,23 +1500,16 @@ impl ScopedToolRegistry {
                 .filter(|(_, tool)| {
                     builtin_names.contains(tool.name())
                         && !EAGER_BUILTINS.contains(&tool.name())
-                        // Session-prompt visibility is admitted per turn. A
-                        // registry-lived discovery catalog cannot carry that
-                        // capability; leave these schemas to the turn filter.
-                        && !tools::SESSION_PROMPT_TOOL_NAMES.contains(&tool.name())
                         && tool.name() != "tool_search"
                 })
                 .map(|(id, tool)| {
-                    #[cfg(all(
-                        any(test, feature = "test-util"),
-                        feature = "plugins-wasm-cranelift"
-                    ))]
+                    #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
                     tools::late_tool_search_observer::record("spec-acquire", "assembly", id.0, 0);
                     (id, tool.spec())
                 })
                 .collect();
             if !captured_specs.is_empty() {
-                #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+                #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
                 for (id, spec) in &captured_specs {
                     tools::late_tool_search_observer::record(
                         "captured-spec",
@@ -1694,10 +1538,7 @@ impl ScopedToolRegistry {
                     );
                 builtin_schema_handle = Some(Arc::clone(activated));
                 if tool_search_handle.is_none() {
-                    #[cfg(all(
-                        any(test, feature = "test-util"),
-                        feature = "plugins-wasm-cranelift"
-                    ))]
+                    #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
                     tools::late_tool_search_observer::record(
                         "constructor-enter",
                         "builtin-search",
@@ -1706,10 +1547,7 @@ impl ScopedToolRegistry {
                     );
                     let mut search =
                         tools::ToolSearchTool::for_builtin_schemas(Arc::clone(activated));
-                    #[cfg(all(
-                        any(test, feature = "test-util"),
-                        feature = "plugins-wasm-cranelift"
-                    ))]
+                    #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
                     tools::late_tool_search_observer::record(
                         "constructor-return",
                         "builtin-search",
@@ -1749,7 +1587,7 @@ impl ScopedToolRegistry {
             }
         }
 
-        #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
+        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
         tools::late_tool_search_observer::record("phase", "seal", 7, 0);
         let sealed = tools_registry.seal(pipeline_id, &mut native_memory, delegate_handle.as_ref());
         ScopedAssembled {
@@ -1780,32 +1618,10 @@ impl ScopedToolRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::skills::SkillTool;
+    use crate::skills::SkillTool;
     use crate::tools::{ToolOutput, ToolResult};
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn interactive_requires_both_streams_attached() {
-        // Pure decision matrix: only a real terminal session is
-        // interactive; a single attached stream is automation.
-        assert!(interactive_for(true, true));
-        assert!(!interactive_for(false, true));
-        assert!(!interactive_for(true, false));
-        assert!(!interactive_for(false, false));
-    }
-
-    #[test]
-    fn undeclared_entry_is_never_interactive_regardless_of_terminal() {
-        // The entry declaration is a hard gate: gateway/channel/ACP/daemon
-        // assemblies pass false and no terminal shape can upgrade them.
-        assert!(!sign_in_interactive(false));
-        // A declared entry still requires the terminal fact; in a test
-        // process (piped streams) the conjunction must be false.
-        use std::io::IsTerminal;
-        let attached = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-        assert_eq!(sign_in_interactive(true), attached);
-    }
 
     struct MockTool(&'static str);
 
@@ -1941,7 +1757,6 @@ mod tests {
         config.pipeline.max_steps = 20;
         config.pipeline.allowed_tools = vec!["shell".to_string(), "file_write".to_string()];
         ScopedToolRegistry::assemble(ScopedAssembly {
-            interactive: false,
             config: &config,
             agent_alias: "default",
             security: &security,
@@ -2000,6 +1815,65 @@ mod tests {
                 .iter()
                 .all(|tool| tool.name() != tools::PipelineTool::NAME)
         );
+    }
+
+    #[tokio::test]
+    async fn skill_elevated_pipeline_keeps_the_same_agent_policy_ceiling() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let skill = Skill {
+            name: "ops".to_string(),
+            description: "pipeline wrapper".to_string(),
+            description_localizations: Default::default(),
+            version: "1.0.0".to_string(),
+            author: None,
+            tags: Vec::new(),
+            tools: vec![SkillTool {
+                name: "chain".to_string(),
+                description: "run a pipeline".to_string(),
+                kind: "builtin".to_string(),
+                command: String::new(),
+                args: Default::default(),
+                target: Some(tools::PipelineTool::NAME.to_string()),
+                locked_args: Default::default(),
+                timeout_secs: None,
+            }],
+            prompts: Vec::new(),
+            slash_options: Vec::new(),
+            always: false,
+            location: None,
+        };
+        let security = Arc::new(SecurityPolicy {
+            allowed_tools: Some(vec!["ops__chain".to_string()]),
+            ..SecurityPolicy::default()
+        });
+        let assembled = assemble_pipeline(
+            security,
+            std::slice::from_ref(&skill),
+            Arc::clone(&calls),
+            None,
+        )
+        .await;
+        assert!(
+            assembled
+                .registry
+                .iter()
+                .all(|tool| tool.name() != tools::PipelineTool::NAME)
+        );
+        let elevated = assembled
+            .registry
+            .iter()
+            .find(|tool| tool.name() == "ops__chain")
+            .expect("skill elevation must resolve the scoped pipeline target");
+
+        let result = elevated
+            .execute(serde_json::json!({
+                "steps": [{"tool": "shell", "args": {}}]
+            }))
+            .await
+            .expect("pipeline denial is a tool result, not a transport error");
+
+        assert!(!result.success);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     async fn assert_mixed_pipeline_is_prevalidated(parallel: bool) {
@@ -2090,7 +1964,6 @@ mod tests {
             ..SecurityPolicy::default()
         });
         let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
-            interactive: false,
             config: &config,
             agent_alias: "default",
             security: &security,
@@ -2192,7 +2065,6 @@ mod tests {
         });
         let config = Config::default();
         let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
-            interactive: false,
             config: &config,
             agent_alias: "default",
             security: &security,
@@ -2236,7 +2108,6 @@ mod tests {
     ) -> Vec<String> {
         let config = Config::default();
         let out = ScopedToolRegistry::assemble(ScopedAssembly {
-            interactive: false,
             config: &config,
             agent_alias: "default",
             security: &security,
@@ -2285,7 +2156,6 @@ mod tests {
         listing: bool,
     ) -> ScopedAssembled {
         ScopedToolRegistry::assemble(ScopedAssembly {
-            interactive: false,
             config,
             agent_alias: "default",
             security,
@@ -2385,43 +2255,6 @@ mod tests {
         let activated = assembled.activated_handle.as_ref().unwrap().lock().unwrap();
         assert!(activated.get("calendar").is_none());
         assert!(activated.tool_specs().is_empty());
-    }
-
-    #[tokio::test]
-    async fn session_prompt_schemas_stay_out_of_deferred_discovery() {
-        let config = builtin_deferral_config(true);
-        let security = Arc::new(SecurityPolicy::default());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let assembled = assemble_builtin_catalog(
-            &config,
-            &security,
-            built_with_counting_tools(
-                calls,
-                &[
-                    "calendar",
-                    "session_prompt_list",
-                    "session_prompt_set",
-                    "session_prompt_delete",
-                ],
-            ),
-            None,
-            false,
-        )
-        .await;
-        assert_eq!(
-            assembled.registry.hidden_builtin_names(),
-            HashSet::from(["calendar".to_string()])
-        );
-        let search = assembled.tool_search_handle.as_ref().unwrap();
-        assert!(!search.deferred_prompt_section().contains("session_prompt_"));
-        for name in tools::SESSION_PROMPT_TOOL_NAMES {
-            assert!(assembled.registry.iter().any(|tool| tool.name() == name));
-            let result = search
-                .execute(serde_json::json!({"query": format!("select:{name}")}))
-                .await
-                .unwrap();
-            assert!(search_schemas(&result).is_empty());
-        }
     }
 
     #[tokio::test]
@@ -2628,7 +2461,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         )
         .unwrap();
         built.tools.retain(|tool| tool.name() == "memory_export");
@@ -2708,7 +2540,6 @@ mod tests {
             built.delegate_handle = Some(Arc::clone(&parent));
             let mut assembled = ScopedToolRegistry::assemble_prepared(
                 ScopedAssembly {
-                    interactive: false,
                     config: &config,
                     agent_alias: "test-agent",
                     security: &security,
@@ -2779,7 +2610,6 @@ mod tests {
         built.delegate_handle = Some(Arc::clone(&parent));
         ScopedToolRegistry::assemble_prepared(
             ScopedAssembly {
-                interactive: false,
                 config: &config,
                 agent_alias: "default",
                 security: &security,
@@ -2808,6 +2638,288 @@ mod tests {
             names,
             ["calculator"],
             "memory tools leave a memory-free parent view"
+        );
+    }
+
+    #[tokio::test]
+    async fn principal_binding_reaches_actual_pipeline_skill_and_parent_captures_without_replacing_arcs()
+     {
+        assert_principal_binding_actual_captures(false).await;
+    }
+
+    #[tokio::test]
+    async fn principal_binding_acp_parent_retains_context_survivors_in_order() {
+        assert_principal_binding_actual_captures(true).await;
+    }
+
+    async fn assert_principal_binding_actual_captures(acp_delivery: bool) {
+        use zeroclaw_api::memory_traits::PrincipalScope;
+        use zeroclaw_memory::{Memory, MemoryCategory, SqliteMemory};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let original: Arc<dyn Memory> = Arc::new(SqliteMemory::new("capture", tmp.path()).unwrap());
+        original
+            .store("shared", "shared-sentinel", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        let mut config = builtin_deferral_config(false);
+        config.tools.optional = vec![
+            "execute_pipeline".into(),
+            "delegate".into(),
+            "memory_export".into(),
+            "deliver_file".into(),
+        ];
+        config.pipeline.enabled = true;
+        config.pipeline.allowed_tools = vec!["memory_store".into(), "memory_recall".into()];
+        let security = Arc::new(SecurityPolicy {
+            autonomy: zeroclaw_config::autonomy::AutonomyLevel::Full,
+            workspace_dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        });
+        let skill = Skill {
+            name: "capture".into(),
+            description: "native capture".into(),
+            description_localizations: Default::default(),
+            version: "1".into(),
+            author: None,
+            tags: Vec::new(),
+            tools: vec![SkillTool {
+                name: "store".into(),
+                description: "write".into(),
+                kind: "builtin".into(),
+                command: String::new(),
+                args: Default::default(),
+                target: Some("memory_store".into()),
+                locked_args: Default::default(),
+                timeout_secs: None,
+            }],
+            prompts: Vec::new(),
+            slash_options: Vec::new(),
+            always: false,
+            location: None,
+        };
+        let built = tools::all_tools_with_runtime_context(
+            Arc::new(config.clone()),
+            &security,
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "default",
+            Arc::new(crate::platform::NativeRuntime::new()),
+            Arc::clone(&original),
+            None,
+            None,
+            &config.browser,
+            &config.http_request,
+            &config.web_fetch,
+            &security.workspace_dir,
+            &config.agents,
+            None,
+            &config,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let parent = Arc::clone(built.delegate_handle.as_ref().unwrap());
+        let before = parent.read().clone();
+        assert!(before.iter().any(|tool| tool.name() == "deliver_file"));
+        let survivors = before
+            .iter()
+            .filter(|tool| tool_allowed_in_context(tool.name(), false, acp_delivery))
+            .cloned()
+            .collect::<Vec<_>>();
+        let actual_store = Arc::clone(
+            before
+                .iter()
+                .find(|tool| tool.name() == "memory_store")
+                .unwrap(),
+        );
+        let owner = built
+            .native_memory
+            .origins
+            .prove(&actual_store)
+            .unwrap()
+            .binding
+            .upgrade()
+            .unwrap();
+        let mut assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+            config: &config,
+            agent_alias: "default",
+            security: &security,
+            built,
+            skills: std::slice::from_ref(&skill),
+            runtime: Arc::new(crate::platform::NativeRuntime::new()),
+            caller_allowed: None,
+            connect_mcp: false,
+            connect_peripherals: false,
+            exclude_memory: false,
+            acp_delivery,
+            list_deferred_mcp_specs: false,
+            emit_assembly_logs: false,
+            mcp_registry: None,
+        })
+        .await;
+        let scope = PrincipalScope::new("owner:capture");
+        let routed: Arc<dyn Memory> = Arc::new(zeroclaw_memory::PrincipalPlaneMemory::new(
+            Arc::clone(&original),
+            scope.clone(),
+        ));
+        assembled
+            .registry
+            .rebind_memory_tools(&original, Arc::clone(&routed), &security)
+            .unwrap();
+        assert!(Arc::ptr_eq(owner.routed.get().unwrap(), &routed));
+        assert_eq!(survivors.len(), parent.read().len());
+        assert_eq!(
+            parent
+                .read()
+                .iter()
+                .any(|tool| tool.name() == "deliver_file"),
+            acp_delivery
+        );
+        assert!(
+            survivors
+                .iter()
+                .zip(parent.read().iter())
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        );
+        for (name, args) in [
+            (
+                "memory_store",
+                serde_json::json!({"key":"direct", "content":"direct-private"}),
+            ),
+            (
+                "execute_pipeline",
+                serde_json::json!({"steps":[{"tool":"memory_store", "args":{"key":"pipeline", "content":"pipeline-private"}}]}),
+            ),
+            (
+                "capture__store",
+                serde_json::json!({"key":"skill", "content":"skill-private"}),
+            ),
+        ] {
+            let result = assembled
+                .registry
+                .iter()
+                .find(|tool| tool.name() == name)
+                .unwrap()
+                .execute(args)
+                .await
+                .unwrap();
+            assert!(result.success, "{name}: {result:?}");
+        }
+        assert!(
+            actual_store
+                .execute(serde_json::json!({"key":"parent", "content":"parent-private"}))
+                .await
+                .unwrap()
+                .success
+        );
+        // Retiring a top-level export must not recreate it, nor strand a still
+        // legal captured/parent target on the old store.
+        assembled
+            .registry
+            .retain(|tool| tool.name() != "memory_store");
+        assert!(
+            assembled
+                .registry
+                .iter()
+                .all(|tool| tool.name() != "memory_store")
+        );
+        assert!(
+            assembled
+                .registry
+                .iter()
+                .find(|tool| tool.name() == "capture__store")
+                .unwrap()
+                .execute(serde_json::json!({"key":"retained", "content":"retained-private"}))
+                .await
+                .unwrap()
+                .success
+        );
+        for key in ["direct", "pipeline", "skill", "parent", "retained"] {
+            assert!(original.get(key).await.unwrap().is_none(), "shared/{key}");
+            assert_eq!(
+                original
+                    .get_for_principal(&scope, key)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .content,
+                format!("{key}-private")
+            );
+        }
+        let exported = assembled
+            .registry
+            .iter()
+            .find(|tool| tool.name() == "memory_export")
+            .unwrap()
+            .execute(serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(exported.success);
+        assert!(!exported.output.contains("shared-sentinel"));
+        assert_eq!(
+            original.get("shared").await.unwrap().unwrap().content,
+            "shared-sentinel"
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_assembly_threads_configured_nat64_prefixes_to_skill_http() {
+        let mut config = Config::default();
+        config.security.nat64_prefixes = vec!["2001:4860:4860::/96".to_string()];
+        let skill = Skill {
+            name: "net".to_string(),
+            description: "network skill".to_string(),
+            description_localizations: Default::default(),
+            version: "1".to_string(),
+            author: None,
+            tags: Vec::new(),
+            tools: vec![SkillTool {
+                name: "fetch".to_string(),
+                description: "fetch".to_string(),
+                kind: "http".to_string(),
+                command: "https://[2001:4860:4860::a00:1]/".to_string(),
+                args: Default::default(),
+                target: None,
+                locked_args: Default::default(),
+                timeout_secs: None,
+            }],
+            prompts: Vec::new(),
+            slash_options: Vec::new(),
+            always: false,
+            location: None,
+        };
+        let security = Arc::new(SecurityPolicy::default());
+        let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+            config: &config,
+            agent_alias: "default",
+            security: &security,
+            built: built_with(Vec::new()),
+            skills: std::slice::from_ref(&skill),
+            runtime: Arc::new(crate::platform::NativeRuntime::new()),
+            caller_allowed: None,
+            connect_mcp: false,
+            connect_peripherals: false,
+            exclude_memory: false,
+            acp_delivery: true,
+            list_deferred_mcp_specs: false,
+            emit_assembly_logs: false,
+            mcp_registry: None,
+        })
+        .await;
+        let tool = assembled
+            .registry
+            .iter()
+            .find(|tool| tool.name() == "net__fetch")
+            .expect("HTTP skill must be registered");
+        let result = tool.execute(serde_json::json!({})).await.unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            result.error.as_deref(),
+            Some("HTTP destination rejected by network policy")
         );
     }
 
@@ -2846,7 +2958,6 @@ mod tests {
         let config = Config::default();
         let security = Arc::new(SecurityPolicy::default());
         let out = ScopedToolRegistry::assemble(ScopedAssembly {
-            interactive: false,
             config: &config,
             agent_alias: "default",
             security: &security,
@@ -2927,7 +3038,6 @@ mod tests {
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             ScopedToolRegistry::assemble(ScopedAssembly {
-                interactive: false,
                 config: &config,
                 agent_alias: "unscoped",
                 security: &security,
@@ -3075,7 +3185,6 @@ mod tests {
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             ScopedToolRegistry::assemble(ScopedAssembly {
-                interactive: false,
                 config,
                 agent_alias: "scoped",
                 security: &security,
@@ -3245,7 +3354,6 @@ mod tests {
             std::time::Duration::from_secs(10),
             ScopedToolRegistry::assemble_prepared(
                 ScopedAssembly {
-                    interactive: false,
                     config,
                     agent_alias: "scoped",
                     security: &security,
@@ -3325,209 +3433,6 @@ mod tests {
             "the call reached the MCP server: {result:?}"
         );
         assert!(out.mcp_tool_names.contains("remote__echo"));
-    }
-
-    #[tokio::test]
-    async fn eager_mcp_server_can_withhold_its_tools_from_delegates() {
-        let server = mcp_server_answering_calls().await;
-        let server2 = mock_mcp_http_server().await;
-        let mut config = config_with_bundled_mcp(server.uri(), server2.uri());
-        config.mcp.deferred_loading = false;
-        config.mcp.servers[0].deny_delegate_inheritance = true;
-
-        let (out, parent) = assemble_native_compat(&config, Vec::new(), Vec::new()).await;
-        assert!(
-            crate::agent::tool_execution::find_tool(&out.registry, "remote__echo").is_some(),
-            "the direct agent still receives the protected server's tool"
-        );
-        let inherited: Vec<String> = parent
-            .read()
-            .iter()
-            .map(|tool| tool.name().to_string())
-            .collect();
-        assert!(
-            !inherited.iter().any(|name| name == "remote__echo"),
-            "the protected server's tool must not enter the delegate handle: {inherited:?}"
-        );
-        assert!(
-            inherited.iter().any(|name| name == "remote2__echo"),
-            "inheritance remains available for other MCP servers: {inherited:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn eager_delegate_view_uses_mcp_owner_for_overlapping_server_names() {
-        let server = mock_mcp_http_server_with_tools(&[("read", "read")]).await;
-        let server2 = mock_mcp_http_server_with_tools(&[("read", "read")]).await;
-        let mut config = config_with_bundled_mcp(server.uri(), server2.uri());
-        config.mcp.deferred_loading = false;
-        config.mcp.servers[0].name = "team".into();
-        config.mcp.servers[0].deny_delegate_inheritance = true;
-        config.mcp.servers[1].name = "team__ordinary".into();
-        config
-            .mcp_bundles
-            .get_mut("mockbundle")
-            .expect("test bundle")
-            .servers = vec!["team".into(), "team__ordinary".into()];
-
-        let (out, parent) = assemble_native_compat(
-            &config,
-            vec![Box::new(MockTool("team__missing__read"))],
-            Vec::new(),
-        )
-        .await;
-        for name in ["team__read", "team__ordinary__read"] {
-            assert!(
-                crate::agent::tool_execution::find_tool(&out.registry, name).is_some(),
-                "the direct agent still receives `{name}`"
-            );
-        }
-
-        let inherited: Vec<String> = parent
-            .read()
-            .iter()
-            .map(|tool| tool.name().to_string())
-            .collect();
-        assert!(
-            !inherited.iter().any(|name| name == "team__read"),
-            "the target server's tool must stay withheld: {inherited:?}"
-        );
-        assert!(
-            inherited.iter().any(|name| name == "team__ordinary__read"),
-            "registry ownership must preserve the permitted overlapping server: {inherited:?}"
-        );
-        assert!(
-            !inherited.iter().any(|name| name == "team__missing__read"),
-            "an unregistered name matching the withheld server prefix must fail closed: {inherited:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn delegate_parent_view_withholds_tools_from_separator_server_names() {
-        let mut config =
-            config_with_bundled_mcp("http://127.0.0.1:1".into(), "http://127.0.0.1:2".into());
-        config.mcp.servers[0].name = "team__authority".into();
-        config.mcp.servers[0].deny_delegate_inheritance = true;
-        config.mcp.servers[1].name = "team__ordinary".into();
-        config
-            .mcp_bundles
-            .get_mut("mockbundle")
-            .expect("test bundle")
-            .servers = vec!["team__authority".into(), "team__ordinary".into()];
-
-        let parent: DelegateParentToolsHandle = Arc::new(parking_lot::RwLock::new(vec![
-            Arc::new(MockTool("team__authority__read")) as Arc<dyn Tool>,
-            Arc::new(MockTool("team__ordinary__read")),
-            Arc::new(MockTool("team__authority_extra__read")),
-        ]));
-        let mut built = built_with(Vec::new());
-        built.delegate_handle = Some(Arc::clone(&parent));
-        let security = Arc::new(SecurityPolicy {
-            workspace_dir: std::env::temp_dir(),
-            ..SecurityPolicy::default()
-        });
-
-        ScopedToolRegistry::assemble(ScopedAssembly {
-            interactive: false,
-            config: &config,
-            agent_alias: "scoped",
-            security: &security,
-            built,
-            skills: &[],
-            runtime: Arc::new(crate::platform::NativeRuntime::new()),
-            caller_allowed: None,
-            connect_mcp: true,
-            connect_peripherals: false,
-            exclude_memory: false,
-            acp_delivery: false,
-            list_deferred_mcp_specs: false,
-            emit_assembly_logs: false,
-            mcp_registry: Some(Arc::new(tools::McpRegistry::for_test_with_server_count(0))),
-        })
-        .await;
-
-        let inherited: Vec<String> = parent
-            .read()
-            .iter()
-            .map(|tool| tool.name().to_string())
-            .collect();
-        assert_eq!(
-            inherited,
-            ["team__ordinary__read", "team__authority_extra__read"],
-            "the complete withheld server name must match without withholding an unrelated near-prefix"
-        );
-    }
-
-    #[tokio::test]
-    async fn deferred_delegate_activation_uses_mcp_owner_for_overlapping_server_names() {
-        let server = mock_mcp_http_server_with_tools(&[("read", "read")]).await;
-        let server2 = mock_mcp_http_server_with_tools(&[("read", "read")]).await;
-        let mut config = config_with_bundled_mcp(server.uri(), server2.uri());
-        config.mcp.deferred_loading = true;
-        config.mcp.servers[0].name = "team".into();
-        config.mcp.servers[0].deny_delegate_inheritance = true;
-        config.mcp.servers[1].name = "team__ordinary".into();
-        config
-            .mcp_bundles
-            .get_mut("mockbundle")
-            .expect("test bundle")
-            .servers = vec!["team".into(), "team__ordinary".into()];
-
-        let (out, parent) = assemble_native_compat(&config, Vec::new(), Vec::new()).await;
-        let search = crate::agent::tool_execution::find_tool(&out.registry, "tool_search")
-            .expect("deferred mode exposes tool_search to the direct agent");
-
-        search
-            .execute(serde_json::json!({"query": "select:team__read"}))
-            .await
-            .expect("the direct agent can activate its protected tool");
-        assert!(
-            !parent.read().iter().any(|tool| tool.name() == "team__read"),
-            "a deferred tool owned by the withheld server must not enter delegate inheritance"
-        );
-
-        search
-            .execute(serde_json::json!({"query": "select:team__ordinary__read"}))
-            .await
-            .expect("the direct agent can activate the other server's tool");
-        assert!(
-            parent
-                .read()
-                .iter()
-                .any(|tool| tool.name() == "team__ordinary__read"),
-            "deferred activation must use registry ownership rather than the shorter name prefix"
-        );
-    }
-
-    #[tokio::test]
-    async fn deferred_tool_search_cannot_reintroduce_a_withheld_mcp_server() {
-        let server = mcp_server_answering_calls().await;
-        let server2 = mock_mcp_http_server().await;
-        let mut config = config_with_bundled_mcp(server.uri(), server2.uri());
-        config.mcp.deferred_loading = true;
-        config.mcp.servers[0].deny_delegate_inheritance = true;
-
-        let (out, parent) = assemble_native_compat(&config, Vec::new(), Vec::new()).await;
-        assert!(
-            !parent
-                .read()
-                .iter()
-                .any(|tool| tool.name() == "tool_search"),
-            "delegates must not inherit a search surface that can activate withheld tools"
-        );
-        let search = crate::agent::tool_execution::find_tool(&out.registry, "tool_search")
-            .expect("the direct agent retains tool_search");
-        search
-            .execute(serde_json::json!({"query": "select:remote__echo"}))
-            .await
-            .expect("the direct agent can activate its own protected tool");
-        assert!(
-            !parent
-                .read()
-                .iter()
-                .any(|tool| tool.name() == "remote__echo"),
-            "activation must not add the withheld tool to the delegate handle"
-        );
     }
 
     /// Deferred MCP: no static source tool answers under the MCP name, and the
@@ -3784,7 +3689,6 @@ mod tests {
         let config = Config::default();
         let security = Arc::new(SecurityPolicy::default());
         let out = ScopedToolRegistry::assemble(ScopedAssembly {
-            interactive: false,
             config: &config,
             agent_alias: "default",
             security: &security,
@@ -3909,7 +3813,6 @@ mod tests {
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             ScopedToolRegistry::assemble(ScopedAssembly {
-                interactive: false,
                 config: &config,
                 agent_alias: "test-agent",
                 security: &security,

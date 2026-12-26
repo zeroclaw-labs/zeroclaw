@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 use uuid::Uuid;
 use zeroclaw_api::channel::ChannelMessage;
-use zeroclaw_api::media::{MarkerKind, MediaAttachment, RenderedMarker, image_mime_from_magic};
+use zeroclaw_api::media::{
+    AttachmentKind, MarkerKind, MediaAttachment, RenderedMarker, image_mime_from_magic,
+};
 use zeroclaw_config::live::LiveConfigHandle;
 use zeroclaw_config::schema::Config;
 
@@ -249,9 +251,9 @@ impl AttachmentCache {
                 .provider_loadable_image_mime()
                 .is_some_and(|mime| Some(mime) == image_mime_from_magic(&file.data));
         let (kind, label) = if image {
-            (MarkerKind::Image, "IMAGE")
+            (AttachmentKind::Image, "IMAGE")
         } else {
-            (MarkerKind::Document, "DOCUMENT")
+            (AttachmentKind::Document, "DOCUMENT")
         };
         let name = format!("{}_{}", Uuid::new_v4(), file.file_name);
         let path = self.workspace.join(&self.directory).join(&name);
@@ -264,7 +266,12 @@ impl AttachmentCache {
         );
         file.marker = Some(RenderedMarker {
             target: target.to_owned(),
-            kind,
+            kind: match kind {
+                AttachmentKind::Image => MarkerKind::Image,
+                AttachmentKind::Document => MarkerKind::Document,
+                AttachmentKind::Audio => MarkerKind::Audio,
+                AttachmentKind::Video => MarkerKind::Video,
+            },
         });
         let marker = format!("[{label}:{target}]");
         let cache = self.clone();

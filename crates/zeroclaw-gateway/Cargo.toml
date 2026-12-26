@@ -13,20 +13,17 @@ publish = true
 zeroclaw-api.workspace = true
 zeroclaw-rpc-client.workspace = true
 zeroclaw-rpc-proto.workspace = true
-zeroclaw-a2a = { workspace = true, features = ["a2a-server"] }
 zeroclaw-spawn.workspace = true
 zeroclaw-config.workspace = true
 zeroclaw-tls.workspace = true
 zeroclaw-infra.workspace = true
-zeroclaw-i18n.workspace = true
-zeroclaw-observability.workspace = true
-zeroclaw-security.workspace = true
-zeroclaw-tunnel.workspace = true
+zeroclaw-kernel.workspace = true
 zeroclaw-log.workspace = true
 zeroclaw-memory.workspace = true
 zeroclaw-providers.workspace = true
 zeroclaw-channels = { workspace = true, default-features = false, features = ["channel-acp-server"] }
 zeroclaw-runtime.workspace = true
+zeroclaw-session-host.workspace = true
 zeroclaw-tools.workspace = true
 zeroclaw-plugins = { workspace = true, optional = true }
 
@@ -98,6 +95,7 @@ rand = "0.10"
 libc = "0.2"
 
 [dev-dependencies]
+zeroclaw-infra = { workspace = true, features = ["test-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 # A plain HTTP/2 (h2c) client for the connection-drain tests.
 h2 = "0.4"
@@ -123,7 +121,7 @@ default = ["schema-export", "a2a"]
 # no a2a-rs/protobuf footprint.
 a2a = []
 plugins-wasm = ["dep:zeroclaw-plugins"]
-webauthn = ["zeroclaw-runtime/webauthn", "zeroclaw-security/webauthn"]
+webauthn = ["zeroclaw-runtime/webauthn"]
 observability-prometheus = ["zeroclaw-runtime/observability-prometheus"]
 channel-acp-server = ["zeroclaw-channels/channel-acp-server"]
 channel-email = ["zeroclaw-channels/channel-email"]
@@ -140,9 +138,5 @@ tool-claude-code-runner = ["zeroclaw-tools/tool-claude-code-runner"]
 # JSON Schema body and the serde-side schemars derives transitively. Defaults
 # on; turning it off omits OPTIONS schema bodies (returns a small placeholder)
 # and saves a bit of build time. Mirrors zeroclaw-config's `schema-export`.
-schema-export = ["zeroclaw-config/schema-export", "zeroclaw-runtime/schema-export", "zeroclaw-observability/schema-export", "dep:schemars"]
+schema-export = ["zeroclaw-config/schema-export", "zeroclaw-runtime/schema-export", "dep:schemars"]
 embedded-web = ["dep:include_dir"]
-
-[lints.clippy]
-allow_attributes = "deny"
-allow_attributes_without_reason = "deny"
