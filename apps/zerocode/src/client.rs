@@ -810,6 +810,9 @@ pub(crate) struct InitializeResponse {
     tui_id: Option<String>,
     tui_sig: Option<String>,
     pub(crate) commands: Vec<crate::wire::CommandDescriptor>,
+    /// RPC method names advertised by the daemon in `initialize.capabilities`.
+    /// Empty when the field is absent, matching the daemon's skip-empty encoding.
+    pub(crate) capabilities: Vec<String>,
 }
 
 /// One-release fallback for daemons from the pre-catalogue 0.8.x line, which
@@ -846,6 +849,14 @@ fn parse_initialize_commands(resp: &Value) -> Result<Vec<crate::wire::CommandDes
     }
 }
 
+fn parse_initialize_capabilities(resp: &Value) -> Result<Vec<String>> {
+    match resp.get("capabilities") {
+        Some(capabilities) => serde_json::from_value(capabilities.clone())
+            .context("invalid capabilities in initialize response"),
+        None => Ok(Vec::new()),
+    }
+}
+
 pub(crate) fn parse_initialize_response(resp: &Value) -> Result<InitializeResponse> {
     let server_version = resp
         .get("server_version")
@@ -868,6 +879,7 @@ pub(crate) fn parse_initialize_response(resp: &Value) -> Result<InitializeRespon
             .and_then(Value::as_str)
             .map(String::from),
         commands: parse_initialize_commands(resp)?,
+        capabilities: parse_initialize_capabilities(resp)?,
     })
 }
 
@@ -1472,6 +1484,10 @@ pub struct RpcClient {
     /// Shared TUI command metadata received from the daemon's canonical
     /// command catalogue during initialization.
     commands: Vec<crate::wire::CommandDescriptor>,
+    /// RPC method names advertised by this connection's initialize handshake.
+    /// The daemon's `Method` registry remains the source of truth; this is the
+    /// wire copy ZeroCode uses to gate optional surfaces.
+    capabilities: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -2472,6 +2488,7 @@ impl RpcClient {
             tui_sig: Arc::new(Mutex::new(init.tui_sig)),
             transport: Transport::Local,
             commands: init.commands,
+            capabilities: init.capabilities,
         })
     }
 
@@ -2915,6 +2932,7 @@ impl RpcClient {
             tui_sig,
             transport: Transport::Wss,
             commands: init.commands,
+            capabilities: init.capabilities,
         })
     }
 
@@ -4024,6 +4042,13 @@ impl RpcClient {
         &self.commands
     }
 
+    /// Whether the connected daemon advertised `method` in initialize.
+    pub fn has_capability(&self, method: &str) -> bool {
+        self.capabilities
+            .iter()
+            .any(|advertised| advertised == method)
+    }
+
     /// List all connected TUI sessions from the daemon registry.
     pub async fn tui_list(&self) -> Result<TuiListResult> {
         self.call(method::TUI_LIST, serde_json::json!({})).await
@@ -4102,6 +4127,7 @@ impl RpcClient {
             tui_sig: Arc::new(Mutex::new(None)),
             transport,
             commands: Vec::new(),
+            capabilities: Vec::new(),
         }
     }
 
@@ -4220,6 +4246,46 @@ mod initialize_version_tests {
         assert_eq!(parsed.tui_id.as_deref(), Some("tui_1"));
         assert_eq!(parsed.tui_sig.as_deref(), Some("sig_1"));
         assert_eq!(parsed.commands, legacy_tui_command_descriptors());
+        assert!(parsed.capabilities.is_empty());
+    }
+
+    #[test]
+    fn initialize_response_parses_capabilities() {
+        let parsed = parse_initialize_response(&json!({
+            "server_version": env!("CARGO_PKG_VERSION"),
+            "capabilities": ["sops/list", "session/prompt"]
+        }))
+        .unwrap();
+
+        assert_eq!(
+            parsed.capabilities,
+            vec!["sops/list".to_string(), "session/prompt".to_string()]
+        );
+    }
+
+    #[test]
+    fn initialize_response_preserves_present_empty_capabilities() {
+        let parsed = parse_initialize_response(&json!({
+            "server_version": env!("CARGO_PKG_VERSION"),
+            "capabilities": []
+        }))
+        .unwrap();
+
+        assert!(parsed.capabilities.is_empty());
+    }
+
+    #[test]
+    fn initialize_response_rejects_invalid_capabilities() {
+        let err = parse_initialize_response(&json!({
+            "server_version": env!("CARGO_PKG_VERSION"),
+            "capabilities": "sops/list"
+        }))
+        .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("invalid capabilities in initialize response")
+        );
     }
 
     #[test]
