@@ -1085,6 +1085,22 @@ async fn clear_interactive_memory(mem: &dyn Memory) -> usize {
     cleared
 }
 
+fn remove_interactive_memory_preamble(
+    history: &mut [ChatMessage],
+    injected: Option<crate::agent::turn::MemoryPreamble>,
+) {
+    if let Some(target) = injected
+        && let Some(message) = history.get_mut(target.index)
+        && message.role == "user"
+    {
+        message.content = crate::agent::memory_inject::strip_memory_context_preamble(
+            &message.content,
+            Some(&target.preamble),
+        )
+        .to_owned();
+    }
+}
+
 fn autosave_memory_key(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4())
 }
@@ -3383,7 +3399,10 @@ async fn run_inner(
                 });
 
                 let response = zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(async {
+                // Keep the same injection across model switches and overflow retries.
+                let mut injected_memory_preamble = None;
                 let response = loop {
+                    let already_injected = injected_memory_preamble.is_some();
                     if let Some(sys_msg) = history.first_mut()
                         && sys_msg.role == "system"
                     {
@@ -3472,7 +3491,7 @@ async fn run_inner(
                                     history: &mut history,
                                     history_has_trim_breadcrumb:
                                         &mut history_has_trim_breadcrumb,
-                                    injected_memory_preamble: &mut None,
+                                    injected_memory_preamble: &mut injected_memory_preamble,
                                     channel_name,
                                     channel_reply_target: None,
                                     cancellation_token: Some(cancel_token.clone()),
@@ -3495,7 +3514,8 @@ async fn run_inner(
                                         query: effective_input.clone(),
                                         sessions: vec![memory_session_id.clone()],
                                         suppress: suppress_memory_inject
-                                        || !config.effective_memory_auto_recall(agent_alias),
+                                            || already_injected
+                                            || !config.effective_memory_auto_recall(agent_alias),
                                         cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                             &config.memory,
                                             config.effective_memory_recall_limit(agent_alias),
@@ -3586,6 +3606,10 @@ async fn run_inner(
                                 let taken = std::mem::take(&mut history);
                                 let recovery_budget = interactive_context_recovery_budget(context_limits);
                                 let crumb_present_before_recovery = history_has_trim_breadcrumb;
+                                let retention_before = crate::agent::turn::retention_layout(
+                                    &taken,
+                                    crumb_present_before_recovery,
+                                );
                                 let result =
                                     crate::agent::history_trim::trim_to_recent_turns_with_crumb(
                                         taken,
@@ -3603,6 +3627,12 @@ async fn run_inner(
                                             &mut trimmed,
                                             crumb_present_before_recovery,
                                         );
+                                    crate::agent::turn::remap_memory_after_trim(
+                                        &mut injected_memory_preamble,
+                                        retention_before,
+                                        &trimmed,
+                                        history_has_trim_breadcrumb,
+                                    );
                                     history = trimmed;
                                     {
                                         let __zc_trim_span = ::zeroclaw_log::info_span!(
@@ -3694,6 +3724,8 @@ async fn run_inner(
                     }
                 };
 
+                // Restore the user message before retaining or saving this turn.
+                remove_interactive_memory_preamble(&mut history, injected_memory_preamble);
                 Ok::<String, anyhow::Error>(response)
                 })).await?;
 
@@ -6203,6 +6235,7 @@ mod tests {
     struct RecordingModelProvider {
         requests: Arc<Mutex<Vec<Vec<ChatMessage>>>>,
         capabilities: ProviderCapabilities,
+        overflow_first_request: bool,
     }
 
     impl RecordingModelProvider {
@@ -6210,6 +6243,7 @@ mod tests {
             Self {
                 requests: Arc::new(Mutex::new(Vec::new())),
                 capabilities: ProviderCapabilities::default(),
+                overflow_first_request: false,
             }
         }
 
@@ -6241,10 +6275,11 @@ mod tests {
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<ChatResponse> {
-            self.requests
-                .lock()
-                .expect("requests lock should be valid")
-                .push(request.messages.to_vec());
+            let mut requests = self.requests.lock().expect("requests lock should be valid");
+            requests.push(request.messages.to_vec());
+            if self.overflow_first_request && requests.len() == 1 {
+                anyhow::bail!("maximum context length exceeded");
+            }
             Ok(ChatResponse {
                 text: Some("done".to_string()),
                 tool_calls: Vec::new(),
@@ -16755,6 +16790,173 @@ This is an example, not an invocation."#;
         assert_eq!(removed, 2);
         assert!(owner.get("turn").await?.is_none());
         assert!(owner.get("local").await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interactive_recall_stays_out_of_history() -> anyhow::Result<()> {
+        check_interactive_recall("interactive_recall_stays_out_of_history", false).await
+    }
+
+    #[tokio::test]
+    async fn interactive_recall_stays_out_of_trimmed_history() -> anyhow::Result<()> {
+        check_interactive_recall("interactive_recall_stays_out_of_trimmed_history", true).await
+    }
+
+    async fn check_interactive_recall(test: &str, retry: bool) -> anyhow::Result<()> {
+        use crate::composition::{
+            ChannelSource, ProviderRequest, ProviderSource,
+            test_support::capabilities_with_providers,
+        };
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        use zeroclaw_config::schema::{AliasedAgentConfig, RiskProfileConfig};
+
+        // Feed two turns to the actual CLI without changing the test runner's stdin.
+        const CHILD: &str = "ZEROCLAW_TEST_INTERACTIVE_RECALL";
+        const QUOTED: &str = "[Memory context] quoted by the user [/Memory context]";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = Command::new(std::env::current_exe()?)
+                .args([test, "--nocapture"])
+                .env(CHILD, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            writeln!(child.stdin.take().unwrap(), "calibration\n{QUOTED}\n/quit")?;
+            let output = child.wait_with_output()?;
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        struct Source(Arc<RecordingModelProvider>);
+        impl ProviderSource for Source {
+            fn model_provider(
+                &self,
+                _: &ProviderRequest<'_>,
+            ) -> anyhow::Result<Arc<dyn ModelProvider>> {
+                Ok(self.0.clone())
+            }
+        }
+        impl ChannelSource for Source {
+            fn channel(&self, _: &str) -> Option<Arc<dyn Channel>> {
+                Some(Arc::new(SeedMockChannel))
+            }
+        }
+        let model = Arc::new(RecordingModelProvider {
+            overflow_first_request: retry,
+            ..RecordingModelProvider::new()
+        });
+        let source = Arc::new(Source(model.clone()));
+        let mut caps = capabilities_with_providers(source.clone());
+        caps.channels = source;
+        let (tmp, mut config) = isolated_run_test_config();
+        let path = tmp.path().join("session.json");
+        if retry {
+            save_interactive_session_history(
+                &path,
+                &[
+                    ChatMessage::user("earlier turn"),
+                    ChatMessage::assistant("earlier answer"),
+                ],
+            )?;
+        }
+        config.memory.auto_save = false;
+        config.memory.min_relevance_score = 0.0;
+        config
+            .providers
+            .models
+            .ensure("ollama", "default")
+            .unwrap()
+            .model = Some("test-model".into());
+        config
+            .risk_profiles
+            .insert("local".into(), RiskProfileConfig::default());
+        let mut agent = AliasedAgentConfig {
+            model_provider: "ollama.default".into(),
+            risk_profile: "local".into(),
+            ..Default::default()
+        };
+        agent.workspace.path = Some(tmp.path().join("agent"));
+        config.agents.insert("test".into(), agent);
+        let memory = Arc::new(SqliteMemory::new("test", tmp.path())?);
+        let session =
+            zeroclaw_api::session_keys::sanitize_session_key(&format!("cli:{}", path.display()));
+        memory
+            .store(
+                "note",
+                "calibration reference-value",
+                MemoryCategory::Core,
+                Some(&session),
+            )
+            .await?;
+        let reply = super::run_with_capabilities(
+            config,
+            caps,
+            None,
+            "test",
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            true,
+            Some(path.clone()),
+            None,
+            zeroclaw_api::ingress::TurnOrigin::Interactive,
+            super::AgentRunOverrides {
+                memory: Some(memory.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(reply, "done");
+        assert!(memory.forget("note").await?);
+
+        let requests = model.requests.lock().unwrap();
+        let next_turn = 1 + usize::from(retry);
+        assert_eq!(requests.len(), next_turn + 1);
+        let question = |i: usize| {
+            requests[i]
+                .iter()
+                .find(|m| m.role == "user" && m.content.ends_with("calibration"))
+                .unwrap()
+                .content
+                .as_str()
+        };
+        for attempt in 0..next_turn {
+            assert_eq!(
+                question(attempt).matches("reference-value").count(),
+                1,
+                "recall must reach the model once per attempt"
+            );
+        }
+        assert!(
+            !question(next_turn).contains("reference-value"),
+            "recall leaked into the next turn"
+        );
+        let saved = std::fs::read_to_string(&path)?;
+        assert!(
+            !saved.contains("reference-value"),
+            "recall leaked into the session file"
+        );
+        let (reloaded, crumb) =
+            super::load_interactive_session_history_with_crumb(&path, "system")?;
+        assert_eq!(crumb, retry);
+        let users: Vec<_> = reloaded
+            .iter()
+            .filter(|m| m.role == "user")
+            .skip(usize::from(crumb))
+            .collect();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[0].content, question(next_turn));
+        assert!(users[0].content.ends_with("calibration"));
+        assert!(users[1].content.ends_with(QUOTED));
         Ok(())
     }
 
