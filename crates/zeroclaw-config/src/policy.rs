@@ -6346,11 +6346,7 @@ impl SecurityPolicy {
         }
 
         // UNC shares stay outside Full autonomy unless an allow entry matched above.
-        if path_is_unc(&expanded_path) {
-            return false;
-        }
-
-        true
+        !path_is_unc(&expanded_path)
     }
 
     pub fn is_resolved_path_readable(&self, resolved: &Path) -> bool {
