@@ -902,7 +902,7 @@ impl CostTracker {
         let mut stats = ConversationCostStats::default();
         storage.for_each_record(|record| {
             if !record
-                .conversation_id
+                .session_id
                 .as_deref()
                 .is_some_and(|id| conversation_ids.contains(&id))
             {
@@ -1759,6 +1759,16 @@ mod tests {
         file.sync_all().unwrap();
     }
 
+    fn storage_path(workspace: &Path) -> PathBuf {
+        zeroclaw_infra::cost_ledger::resolve_storage(workspace, "jsonl")
+            .unwrap()
+            .0
+    }
+
+    fn tracker(workspace: &Path) -> CostTracker {
+        CostTracker::new(enabled_config(), workspace, "jsonl").unwrap()
+    }
+
     fn spend(model: &str, cost_usd: f64) -> ModelSpend {
         ModelSpend {
             model: model.to_string(),
@@ -1779,7 +1789,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let now = Utc.with_ymd_and_hms(2026, 3, 15, 12, 0, 0).unwrap();
         write_records(
-            &resolve_storage_path(tmp.path()).unwrap(),
+            &storage_path(tmp.path()),
             &[
                 record_at("model/b", 1.0, now, None),
                 record_at("model/c", 2.0, now, None),
@@ -1789,7 +1799,7 @@ mod tests {
                 unpriced_record_at("local/unpriced", 30, now),
             ],
         );
-        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let tracker = tracker(tmp.path());
 
         let costs = tracker
             .get_period_model_costs_at_period(period_on(2026, 3, 15))
@@ -1809,14 +1819,14 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let at = |month, day| Utc.with_ymd_and_hms(2026, month, day, 12, 0, 0).unwrap();
         write_records(
-            &resolve_storage_path(tmp.path()).unwrap(),
+            &storage_path(tmp.path()),
             &[
                 record_at("model/today", 3.0, at(3, 15), None),
                 record_at("model/yesterday", 2.0, at(3, 14), None),
                 record_at("model/last-month", 1.0, at(2, 15), None),
             ],
         );
-        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let tracker = tracker(tmp.path());
         let on = |month, day| {
             tracker
                 .get_period_model_costs_at_period(period_on(2026, month, day))
@@ -1838,7 +1848,7 @@ mod tests {
     #[test]
     fn period_model_costs_appends_match_a_fresh_ledger_scan() {
         let tmp = TempDir::new().unwrap();
-        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let tracker = tracker(tmp.path());
         // Prime the cache so the records below take the incremental path.
         assert_eq!(
             tracker.get_period_model_costs().unwrap(),
@@ -1858,7 +1868,7 @@ mod tests {
         let expected = vec![spend("model/b", 4.0), spend("model/a", 2.0)];
         assert_eq!(appended.daily, expected);
         assert_eq!(appended.monthly, expected);
-        let fresh = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let fresh = tracker(tmp.path());
         assert_eq!(fresh.get_period_model_costs().unwrap(), appended);
     }
 
@@ -1867,16 +1877,16 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let now = Utc::now();
         let attributed = |model: &str, conversation: Option<&str>| {
-            let mut record = record_at(model, 0.5, now, None)
-                .with_conversation_id(conversation.map(str::to_string));
+            let mut record = record_at(model, 0.5, now, None);
+            record.session_id = conversation.map(str::to_string);
             record.usage.cached_input_tokens = 4;
             record.usage.cache_creation_input_tokens = 2;
             record
         };
         let mut unpriced = unpriced_record_at("local/model", 30, now);
-        unpriced.conversation_id = Some("chat-1".into());
+        unpriced.session_id = Some("chat-1".into());
         write_records(
-            &resolve_storage_path(tmp.path()).unwrap(),
+            &storage_path(tmp.path()),
             &[
                 attributed("model/a", Some("gw_chat-1")),
                 attributed("model/b", Some("chat-1")),
@@ -1886,7 +1896,7 @@ mod tests {
             ],
         );
 
-        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let tracker = tracker(tmp.path());
         let stats = tracker
             .get_conversation_stats(&["gw_chat-1", "chat-1"])
             .unwrap();
