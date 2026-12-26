@@ -367,18 +367,55 @@ struct GeminiHttpRejection {
 
 impl crate::dispatch::accounting::ObserveRejectedStringWire for GenerateContentResponse {
     fn observe_rejected_usage(wire: &serde_json::Value) {
+        use crate::dispatch::InvalidUsageReason;
+        use crate::dispatch::accounting::{observe_invalid_string_usage, observe_string_usage};
+
         let inner_usage = wire
             .get("error")
             .is_none_or(serde_json::Value::is_null)
             .then(|| wire.get("response")?.get("usageMetadata"))
             .flatten()
             .filter(|usage| !usage.is_null());
-        crate::dispatch::accounting::observe_string_usage_fields(
-            inner_usage.or_else(|| wire.get("usageMetadata")),
-            "promptTokenCount",
-            "candidatesTokenCount",
-            None,
-        );
+        let Some(raw) = inner_usage
+            .or_else(|| wire.get("usageMetadata"))
+            .filter(|usage| !usage.is_null())
+        else {
+            return;
+        };
+        let mut malformed = !raw.is_object();
+        let mut counter = |field: &str| {
+            raw.get(field).and_then(|value| {
+                let count = value.as_u64();
+                malformed |= count.is_none();
+                count
+            })
+        };
+        // Recover each valid dimension independently, then apply the same
+        // Gemini token semantics as on success without accepting bad counters.
+        let metadata = GeminiUsageMetadata {
+            prompt_token_count: counter("promptTokenCount"),
+            candidates_token_count: counter("candidatesTokenCount"),
+            cached_content_token_count: counter("cachedContentTokenCount"),
+            thoughts_token_count: counter("thoughtsTokenCount"),
+        };
+        let output_overflow = metadata
+            .candidates_token_count
+            .unwrap_or(0)
+            .checked_add(metadata.thoughts_token_count.unwrap_or(0))
+            .is_none();
+        let usage = GeminiModelProvider::token_usage_from_metadata(metadata);
+        if output_overflow {
+            let mut observed = usage.unwrap_or_default();
+            observed.output_tokens = None;
+            observe_invalid_string_usage(observed, InvalidUsageReason::TotalOverflow);
+        } else if malformed {
+            observe_invalid_string_usage(
+                usage.unwrap_or_default(),
+                InvalidUsageReason::MalformedUsage,
+            );
+        } else {
+            observe_string_usage(usage);
+        }
     }
 }
 
@@ -3851,7 +3888,7 @@ pub(crate) mod tests {
             Missing,
             Complete(u64, u64),
             Invalid(InvalidUsageReason, Option<u64>, Option<u64>),
-            RejectMalformed,
+            Reject(InvalidUsageReason, Option<u64>, Option<u64>),
         }
         let cases = vec![
             (None, Expected::Missing),
@@ -3879,15 +3916,27 @@ pub(crate) mod tests {
             ),
             (
                 Some(json!({"promptTokenCount":"8","candidatesTokenCount":3})),
-                Expected::RejectMalformed,
+                Expected::Reject(InvalidUsageReason::MalformedUsage, None, Some(3)),
             ),
             (
                 Some(json!({"promptTokenCount":-1,"candidatesTokenCount":3})),
-                Expected::RejectMalformed,
+                Expected::Reject(InvalidUsageReason::MalformedUsage, None, Some(3)),
             ),
             (
                 Some(json!({"promptTokenCount":1.8446744073709552e19,"candidatesTokenCount":3})),
-                Expected::RejectMalformed,
+                Expected::Reject(InvalidUsageReason::MalformedUsage, None, Some(3)),
+            ),
+            (
+                Some(
+                    json!({"promptTokenCount":8,"candidatesTokenCount":3,"thoughtsTokenCount":-1}),
+                ),
+                Expected::Reject(InvalidUsageReason::MalformedUsage, Some(8), Some(3)),
+            ),
+            (
+                Some(
+                    json!({"promptTokenCount":8,"candidatesTokenCount":u64::MAX,"thoughtsTokenCount":1,"cachedContentTokenCount":"invalid"}),
+                ),
+                Expected::Reject(InvalidUsageReason::TotalOverflow, Some(8), None),
             ),
         ];
         for (usage, expected) in cases {
@@ -3945,17 +3994,15 @@ pub(crate) mod tests {
                     assert_eq!((observed.input_tokens, observed.output_tokens), (i, o));
                 }
                 (
-                    Expected::RejectMalformed,
+                    Expected::Reject(reason, i, o),
                     AttemptUsageOutcome::Invalid {
                         observed,
-                        reason: InvalidUsageReason::MalformedUsage,
+                        reason: actual,
                     },
                 ) => {
                     assert!(result.is_err());
-                    assert_eq!(
-                        (observed.input_tokens, observed.output_tokens),
-                        (None, Some(3))
-                    );
+                    assert_eq!(*actual, reason);
+                    assert_eq!((observed.input_tokens, observed.output_tokens), (i, o));
                 }
                 (_, actual) => panic!("unexpected Gemini outcome: {actual:?}"),
             }
@@ -4141,7 +4188,15 @@ pub(crate) mod tests {
         assert_eq!(errors[0], errors[1]);
         assert_eq!(errors[1], errors[2]);
 
-        let malformed = json!({"candidates":[{"content":{"parts":[{"text":"unused"}]}}],"usageMetadata":{"promptTokenCount":"8","candidatesTokenCount":3}});
+        let malformed = json!({
+            "candidates": [{"content": {"parts": [{"text": "unused"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": "8",
+                "candidatesTokenCount": 3,
+                "thoughtsTokenCount": 7,
+                "cachedContentTokenCount": 2,
+            },
+        });
         let mut malformed_errors = Vec::new();
         for mode in 0..3 {
             enqueue(malformed.clone(), StatusCode::OK, false);
@@ -4191,7 +4246,9 @@ pub(crate) mod tests {
                             observed: usage,
                             reason: crate::dispatch::InvalidUsageReason::MalformedUsage,
                         }
-                            if usage.input_tokens.is_none() && usage.output_tokens == Some(3)
+                            if usage.input_tokens.is_none()
+                                && usage.output_tokens == Some(10)
+                                && usage.cached_input_tokens == Some(2)
                     ));
                 } else {
                     assert!(matches!(
@@ -4330,8 +4387,12 @@ pub(crate) mod tests {
         check_oauth(receive(&mut capture_rx).await, true);
 
         let mut billed_rejection = bad;
-        billed_rejection["usageMetadata"] =
-            json!({"promptTokenCount": 5, "candidatesTokenCount": 0});
+        billed_rejection["usageMetadata"] = json!({
+            "promptTokenCount": 5,
+            "candidatesTokenCount": 0,
+            "thoughtsTokenCount": 7,
+            "cachedContentTokenCount": 2,
+        });
         enqueue(billed_rejection, StatusCode::BAD_REQUEST, false);
         enqueue(wrapped, StatusCode::OK, false);
         let (text, report) = GENERATE_CONTENT_TEST_ORIGIN
@@ -4358,12 +4419,13 @@ pub(crate) mod tests {
         assert_eq!(
             (
                 rejected.usage().input_tokens,
-                rejected.usage().output_tokens
+                rejected.usage().output_tokens,
+                rejected.usage().cached_input_tokens,
             ),
-            (Some(5), Some(0))
+            (Some(5), Some(7), Some(2))
         );
         assert!(
-            matches!(report.attempts()[0].outcome(), AttemptUsageOutcome::Complete(u) if u.input_tokens == Some(5) && u.output_tokens == Some(0))
+            matches!(report.attempts()[0].outcome(), AttemptUsageOutcome::Complete(u) if u.input_tokens == Some(5) && u.output_tokens == Some(7) && u.cached_input_tokens == Some(2))
         );
         assert!(
             matches!(report.attempts()[1].outcome(), AttemptUsageOutcome::Complete(u) if u.input_tokens == Some(8) && u.output_tokens == Some(3))
