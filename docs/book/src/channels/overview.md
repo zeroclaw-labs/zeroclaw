@@ -80,7 +80,7 @@ See [Email](./email.md).
 | Channel | Feature flag | Service |
 |---|---|---|
 | ClawdTalk | `channel-clawdtalk` | Telnyx SIP real-time voice |
-| Voice Call | `channel-voice-call` | Twilio / Telnyx / Plivo |
+| Voice Call | `channel-voice-call` | Scaffold only; production send/listen are not implemented |
 | Voice Wake | `voice-wake` | Local wake-word detection |
 | TTS | always compiled with channel support | Outbound speech synthesis (OpenAI, ElevenLabs, Google Cloud, Edge, Piper) |
 

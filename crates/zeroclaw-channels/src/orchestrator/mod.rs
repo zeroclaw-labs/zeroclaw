@@ -15502,8 +15502,7 @@ impl std::fmt::Display for UnknownChannelId {
             f,
             "Unknown channel '{channel_id}'. Supported: telegram, discord, slack, mattermost, \
             msteams, zulip, signal, matrix, whatsapp, qq, lark, feishu, dingtalk, wecom, wecom_ws, \
-            nextcloud_talk, linq, sendblue, email, gmail_push, git, twitter, mochat, imessage, line, \
-            voice-call"
+            nextcloud_talk, linq, sendblue, email, gmail_push, git, twitter, mochat, imessage, line"
         )
     }
 }
@@ -16525,9 +16524,11 @@ fn build_channel_by_id(
         "voice-call" => {
             #[cfg(feature = "channel-voice-call")]
             {
-                let (alias, vc) = bare_voice_call_instance(&config)
+                bare_voice_call_instance(&config)
                     .context("Voice Call channel is not configured")?;
-                Ok(Arc::new(VoiceCallChannel::new(alias.clone(), vc.clone())))
+                anyhow::bail!(channel_runtime_cli_string(
+                    "channel-voice-call-unimplemented"
+                ));
             }
             #[cfg(not(feature = "channel-voice-call"))]
             {
@@ -19050,11 +19051,15 @@ fn collect_configured_channels_with_authority(
             );
             continue;
         }
-        channels.push(ConfiguredChannel {
-            display_name: "Voice Call",
-            alias: Some(alias.clone()),
-            channel: Arc::new(VoiceCallChannel::new(alias.clone(), vc.clone())),
-        });
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            &format!(
+                "Voice Call channel '{alias}' is configured, but production send/listen \
+                 are not implemented; skipping Voice Call until those operations exist."
+            )
+        );
     }
 
     #[cfg(not(feature = "channel-voice-call"))]
@@ -19152,6 +19157,21 @@ fn collect_configured_channels_with_authority(
 
 fn no_real_time_channels_message() -> &'static str {
     "No real-time channels configured. Run `zeroclaw quickstart` to set one up."
+}
+
+fn unimplemented_voice_call_doctor_lines(config: &Config) -> Vec<String> {
+    config
+        .channels
+        .voice_call
+        .iter()
+        .filter(|(_, vc)| vc.enabled)
+        .map(|(alias, _)| {
+            format!(
+                "  ❌ Voice Call ({alias}) {}",
+                channel_runtime_cli_string("channel-voice-call-unavailable")
+            )
+        })
+        .collect()
 }
 
 /// Display-ready `channel doctor` lines for every dangling
@@ -19259,10 +19279,14 @@ pub async fn doctor_channels(config: Config) -> Result<()> {
         // already expose this via `Config::collect_warnings()`, so the
         // `channel doctor` path should report the same diagnostic.
         let dangling = { peer_group_dangling_warning_lines(&config_arc.read()) };
-        if !dangling.is_empty() {
+        let unimplemented_voice_call = unimplemented_voice_call_doctor_lines(&config_arc.read());
+        if !dangling.is_empty() || !unimplemented_voice_call.is_empty() {
             println!("🩺 ZeroClaw Channel Doctor");
             println!();
             for line in &dangling {
+                println!("{line}");
+            }
+            for line in &unimplemented_voice_call {
                 println!("{line}");
             }
             println!();
@@ -19277,6 +19301,9 @@ pub async fn doctor_channels(config: Config) -> Result<()> {
     // Report dangling peer-group channel references alongside health results,
     // derived from the shared `Config::collect_warnings()` source of truth.
     for line in peer_group_dangling_warning_lines(&config_arc.read()) {
+        println!("{line}");
+    }
+    for line in unimplemented_voice_call_doctor_lines(&config_arc.read()) {
         println!("{line}");
     }
 
@@ -60841,6 +60868,15 @@ This is an example JSON object for profile settings."#;
                                 && block.contains(".run().await")
                         })
                 }
+                // Voice Call stays compiled so config and doctor can name it,
+                // but production send/listen are unimplemented. The collector
+                // is the explicit owner: it keeps the family loop and refuses
+                // live listener registration until those operations exist.
+                "voice-call" => source_block_after_channel_loop(collector, "voice_call")
+                    .is_some_and(|loop_body| {
+                        loop_body.contains("skipping Voice Call until those operations exist")
+                            && !loop_body.contains("channels.push(ConfiguredChannel {")
+                    }),
                 _ => false,
             };
             assert!(
@@ -61710,7 +61746,7 @@ This is an example JSON object for profile settings."#;
 
     #[cfg(feature = "channel-voice-call")]
     #[test]
-    fn collect_configured_channels_builds_voice_call_with_credentials() {
+    fn collect_configured_channels_skips_enabled_voice_call_until_implemented() {
         let mut config = Config::default();
         config.channels.voice_call.insert(
             "default".to_string(),
@@ -61726,10 +61762,10 @@ This is an example JSON object for profile settings."#;
         let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
         let channels = collect_configured_channels(&config_arc, "test", &[], None, None, None);
         assert!(
-            channels
+            !channels
                 .iter()
                 .any(|entry| entry.display_name == "Voice Call"),
-            "enabled Voice Call with credentials must be collected"
+            "enabled Voice Call must not be collected while production send/listen are unimplemented"
         );
     }
 
@@ -66181,7 +66217,7 @@ This is an example JSON object for profile settings."#;
 
     #[cfg(feature = "channel-voice-call")]
     #[test]
-    fn build_channel_by_id_configured_voice_call_succeeds() {
+    fn build_channel_by_id_configured_voice_call_is_unimplemented() {
         let mut config = Config::default();
         config.channels.voice_call.insert(
             "default".to_string(),
@@ -66202,8 +66238,14 @@ This is an example JSON object for profile settings."#;
         );
         let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
         match build_channel_by_id(&config_arc, "voice-call") {
-            Ok(channel) => assert_eq!(channel.name(), "voice_call"),
-            Err(e) => panic!("should succeed when voice-call is configured: {e}"),
+            Err(e) => {
+                let err_msg = e.to_string();
+                assert!(
+                    err_msg.contains("not implemented"),
+                    "expected unimplemented Voice Call error, got: {err_msg}"
+                );
+            }
+            Ok(_) => panic!("configured Voice Call must not construct a live channel"),
         }
     }
 
@@ -72280,6 +72322,97 @@ Done."#;
             bare_voice_call_instance(&config).map(|(alias, _)| alias.as_str()),
             Some("backup")
         );
+    }
+
+    #[cfg(feature = "channel-voice-call")]
+    #[tokio::test]
+    async fn send_channel_message_refuses_unimplemented_voice_call() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.voice_call.insert(
+            "main".to_string(),
+            zeroclaw_config::scattered_types::VoiceCallConfig {
+                enabled: true,
+                account_id: "AC_TEST".into(),
+                auth_token: "test_token".into(),
+                from_number: "+15551234567".into(),
+                ..Default::default()
+            },
+        );
+        let err = send_channel_message(&config, "voice-call", "+15550100", "hi")
+            .await
+            .expect_err("Voice Call send must fail until production delivery exists");
+        assert!(format!("{err:#}").contains("not implemented"), "{err:#}");
+    }
+
+    #[cfg(feature = "channel-voice-call")]
+    #[tokio::test]
+    async fn voice_call_assembly_matches_documented_unavailable_capabilities() {
+        use zeroclaw_api::channel::Channel;
+
+        let voice_docs = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/book/src/channels/voice.md"
+        ))
+        .expect("voice channel docs must be readable");
+        let overview_docs = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/book/src/channels/overview.md"
+        ))
+        .expect("channel overview docs must be readable");
+        assert!(
+            voice_docs.contains("not a supported production channel"),
+            "voice docs must say Voice Call is unavailable"
+        );
+        assert!(
+            overview_docs.contains("Scaffold only; production send/listen are not implemented"),
+            "overview docs must not advertise Voice Call as a working carrier channel"
+        );
+
+        let mut config = Config::default();
+        config.channels.voice_call.insert(
+            "desk".to_string(),
+            zeroclaw_config::scattered_types::VoiceCallConfig {
+                enabled: true,
+                account_id: "AC_TEST".into(),
+                auth_token: "test_token".into(),
+                from_number: "+15551234567".into(),
+                webhook_port: 0,
+                ..Default::default()
+            },
+        );
+
+        let config_arc = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
+        let collected = collect_configured_channels(&config_arc, "assembly", &[], None, None, None);
+        assert!(
+            !collected
+                .iter()
+                .any(|entry| entry.display_name == "Voice Call"),
+            "production assembly must not register Voice Call while send/listen are unimplemented"
+        );
+
+        let doctor_lines = unimplemented_voice_call_doctor_lines(&config);
+        assert_eq!(doctor_lines.len(), 1);
+        assert!(
+            doctor_lines[0].contains("not implemented"),
+            "channel doctor must report configured Voice Call as unavailable: {doctor_lines:?}"
+        );
+
+        let channel = crate::voice_call::VoiceCallChannel::new(
+            "desk",
+            config.channels.voice_call["desk"].clone(),
+        );
+        channel
+            .send(&zeroclaw_api::channel::SendMessage::new(
+                "hello",
+                "+15550100",
+            ))
+            .await
+            .expect_err("documented send capability must fail until implemented");
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        channel
+            .listen(tx)
+            .await
+            .expect_err("documented listen capability must fail until implemented");
     }
 
     #[tokio::test]

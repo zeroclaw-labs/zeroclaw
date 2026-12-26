@@ -1,6 +1,6 @@
 # Voice & Telephony
 
-Real-time voice input and output. Several channels cover the matrix: inbound calls, local microphone wake, outbound speech synthesis, SIP-grade real-time conversation, and a hosted realtime speech-to-speech broker.
+ClawdTalk supports real-time phone calls, Voice Wake listens for a local wake word, and TTS synthesizes outbound speech. The Gemini Live broker handles real-time speech-to-speech conversations. Voice Call remains a configuration scaffold until production send and listen exist.
 
 ## ClawdTalk (real-time SIP)
 
@@ -16,7 +16,9 @@ Full-duplex SIP voice powered by Telnyx. The agent talks over a real phone call 
 
 ## Voice Call (Twilio / Telnyx / Plivo)
 
-Traditional carrier voice: the agent picks up, transcribes the caller, replies with TTS. Higher latency than ClawdTalk but works with any regular phone number and doesn't require SIP trunk provisioning. Outbound calls hit `from_number` and require operator approval when `require_outbound_approval` is on.
+Voice Call is a configuration scaffold, not a supported production channel. The adapter can be compiled with `channel-voice-call`, and `[channels.voice_call.<alias>]` still validates credentials, but production startup does not register a live Voice Call listener. `send()` and `listen()` return an explicit unimplemented error. The production listener does not mount inbound call, status, answer, or hangup routes, and it does not synthesize speech or place a documented agent-driven call.
+
+Use [ClawdTalk](#clawdtalk-real-time-sip) for supported real-time voice. Do not enable Voice Call expecting inbound transcription, TTS replies, or outbound calling.
 
 {{#config-fields channels.voice_call}}
 
@@ -128,7 +130,7 @@ Speech feels real-time below ~500 ms end-to-end. Practical budgets:
 | TTS first-audio | 200–700 ms |
 | Network (cellular / PSTN) | 100–300 ms RTT |
 
-ClawdTalk shortcuts several of these by keeping the audio stream live; regular `voice_call` incurs STT + LLM + TTS sequentially.
+ClawdTalk shortcuts several of these by keeping the audio stream live. The unimplemented `voice_call` scaffold does not run that STT + LLM + TTS path.
 
 ## STT
 
