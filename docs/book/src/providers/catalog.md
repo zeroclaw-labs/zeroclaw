@@ -847,6 +847,18 @@ model = "deepseek-v4.1-flash-1017"
 api_key = "..."
 ```
 
+**Sidehop**: slot `sidehop`. OpenAI-compatible endpoint
+`https://api.sidehop.com/v1` with bearer-token auth.
+`GET https://api.sidehop.com/v1/models` lists available model IDs, prices and
+capabilities without a key. Create a key at
+[sidehop.com/dashboard/keys](https://sidehop.com/dashboard/keys/).
+
+```toml
+[providers.models.sidehop.default]
+model = "glm-5.3"
+api_key = "..."
+```
+
 **MartLLM**: slot `martllm`. OpenAI-compatible endpoint
 `https://api.martllm.com/v1` with bearer-token auth.
 `GET https://api.martllm.com/v1/models` lists available model IDs without a

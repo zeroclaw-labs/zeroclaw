@@ -960,6 +960,9 @@ pub(crate) const ALIASED_KEYS: &[(&[&str], &str, &str)] = &[
     (&["storage", "postgres", ANY_KEY], "dbURL", "db_url"),
     (&["storage", "postgres", ANY_KEY], "database_url", "db_url"),
     (&["storage", "postgres", ANY_KEY], "databaseUrl", "db_url"),
+    (&["storage", "mariadb", ANY_KEY], "dbURL", "db_url"),
+    (&["storage", "mariadb", ANY_KEY], "database_url", "db_url"),
+    (&["storage", "mariadb", ANY_KEY], "databaseUrl", "db_url"),
     (&["observability"], "runtime_trace_mode", "log_persistence"),
     (
         &["observability"],
@@ -8391,6 +8394,7 @@ mention_only = false
         ("noop", "a value of `ObservabilityBackend`"),
         ("opentelemetry", "a value of `ObservabilityBackend`"),
         ("otlp", "a value of `ObservabilityBackend`"),
+        ("mysql", "a value of `MemoryBackendKind`"),
         ("sandbox-exec", "a value of `SandboxBackend`"),
         ("task_id", "a field of `CostRecord`, which is not config"),
     ];
