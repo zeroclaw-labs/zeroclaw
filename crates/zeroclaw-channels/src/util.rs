@@ -33,6 +33,7 @@ pub(crate) async fn cancel_draft_best_effort(
     test,
     feature = "channel-discord",
     feature = "channel-lark",
+    feature = "channel-nostr",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram"
@@ -48,6 +49,7 @@ use std::{collections::HashMap, sync::Arc};
     test,
     feature = "channel-discord",
     feature = "channel-lark",
+    feature = "channel-nostr",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram"
@@ -61,6 +63,7 @@ pub(crate) struct PendingApprovalGuard<V: Send + 'static> {
     test,
     feature = "channel-discord",
     feature = "channel-lark",
+    feature = "channel-nostr",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram"
@@ -92,6 +95,7 @@ impl<V: Send + 'static> PendingApprovalGuard<V> {
     test,
     feature = "channel-discord",
     feature = "channel-lark",
+    feature = "channel-nostr",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram"
@@ -827,6 +831,7 @@ pub(crate) fn approval_prompt_message(
     feature = "channel-discord",
     feature = "channel-mattermost",
     feature = "channel-zulip",
+    feature = "channel-nostr",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-whatsapp-cloud",
@@ -953,6 +958,7 @@ pub(crate) struct PendingApproval {
 #[cfg(any(
     feature = "channel-discord",
     feature = "channel-matrix",
+    feature = "channel-nostr",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram",
@@ -969,6 +975,7 @@ pub(crate) enum PendingApprovalResolution {
 #[cfg(any(
     feature = "channel-discord",
     feature = "channel-matrix",
+    feature = "channel-nostr",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram",
