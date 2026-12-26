@@ -2,25 +2,15 @@
 
 use std::io::{Error, ErrorKind, Result};
 
-use crate::session_backend::{SessionBackend, SessionPromptOwner};
+use crate::session_backend::SessionBackend;
+pub use zeroclaw_api::session_backend::{
+    SessionPrompt, SessionPromptOwner, SessionPromptSetOutcome,
+};
 
 pub const MAX_SESSION_PROMPTS: usize = 4;
 pub const MAX_SESSION_PROMPT_BYTES: usize = 2_048;
 pub const MAX_SESSION_PROMPTS_BYTES: usize = 8_192;
 pub const SESSION_PROMPTS_SECTION_PREFIX: &str = "## Session Prompts\n";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionPrompt {
-    pub id: String,
-    pub content: String,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionPromptSetOutcome {
-    Created,
-    Updated,
-}
 
 /// One primary turn's owner-bound attachment snapshot.
 ///
