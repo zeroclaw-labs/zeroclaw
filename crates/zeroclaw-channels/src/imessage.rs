@@ -51,15 +51,18 @@ fn resolve_message_content(rowid: i64, text: Option<String>, body: Option<Vec<u8
 }
 
 /// Inbound messages newer than `?1`. Tapbacks ("Loved ...", "Liked ...") and
-/// their removals are stored as rows of their own with a text fallback and a
-/// non-zero `associated_message_type`; they are reactions, not messages, so
-/// they are skipped here.
+/// their removals are stored as rows of their own with a text fallback, marked
+/// by `associated_message_type` 1000 (sticker), 2000-2007 (added) or 3000-3007
+/// (removed); they are reactions, not messages, so they are skipped here.
+/// Other values such as 2 and 3 are still ordinary messages.
 const NEW_MESSAGES_QUERY: &str = "SELECT m.ROWID, h.id, m.text, m.attributedBody \
      FROM message m \
      JOIN handle h ON m.handle_id = h.ROWID \
      WHERE m.ROWID > ?1 \
      AND m.is_from_me = 0 \
-     AND COALESCE(m.associated_message_type, 0) = 0 \
+     AND COALESCE(m.associated_message_type, 0) <> 1000 \
+     AND COALESCE(m.associated_message_type, 0) NOT BETWEEN 2000 AND 2007 \
+     AND COALESCE(m.associated_message_type, 0) NOT BETWEEN 3000 AND 3007 \
      AND (m.text IS NOT NULL OR m.attributedBody IS NOT NULL) \
      ORDER BY m.ROWID ASC \
      LIMIT 20";
@@ -917,12 +920,27 @@ mod tests {
                 [],
             )
             .unwrap();
+            // Types 2 and 3 are ordinary messages and must still come through.
+            conn.execute(
+                "INSERT INTO message (ROWID, handle_id, text, is_from_me, associated_message_type) \
+                 VALUES (13, 1, 'Type two', 0, 2)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message (ROWID, handle_id, text, is_from_me, associated_message_type) \
+                 VALUES (14, 1, 'Type three', 0, 3)",
+                [],
+            )
+            .unwrap();
         }
 
         let result = fetch_new_messages(&db_path, 0).await.unwrap();
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].0, 10);
-        assert_eq!(result[0].2, "Hello");
+        let got: Vec<(i64, &str)> = result.iter().map(|m| (m.0, m.2.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![(10, "Hello"), (13, "Type two"), (14, "Type three")]
+        );
     }
 
     #[tokio::test]
