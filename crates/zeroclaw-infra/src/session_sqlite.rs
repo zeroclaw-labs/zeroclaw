@@ -2400,6 +2400,89 @@ impl SessionBackend for SqliteSessionBackend {
         Ok(true)
     }
 
+    fn append_identified(
+        &self,
+        session_key: &str,
+        message: &ChatMessage,
+    ) -> std::io::Result<Option<crate::session_backend::TranscriptCursor>> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        Self::append_on(&tx, session_key, message, &Utc::now().to_rfc3339())
+            .map_err(std::io::Error::other)?;
+        let row = Self::cursor_on(&tx, session_key).map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(Some(row))
+    }
+
+    fn append_identified_with_prompt_owner(
+        &self,
+        session_key: &str,
+        message: &ChatMessage,
+    ) -> std::io::Result<(
+        SessionPromptOwner,
+        Option<crate::session_backend::TranscriptCursor>,
+    )> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(std::io::Error::other)?;
+        Self::append_on(&tx, session_key, message, &Utc::now().to_rfc3339())
+            .map_err(std::io::Error::other)?;
+        let row = Self::cursor_on(&tx, session_key).map_err(std::io::Error::other)?;
+        let owner = Self::prompt_owner_on(&tx, session_key)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok((owner, Some(row)))
+    }
+
+    fn remove_identified(
+        &self,
+        session_key: &str,
+        row: &crate::session_backend::TranscriptCursor,
+        message: &ChatMessage,
+    ) -> std::io::Result<crate::session_backend::RowRemoval> {
+        use crate::session_backend::{CursorKind, RowRemoval};
+        let CursorKind::Row { id, .. } = row.0 else {
+            return Ok(RowRemoval::Unidentified);
+        };
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        // Ids are never reused, so this can only be the row that was written.
+        let deleted = tx
+            .execute(
+                "DELETE FROM sessions \
+                 WHERE session_key = ?1 AND id = ?2 AND role = ?3 AND content = ?4",
+                params![session_key, id, message.role, message.content],
+            )
+            .map_err(std::io::Error::other)?;
+        if deleted == 0 {
+            return Ok(RowRemoval::Unidentified);
+        }
+        tx.execute(
+            "UPDATE session_metadata SET message_count = MAX(0, message_count - 1)
+             WHERE session_key = ?1",
+            params![session_key],
+        )
+        .map_err(std::io::Error::other)?;
+        let followed = tx
+            .query_row(
+                "SELECT 1 FROM sessions WHERE session_key = ?1 AND id > ?2 LIMIT 1",
+                params![session_key, id],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(std::io::Error::other)?
+            .is_some();
+        let cursor = if followed {
+            None
+        } else {
+            Some(Self::cursor_on(&tx, session_key).map_err(std::io::Error::other)?)
+        };
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(RowRemoval::Removed { cursor })
+    }
+
     fn remove_last(&self, session_key: &str) -> std::io::Result<bool> {
         let mut conn = self.conn.lock();
         let tx = conn
@@ -9020,5 +9103,31 @@ mod tests {
             .unwrap();
 
         assert!(SessionBackend::list_sessions(&store).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod row_identity_tests {
+    use super::*;
+    use crate::session_backend::RowRemoval;
+
+    #[test]
+    fn a_row_appended_with_its_prompt_owner_is_removed_alone() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let message = ChatMessage::user("pending");
+        let (_owner, row) = backend
+            .append_identified_with_prompt_owner("s", &message)
+            .unwrap();
+        let row = row.expect("SQLite names every row");
+        backend.append("s", &message).unwrap();
+
+        let removed = backend.remove_identified("s", &row, &message).unwrap();
+        assert!(matches!(removed, RowRemoval::Removed { cursor: None }));
+        assert_eq!(backend.load("s").len(), 1);
+
+        let again = backend.remove_identified("s", &row, &message).unwrap();
+        assert!(matches!(again, RowRemoval::Unidentified));
+        assert_eq!(backend.load("s").len(), 1);
     }
 }

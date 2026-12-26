@@ -1022,6 +1022,58 @@ impl SessionBackend for SessionStore {
         self.remove_last(session_key)
     }
 
+    fn append_identified(
+        &self,
+        session_key: &str,
+        message: &ChatMessage,
+    ) -> std::io::Result<Option<crate::session_backend::TranscriptCursor>> {
+        let _guard = self.mutation_guard()?;
+        self.append_unlocked(session_key, message)?;
+        // The row is written: failing to name it must not report it as lost.
+        let resets = transcript_resets(&self.session_path(session_key));
+        Ok(self
+            .transcript_bytes(session_key)
+            .ok()
+            .map(|bytes| prefix_cursor(&bytes, resets)))
+    }
+
+    fn remove_identified(
+        &self,
+        session_key: &str,
+        row: &crate::session_backend::TranscriptCursor,
+        message: &ChatMessage,
+    ) -> std::io::Result<crate::session_backend::RowRemoval> {
+        use crate::session_backend::RowRemoval;
+        let _guard = self.mutation_guard()?;
+        let path = self.session_path(session_key);
+        let bytes = self.transcript_bytes(session_key)?;
+        let resets = transcript_resets(&path);
+        // The prefix the row ends must be intact, byte for byte.
+        let Some(later) = bytes_after(&bytes, row, resets) else {
+            return Ok(RowRemoval::Unidentified);
+        };
+        let through_row = &bytes[..bytes.len() - later.len()];
+        let body = through_row.strip_suffix(b"\n").unwrap_or(through_row);
+        let start = body
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |at| at + 1);
+        let holds = parse_rows(&body[start..])?
+            .first()
+            .is_some_and(|found| found.role == message.role && found.content == message.content);
+        if !holds {
+            return Ok(RowRemoval::Unidentified);
+        }
+        let remaining = [&bytes[..start], later].concat();
+        let mut temp = tempfile::Builder::new().make_in(&self.sessions_dir, create_staging_file)?;
+        temp.write_all(&remaining)?;
+        temp.as_file().sync_all()?;
+        publish_staged_rewrite(temp, &path)?;
+        Ok(RowRemoval::Removed {
+            cursor: later.is_empty().then(|| prefix_cursor(&remaining, resets)),
+        })
+    }
+
     fn rewrite_messages(&self, session_key: &str, messages: &[ChatMessage]) -> std::io::Result<()> {
         let _guard = self.mutation_guard()?;
         self.rewrite(session_key, messages)

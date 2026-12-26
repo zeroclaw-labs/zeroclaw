@@ -96,7 +96,9 @@ pub use crate::telegram::TelegramChannel;
 pub use crate::whatsapp_web::WhatsAppWebChannel;
 pub use zeroclaw_infra::debounce::MessageDebouncer;
 pub use zeroclaw_infra::session_backend::SessionBackend;
-use zeroclaw_infra::session_backend::{ConversationReconciliation, TranscriptCursor, ViewWrite};
+use zeroclaw_infra::session_backend::{
+    ConversationReconciliation, RowRemoval, TranscriptCursor, ViewWrite,
+};
 pub use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
 pub use zeroclaw_infra::stall_watchdog::StallWatchdog;
 
@@ -4743,6 +4745,16 @@ struct AdmittedSenderTurn {
     prompt_owner: Option<zeroclaw_infra::session_backend::SessionPromptOwner>,
     /// Where the store stood with this turn's inbound message.
     seen: Seen,
+    /// Which stored row is this turn's inbound message.
+    row: AdmittedRow,
+}
+
+/// What became of the row a turn wrote for its inbound message.
+enum AdmittedRow {
+    /// There is no store, or the append failed.
+    NotStored,
+    /// Stored, with the cursor that names it when the backend can give one.
+    Stored(Option<TranscriptCursor>),
 }
 
 fn append_sender_turn_admitted(
@@ -4767,19 +4779,24 @@ fn append_sender_turn_admitted(
 
     // Persist to JSONL before adding to in-memory history.
     let mut prompt_owner = None;
-    let mut appended = false;
+    let mut row = AdmittedRow::NotStored;
     if let Some(ref store) = ctx.session_store {
         let persisted = if admit_prompt_owner && ctx.prompt_config.channels.session_prompts_enabled
         {
             store
-                .append_with_session_prompt_owner(sender_key, &turn)
-                .map(|owner| {
+                .append_identified_with_prompt_owner(sender_key, &turn)
+                .map(|(owner, cursor)| {
                     prompt_owner = Some(owner);
+                    cursor
                 })
+        } else if inbound {
+            store.append_identified(sender_key, &turn)
         } else {
-            store.append(sender_key, &turn)
+            store.append(sender_key, &turn).map(|()| None)
         };
-        appended = persisted.is_ok();
+        if let Ok(cursor) = &persisted {
+            row = AdmittedRow::Stored(*cursor);
+        }
         if let Err(e) = persisted {
             ::zeroclaw_log::record!(
                 WARN,
@@ -4795,7 +4812,7 @@ fn append_sender_turn_admitted(
     }
 
     // A failed append leaves the store where it was, and the cursor with it.
-    let seen = if appended {
+    let seen = if matches!(row, AdmittedRow::Stored(_)) {
         advance_seen(ctx, sender_key, 1)
     } else {
         persist_lock.seen()
@@ -4815,6 +4832,7 @@ fn append_sender_turn_admitted(
         history: cached,
         seen,
         prompt_owner,
+        row,
     })
 }
 
@@ -5660,11 +5678,61 @@ fn rollback_orphan_user_turn(
     ctx: &ChannelRuntimeContext,
     sender_key: &str,
     expected_content: &str,
+    admitted: &AdmittedRow,
 ) -> bool {
     // Serialize per-sender persistence to prevent interleaving across concurrent
     // workers that share the same conversation_history_key
     let persist_lock = acquire_persist_lock(ctx, sender_key);
     let _lock = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let is_orphan = |turn: &ChatMessage| turn.role == "user" && turn.content == expected_content;
+    let cached_orphan = ctx
+        .conversation_histories
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(sender_key)
+        .is_some_and(|turns| turns.last().is_some_and(is_orphan));
+    if !cached_orphan {
+        return false;
+    }
+
+    // Also remove the orphan turn from the persisted session store so it
+    // doesn't resurface after a daemon restart. Only the row this turn wrote
+    // may go: another writer can store the very same text.
+    if let Some(ref store) = ctx.session_store {
+        let row = match admitted {
+            AdmittedRow::NotStored => None,
+            AdmittedRow::Stored(Some(row)) => Some(row),
+            AdmittedRow::Stored(None) => return false,
+        };
+        if let Some(row) = row {
+            let was_current = matches!(persist_lock.seen(), Seen::At(cursor)
+                if matches!(store.advance_cursor(sender_key, &cursor, 0), Ok(Some(_))));
+            let message = ChatMessage::user(expected_content);
+            match store.remove_identified(sender_key, row, &message) {
+                // Keeping the cache keeps its in-memory compaction. That holds
+                // only if it was current and the orphan was the last row;
+                // otherwise the next inbound message reads it back.
+                Ok(RowRemoval::Removed { cursor }) => {
+                    persist_lock.set_seen(match cursor {
+                        Some(cursor) if was_current => Seen::At(cursor),
+                        _ => Seen::Lost,
+                    });
+                }
+                Ok(RowRemoval::Unidentified) => return false,
+                Err(e) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                        "Failed to rollback session store entry"
+                    );
+                    return false;
+                }
+            }
+        }
+    }
 
     let mut histories = ctx
         .conversation_histories
@@ -5673,67 +5741,9 @@ fn rollback_orphan_user_turn(
     let Some(turns) = histories.get_mut(sender_key) else {
         return false;
     };
-
-    let should_pop = turns
-        .last()
-        .is_some_and(|turn| turn.role == "user" && turn.content == expected_content);
-    if !should_pop {
-        return false;
-    }
-
     turns.pop();
     if turns.is_empty() {
         histories.pop(sender_key);
-    }
-
-    drop(histories);
-
-    // Also remove the orphan turn from the persisted session store so it
-    // doesn't resurface after a daemon restart. It is the oldest matching row
-    // with no reply behind it: another writer's copy can only come later, and
-    // an identical message already answered keeps its reply. Position holds
-    // across a rewrite, where a cursor would not.
-    if let Some(ref store) = ctx.session_store {
-        let was_current = matches!(persist_lock.seen(), Seen::At(cursor)
-            if matches!(store.advance_cursor(sender_key, &cursor, 0), Ok(Some(_))));
-        // Rows left, when the orphan was the last one.
-        let mut left_after_tail = None;
-        let removed = store.reconcile_conversation_state(sender_key, &mut |mut rows, crumb| {
-            let Some(at) = (0..rows.len()).find(|&at| {
-                rows[at].role == "user"
-                    && rows[at].content == expected_content
-                    && rows.get(at + 1).is_none_or(|next| next.role != "assistant")
-            }) else {
-                return ConversationReconciliation::Unchanged;
-            };
-            let breadcrumb_present =
-                crumb.unwrap_or_else(|| rows.first().is_some_and(is_breadcrumb_row));
-            rows.remove(at);
-            left_after_tail = (at == rows.len()).then_some(at);
-            ConversationReconciliation::Replace {
-                messages: rows,
-                breadcrumb_present,
-            }
-        });
-        // Keeping the cache keeps its in-memory compaction. That holds only
-        // if it was current and nothing but the orphan left the store;
-        // otherwise the next inbound message reads it back.
-        let seen = match store.read_conversation(sender_key) {
-            Ok(view) if was_current && left_after_tail == Some(view.messages.len()) => {
-                Seen::At(view.cursor)
-            }
-            _ => Seen::Lost,
-        };
-        persist_lock.set_seen(seen);
-        if let Err(e) = removed {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                "Failed to rollback session store entry"
-            );
-        }
     }
 
     true
@@ -11636,6 +11646,7 @@ async fn process_channel_message_body(
         return;
     };
     let turn_seen = admitted_turn.seen;
+    let turn_row = admitted_turn.row;
     let known_prefix = admitted_turn.history;
     let session_prompt_owner = admitted_turn.prompt_owner;
 
@@ -11735,7 +11746,12 @@ async fn process_channel_message_body(
                         channel_runtime_cli_string("channel-runtime-session-prompt-load-failed");
                     let _ = channel.send(&SendMessage::reply_to(&msg, message)).await;
                 }
-                rollback_orphan_user_turn(ctx.as_ref(), &history_key, &timestamped_content);
+                rollback_orphan_user_turn(
+                    ctx.as_ref(),
+                    &history_key,
+                    &timestamped_content,
+                    &turn_row,
+                );
                 reconcile_ack(
                     ctx.as_ref(),
                     &msg,
@@ -11812,7 +11828,7 @@ async fn process_channel_message_body(
                 channel_runtime_cli_string("channel-runtime-session-prompt-budget-exceeded");
             let _ = channel.send(&SendMessage::reply_to(&msg, message)).await;
         }
-        rollback_orphan_user_turn(ctx.as_ref(), &history_key, &timestamped_content);
+        rollback_orphan_user_turn(ctx.as_ref(), &history_key, &timestamped_content, &turn_row);
         reconcile_ack(
             ctx.as_ref(),
             &msg,
@@ -13757,7 +13773,12 @@ async fn process_channel_message_body(
                     && completed_turn_messages.is_empty()
                     && should_rollback_failed_user_turn(&e);
                 let rolled_back = should_rollback_user_turn
-                    && rollback_orphan_user_turn(ctx.as_ref(), &history_key, &timestamped_content);
+                    && rollback_orphan_user_turn(
+                        ctx.as_ref(),
+                        &history_key,
+                        &timestamped_content,
+                        &turn_row,
+                    );
 
                 // Mirror the successful-response path: when the pre-trim
                 // resync above could not confirm the cache matches what's
@@ -29702,7 +29723,12 @@ api_key = "anthropic-key"
             sop_driver_sink: None,
         };
 
-        assert!(rollback_orphan_user_turn(&ctx, &sender, "pending"));
+        assert!(rollback_orphan_user_turn(
+            &ctx,
+            &sender,
+            "pending",
+            &AdmittedRow::NotStored
+        ));
 
         let locked_histories = ctx
             .conversation_histories
@@ -29729,8 +29755,8 @@ api_key = "anthropic-key"
         store
             .append(&sender, &ChatMessage::assistant("ok"))
             .unwrap();
-        store
-            .append(
+        let row = store
+            .append_identified(
                 &sender,
                 &ChatMessage::user("[IMAGE:/tmp/photo.jpg]\n\nDescribe this"),
             )
@@ -29836,7 +29862,8 @@ api_key = "anthropic-key"
         assert!(rollback_orphan_user_turn(
             &ctx,
             &sender,
-            "[IMAGE:/tmp/photo.jpg]\n\nDescribe this"
+            "[IMAGE:/tmp/photo.jpg]\n\nDescribe this",
+            &AdmittedRow::Stored(row)
         ));
 
         // In-memory history should have 2 turns remaining.
@@ -29862,7 +29889,7 @@ api_key = "anthropic-key"
     /// `earlier` is stored first, then the inbound `pending` row.
     fn with_admitted_turn(
         earlier: &[ChatMessage],
-        check: impl Fn(&ChannelRuntimeContext, &Arc<dyn SessionBackend>, &str),
+        check: impl Fn(&ChannelRuntimeContext, &Arc<dyn SessionBackend>, &str, &AdmittedRow),
     ) {
         let jsonl = tempfile::TempDir::new().unwrap();
         let sqlite = tempfile::TempDir::new().unwrap();
@@ -29878,8 +29905,9 @@ api_key = "anthropic-key"
                 store.append(key, row).unwrap();
             }
             let ctx = test_channel_ctx_with_backend(Arc::clone(&store));
-            append_sender_turn_admitted(&ctx, key, ChatMessage::user("pending"), true).unwrap();
-            check(&ctx, &store, key);
+            let admitted =
+                append_sender_turn_admitted(&ctx, key, ChatMessage::user("pending"), true).unwrap();
+            check(&ctx, &store, key, &admitted.row);
         }
     }
 
@@ -29889,11 +29917,11 @@ api_key = "anthropic-key"
 
     #[test]
     fn rollback_removes_its_own_row_not_an_identical_later_copy() {
-        with_admitted_turn(&[], |ctx, store, key| {
+        with_admitted_turn(&[], |ctx, store, key, row| {
             store.append(key, &ChatMessage::user("between")).unwrap();
             store.append(key, &ChatMessage::user("pending")).unwrap();
 
-            assert!(rollback_orphan_user_turn(ctx, key, "pending"));
+            assert!(rollback_orphan_user_turn(ctx, key, "pending", row));
 
             assert_eq!(contents(store, key), ["between", "pending"]);
         });
@@ -29901,32 +29929,32 @@ api_key = "anthropic-key"
 
     #[test]
     fn rollback_removes_its_own_row_when_no_cursor_was_taken() {
-        with_admitted_turn(&[], |ctx, store, key| {
+        with_admitted_turn(&[], |ctx, store, key, row| {
             store.append(key, &ChatMessage::user("between")).unwrap();
             store.append(key, &ChatMessage::user("pending")).unwrap();
             acquire_persist_lock(ctx, key).set_seen(Seen::Lost);
 
-            assert!(rollback_orphan_user_turn(ctx, key, "pending"));
+            assert!(rollback_orphan_user_turn(ctx, key, "pending", row));
 
             assert_eq!(contents(store, key), ["between", "pending"]);
         });
     }
 
     #[test]
-    fn rollback_removes_its_own_row_after_the_transcript_was_rewritten() {
+    fn rollback_writes_nothing_once_its_row_cannot_be_identified() {
         let earlier = [
             ChatMessage::user("old"),
             ChatMessage::assistant("old reply"),
         ];
-        with_admitted_turn(&earlier, |ctx, store, key| {
+        with_admitted_turn(&earlier, |ctx, store, key, row| {
             store.append(key, &ChatMessage::user("between")).unwrap();
             store.append(key, &ChatMessage::user("pending")).unwrap();
             let trimmed = store.load(key).split_off(2);
             store.rewrite_messages(key, &trimmed).unwrap();
 
-            assert!(rollback_orphan_user_turn(ctx, key, "pending"));
+            assert!(!rollback_orphan_user_turn(ctx, key, "pending", row));
 
-            assert_eq!(contents(store, key), ["between", "pending"]);
+            assert_eq!(contents(store, key), ["pending", "between", "pending"]);
         });
     }
 
@@ -29936,8 +29964,8 @@ api_key = "anthropic-key"
             ChatMessage::user("pending"),
             ChatMessage::assistant("answered"),
         ];
-        with_admitted_turn(&earlier, |ctx, store, key| {
-            assert!(rollback_orphan_user_turn(ctx, key, "pending"));
+        with_admitted_turn(&earlier, |ctx, store, key, row| {
+            assert!(rollback_orphan_user_turn(ctx, key, "pending", row));
 
             assert_eq!(contents(store, key), ["pending", "answered"]);
         });

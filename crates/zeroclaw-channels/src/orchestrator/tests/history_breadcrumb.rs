@@ -605,11 +605,17 @@ fn a_trim_after_a_reset_writes_nothing() {
 #[test]
 fn a_rollback_keeps_a_row_appended_behind_the_orphan() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let (backend, ctx, _admitted, key) = admitted_turn(tmp.path());
+    let (backend, ctx, admitted, key) = admitted_turn(tmp.path());
     backend.append(&key, &ChatMessage::user("sent")).unwrap();
+    backend.append(&key, &ChatMessage::user("inbound")).unwrap();
 
-    assert!(rollback_orphan_user_turn(ctx.as_ref(), &key, "inbound"));
+    assert!(rollback_orphan_user_turn(
+        ctx.as_ref(),
+        &key,
+        "inbound",
+        &admitted.row
+    ));
 
     let stored: Vec<String> = backend.load(&key).into_iter().map(|m| m.content).collect();
-    assert_eq!(stored, ["asked", "answered", "sent"]);
+    assert_eq!(stored, ["asked", "answered", "sent", "inbound"]);
 }

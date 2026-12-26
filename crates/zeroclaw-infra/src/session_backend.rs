@@ -322,6 +322,16 @@ pub(crate) enum CursorKind {
     Count(usize),
 }
 
+/// Outcome of [`SessionBackend::remove_identified`].
+#[derive(Debug)]
+pub enum RowRemoval {
+    /// The row is gone. `cursor` ends the transcript that remains, and is set
+    /// only when no row followed the removed one.
+    Removed { cursor: Option<TranscriptCursor> },
+    /// The row can no longer be told apart. Nothing was written.
+    Unidentified,
+}
+
 /// Rows, breadcrumb flag and cursor taken in one read.
 #[derive(Debug)]
 pub struct ConversationView {
@@ -1049,6 +1059,40 @@ pub trait SessionBackend: Send + Sync {
         }
         self.replace_conversation_state(session_key, messages, breadcrumb_present)?;
         Ok(true)
+    }
+
+    /// Append `message` and return the cursor that ends at it, taken in the
+    /// same step, which names that row to [`Self::remove_identified`].
+    /// `None` means the backend cannot name it.
+    fn append_identified(
+        &self,
+        session_key: &str,
+        message: &ChatMessage,
+    ) -> std::io::Result<Option<TranscriptCursor>> {
+        self.append(session_key, message)?;
+        Ok(None)
+    }
+
+    /// [`Self::append_with_session_prompt_owner`], naming the row as
+    /// [`Self::append_identified`] does.
+    fn append_identified_with_prompt_owner(
+        &self,
+        session_key: &str,
+        message: &ChatMessage,
+    ) -> std::io::Result<(SessionPromptOwner, Option<TranscriptCursor>)> {
+        let owner = self.append_with_session_prompt_owner(session_key, message)?;
+        Ok((owner, None))
+    }
+
+    /// Delete the row `row` ends at, only while it can still be told apart and
+    /// holds `message`. Rows before and after it are untouched.
+    fn remove_identified(
+        &self,
+        _session_key: &str,
+        _row: &TranscriptCursor,
+        _message: &ChatMessage,
+    ) -> std::io::Result<RowRemoval> {
+        Ok(RowRemoval::Unidentified)
     }
 
     /// Read the rows, the flag and the cursor of one state.
