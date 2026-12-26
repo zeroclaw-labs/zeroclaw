@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use zeroclaw_api::channel::{Channel, RoutedPeer, SendMessage};
+use zeroclaw_api::channel::{Channel, RoutedPeer, SendDelivery, SendMessage};
 use zeroclaw_api::media::MediaAttachment;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, ToolSpec};
 use zeroclaw_config::multi_agent::OutputModality;
@@ -31,6 +31,29 @@ pub type SendViaLimitsResolver = Arc<dyn Fn() -> SendViaToolConfig + Send + Sync
 
 tokio::task_local! {
     pub static TURN_ROUTING: Option<TurnRoutingHandle>;
+    /// Reply identity of the channel turn currently running `send_via`.
+    /// Immediate sends to the originating recipient inherit this so a
+    /// threaded turn's `send_via` body lands in the same thread as the
+    /// ordinary reply.
+    pub static TURN_REPLY_CONTEXT: Option<TurnReplyContext>;
+}
+
+/// Originating reply identity for the active channel turn.
+#[derive(Debug, Clone)]
+pub struct TurnReplyContext {
+    /// Registry key of the originating channel, when the turn resolved one.
+    /// Immediate sends inherit reply identity only on this channel.
+    pub channel_key: Option<String>,
+    /// Inbound `reply_target` the ordinary reply would address.
+    pub recipient: String,
+    /// Inbound thread identifier, if the turn is threaded.
+    pub thread_ts: Option<String>,
+    /// Inbound message id the ordinary reply answers.
+    pub in_reply_to: Option<String>,
+    /// Reply subject the ordinary email reply would carry, if any.
+    pub subject: Option<String>,
+    /// References chain the ordinary email reply would carry.
+    pub references: Vec<String>,
 }
 
 /// Return type of [`SendViaTool::resolve_target`]: resolved channel key, channel arc,
@@ -114,10 +137,47 @@ impl TurnRoutingEntry {
     }
 }
 
+/// One successful immediate (`body`) delivery performed by `send_via` this
+/// turn. The orchestrator's duplicate-delivery guard reads these after the
+/// tool loop: when the turn's ordinary reply targets the same channel and
+/// recipient with identical content, delivering it again would duplicate the
+/// message, so the ordinary reply is suppressed.
+#[derive(Debug, Clone)]
+pub struct ImmediateSendRecord {
+    /// Resolved channel key the message was sent through (e.g. `"telegram.default"`).
+    pub channel_key: String,
+    /// Concrete recipient the message was addressed to.
+    pub recipient: String,
+    /// Message content exactly as sent.
+    pub body: String,
+    /// Thread identifier carried by the immediate send, if any.
+    pub thread_ts: Option<String>,
+    /// Reply parent carried by the immediate send, if any.
+    pub in_reply_to: Option<String>,
+    /// Subject carried by the immediate send, if any.
+    pub subject: Option<String>,
+    /// References chain carried by the immediate send.
+    pub references: Vec<String>,
+    /// Whether the immediate send allowed the channel to derive uploads
+    /// from `body`. Immediate `send_via` turns this off, so a body that
+    /// contains file markers is not equivalent to the ordinary reply.
+    pub inline_attachments: bool,
+}
+
+/// One turn's routing state: routing instructions written in no-body mode and
+/// the immediate deliveries performed in body mode.
+#[derive(Debug, Default)]
+pub struct TurnRouting {
+    /// Routing instructions for the turn's main reply; the last entry wins.
+    pub routes: Vec<TurnRoutingEntry>,
+    /// Immediate (`body`) sends that were actually delivered this turn.
+    pub immediate_sends: Vec<ImmediateSendRecord>,
+}
+
 /// Handle to one turn's routing state. The orchestrator creates a fresh handle
 /// before each `run_tool_call_loop` call, scopes it into [`TURN_ROUTING`] for the
 /// duration of the loop, and reads it back after the loop completes.
-pub type TurnRoutingHandle = Arc<Mutex<Vec<TurnRoutingEntry>>>;
+pub type TurnRoutingHandle = Arc<Mutex<TurnRouting>>;
 
 /// Routing needs a live reply consumer. A registered channel alone is not
 /// evidence that the current task owns a channel turn.
@@ -831,18 +891,73 @@ impl Tool for SendViaTool {
             let modality = explicit_modality.unwrap_or(pg_modality);
             // A message on a peer route is posted for that peer; the channel
             // renders the mention and the route limits who may be pinged.
-            let message = SendMessage::new(&body, &recipient.address)
+            let mut message = SendMessage::new(&body, &recipient.address)
                 .with_routed_peer(recipient.peer_route.as_ref().map(routed_peer));
-            let message = match modality {
+            message = match modality {
                 OutputModality::Voice => message.force_voice(),
                 OutputModality::Text => message.suppress_voice(),
                 OutputModality::Mirror => message,
+            };
+            if let Some(ctx) = TURN_REPLY_CONTEXT
+                .try_with(|ctx| ctx.clone())
+                .ok()
+                .flatten()
+                && ctx.recipient == recipient.address
+                && ctx.channel_key.as_deref() == Some(channel_key.as_str())
+            {
+                message = message
+                    .in_thread(ctx.thread_ts.clone())
+                    .in_reply_to(ctx.in_reply_to.clone());
+                if let Some(subject) = ctx.subject.clone() {
+                    message = message.subject(subject);
+                }
+                message.references = ctx.references.clone();
             }
-            .with_attachments(attachments)
-            .with_inline_attachments(false);
+            message = message
+                .with_attachments(attachments)
+                .with_inline_attachments(false);
 
-            return match channel.send(&message).await {
-                Ok(()) => {
+            return match channel.send_with_delivery(&message).await {
+                Ok(SendDelivery::Delivered) => {
+                    // Record only a confirmed delivery. `Ok` from `send` is
+                    // not proof the body reached the destination.
+                    let _ = TURN_ROUTING.try_with(|handle| {
+                        if let Some(handle) = handle {
+                            handle
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .immediate_sends
+                                .push(ImmediateSendRecord {
+                                    channel_key: channel_key.clone(),
+                                    recipient: recipient.address.clone(),
+                                    body: body.clone(),
+                                    thread_ts: message.thread_ts.clone(),
+                                    in_reply_to: message.in_reply_to.clone(),
+                                    subject: message.subject.clone(),
+                                    references: message.references.clone(),
+                                    inline_attachments: message.inline_attachments,
+                                });
+                        }
+                    });
+                    let mut output = json!({
+                        "target": channel_key,
+                        "mode": "immediate",
+                        "resolved_modality": modality_str(modality),
+                        "status": "ok"
+                    });
+                    if !attachment_names.is_empty() {
+                        output["attachments"] = json!(attachment_names);
+                    }
+                    if recipient.peer_route.is_some() {
+                        output["destination"] = json!(recipient.address);
+                    }
+                    Ok(ToolResult {
+                        success: true,
+                        output: ToolOutput::json(output),
+                        error: None,
+                    })
+                }
+                Ok(SendDelivery::NotDelivered) => {
                     let mut output = json!({
                         "target": channel_key,
                         "mode": "immediate",
@@ -984,7 +1099,11 @@ impl Tool for SendViaTool {
         let queued = TURN_ROUTING
             .try_with(|handle| {
                 if let Some(handle) = handle {
-                    handle.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
+                    handle
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .routes
+                        .push(entry);
                     true
                 } else {
                     false
@@ -1127,7 +1246,7 @@ mod tests {
         for (name, ch) in channels {
             map.write().insert(name.to_string(), ch);
         }
-        let routing: TurnRoutingHandle = Arc::new(Mutex::new(Vec::new()));
+        let routing: TurnRoutingHandle = Arc::new(Mutex::new(TurnRouting::default()));
         let groups = Arc::new(peer_groups);
         let inner = SendViaTool::new(
             Arc::new(SecurityPolicy::default()),
@@ -1398,7 +1517,8 @@ mod tests {
         assert_eq!(out["mode"], "routing");
         assert_eq!(out["resolved_modality"], "text");
 
-        let entries = routing.lock().unwrap();
+        let state = routing.lock().unwrap();
+        let entries = &state.routes;
         assert_eq!(entries.len(), 1);
         assert!(entries[0].channel.is_none());
         assert!(matches!(entries[0].modality, OutputModality::Text));
@@ -1413,7 +1533,8 @@ mod tests {
         let result = tool.execute(json!({ "modality": "voice" })).await.unwrap();
 
         assert!(result.success);
-        let entries = routing.lock().unwrap();
+        let state = routing.lock().unwrap();
+        let entries = &state.routes;
         assert_eq!(entries.len(), 1);
         assert!(matches!(entries[0].modality, OutputModality::Voice));
     }
@@ -1437,7 +1558,8 @@ mod tests {
         assert!(result.success);
         let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(out["mode"], "routing");
-        let entries = routing.lock().unwrap();
+        let state = routing.lock().unwrap();
+        let entries = &state.routes;
         assert_eq!(entries[0].channel.as_deref(), Some("telegram.default"));
         assert!(matches!(entries[0].modality, OutputModality::Voice));
         assert_eq!(
@@ -1469,7 +1591,7 @@ mod tests {
                 .unwrap()
                 .contains("no external_peers")
         );
-        assert!(routing.lock().unwrap().is_empty());
+        assert!(routing.lock().unwrap().routes.is_empty());
     }
 
     #[tokio::test]
@@ -1481,7 +1603,7 @@ mod tests {
         assert!(!result.success);
         let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(out["status"], "rejected");
-        assert!(routing.lock().unwrap().is_empty());
+        assert!(routing.lock().unwrap().routes.is_empty());
     }
 
     // ── Immediate send mode ───────────────────────────────────────────────────
@@ -1517,7 +1639,189 @@ mod tests {
             "immediate send must deliver to the resolved external_peers recipient"
         );
         // routing state untouched
-        assert!(routing.lock().unwrap().is_empty());
+        assert!(routing.lock().unwrap().routes.is_empty());
+
+        // delivery recorded for the orchestrator's same-turn duplicate guard
+        let state = routing.lock().unwrap();
+        assert_eq!(state.immediate_sends.len(), 1);
+        assert_eq!(state.immediate_sends[0].channel_key, "telegram.default");
+        assert_eq!(state.immediate_sends[0].recipient, "@amaury");
+        assert_eq!(state.immediate_sends[0].body, "extra message");
+        assert_eq!(state.immediate_sends[0].thread_ts, None);
+        assert_eq!(state.immediate_sends[0].in_reply_to, None);
+    }
+
+    struct NoopDeliveryChannel;
+
+    impl Attributable for NoopDeliveryChannel {
+        fn role(&self) -> Role {
+            Role::Channel(ChannelKind::Webhook)
+        }
+        fn alias(&self) -> &str {
+            "noop"
+        }
+    }
+
+    #[async_trait]
+    impl Channel for NoopDeliveryChannel {
+        fn name(&self) -> &str {
+            "telegram.default"
+        }
+        async fn send(&self, _message: &SendMessage) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_with_delivery(&self, _message: &SendMessage) -> anyhow::Result<SendDelivery> {
+            Ok(SendDelivery::NotDelivered)
+        }
+        async fn listen(
+            &self,
+            _tx: tokio::sync::mpsc::Sender<ChannelMessage>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn immediate_send_does_not_record_undelivered_ok() {
+        let mut groups = HashMap::new();
+        groups.insert(
+            "g1".to_string(),
+            pg_with_peers("telegram", &["elisa"], &["@amaury"]),
+        );
+        let (tool, routing) = make_tool(
+            vec![(
+                "telegram.default",
+                Arc::new(NoopDeliveryChannel) as Arc<dyn Channel>,
+            )],
+            groups,
+        );
+
+        let result = tool
+            .execute(json!({
+                "target": "telegram.default",
+                "body": "Hello"
+            }))
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        assert!(
+            routing.lock().unwrap().immediate_sends.is_empty(),
+            "Ok without equivalent delivery must not arm the duplicate guard"
+        );
+    }
+
+    #[tokio::test]
+    async fn immediate_send_inherits_turn_reply_identity_for_originating_recipient() {
+        let ch = Arc::new(StubChannel::new("telegram.default"));
+        let sent = Arc::clone(&ch.sent);
+        let mut groups = HashMap::new();
+        groups.insert(
+            "g1".to_string(),
+            pg_with_peers("telegram", &["elisa"], &["@amaury"]),
+        );
+        let (tool, routing) = make_tool(vec![("telegram.default", ch as Arc<dyn Channel>)], groups);
+
+        let result = TURN_REPLY_CONTEXT
+            .scope(
+                Some(TurnReplyContext {
+                    channel_key: Some("telegram.default".to_string()),
+                    recipient: "@amaury".to_string(),
+                    thread_ts: Some("thread-9".to_string()),
+                    in_reply_to: Some("msg-1".to_string()),
+                    subject: Some("Re: Status".to_string()),
+                    references: vec!["parent-1".to_string(), "msg-1".to_string()],
+                }),
+                tool.execute(json!({
+                    "target": "telegram.default",
+                    "body": "Hello"
+                })),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        assert_eq!(sent.read()[0].thread_ts.as_deref(), Some("thread-9"));
+        assert_eq!(sent.read()[0].in_reply_to.as_deref(), Some("msg-1"));
+        assert_eq!(sent.read()[0].subject.as_deref(), Some("Re: Status"));
+        assert_eq!(
+            sent.read()[0].references,
+            ["parent-1".to_string(), "msg-1".to_string()]
+        );
+        let state = routing.lock().unwrap();
+        assert_eq!(
+            state.immediate_sends[0].thread_ts.as_deref(),
+            Some("thread-9")
+        );
+        assert_eq!(
+            state.immediate_sends[0].in_reply_to.as_deref(),
+            Some("msg-1")
+        );
+        assert_eq!(
+            state.immediate_sends[0].subject.as_deref(),
+            Some("Re: Status")
+        );
+        assert_eq!(
+            state.immediate_sends[0].references,
+            ["parent-1".to_string(), "msg-1".to_string()]
+        );
+        assert!(!state.immediate_sends[0].inline_attachments);
+    }
+
+    /// Reply identity belongs to the originating channel. A second account
+    /// that happens to share the same recipient address must not join that
+    /// conversation.
+    #[tokio::test]
+    async fn immediate_send_does_not_inherit_reply_identity_across_channels() {
+        let work = Arc::new(StubChannel::new("email.work"));
+        let personal = Arc::new(StubChannel::new("email.personal"));
+        let personal_sent = Arc::clone(&personal.sent);
+        let mut groups = HashMap::new();
+        groups.insert(
+            "work".to_string(),
+            pg_with_peers("email.work", &["elisa"], &["ana@example.com"]),
+        );
+        groups.insert(
+            "personal".to_string(),
+            pg_with_peers("email.personal", &["elisa"], &["ana@example.com"]),
+        );
+        let (tool, routing) = make_tool(
+            vec![
+                ("email.work", work as Arc<dyn Channel>),
+                ("email.personal", personal as Arc<dyn Channel>),
+            ],
+            groups,
+        );
+
+        let result = TURN_REPLY_CONTEXT
+            .scope(
+                Some(TurnReplyContext {
+                    channel_key: Some("email.work".to_string()),
+                    recipient: "ana@example.com".to_string(),
+                    thread_ts: None,
+                    in_reply_to: Some("msg-1".to_string()),
+                    subject: Some("Re: Status".to_string()),
+                    references: vec!["parent-1".to_string(), "msg-1".to_string()],
+                }),
+                tool.execute(json!({
+                    "target": "personal",
+                    "body": "Hello"
+                })),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "{}", result.output);
+        let sent = personal_sent.read();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].recipient, "ana@example.com");
+        assert_eq!(sent[0].subject, None);
+        assert!(sent[0].references.is_empty());
+        assert_eq!(sent[0].in_reply_to, None);
+        let state = routing.lock().unwrap();
+        assert_eq!(state.immediate_sends[0].channel_key, "email.personal");
+        assert_eq!(state.immediate_sends[0].subject, None);
+        assert!(state.immediate_sends[0].references.is_empty());
     }
 
     #[tokio::test]
@@ -1529,7 +1833,7 @@ mod tests {
         assert!(!result.success);
         let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(out["status"], "rejected");
-        assert!(routing.lock().unwrap().is_empty());
+        assert!(routing.lock().unwrap().routes.is_empty());
     }
 
     #[tokio::test]
@@ -1554,7 +1858,7 @@ mod tests {
                 .unwrap()
                 .contains("no external_peers")
         );
-        assert!(routing.lock().unwrap().is_empty());
+        assert!(routing.lock().unwrap().routes.is_empty());
     }
 
     #[tokio::test]
@@ -1687,7 +1991,7 @@ mod tests {
         );
         // nothing was sent and no routing entry leaked
         assert!(sent.read().is_empty());
-        assert!(routing.lock().unwrap().is_empty());
+        assert!(routing.lock().unwrap().routes.is_empty());
 
         // A peer-group name still resolves unambiguously.
         let result = tool
@@ -1766,7 +2070,7 @@ mod tests {
                 .contains("no matching channel is registered")
         );
         assert!(main_sent.read().is_empty());
-        assert!(routing.lock().unwrap().is_empty());
+        assert!(routing.lock().unwrap().routes.is_empty());
     }
 
     // ── Concurrency isolation ─────────────────────────────────────────────────
@@ -1801,7 +2105,7 @@ mod tests {
         // Each turn: scope a fresh handle, queue a route, hold the scope across an
         // await so the two turns genuinely overlap, then read back only our handle.
         async fn run_turn(tool: Arc<SendViaTool>, target: &str) -> Vec<TurnRoutingEntry> {
-            let handle: TurnRoutingHandle = Arc::new(Mutex::new(Vec::new()));
+            let handle: TurnRoutingHandle = Arc::new(Mutex::new(TurnRouting::default()));
             let target = target.to_string();
             TURN_ROUTING
                 .scope(Some(Arc::clone(&handle)), async move {
@@ -1810,7 +2114,7 @@ mod tests {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 })
                 .await;
-            handle.lock().unwrap().clone()
+            handle.lock().unwrap().routes.clone()
         }
 
         let (tg, mail) = tokio::join!(
@@ -1856,7 +2160,7 @@ mod tests {
         let tool = SendViaTool::new(Arc::new(SecurityPolicy::default()), map, resolver);
 
         async fn route(tool: &SendViaTool, target: &str) -> TurnRoutingEntry {
-            let handle: TurnRoutingHandle = Arc::new(Mutex::new(Vec::new()));
+            let handle: TurnRoutingHandle = Arc::new(Mutex::new(TurnRouting::default()));
             let result = TURN_ROUTING
                 .scope(
                     Some(Arc::clone(&handle)),
@@ -1865,7 +2169,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(result.success, "{:?}", result.error);
-            handle.lock().unwrap()[0].clone()
+            handle.lock().unwrap().routes[0].clone()
         }
 
         let before = route(&tool, "g1").await;
@@ -2008,7 +2312,7 @@ mod tests {
             }
             assert!(sent.read().is_empty(), "{name}: nothing may be sent");
             assert!(
-                routing.lock().unwrap().is_empty(),
+                routing.lock().unwrap().routes.is_empty(),
                 "{name}: no route may be queued"
             );
         }
@@ -2049,7 +2353,7 @@ mod tests {
             );
         }
         assert!(sent.read().is_empty());
-        assert!(routing.lock().unwrap().is_empty());
+        assert!(routing.lock().unwrap().routes.is_empty());
     }
 
     #[tokio::test]
@@ -2081,7 +2385,7 @@ mod tests {
         assert!(result.success, "{}", result.output);
         let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(out["destination"], THREAD);
-        let entry = routing.lock().unwrap()[0].clone();
+        let entry = routing.lock().unwrap().routes[0].clone();
         assert_eq!(entry.recipient.as_deref(), Some(THREAD));
         assert_eq!(
             entry.routed_peer(),
@@ -2127,7 +2431,7 @@ mod tests {
             );
         }
         assert!(sent.read().is_empty(), "a route is never silently ignored");
-        assert!(routing.lock().unwrap().is_empty());
+        assert!(routing.lock().unwrap().routes.is_empty());
     }
 
     #[tokio::test]
@@ -2158,7 +2462,7 @@ mod tests {
             );
         }
         assert!(sent.read().is_empty(), "a route is never silently ignored");
-        assert!(routing.lock().unwrap().is_empty());
+        assert!(routing.lock().unwrap().routes.is_empty());
     }
 
     #[test]
@@ -2272,7 +2576,7 @@ mod tests {
         let map: PerToolChannelHandle = Arc::new(parking_lot::RwLock::new(HashMap::new()));
         map.write()
             .insert("email.default".to_string(), channel as Arc<dyn Channel>);
-        let routing: TurnRoutingHandle = Arc::new(Mutex::new(Vec::new()));
+        let routing: TurnRoutingHandle = Arc::new(Mutex::new(TurnRouting::default()));
         let groups = Arc::new(peer_groups);
         let inner = SendViaTool::new(Arc::new(security), map, Arc::new(move || (*groups).clone()))
             .with_attachment_limits(limits);
@@ -2345,7 +2649,7 @@ mod tests {
         assert!(attachments[0].marker.is_none());
         assert_eq!(attachments[1].file_name, "notes.csv");
         assert_eq!(attachments[1].mime_type.as_deref(), Some("text/csv"));
-        assert!(routing.lock().unwrap().is_empty());
+        assert!(routing.lock().unwrap().routes.is_empty());
     }
 
     #[tokio::test]
@@ -2508,7 +2812,7 @@ mod tests {
             .unwrap();
 
         assert_refused(&result, &sent, "need an immediate send");
-        assert!(routing.lock().unwrap().is_empty());
+        assert!(routing.lock().unwrap().routes.is_empty());
     }
 
     #[tokio::test]

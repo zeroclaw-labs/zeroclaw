@@ -7630,8 +7630,8 @@ async fn run_draft_updater_with_leak_detection(
                 // falls back to the adapter's chat preference, just as final delivery does.
                 use zeroclaw_config::multi_agent::OutputModality;
                 let voice_override = turn_routing.as_ref().and_then(|(routing, sender_voice)| {
-                    let routes = routing.lock().unwrap_or_else(|error| error.into_inner());
-                    match routes.last() {
+                    let turn = routing.lock().unwrap_or_else(|error| error.into_inner());
+                    match turn.routes.last() {
                         None => *sender_voice,
                         Some(route)
                             if route.channel.as_deref().is_some_and(|ch| !ch.is_empty())
@@ -10880,6 +10880,40 @@ fn resolve_cold_crumb_provenance_result(
     }
 }
 
+/// Whether an ordinary reply, which leaves inline attachments enabled, would
+/// upload from `content` instead of sending that content as plain text.
+fn ordinary_reply_would_derive_inline_attachments(content: &str) -> bool {
+    let (_, markers) = crate::util::parse_attachment_markers(content);
+    if !markers.is_empty() {
+        return true;
+    }
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        return false;
+    }
+    let candidate = trimmed.trim_matches(|c| matches!(c, '`' | '"' | '\''));
+    if candidate.is_empty() || candidate.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let candidate = candidate.strip_prefix("file://").unwrap_or(candidate);
+    candidate.starts_with("http://")
+        || candidate.starts_with("https://")
+        || candidate.contains('/')
+        || std::path::Path::new(candidate)
+            .extension()
+            .is_some_and(|ext| !ext.is_empty())
+}
+
+/// Immediate `send_via` turns inline attachments off. A matching body is
+/// equivalent to the ordinary reply only when that reply would also send the
+/// body as text.
+fn immediate_send_matches_ordinary_inline_payload(
+    send: &tools::ImmediateSendRecord,
+    ordinary_body: &str,
+) -> bool {
+    send.inline_attachments || !ordinary_reply_would_derive_inline_attachments(ordinary_body)
+}
+
 async fn process_channel_message_body(
     ctx: Arc<ChannelRuntimeContext>,
     msg: zeroclaw_api::channel::ChannelMessage,
@@ -10911,7 +10945,9 @@ async fn process_channel_message_body(
     // same final identity this path reads and writes.
     let mut msg = msg;
 
-    let target_channel = find_channel_for_message(&ctx.channels_by_name, &msg).cloned();
+    let target_entry = find_channel_entry_for_message(&ctx.channels_by_name, &msg);
+    let originating_channel_key = target_entry.as_ref().map(|(key, _)| key.clone());
+    let target_channel = target_entry.map(|(_, ch)| ch);
 
     if let Some(channel) = target_channel.as_ref() {
         if channel.drop_self_messages(&msg) {
@@ -11998,7 +12034,7 @@ async fn process_channel_message_body(
     // the tool-call loop below. Allocating per turn (rather than clearing a shared
     // handle) keeps concurrent same-agent turns from reading each other's routes.
     let turn_routing: tools::TurnRoutingHandle =
-        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        std::sync::Arc::new(std::sync::Mutex::new(tools::TurnRouting::default()));
 
     let sender_voice = sender_prefers_voice(&ctx, &msg);
     let draft_updater = if use_draft_streaming {
@@ -12368,8 +12404,27 @@ async fn process_channel_message_body(
             }, &recovery));
             // Scope this turn's routing handle so concurrent same-agent turns,
             // which share one SendViaTool, never read each other's routes.
+            // After a tool-using turn the ordinary reply is threaded with
+            // `followup_thread_id` (except CLI). Immediate `send_via` must
+            // inherit that same identity so the duplicate guard compares the
+            // destination the final reply will actually use.
+            let reply_thread_ts = if msg.channel == "cli" {
+                msg.thread_ts.clone()
+            } else {
+                followup_thread_id(&msg)
+            };
+            let reply_identity = SendMessage::reply_to(&msg, "");
+            let reply_context = tools::TurnReplyContext {
+                channel_key: originating_channel_key.clone(),
+                recipient: msg.reply_target.clone(),
+                thread_ts: reply_thread_ts,
+                in_reply_to: Some(msg.id.clone()),
+                subject: reply_identity.subject,
+                references: reply_identity.references,
+            };
             let tool_loop =
                 tools::TURN_ROUTING.scope(Some(std::sync::Arc::clone(&turn_routing)), tool_loop);
+            let tool_loop = tools::TURN_REPLY_CONTEXT.scope(Some(reply_context), tool_loop);
             let tool_loop =
                 zeroclaw_runtime::security::channel_restriction::with_inherited_channel_tool_restriction(
                     channel_restriction.clone(),
@@ -12908,11 +12963,10 @@ async fn process_channel_message_body(
             // the per-turn handle scoped into TURN_ROUTING around the loop above
             // so outbound leak redaction uses the actual delivery destination's
             // format when a reply is redirected to a plain-text channel.
-            let turn_route = turn_routing
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .last()
-                .cloned();
+            let (turn_route, immediate_sends) = {
+                let turn = turn_routing.lock().unwrap_or_else(|e| e.into_inner());
+                (turn.routes.last().cloned(), turn.immediate_sends.clone())
+            };
             let outbound_format_channel = turn_route
                 .as_ref()
                 .and_then(|r| r.channel.as_deref())
@@ -13076,13 +13130,96 @@ async fn process_channel_message_body(
                     .and_then(|r| r.channel.as_deref())
                     .is_some()
                     || delivery_recipient != msg.reply_target;
+                let delivery_channel_key = turn_route
+                    .as_ref()
+                    .and_then(|r| r.channel.clone())
+                    .filter(|k| !k.is_empty())
+                    .or_else(|| originating_channel_key.clone());
+                // Same-turn duplicate guard: models sometimes place identical
+                // text in both the assistant `content` and an immediate
+                // `send_via` `body`. When that immediate send already delivered
+                // exactly this content to exactly this destination, delivering
+                // the ordinary reply again would double the message. Different
+                // content, or the same content to a different destination, is
+                // intentional fanout and delivers normally.
+                //
+                // Thread and reply identity are part of the destination: an
+                // immediate `send_via` is top-level unless it inherited the
+                // turn's reply identity, while the ordinary reply preserves
+                // `msg.thread_ts` / `in_reply_to`. A threaded turn must still
+                // receive its in-thread reply.
+                let reply_thread_ts = msg.thread_ts.clone();
+                let reply_in_reply_to = if is_redirect {
+                    None
+                } else {
+                    Some(msg.id.clone())
+                };
+                // Email subject and References are part of equivalence: an
+                // immediate send that omitted them is not the same message as
+                // the ordinary `reply_to` email, even when the body matches.
+                let (reply_subject, reply_references) = if is_redirect {
+                    (None, Vec::new())
+                } else {
+                    let reply = SendMessage::reply_to(&msg, &delivered_response);
+                    (reply.subject, reply.references)
+                };
+                let duplicate_of_immediate_send = immediate_sends.iter().any(|s| {
+                    Some(s.channel_key.as_str()) == delivery_channel_key.as_deref()
+                        && s.recipient == delivery_recipient
+                        && s.body == delivered_response.trim()
+                        && s.thread_ts == reply_thread_ts
+                        && s.in_reply_to == reply_in_reply_to
+                        && s.subject == reply_subject
+                        && s.references == reply_references
+                        && immediate_send_matches_ordinary_inline_payload(s, &delivered_response)
+                });
                 // Preserve the transport result until delivery logging and hooks
                 // distinguish complete, partial, and failed delivery.
                 enum ReplyDelivery {
                     Complete,
                     Partial,
                 }
-                let delivery_result = if is_redirect {
+                let delivery_result = if duplicate_of_immediate_send {
+                    // The draft belongs to the originating channel/recipient,
+                    // even when routing later redirected the final reply.
+                    if let (Some(orig_ch), Some(draft_id)) =
+                        (target_channel.as_ref(), draft_message_id.as_deref())
+                    {
+                        let _ = orig_ch.cancel_draft(&msg.reply_target, draft_id).await;
+                    }
+                    ::zeroclaw_log::record!(
+                        INFO,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_attrs(::serde_json::json!({
+                                "channel": delivery_channel_key,
+                                "recipient": delivery_recipient,
+                            })),
+                        "suppressing final reply: an immediate send_via delivery already sent identical content to this destination this turn"
+                    );
+                    // The body already landed, but channels that swap a native
+                    // acknowledgement only from `send_final` still need that
+                    // completion. Skipping it would leave the inbound message
+                    // in the in-progress state.
+                    let completion = if is_redirect {
+                        SendMessage::new(&delivered_response, &delivery_recipient)
+                            .in_thread(msg.thread_ts.clone())
+                    } else {
+                        SendMessage::reply_to(&msg, &delivered_response)
+                    };
+                    if let Err(e) = channel.complete_final_reply(&completion).await {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            "failed to complete final-reply acknowledgement after duplicate suppression"
+                        );
+                    }
+                    Ok(ReplyDelivery::Complete)
+                } else if is_redirect {
                     // Routing redirects to a different channel: cancel any in-progress
                     // draft on the originating channel before delivering elsewhere.
                     if let (Some(orig_ch), Some(draft_id)) =
@@ -16599,6 +16736,29 @@ fn find_channel_for_message<'a>(
     msg.channel
         .split_once(':')
         .and_then(|(base, _)| channels.get(base))
+}
+
+/// Like [`find_channel_for_message`], but also returns the registry key the
+/// channel resolved under, so delivery accounting can compare destinations
+/// in the same key namespace `send_via` records them in.
+fn find_channel_entry_for_message(
+    channels: &HashMap<String, Arc<dyn Channel>>,
+    msg: &zeroclaw_api::channel::ChannelMessage,
+) -> Option<(String, Arc<dyn Channel>)> {
+    if let Some(alias) = msg.channel_alias.as_deref().filter(|s| !s.is_empty()) {
+        let composite = format!("{}.{alias}", msg.channel);
+        if let Some(ch) = channels.get(&composite) {
+            return Some((composite, Arc::clone(ch)));
+        }
+    }
+    if let Some(ch) = channels.get(&msg.channel) {
+        return Some((msg.channel.clone(), Arc::clone(ch)));
+    }
+    msg.channel.split_once(':').and_then(|(base, _)| {
+        channels
+            .get(base)
+            .map(|ch| (base.to_string(), Arc::clone(ch)))
+    })
 }
 
 fn send_message_to_peer_tool_available(
@@ -30791,6 +30951,7 @@ api_key = "anthropic-key"
     struct RecordingChannel {
         sent_messages: tokio::sync::Mutex<Vec<String>>,
         final_send_calls: AtomicUsize,
+        complete_final_reply_calls: AtomicUsize,
         start_typing_calls: AtomicUsize,
         stop_typing_calls: AtomicUsize,
         reactions_added: tokio::sync::Mutex<Vec<(String, String, String)>>,
@@ -31823,6 +31984,12 @@ api_key = "anthropic-key"
         async fn send_final(&self, message: &SendMessage) -> anyhow::Result<()> {
             self.final_send_calls.fetch_add(1, Ordering::SeqCst);
             self.send(message).await
+        }
+
+        async fn complete_final_reply(&self, _message: &SendMessage) -> anyhow::Result<()> {
+            self.complete_final_reply_calls
+                .fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
 
         async fn listen(
@@ -33651,6 +33818,503 @@ runtime_profile = "hinted"
                 "chat-42".to_string(),
                 "ok".to_string()
             )]
+        );
+    }
+
+    /// Provider that first calls `send_via` with a `body` targeting the test
+    /// channel, then answers the tool-result round with `final_text` as the
+    /// turn's assistant content.
+    struct SendViaBodyModelProvider {
+        body: &'static str,
+        final_text: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for SendViaBodyModelProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok(format!(
+                "<tool_call>\n{{\"name\":\"send_via\",\"arguments\":{{\"target\":\"test-channel\",\"body\":\"{}\"}}}}\n</tool_call>",
+                self.body
+            ))
+        }
+
+        async fn chat_with_history(
+            &self,
+            messages: &[ChatMessage],
+            model: &str,
+            temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            let has_tool_results = messages
+                .iter()
+                .any(|msg| msg.role == "user" && msg.content.contains("[Tool results]"));
+            if has_tool_results {
+                Ok(self.final_text.to_string())
+            } else {
+                self.chat_with_system(None, "", model, temperature).await
+            }
+        }
+    }
+    impl ::zeroclaw_api::attribution::Attributable for SendViaBodyModelProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "SendViaBodyModelProvider"
+        }
+    }
+
+    /// Real `SendViaTool` wired to the given channel under the same
+    /// `"test-channel"` key the orchestrator's registry uses, in a peer group
+    /// whose external peer matches the test message's reply target.
+    fn send_via_tool_for(channel: Arc<dyn Channel>) -> Box<dyn Tool> {
+        let map: tools::PerToolChannelHandle = Arc::new(parking_lot::RwLock::new(HashMap::new()));
+        map.write().insert("test-channel".to_string(), channel);
+        let mut groups = HashMap::new();
+        groups.insert(
+            "test-group".to_string(),
+            zeroclaw_config::multi_agent::PeerGroupConfig {
+                channel: "test-channel".into(),
+                external_peers: vec![zeroclaw_config::multi_agent::PeerUsername::new("chat-42")],
+                ..zeroclaw_config::multi_agent::PeerGroupConfig::default()
+            },
+        );
+        Box::new(tools::SendViaTool::new(
+            Arc::new(zeroclaw_config::policy::SecurityPolicy::default()),
+            map,
+            Arc::new(move || groups.clone()),
+        ))
+    }
+
+    /// Regression for the same-turn duplicate-delivery guard: a model that
+    /// places identical text in an immediate `send_via` `body` and in the
+    /// turn's assistant content must produce exactly one delivered message.
+    #[tokio::test]
+    async fn duplicate_send_via_body_suppresses_final_reply() {
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            Arc::clone(&channel),
+            Arc::new(SendViaBodyModelProvider {
+                body: "Hello there!",
+                final_text: "Hello there!",
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for(Arc::clone(&channel))],
+        );
+
+        process_channel_message(
+            runtime_ctx,
+            message_sent_hook_test_message(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        // The test ctx enables show_tool_calls, so the channel also receives a
+        // "🔧 `send_via`: ..." tool-call notification; that surface is
+        // unrelated to delivery accounting and is filtered out here.
+        let sent: Vec<String> = channel_impl
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| !entry.contains("🔧"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            sent.as_slice(),
+            ["chat-42:Hello there!"],
+            "identical content must reach the destination exactly once"
+        );
+        assert_eq!(
+            channel_impl.final_send_calls.load(Ordering::SeqCst),
+            0,
+            "the ordinary reply must be suppressed as a duplicate of the immediate send_via delivery"
+        );
+        assert_eq!(
+            channel_impl
+                .complete_final_reply_calls
+                .load(Ordering::SeqCst),
+            1,
+            "skipping the ordinary reply must still complete native final-reply acknowledgements"
+        );
+    }
+
+    /// Distinct content is intentional fanout: both the immediate `send_via`
+    /// message and the turn's ordinary reply must be delivered.
+    #[tokio::test]
+    async fn distinct_send_via_body_and_reply_both_deliver() {
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            Arc::clone(&channel),
+            Arc::new(SendViaBodyModelProvider {
+                body: "Heads-up: report archived.",
+                final_text: "Done, and I sent the heads-up.",
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for(Arc::clone(&channel))],
+        );
+
+        process_channel_message(
+            runtime_ctx,
+            message_sent_hook_test_message(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let sent: Vec<String> = channel_impl
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| !entry.contains("🔧"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            sent.as_slice(),
+            [
+                "chat-42:Heads-up: report archived.",
+                "chat-42:Done, and I sent the heads-up."
+            ],
+            "distinct content is intentional fanout and both messages must deliver"
+        );
+        assert_eq!(
+            channel_impl.final_send_calls.load(Ordering::SeqCst),
+            1,
+            "the ordinary reply still uses the final-response send path"
+        );
+    }
+
+    /// A threaded turn must keep its in-thread ordinary reply when the
+    /// immediate `send_via` body is identical: both now share thread identity,
+    /// so the guard still suppresses the duplicate rather than dropping the
+    /// only in-thread copy.
+    #[tokio::test]
+    async fn threaded_duplicate_send_via_body_suppresses_final_reply() {
+        let channel_impl = Arc::new(SendMessageRecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            Arc::clone(&channel),
+            Arc::new(SendViaBodyModelProvider {
+                body: "Hello there!",
+                final_text: "Hello there!",
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for(Arc::clone(&channel))],
+        );
+
+        let mut msg = message_sent_hook_test_message();
+        msg.thread_ts = Some("thread-9".to_string());
+        process_channel_message(runtime_ctx, msg, CancellationToken::new()).await;
+
+        let sent: Vec<_> = channel_impl
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| !entry.content.contains("🔧"))
+            .cloned()
+            .collect();
+        assert_eq!(sent.len(), 1, "threaded duplicate must deliver once");
+        assert_eq!(sent[0].content, "Hello there!");
+        assert_eq!(sent[0].thread_ts.as_deref(), Some("thread-9"));
+        assert_eq!(sent[0].in_reply_to.as_deref(), Some("msg-1"));
+    }
+
+    /// An unthreaded tool-using turn still threads the ordinary reply to the
+    /// inbound message id. The immediate `send_via` body must inherit that
+    /// follow-up thread so identical content is recognized as the same
+    /// destination.
+    #[tokio::test]
+    async fn unthreaded_duplicate_send_via_inherits_followup_thread() {
+        let channel_impl = Arc::new(SendMessageRecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            Arc::clone(&channel),
+            Arc::new(SendViaBodyModelProvider {
+                body: "Hello there!",
+                final_text: "Hello there!",
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for(Arc::clone(&channel))],
+        );
+
+        process_channel_message(
+            runtime_ctx,
+            message_sent_hook_test_message(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let sent: Vec<_> = channel_impl
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| !entry.content.contains("🔧"))
+            .cloned()
+            .collect();
+        assert_eq!(sent.len(), 1, "unthreaded duplicate must deliver once");
+        assert_eq!(sent[0].thread_ts.as_deref(), Some("msg-1"));
+        assert_eq!(sent[0].in_reply_to.as_deref(), Some("msg-1"));
+    }
+
+    /// An email-shaped turn must keep the ordinary reply's subject and
+    /// References. A matching immediate `send_via` body is equivalent only
+    /// when it carried those same reply fields.
+    #[tokio::test]
+    async fn email_duplicate_send_via_keeps_reply_subject_and_references() {
+        let channel_impl = Arc::new(SendMessageRecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            Arc::clone(&channel),
+            Arc::new(SendViaBodyModelProvider {
+                body: "Hello there!",
+                final_text: "Hello there!",
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for(Arc::clone(&channel))],
+        );
+
+        let mut msg = message_sent_hook_test_message();
+        msg.subject = Some("Status".to_string());
+        msg.references = vec!["parent-1".to_string()];
+        process_channel_message(runtime_ctx, msg, CancellationToken::new()).await;
+
+        let sent: Vec<_> = channel_impl
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| !entry.content.contains("🔧"))
+            .cloned()
+            .collect();
+        assert_eq!(sent.len(), 1, "email duplicate must deliver once");
+        assert_eq!(sent[0].content, "Hello there!");
+        assert_eq!(sent[0].subject.as_deref(), Some("Re: Status"));
+        assert_eq!(
+            sent[0].references,
+            ["parent-1".to_string(), "msg-1".to_string()]
+        );
+        assert_eq!(sent[0].in_reply_to.as_deref(), Some("msg-1"));
+    }
+
+    /// A successful `send` that did not deliver equivalent output must not
+    /// suppress the ordinary reply.
+    #[tokio::test]
+    async fn undelivered_send_via_body_does_not_suppress_final_reply() {
+        struct UndeliveredSendChannel {
+            inner: SendMessageRecordingChannel,
+        }
+
+        impl ::zeroclaw_api::attribution::Attributable for UndeliveredSendChannel {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Role::Channel(
+                    ::zeroclaw_api::attribution::ChannelKind::Webhook,
+                )
+            }
+            fn alias(&self) -> &str {
+                "test"
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Channel for UndeliveredSendChannel {
+            fn name(&self) -> &str {
+                "test-channel"
+            }
+            async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
+                self.inner.send(message).await
+            }
+            async fn send_with_delivery(
+                &self,
+                message: &SendMessage,
+            ) -> anyhow::Result<::zeroclaw_api::channel::SendDelivery> {
+                self.inner.send(message).await?;
+                Ok(::zeroclaw_api::channel::SendDelivery::NotDelivered)
+            }
+            async fn send_final(&self, message: &SendMessage) -> anyhow::Result<()> {
+                self.inner.send_final(message).await
+            }
+            async fn listen(
+                &self,
+                tx: tokio::sync::mpsc::Sender<zeroclaw_api::channel::ChannelMessage>,
+            ) -> anyhow::Result<()> {
+                self.inner.listen(tx).await
+            }
+        }
+
+        let channel_impl = Arc::new(UndeliveredSendChannel {
+            inner: SendMessageRecordingChannel::default(),
+        });
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            Arc::clone(&channel),
+            Arc::new(SendViaBodyModelProvider {
+                body: "Hello there!",
+                final_text: "Hello there!",
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for(Arc::clone(&channel))],
+        );
+
+        process_channel_message(
+            runtime_ctx,
+            message_sent_hook_test_message(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let sent: Vec<_> = channel_impl
+            .inner
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| !entry.content.contains("🔧"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            sent.len(),
+            2,
+            "an undelivered immediate send must leave the ordinary reply intact"
+        );
+    }
+
+    /// Duplicate suppression must cancel the originating draft, not a
+    /// post-routing destination that never owned the placeholder.
+    #[tokio::test]
+    async fn duplicate_send_via_body_cancels_originating_draft() {
+        let channel_impl = Arc::new(SendMessageRecordingChannel {
+            drafts: true,
+            ..SendMessageRecordingChannel::default()
+        });
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            Arc::clone(&channel),
+            Arc::new(SendViaBodyModelProvider {
+                body: "Hello there!",
+                final_text: "Hello there!",
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for(Arc::clone(&channel))],
+        );
+
+        process_channel_message(
+            runtime_ctx,
+            message_sent_hook_test_message(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let sent: Vec<_> = channel_impl
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| !entry.content.contains("🔧"))
+            .cloned()
+            .collect();
+        assert_eq!(sent.len(), 1, "duplicate content must still deliver once");
+        assert!(
+            channel_impl.finalized.lock().await.is_empty(),
+            "the ordinary reply must not finalize a draft after suppression"
+        );
+        assert_eq!(
+            channel_impl.cancelled_drafts.lock().await.as_slice(),
+            ["chat-42:draft-1"],
+            "the originating channel and recipient must own draft cancellation"
+        );
+    }
+
+    /// Immediate `send_via` leaves file markers as text. The ordinary reply
+    /// still uploads those markers, so matching text must not suppress it.
+    #[tokio::test]
+    async fn duplicate_send_via_marker_body_does_not_suppress_final_reply() {
+        let channel_impl = Arc::new(SendMessageRecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let marker_body = "see [IMAGE:/tmp/chart.png]";
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            Arc::clone(&channel),
+            Arc::new(SendViaBodyModelProvider {
+                body: marker_body,
+                final_text: marker_body,
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for(Arc::clone(&channel))],
+        );
+
+        process_channel_message(
+            runtime_ctx,
+            message_sent_hook_test_message(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let sent: Vec<_> = channel_impl
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| !entry.content.contains("🔧"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            sent.len(),
+            2,
+            "a marker body sent as text must not hide the ordinary reply that uploads it"
+        );
+        assert_eq!(sent[0].content, marker_body);
+        assert!(
+            !sent[0].inline_attachments,
+            "immediate send_via must keep markers as text"
+        );
+        assert_eq!(sent[1].content, marker_body);
+        assert!(
+            sent[1].inline_attachments,
+            "the ordinary reply must still be allowed to upload the marker"
         );
     }
 
@@ -68081,7 +68745,7 @@ Done."#;
     async fn speech_preparation_reads_live_text_only_and_redirect_routes() {
         use zeroclaw_runtime::agent::loop_::StreamDelta;
         let recording = Arc::new(DraftRecordingChannel::new(false, false));
-        let routing: tools::TurnRoutingHandle = Arc::new(Mutex::new(Vec::new()));
+        let routing: tools::TurnRoutingHandle = Arc::new(Mutex::new(tools::TurnRouting::default()));
         let channel_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
         channel_map.write().insert(
             "telegram.other".into(),
@@ -68125,7 +68789,7 @@ Done."#;
             ),
             (Some(serde_json::json!({"modality": "voice"})), true, true),
         ] {
-            routing.lock().unwrap().clear();
+            routing.lock().unwrap().routes.clear();
             if let Some(arguments) = arguments {
                 let result = tools::TURN_ROUTING
                     .scope(Some(routing.clone()), route_tool.execute(arguments))
