@@ -3246,6 +3246,42 @@ pub struct InferenceNetModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── Sidehop ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SidehopEndpoint {
+    #[default]
+    Default,
+}
+
+impl SidehopEndpoint {
+    /// Canonical Sidehop endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `SidehopModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.sidehop.com/v1";
+}
+
+impl ModelEndpoint for SidehopEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.sidehop"]
+pub struct SidehopModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── MartLLM ──
 
 #[derive(
@@ -4739,6 +4775,7 @@ impl_default_family_endpoint! {
     ObscurifyModelProviderConfig,
     TrustedRouterModelProviderConfig,
     InferenceNetModelProviderConfig,
+    SidehopModelProviderConfig,
     MartllmModelProviderConfig,
     AtmorouterModelProviderConfig,
     AigrowModelProviderConfig,

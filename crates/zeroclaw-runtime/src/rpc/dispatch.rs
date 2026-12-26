@@ -64684,7 +64684,18 @@ mod tests {
         }
 
         impl RefreshHarness {
+            /// Boxed: a harness and the future that builds it each hold a
+            /// whole `Config`, which an unoptimized build would otherwise
+            /// carry in the frame of every test that makes one.
             async fn new(
+                issuer: &str,
+                client_auth: ClientAuthentication,
+                initial_rt: &str,
+            ) -> Box<Self> {
+                Box::new(Box::pin(Self::build(issuer, client_auth, initial_rt)).await)
+            }
+
+            async fn build(
                 issuer: &str,
                 client_auth: ClientAuthentication,
                 initial_rt: &str,
