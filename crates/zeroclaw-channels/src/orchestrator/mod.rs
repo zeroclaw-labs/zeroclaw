@@ -372,16 +372,9 @@ static ATTACHMENT_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::Lazy
 
 /// Build the automatic memory recall query from a raw turn message: drop
 /// inline attachment markers and the fenced preview body attached to a
-/// `[FILE:...]` marker, collapse whitespace, then cap the length. The greedy
-/// match consumes embedded code fences inside a Markdown preview through the
-/// preview's final closing fence.
+/// `[FILE:...]` marker, collapse whitespace, then cap the length.
 fn memory_recall_query(raw: &str) -> String {
-    static FILE_PREVIEW_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?is)\[\s*FILE\s*:[^\]]*\]\s*```[^\n]*\n.*```")
-            .expect("file preview regex must compile")
-    });
-
-    let without_preview = FILE_PREVIEW_RE.replace_all(raw, " ");
+    let without_preview = strip_file_previews(raw);
     let without_markers = ATTACHMENT_MARKER_RE.replace_all(&without_preview, " ");
     let compact = without_markers
         .split_whitespace()
@@ -391,6 +384,72 @@ fn memory_recall_query(raw: &str) -> String {
         .chars()
         .take(MAX_MEMORY_RECALL_QUERY_CHARS)
         .collect()
+}
+
+/// Remove each `[FILE:...]` fenced preview block while preserving text outside
+/// the preview (for example a debounced follow-up question and its code block).
+/// Embedded code fences in a Markdown preview are paired before treating a bare
+/// closing fence as the end of the attachment preview.
+fn strip_file_previews(raw: &str) -> String {
+    static FILE_PREVIEW_HEADER_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i)\[\s*FILE\s*:[^\]]*\]\s*```[^\n]*\n")
+                .expect("file preview header regex must compile")
+        });
+
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0;
+    while let Some(header) = FILE_PREVIEW_HEADER_RE.find_at(raw, cursor) {
+        out.push_str(raw.get(cursor..header.start()).unwrap_or_default());
+        let body_start = header.end();
+        if let Some(body_end) = find_file_preview_body_end(raw, body_start) {
+            out.push(' ');
+            cursor = body_end;
+        } else {
+            out.push_str(raw.get(header.start()..body_start).unwrap_or_default());
+            cursor = body_start;
+        }
+    }
+    out.push_str(raw.get(cursor..).unwrap_or_default());
+    out
+}
+
+/// Return the byte offset of the closing fence line for a file preview, or
+/// `None` if the header has no closing fence. Fence lines with info strings
+/// open embedded Markdown code blocks and their matching bare fence closes the
+/// embedded block; a bare fence at top level closes the preview.
+fn find_file_preview_body_end(raw: &str, body_start: usize) -> Option<usize> {
+    let mut offset = body_start;
+    let mut embedded_fence_open = false;
+    while offset < raw.len() {
+        let Some(rest) = raw.get(offset..) else {
+            break;
+        };
+        let line_end = rest.find('\n').map_or(raw.len(), |index| offset + index);
+        let Some(line) = raw.get(offset..line_end) else {
+            break;
+        };
+        let line = line.trim_end_matches('\r');
+        let trimmed = line.trim_start_matches(' ');
+        let backticks = trimmed.bytes().take_while(|byte| *byte == b'`').count();
+        if backticks >= 3 {
+            let info = trimmed.get(backticks..).unwrap_or_default().trim();
+            if embedded_fence_open {
+                if info.is_empty() {
+                    embedded_fence_open = false;
+                }
+            } else if info.is_empty() {
+                return Some(line_end);
+            } else {
+                embedded_fence_open = true;
+            }
+        }
+        if line_end == raw.len() {
+            break;
+        }
+        offset = line_end + 1;
+    }
+    None
 }
 
 /// Return the automatic recall query only when auto-recall is enabled and the
@@ -63281,11 +63340,29 @@ This is an example JSON object for profile settings."#;
     #[test]
     fn memory_recall_query_strips_embedded_fences_in_markdown_preview() {
         let raw = "summarize this\n[FILE:readme.md]\n```md\n# Title\n```rust\nlet x = 1;\n```\nsecret trailing attachment text\n```";
-        let query = memory_recall_query(&raw);
+        let query = memory_recall_query(raw);
         assert_eq!(query, "summarize this");
         assert!(
             !query.contains("secret trailing attachment text"),
             "embedded fences must not leak preview body into recall: {query}"
+        );
+    }
+
+    #[test]
+    fn memory_recall_query_preserves_follow_up_question_after_preview() {
+        let raw = "summarize this\n[FILE:readme.md]\n```md\n# Title\n```rust\nlet x = 1;\n```\nsecret preview body\n```\nwhat does the snippet mean?\n```sql\nSELECT 1;\n```";
+        let query = memory_recall_query(raw);
+        assert!(
+            query.contains("what does the snippet mean?"),
+            "follow-up question after preview must survive recall normalization: {query}"
+        );
+        assert!(
+            query.contains("SELECT 1;"),
+            "follow-up code block after preview must survive recall normalization: {query}"
+        );
+        assert!(
+            !query.contains("secret preview body"),
+            "preview body must still be stripped: {query}"
         );
     }
 
