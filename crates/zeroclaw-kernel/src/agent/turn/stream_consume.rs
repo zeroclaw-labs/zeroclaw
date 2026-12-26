@@ -186,6 +186,8 @@ pub(crate) async fn consume_provider_streaming_response(
         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
         guard_tools,
         known_tool_names,
+        #[cfg(feature = "session-messages")]
+        false,
         // Test-only raw path: this wrapper exists so the protocol-buffering
         // tests can assert the unnormalized bytes. It is re-exported only
         // under `#[cfg(test)]`, and no production turn-loop path reaches it.
@@ -217,6 +219,7 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
     policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     guard_tools: Option<&[crate::tools::ToolSpec]>,
     known_tool_names: &std::collections::HashSet<String>,
+    #[cfg(feature = "session-messages")] mail_attached: bool,
 ) -> Result<StreamedChatOutcome> {
     consume_provider_streaming_response_inner(
         model_provider,
@@ -231,6 +234,8 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
         policy,
         guard_tools,
         known_tool_names,
+        #[cfg(feature = "session-messages")]
+        mail_attached,
         true,
     )
     .await
@@ -253,8 +258,18 @@ async fn consume_provider_streaming_response_inner(
     policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     guard_tools: Option<&[crate::tools::ToolSpec]>,
     known_tool_names: &std::collections::HashSet<String>,
+    #[cfg(feature = "session-messages")] mail_attached: bool,
     normalize: bool,
 ) -> Result<StreamedChatOutcome> {
+    // Same boundary as the non-streaming path: cancellation observed after
+    // preparation stops provider dispatch even when staging omitted the mail.
+    if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
+        return Err(super::outcome::ToolLoopCancelled.into());
+    }
+    #[cfg(feature = "session-messages")]
+    if mail_attached {
+        crate::agent::session_mail::admit()?;
+    }
     let request_tools = request.tools;
     // The request is consumed below. Retain only the fact that the
     // conversation could include external work, never arguments or results.
@@ -275,6 +290,26 @@ async fn consume_provider_streaming_response_inner(
             zeroclaw_providers::traits::StreamOptions::new(true),
             policy,
         );
+    // A committed mail receipt must be followed by provider first-poll, not
+    // by a cancellation select that can discard an entirely unpolled stream.
+    #[cfg(feature = "session-messages")]
+    let mut first_chunk = if mail_attached {
+        match std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(futures_util::Stream::poll_next(
+                provider_stream.as_mut(),
+                cx,
+            ))
+        })
+        .await
+        {
+            std::task::Poll::Ready(chunk) => Some(chunk),
+            std::task::Poll::Pending => None,
+        }
+    } else {
+        None
+    };
+    #[cfg(not(feature = "session-messages"))]
+    let mut first_chunk = None;
     let mut outcome = StreamedChatOutcome::default();
     let mut delta_sender = on_delta;
     let mut think_stripper = StreamThinkTagStripper::default();
@@ -358,7 +393,9 @@ async fn consume_provider_streaming_response_inner(
     }
 
     loop {
-        let next_chunk = if let Some(token) = cancellation_token {
+        let next_chunk = if let Some(chunk) = first_chunk.take() {
+            chunk
+        } else if let Some(token) = cancellation_token {
             tokio::select! {
                 () = token.cancelled() => {
                     // Cancel after visible streamed text: persist-worthy,
@@ -2278,6 +2315,8 @@ mod tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             None,
             &std::collections::HashSet::new(),
+            #[cfg(feature = "session-messages")]
+            false,
         )
         .await
         .expect("stream must complete");
@@ -2315,6 +2354,8 @@ mod tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             None,
             &std::collections::HashSet::new(),
+            #[cfg(feature = "session-messages")]
+            false,
         )
         .await
         .expect("stream must complete");
@@ -2346,6 +2387,8 @@ mod tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             None,
             &std::collections::HashSet::new(),
+            #[cfg(feature = "session-messages")]
+            false,
         )
         .await
         .expect("stream must complete");

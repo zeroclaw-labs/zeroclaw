@@ -100,6 +100,8 @@ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", 
 process-wrap = { version = "=9.0.0", default-features = false, features = ["job-object", "kill-on-drop", "tokio1"] }
 
 [features]
+# Durable, receiver-discretionary session messaging is opt-in.
+session-messages = ["zeroclaw-kernel/session-messages", "zeroclaw-tools/session-messages", "zeroclaw-infra/session-messages"]
 default = ["observability-prometheus", "schema-export"]
 observability-prometheus = [
     "zeroclaw-kernel/observability-prometheus",

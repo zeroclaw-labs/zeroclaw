@@ -2146,21 +2146,30 @@ async fn run_tool_call_loop_impl<'a>(
 ) -> Result<String> {
     let policy = p.exec.security.cloned().map(Arc::new);
     let store = link_provenance_for_turn(p.exec.config, None);
-    zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
-        .scope(
-            store,
-            zeroclaw_providers::with_video_read_policy(
-                policy,
-                Box::pin(run_tool_call_loop_scoped(
-                    p,
-                    initial_ingress,
-                    seed_reported_usage,
-                    repetition_guard,
-                    bridge_profile_effort,
-                )),
-            ),
-        )
-        .await
+    #[cfg(feature = "session-messages")]
+    let nested_turn = p.ingress.origin == zeroclaw_api::ingress::TurnOrigin::SubTurn;
+    let turn = zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE.scope(
+        store,
+        zeroclaw_providers::with_video_read_policy(
+            policy,
+            Box::pin(run_tool_call_loop_scoped(
+                p,
+                initial_ingress,
+                seed_reported_usage,
+                repetition_guard,
+                bridge_profile_effort,
+            )),
+        ),
+    );
+    #[cfg(feature = "session-messages")]
+    if nested_turn {
+        use crate::agent::session_mail::SESSION_MAIL;
+        use zeroclaw_tools::sessions::SESSION_MESSAGE_SENDER;
+
+        // A nested loop can run in its parent RPC Chat task.
+        return Box::pin(SESSION_MESSAGE_SENDER.scope(None, SESSION_MAIL.scope(None, turn))).await;
+    }
+    turn.await
 }
 
 async fn run_tool_call_loop_scoped<'a>(
@@ -3392,6 +3401,41 @@ async fn run_tool_call_loop_scoped<'a>(
             .map(zeroclaw_providers::multimodal::provider_image_ids)
             .unwrap_or_default();
 
+        // Mail is optional context. Give ordinary user history its normal
+        // trim budget, then admit a staged envelope only if the prepared
+        // request and its possible image-recovery request can accommodate it.
+        // A deferred message remains pending; do not force a history trim or
+        // prevent the user's turn solely to accommodate unsolicited mail.
+        #[cfg(feature = "session-messages")]
+        let staged_mail = crate::agent::session_mail::context()?;
+        #[cfg(feature = "session-messages")]
+        let mail_context = staged_mail.as_ref().filter(|mail| {
+            let mail_tokens =
+                crate::agent::history::estimate_history_tokens(std::slice::from_ref(mail));
+            let fits = |base_tokens: usize| {
+                let limit = if dispatch_tokens(base_tokens) <= trim_budget as u64 {
+                    trim_budget
+                } else {
+                    model_context_window
+                };
+                dispatch_tokens(base_tokens.saturating_add(mail_tokens)) <= limit as u64
+            };
+            fits(reported_population_estimated)
+                && image_recovery_messages.as_ref().is_none_or(|messages| {
+                    fits(
+                        crate::agent::history::estimate_history_tokens(messages)
+                            + tool_schema_tokens,
+                    )
+                })
+        });
+        #[cfg(feature = "session-messages")]
+        let mail_tokens = mail_context.map_or(0, |mail| {
+            crate::agent::history::estimate_history_tokens(std::slice::from_ref(mail))
+        });
+        #[cfg(not(feature = "session-messages"))]
+        let mail_tokens = 0;
+        reported_population_estimated = reported_population_estimated.saturating_add(mail_tokens);
+
         // Fail closed on the local budget BEFORE announcing the request.
         // `announce_llm_request` emits the user-visible `WaitingOnModel`
         // state, and a rejected turn never reaches the provider — announcing
@@ -3503,6 +3547,8 @@ async fn run_tool_call_loop_scoped<'a>(
             iteration,
             use_native_tools.then_some(iteration_tool_specs.tool_specs.as_slice()),
             &iteration_tool_specs.known_tool_names,
+            #[cfg(feature = "session-messages")]
+            mail_context,
         );
         let ProviderCallOutcome {
             chat_result,
@@ -3524,6 +3570,12 @@ async fn run_tool_call_loop_scoped<'a>(
         } else {
             &provider_request_messages
         };
+        if mail_tokens > 0 && image_recovery_succeeded {
+            reported_population_estimated =
+                crate::agent::history::estimate_history_tokens(accepted_request_messages)
+                    .saturating_add(tool_schema_tokens)
+                    .saturating_add(mail_tokens);
+        }
 
         // Reliable reports its actually served candidate; direct providers
         // use the vision/post-hook identity when present, otherwise retain the
@@ -3875,6 +3927,7 @@ async fn run_tool_call_loop_scoped<'a>(
             tool_calls.len(),
             response_usage.as_ref(),
             accepted_request_messages,
+            mail_tokens,
             llm_started_at,
             iteration,
             accepted_route.as_ref(),
@@ -7993,6 +8046,7 @@ mod active_route_context_tests {
             interpreted.tool_calls.len(),
             interpreted.usage.as_ref(),
             &history,
+            0,
             Instant::now(),
             0,
             None,
@@ -9995,6 +10049,58 @@ mod sop_step_reassembly_tests {
         .await
     }
 
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn peer_mail_is_unavailable_inside_a_nested_tool_loop() {
+        use crate::agent::session_mail::{SESSION_MAIL, SessionMailContext};
+        use zeroclaw_tools::sessions::{SESSION_MESSAGE_SENDER, SessionMessageSender};
+
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = CaptureProvider {
+            requests: requests.clone(),
+        };
+        let mail = SessionMailContext {
+            sender: SessionMessageSender {
+                stored_key: "rpc_parent".into(),
+                enqueue: Arc::new(|_| panic!("nested loop used the parent sender")),
+            },
+            delivery: std::sync::Mutex::new(Box::new(|commit| {
+                assert!(!commit, "nested loop admitted the parent's mail");
+                Ok(Some(ChatMessage::user("parent-only mail")))
+            })),
+        };
+        let sender = mail.sender.clone();
+        let mut history = vec![ChatMessage::user("do the step")];
+        let registry = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+        SESSION_MESSAGE_SENDER
+            .scope(
+                Some(sender),
+                SESSION_MAIL.scope(Some(mail), async {
+                    run_budgeted_test_loop(
+                        &provider,
+                        &mut history,
+                        &registry,
+                        ExecutionTreeBudget::root(4),
+                        CancellationToken::new(),
+                        2,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(SESSION_MESSAGE_SENDER.with(|sender| sender.is_some()));
+                    assert!(SESSION_MAIL.with(|mail| mail.is_some()));
+                }),
+            )
+            .await;
+
+        let captured = requests.lock().unwrap();
+        assert!(!captured.is_empty());
+        assert!(captured.iter().all(|(messages, _, _)| {
+            messages
+                .iter()
+                .all(|message| message.content != "parent-only mail")
+        }));
+    }
+
     struct PromptPrivacyHook(Arc<AtomicUsize>);
 
     #[async_trait::async_trait]
@@ -11016,6 +11122,41 @@ mod tool_lifecycle_abandonment_tests {
         context_token_budget: usize,
         image_cache: Option<ToolLoopImageState<'_>>,
     ) -> anyhow::Result<String> {
+        run_scripted_loop_with_limits(
+            provider,
+            tools_registry,
+            observer,
+            hooks,
+            pacing,
+            turn_id,
+            parallel_tools,
+            cancellation_token,
+            history,
+            zeroclaw_config::schema::ResolvedContextLimits {
+                context_token_budget,
+                ..zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(0)
+            },
+            image_cache,
+            IngressContext::sub_turn(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_scripted_loop_with_limits(
+        provider: &dyn ModelProvider,
+        tools_registry: &crate::tools::scoped::ScopedToolRegistry,
+        observer: &NoopObserver,
+        hooks: Option<&crate::hooks::HookRunner>,
+        pacing: &zeroclaw_config::schema::PacingConfig,
+        turn_id: &str,
+        parallel_tools: bool,
+        cancellation_token: Option<CancellationToken>,
+        history: &mut Vec<ChatMessage>,
+        context_limits: zeroclaw_config::schema::ResolvedContextLimits,
+        image_cache: Option<ToolLoopImageState<'_>>,
+        ingress: IngressContext,
+    ) -> anyhow::Result<String> {
         let mut crumb_present = false;
         let mut injected_preamble = None;
         run_tool_call_loop(ToolLoop {
@@ -11048,10 +11189,7 @@ mod tool_lifecycle_abandonment_tests {
                 parallel_tools,
                 max_tool_result_chars: 0,
                 keep_tool_context_turns: 2,
-                context_limits: zeroclaw_config::schema::ResolvedContextLimits {
-                    context_token_budget,
-                    ..zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(0)
-                },
+                context_limits,
                 context_limits_resolver: None,
                 receipt_generator: None,
                 knobs: &LoopKnobs::default(),
@@ -11072,7 +11210,7 @@ mod tool_lifecycle_abandonment_tests {
             new_messages_out: None,
             image_cache,
             memory: None,
-            ingress: IngressContext::sub_turn(),
+            ingress,
             agent_alias: None,
             turn_id,
             served_route_sink: None,
@@ -11291,6 +11429,253 @@ mod tool_lifecycle_abandonment_tests {
         crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(tools)
     }
 
+    #[cfg(feature = "session-messages")]
+    struct PeerMailProvider {
+        requests: Mutex<Vec<Vec<ChatMessage>>>,
+        responses: Mutex<Vec<ChatResponse>>,
+    }
+
+    #[cfg(feature = "session-messages")]
+    impl zeroclaw_api::attribution::Attributable for PeerMailProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "peer-mail-provider"
+        }
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[async_trait::async_trait]
+    impl ModelProvider for PeerMailProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<String> {
+            unreachable!("structured chat is used")
+        }
+        async fn chat(
+            &self,
+            request: zeroclaw_api::model_provider::ChatRequest<'_>,
+            _: &str,
+            _: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(request.messages.to_vec());
+            let mut responses = self.responses.lock().unwrap();
+            if responses.is_empty() {
+                Ok(text_response())
+            } else {
+                Ok(responses.remove(0))
+            }
+        }
+    }
+
+    #[cfg(feature = "session-messages")]
+    struct PeerMailHook(Arc<Mutex<usize>>);
+
+    #[cfg(feature = "session-messages")]
+    #[async_trait::async_trait]
+    impl crate::hooks::HookHandler for PeerMailHook {
+        fn name(&self) -> &str {
+            "peer-mail-hook"
+        }
+        async fn before_llm_call(
+            &self,
+            messages: &mut Vec<ChatMessage>,
+            _: &mut String,
+        ) -> crate::hooks::HookResult<()> {
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| !message.content.contains("peer-secret-envelope"))
+            );
+            *self.0.lock().unwrap() += 1;
+            crate::hooks::HookResult::Continue(())
+        }
+        async fn on_llm_input(&self, messages: &[ChatMessage], _: &str) {
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| !message.content.contains("peer-secret-envelope"))
+            );
+        }
+    }
+
+    #[cfg(feature = "session-messages")]
+    fn peer_mail_test_context(
+        receipts: Arc<Mutex<usize>>,
+        body: String,
+    ) -> crate::agent::session_mail::SessionMailContext {
+        crate::agent::session_mail::SessionMailContext {
+            sender: zeroclaw_tools::sessions::SessionMessageSender {
+                stored_key: "rpc_test".into(),
+                enqueue: Arc::new(|_| panic!("not sending")),
+            },
+            delivery: Mutex::new(Box::new(move |commit| {
+                if commit {
+                    *receipts.lock().unwrap() += 1;
+                }
+                Ok(Some(ChatMessage::user(
+                    serde_json::json!({"body": body}).to_string(),
+                )))
+            })),
+        }
+    }
+
+    #[cfg(feature = "session-messages")]
+    fn peer_mail_test_limits(window: usize) -> zeroclaw_config::schema::ResolvedContextLimits {
+        zeroclaw_config::schema::ResolvedContextLimits {
+            model_context_window: window,
+            model_context_window_source:
+                zeroclaw_config::schema::ModelContextWindowSource::Configured,
+            context_token_budget: window,
+        }
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn peer_mail_stays_pending_when_it_would_overflow_and_fits_a_later_turn() {
+        use crate::agent::session_mail::SESSION_MAIL;
+        let receipts = Arc::new(Mutex::new(0));
+        let hooks_seen = Arc::new(Mutex::new(0));
+        let mut hooks = crate::hooks::HookRunner::new();
+        hooks.register(Box::new(PeerMailHook(hooks_seen.clone())));
+        let provider = PeerMailProvider {
+            requests: Mutex::new(Vec::new()),
+            responses: Mutex::new(Vec::new()),
+        };
+        let body = format!("peer-secret-envelope {}", "x".repeat(400));
+        let registry = registry_with(Vec::new());
+        let mut oversized = vec![ChatMessage::user("x".repeat(800))];
+        let mut later = vec![ChatMessage::user("short user prompt")];
+        for history in [&mut oversized, &mut later] {
+            let context = peer_mail_test_context(receipts.clone(), body.clone());
+            SESSION_MAIL
+                .scope(
+                    Some(context),
+                    run_scripted_loop_with_limits(
+                        &provider,
+                        &registry,
+                        &NoopObserver,
+                        Some(&hooks),
+                        &zeroclaw_config::schema::PacingConfig::default(),
+                        "peer-mail-fit",
+                        false,
+                        None,
+                        history,
+                        peer_mail_test_limits(250),
+                        None,
+                        IngressContext::agent_direct(),
+                    ),
+                )
+                .await
+                .expect("ordinary user turn should complete");
+            assert!(
+                history
+                    .iter()
+                    .all(|message| !message.content.contains("peer-secret-envelope"))
+            );
+        }
+        assert_eq!(*receipts.lock().unwrap(), 1);
+        assert_eq!(*hooks_seen.lock().unwrap(), 2);
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0]
+                .iter()
+                .all(|message| !message.content.contains("peer-secret-envelope"))
+        );
+        assert_eq!(
+            requests[1]
+                .iter()
+                .filter(|message| message.content.contains("peer-secret-envelope"))
+                .count(),
+            1
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|messages| crate::agent::history::estimate_history_tokens(messages) <= 250)
+        );
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn peer_mail_is_rechecked_for_each_fitted_tool_round() {
+        use crate::agent::session_mail::SESSION_MAIL;
+        let receipts = Arc::new(Mutex::new(0));
+        let provider = PeerMailProvider {
+            requests: Mutex::new(Vec::new()),
+            responses: Mutex::new(vec![ChatResponse {
+                text: None,
+                tool_calls: vec![tool_call(
+                    "id",
+                    "echo",
+                    serde_json::json!({"answer": "value"}),
+                )],
+                usage: None,
+                reasoning_content: None,
+            }]),
+        };
+        let registry = registry_with(vec![Box::new(EchoTool {
+            name: "echo".into(),
+        })]);
+        let mut history = vec![ChatMessage::user("answer this")];
+        let context = peer_mail_test_context(receipts.clone(), "peer-secret-envelope".into());
+        SESSION_MAIL
+            .scope(
+                Some(context),
+                run_scripted_loop_with_limits(
+                    &provider,
+                    &registry,
+                    &NoopObserver,
+                    None,
+                    &zeroclaw_config::schema::PacingConfig::default(),
+                    "peer-mail-second-round",
+                    false,
+                    None,
+                    &mut history,
+                    peer_mail_test_limits(2_000),
+                    None,
+                    IngressContext::agent_direct(),
+                ),
+            )
+            .await
+            .unwrap();
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            *receipts.lock().unwrap(),
+            2,
+            "each attached dispatch must recheck authorization"
+        );
+        assert!(requests.iter().all(|messages| {
+            messages
+                .iter()
+                .filter(|message| message.content.contains("peer-secret-envelope"))
+                .count()
+                == 1
+        }));
+        assert!(
+            history
+                .iter()
+                .all(|message| !message.content.contains("peer-secret-envelope"))
+        );
+    }
+
     /// Build a registry of `count` tools whose serialized schemas total
     /// `schema_chars` bytes each, returning the estimated native schema-token
     /// share alongside the registry so tests can place the operator budget
@@ -11381,6 +11766,71 @@ mod tool_lifecycle_abandonment_tests {
             }
             Ok(text_response())
         }
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn peer_mail_fits_original_and_image_recovery_request_without_duplicate_admission() {
+        use crate::agent::session_mail::SESSION_MAIL;
+        let provider = ImageRecoveryProvider {
+            requests: Mutex::new(Vec::new()),
+            error_message: "rejected request",
+        };
+        let receipts = Arc::new(Mutex::new(0));
+        let context = peer_mail_test_context(receipts.clone(), "peer-secret-envelope".into());
+        let mut history = vec![ChatMessage::user(
+            "inspect [IMAGE:data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC]",
+        )];
+        let mut cache = zeroclaw_providers::multimodal::LocalImageCache::new();
+        let mut provider_state = ProviderImageState::default();
+        let registry = registry_with(Vec::new());
+        SESSION_MAIL
+            .scope(
+                Some(context),
+                run_scripted_loop_with_limits(
+                    &provider,
+                    &registry,
+                    &NoopObserver,
+                    None,
+                    &zeroclaw_config::schema::PacingConfig::default(),
+                    "peer-mail-image-recovery",
+                    false,
+                    None,
+                    &mut history,
+                    peer_mail_test_limits(crate::agent::history::IMAGE_TOKEN_ESTIMATE + 1_000),
+                    Some(ToolLoopImageState {
+                        cache: &mut cache,
+                        provider_state: &mut provider_state,
+                    }),
+                    IngressContext::agent_direct(),
+                ),
+            )
+            .await
+            .unwrap();
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            *receipts.lock().unwrap(),
+            1,
+            "one logical provider dispatch acknowledges once"
+        );
+        assert!(requests.iter().all(|messages| {
+            messages
+                .iter()
+                .filter(|message| message.content.contains("peer-secret-envelope"))
+                .count()
+                == 1
+        }));
+        assert_eq!(
+            zeroclaw_providers::multimodal::provider_image_ids(&requests[0]).len(),
+            1
+        );
+        assert!(zeroclaw_providers::multimodal::provider_image_ids(&requests[1]).is_empty());
+        assert!(
+            history
+                .iter()
+                .all(|message| !message.content.contains("peer-secret-envelope"))
+        );
     }
 
     #[tokio::test]

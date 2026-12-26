@@ -454,7 +454,33 @@ pub(crate) async fn call_provider(
     iteration: usize,
     guard_tools: Option<&[ToolSpec]>,
     known_tool_names: &std::collections::HashSet<String>,
+    #[cfg(feature = "session-messages")] mail_context: Option<&ChatMessage>,
 ) -> Result<ProviderCallOutcome> {
+    // The caller stages and fits this exact provider-only context before
+    // dispatch. The receipt is written on first poll, after cancellation checks.
+    #[cfg(feature = "session-messages")]
+    let mail_messages;
+    #[cfg(feature = "session-messages")]
+    let recovery_mail_messages;
+    #[cfg(feature = "session-messages")]
+    let image_recovery_messages =
+        if let (Some(messages), Some(context)) = (image_recovery_messages, mail_context) {
+            recovery_mail_messages = crate::agent::session_mail::with_context(messages, context);
+            Some(recovery_mail_messages.as_slice())
+        } else {
+            image_recovery_messages
+        };
+    #[cfg(feature = "session-messages")]
+    let original_request = if let Some(context) = mail_context {
+        mail_messages =
+            crate::agent::session_mail::with_context(original_request.messages, context);
+        ChatRequest {
+            messages: &mail_messages,
+            ..original_request
+        }
+    } else {
+        original_request
+    };
     let mut streamed_live_deltas = false;
     let mut streamed_protocol_suppressed = false;
     let mut streamed_visible_text = String::new();
@@ -483,6 +509,8 @@ pub(crate) async fn call_provider(
                         policy,
                         guard_tools,
                         known_tool_names,
+                        #[cfg(feature = "session-messages")]
+                        mail_context.is_some(),
                     )
                     .await
                     {
@@ -501,6 +529,10 @@ pub(crate) async fn call_provider(
                                 streamed.forwarded_visible_text,
                                 false,
                             )
+                        }
+                        #[cfg(feature = "session-messages")]
+                        Err(error) if error.downcast_ref::<crate::agent::session_mail::AdmissionError>().is_some() => {
+                            (Err(error), false, false, String::new(), false)
                         }
                         Err(stream_err)
                             if stream_err
@@ -745,6 +777,22 @@ pub(crate) async fn call_provider(
         // Both attempts belong to one inference step: recovery must not
         // outlive cancellation or receive a fresh timeout allowance.
         let chat_future = async {
+            // A cancel signalled after the iteration-start check (for example
+            // by a before_llm_call hook) must still stop this dispatch. Staging
+            // drops pending mail when the turn is cancelled, so this check
+            // cannot be gated on mail_context being present.
+            if ctx
+                .cancellation_token
+                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+            {
+                return Err(ToolLoopCancelled.into());
+            }
+            #[cfg(feature = "session-messages")]
+            if mail_context.is_some() {
+                crate::agent::session_mail::admit()?;
+            }
+            // No await or cancellation selection between the receipt and the
+            // first poll of this provider invocation.
             let result = scope
                 .scope(Box::pin(with_exact_dispatch_route(
                     active_model_provider_name.to_string(),
@@ -1509,6 +1557,172 @@ mod streaming_fallback_tests {
             channel_thread_ts: None,
         }
     }
+    #[cfg(feature = "session-messages")]
+    struct MailPollProvider(Arc<AtomicUsize>);
+
+    #[cfg(feature = "session-messages")]
+    impl Attributable for MailPollProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+        fn alias(&self) -> &str {
+            "mail-poll-provider"
+        }
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[async_trait]
+    impl ModelProvider for MailPollProvider {
+        async fn chat_with_system(
+            &self,
+            _system: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> Result<String> {
+            anyhow::bail!("structured chat only")
+        }
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> Result<ChatResponse> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ChatResponse {
+                text: Some("answer".into()),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+        fn stream_chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+            _options: StreamOptions,
+        ) -> BoxStream<'static, StreamResult<StreamEvent>> {
+            let polls = self.0.clone();
+            Box::pin(
+                futures_util::stream::iter(vec![
+                    Ok(StreamEvent::TextDelta(
+                        zeroclaw_api::model_provider::StreamChunk::delta("answer"),
+                    )),
+                    Ok(StreamEvent::Final),
+                ])
+                .inspect(move |_| {
+                    polls.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+        }
+    }
+
+    #[cfg(feature = "session-messages")]
+    async fn mail_dispatch_boundary_case(streaming: bool, behavior: &'static str) {
+        use crate::agent::session_mail::{SESSION_MAIL, SessionMailContext};
+        let polls = Arc::new(AtomicUsize::new(0));
+        let receipts = Arc::new(AtomicUsize::new(0));
+        let provider = MailPollProvider(polls.clone());
+        let token = tokio_util::sync::CancellationToken::new();
+        let cancel = token.clone();
+        let recorded = receipts.clone();
+        let mail = SessionMailContext {
+            sender: zeroclaw_tools::sessions::SessionMessageSender {
+                stored_key: "rpc_test".into(),
+                enqueue: Arc::new(|_| panic!("no tool invocation")),
+            },
+            delivery: std::sync::Mutex::new(Box::new(move |commit| {
+                if commit {
+                    if behavior == "write-failure" {
+                        anyhow::bail!("injected admission write failure");
+                    }
+                    recorded.fetch_add(1, Ordering::SeqCst);
+                    if behavior == "cancel-after-receipt" {
+                        cancel.cancel();
+                    }
+                } else if behavior == "cancel-before-dispatch" {
+                    cancel.cancel();
+                }
+                Ok(Some(ChatMessage::user("untrusted peer context")))
+            })),
+        };
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let mut ctx = recovery_test_ctx(&observer, &pacing);
+        ctx.cancellation_token = Some(&token);
+        let messages = [ChatMessage::user("the user prompt")];
+        let result = SESSION_MAIL
+            .scope(Some(mail), async {
+                let staged = crate::agent::session_mail::context().unwrap();
+                call_provider(
+                    &ctx,
+                    &provider,
+                    "test-provider",
+                    "test-model",
+                    "test-model",
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    None,
+                    streaming,
+                    ToolRoundPolicy::Batch,
+                    0,
+                    None,
+                    &std::collections::HashSet::new(),
+                    staged.as_ref(),
+                )
+                .await
+            })
+            .await;
+        if behavior == "cancel-after-receipt" {
+            assert_eq!(receipts.load(Ordering::SeqCst), 1);
+            assert!(
+                polls.load(Ordering::SeqCst) > 0,
+                "a receipt cannot precede an unpolled provider"
+            );
+        } else {
+            assert_eq!(receipts.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                polls.load(Ordering::SeqCst),
+                0,
+                "no provider dispatch or fallback without admission"
+            );
+            let outcome = result.expect("dispatch failures stay in the provider outcome");
+            assert!(outcome.chat_result.is_err());
+        }
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn peer_mail_cancellation_before_provider_poll_does_not_acknowledge() {
+        for streaming in [false, true] {
+            mail_dispatch_boundary_case(streaming, "cancel-before-dispatch").await;
+        }
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn peer_mail_receipt_failure_never_dispatches_or_falls_back() {
+        for streaming in [false, true] {
+            mail_dispatch_boundary_case(streaming, "write-failure").await;
+        }
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn peer_mail_receipt_is_followed_by_provider_first_poll() {
+        for streaming in [false, true] {
+            mail_dispatch_boundary_case(streaming, "cancel-after-receipt").await;
+        }
+    }
+
     struct NativeLevelRecoveryProvider {
         requests: std::sync::Mutex<
             Vec<(
@@ -1634,6 +1848,8 @@ mod streaming_fallback_tests {
                         0,
                         None,
                         &std::collections::HashSet::new(),
+                        #[cfg(feature = "session-messages")]
+                        None,
                     ),
                 )
                 .await
@@ -1741,6 +1957,8 @@ mod streaming_fallback_tests {
                 0,
                 None,
                 &known_tool_names,
+                #[cfg(feature = "session-messages")]
+                None,
             );
             let cancel = async {
                 provider.recovery_started.notified().await;
@@ -1796,6 +2014,8 @@ mod streaming_fallback_tests {
                 0,
                 None,
                 &std::collections::HashSet::new(),
+                #[cfg(feature = "session-messages")]
+                None,
             ),
         )
         .await
@@ -2378,6 +2598,8 @@ mod streaming_fallback_tests {
                         0,
                         None,
                         &std::collections::HashSet::new(),
+                        #[cfg(feature = "session-messages")]
+                        None,
                     ),
                 ),
             )
@@ -2493,6 +2715,8 @@ mod streaming_fallback_tests {
             0,
             None,
             &std::collections::HashSet::new(),
+            #[cfg(feature = "session-messages")]
+            None,
         )
         .await
         .expect("stream fallback remains a provider-call outcome");
@@ -2602,6 +2826,8 @@ mod streaming_fallback_tests {
             0,
             None,
             &std::collections::HashSet::new(),
+            #[cfg(feature = "session-messages")]
+            None,
         )
         .await
         .expect("stream interruption remains a provider-call outcome")
@@ -2750,6 +2976,8 @@ mod streaming_fallback_tests {
                 0,
                 None,
                 &std::collections::HashSet::new(),
+                #[cfg(feature = "session-messages")]
+                None,
             )
             .await
             .expect("stream failure is returned as a provider-call outcome");
@@ -2883,6 +3111,8 @@ mod streaming_fallback_tests {
             0,
             None,
             &std::collections::HashSet::new(),
+            #[cfg(feature = "session-messages")]
+            None,
         )
         .await
         .expect("provider call returns its outcome");
@@ -3024,6 +3254,8 @@ mod streaming_fallback_tests {
             0,
             None,
             &std::collections::HashSet::new(),
+            #[cfg(feature = "session-messages")]
+            None,
         )
         .await
         .unwrap()
@@ -4025,6 +4257,8 @@ mod streaming_fallback_tests {
                 0,
                 None,
                 &std::collections::HashSet::new(),
+                #[cfg(feature = "session-messages")]
+                None,
             )
             .await
             .expect("pre-output refusal is recovered by the next candidate");
@@ -4141,6 +4375,8 @@ mod streaming_fallback_tests {
             0,
             None,
             &std::collections::HashSet::new(),
+            #[cfg(feature = "session-messages")]
+            None,
         )
         .await
         .expect("dispatch returns the provider outcome")
@@ -4225,6 +4461,8 @@ mod streaming_fallback_tests {
             0,
             None,
             &std::collections::HashSet::new(),
+            #[cfg(feature = "session-messages")]
+            None,
         )
         .await
         .expect("cancellation remains a provider-call outcome");
@@ -4310,6 +4548,8 @@ mod streaming_fallback_tests {
             0,
             None,
             &std::collections::HashSet::new(),
+            #[cfg(feature = "session-messages")]
+            None,
         )
         .await
         .expect("timeout remains a provider-call outcome");
@@ -4461,6 +4701,8 @@ mod streaming_fallback_tests {
                         0,
                         None,
                         &std::collections::HashSet::new(),
+                        #[cfg(feature = "session-messages")]
+                        None,
                     ),
                 )
                 .await
@@ -4656,6 +4898,8 @@ mod streaming_fallback_tests {
                     0,
                     None,
                     &std::collections::HashSet::new(),
+                    #[cfg(feature = "session-messages")]
+                    None,
                 )
                 .await
                 .unwrap();
@@ -4864,6 +5108,8 @@ mod streaming_fallback_tests {
             0,
             None,
             &known_tool_names,
+            #[cfg(feature = "session-messages")]
+            None,
         );
         let cancel = async {
             provider.recovery_started.notified().await;
@@ -4925,6 +5171,8 @@ mod streaming_fallback_tests {
             0,
             None,
             &std::collections::HashSet::new(),
+            #[cfg(feature = "session-messages")]
+            None,
         )
         .await
         .expect("provider call completes");
@@ -4981,6 +5229,8 @@ mod streaming_fallback_tests {
                 0,
                 None,
                 &std::collections::HashSet::new(),
+                #[cfg(feature = "session-messages")]
+                None,
             )
             .await
             .expect("provider call completes");
@@ -5104,6 +5354,8 @@ mod streaming_fallback_tests {
                 0,
                 None,
                 &std::collections::HashSet::new(),
+                #[cfg(feature = "session-messages")]
+                None,
             )
             .await
             .expect("provider call completes");
@@ -5164,6 +5416,8 @@ mod streaming_fallback_tests {
                 0,
                 None,
                 &std::collections::HashSet::new(),
+                #[cfg(feature = "session-messages")]
+                None,
             )
             .await
             .expect("provider call completes");
@@ -5333,6 +5587,8 @@ mod streaming_fallback_tests {
                         0,
                         None,
                         &std::collections::HashSet::new(),
+                        #[cfg(feature = "session-messages")]
+                        None,
                     ),
                 ),
             )
@@ -5451,6 +5707,8 @@ mod streaming_fallback_tests {
                         0,
                         None,
                         &std::collections::HashSet::new(),
+                        #[cfg(feature = "session-messages")]
+                        None,
                     ),
                 ),
             )
@@ -5724,6 +5982,8 @@ mod streaming_fallback_tests {
                         0,
                         None,
                         &std::collections::HashSet::new(),
+                        #[cfg(feature = "session-messages")]
+                        None,
                     ),
                 ),
             )
@@ -5813,6 +6073,8 @@ mod streaming_fallback_tests {
                         0,
                         None,
                         &std::collections::HashSet::new(),
+                        #[cfg(feature = "session-messages")]
+                        None,
                     ),
                 ),
             )

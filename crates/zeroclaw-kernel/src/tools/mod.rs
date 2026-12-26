@@ -129,6 +129,8 @@ pub use zeroclaw_tools::screenshot::ScreenshotTool;
 pub use zeroclaw_tools::send_via::{
     AgentPeerGroupResolver, SendViaLimitsResolver, SendViaTool, TURN_ROUTING, TurnRoutingHandle,
 };
+#[cfg(feature = "session-messages")]
+use zeroclaw_tools::sessions::SessionsMessageTool;
 pub use zeroclaw_tools::sessions::{
     AcpSessionReadView, SessionDeleteTool, SessionPromptDeleteTool, SessionPromptListTool,
     SessionPromptSetTool, SessionResetTool, SessionsCurrentTool, SessionsHistoryTool,
@@ -569,8 +571,13 @@ pub const TOOLS_MOD_SOURCE_FOR_TEST: &[u8] = include_bytes!("mod.rs");
 
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
-pub const SESSION_DATA_TOOL_NAMES: &[&str] =
-    &["sessions_list", "sessions_history", "sessions_send"];
+pub const SESSION_DATA_TOOL_NAMES: &[&str] = &[
+    "sessions_list",
+    "sessions_history",
+    "sessions_send",
+    #[cfg(feature = "session-messages")]
+    "sessions_message",
+];
 
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
@@ -3179,6 +3186,11 @@ fn all_tools_with_runtime_on_thread(
         ))
     );
 
+    #[cfg(feature = "session-messages")]
+    let register_session_message = select_tool!("sessions_message")
+        && root_config.grants_session_message(agent_alias, agent_alias);
+    #[cfg(not(feature = "session-messages"))]
+    let register_session_message = false;
     let session_tools_selected = [
         "sessions_current",
         "sessions_list",
@@ -3187,7 +3199,9 @@ fn all_tools_with_runtime_on_thread(
     ]
     .iter()
     .map(|name| select_tool!(name))
-    .fold(false, |selected, enabled| selected | enabled);
+    .fold(register_session_message, |selected, enabled| {
+        selected | enabled
+    });
     let prompt_tools_selected = SESSION_PROMPT_TOOL_NAMES
         .iter()
         .map(|name| select_tool!(name))
@@ -3200,6 +3214,14 @@ fn all_tools_with_runtime_on_thread(
         && let Ok(backend) =
             zeroclaw_infra::make_session_backend(&config.data_dir, &config.channels.session_backend)
     {
+        #[cfg(feature = "session-messages")]
+        if register_session_message {
+            tool_arcs.push(Arc::new(SessionsMessageTool::new(
+                backend.clone(),
+                security.clone(),
+                Some(agent_alias.to_string()),
+            )));
+        }
         if let Some(acp_sessions) = acp_sessions.as_ref() {
             register_tool!(
                 "sessions_current",

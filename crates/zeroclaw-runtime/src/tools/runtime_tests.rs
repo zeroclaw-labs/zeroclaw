@@ -658,7 +658,7 @@ async fn registered_sop_tools_persist_audit_trail() {
 /// on. The data and config directories, the knowledge database, the security
 /// playbook and report directories, the project report directory, the SOP
 /// directory, and the plugin directory all point under `tmp`.
-fn maximal_config(tmp: &TempDir) -> Config {
+fn maximal_config(tmp: &TempDir, grant_session_messages: bool) -> Config {
     use zeroclaw_config::schema::{
         DiscordConfig, McpBundleConfig, McpServerConfig, McpTransport, Microsoft365Config,
         OpenAIModelProviderConfig, SkillsPromptInjectionMode,
@@ -766,6 +766,11 @@ fn maximal_config(tmp: &TempDir) -> Config {
         AliasedAgentConfig {
             enabled: true,
             model_provider: "openai.inventory".into(),
+            session_message_targets: if grant_session_messages {
+                vec!["test-agent".into()]
+            } else {
+                Vec::new()
+            },
             mcp_bundles: vec!["inventory".into()],
             ..Default::default()
         },
@@ -789,9 +794,12 @@ fn maximal_config(tmp: &TempDir) -> Config {
 /// workspace under `tmp` as well. Nothing reaches the network: tool
 /// construction only records endpoints and placeholder credentials, and the
 /// MCP registry is a test stub whose one server is never contacted.
-async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<String> {
+async fn maximal_registry_names(
+    tmp: &TempDir,
+    grant_session_messages: bool,
+) -> std::collections::BTreeSet<String> {
     crate::install_default_ports();
-    let cfg = maximal_config(tmp);
+    let cfg = maximal_config(tmp, grant_session_messages);
     let workspace = tmp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let security = Arc::new(SecurityPolicy {
@@ -939,9 +947,24 @@ fn names_refused_to_plugins(
 }
 
 #[tokio::test]
+async fn session_message_registration_requires_feature_and_explicit_grant() {
+    let tmp = TempDir::new().unwrap();
+    let ungranted = maximal_registry_names(&tmp, false).await;
+    assert!(!ungranted.contains("sessions_message"));
+
+    let tmp = TempDir::new().unwrap();
+    let registered = maximal_registry_names(&tmp, true).await;
+    assert_eq!(
+        registered.contains("sessions_message"),
+        cfg!(feature = "session-messages"),
+        "session messaging registration must match the compiled feature",
+    );
+}
+
+#[tokio::test]
 async fn every_registered_builtin_is_inventoried() {
     let tmp = TempDir::new().unwrap();
-    let registered = maximal_registry_names(&tmp).await;
+    let registered = maximal_registry_names(&tmp, true).await;
     assert!(
         registered.contains("shell"),
         "positive control: the maximal registry must be populated; got {registered:?}"
@@ -999,7 +1022,7 @@ async fn every_inventoried_tool_registers_under_a_maximal_config() {
     }
 
     let tmp = TempDir::new().unwrap();
-    let registered = maximal_registry_names(&tmp).await;
+    let registered = maximal_registry_names(&tmp, true).await;
     let missing: Vec<&str> = zeroclaw_tools::inventory::BUILTIN_TOOLS
         .iter()
         .filter(|spec| spec.compiled())
@@ -1087,7 +1110,7 @@ async fn cli_reserved_names_match_the_names_refused_to_plugins() {
     );
 
     let maximal_tmp = TempDir::new().unwrap();
-    let maximal = maximal_config(&maximal_tmp);
+    let maximal = maximal_config(&maximal_tmp, true);
 
     let mut refused_under_some_config = std::collections::BTreeSet::new();
     for (label, tmp, config, agent_alias) in [

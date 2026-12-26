@@ -1220,6 +1220,7 @@ const V3_AGENT_FIELDS: &[&str] = &[
     "precheck",
     "risk_profile",
     "runtime_profile",
+    "session_message_targets",
     "skill_bundles",
     "summary_provider",
     "transcription_provider",
