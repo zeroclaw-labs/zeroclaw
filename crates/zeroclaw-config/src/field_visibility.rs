@@ -14,8 +14,12 @@ pub fn memory_backend_excludes(backend: &str) -> Vec<&'static str> {
     if backend != "postgres" {
         out.push("postgres.");
     }
-    if backend != "mariadb" && backend != "mysql" {
+    let kind = backend.split('.').next().unwrap_or(backend);
+    if kind != "mariadb" {
         out.push("mariadb.");
+    }
+    if kind != "mysql" {
+        out.push("mysql.");
     }
     out
 }

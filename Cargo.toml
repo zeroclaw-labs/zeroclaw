@@ -338,14 +338,16 @@ dist_extra_features = [
 # Features kept out of the container kitchen-sink (Selection::All) and the
 # generated all-features install presets. `voice-wake` needs system C libraries
 # or tooling the minimal static container image (StageX, no system package
-# manager) does not provide. `memory-mariadb` is config-driven for now and is
-# not exposed through release presets until fresh onboarding can collect a
-# `db_url` and verify the compiled feature. Both remain available via source
-# `--features`, a nix override, and the `ci-all` build. Not derivable from the
-# feature graph, so the list lives in the canonical registry.
+# manager) does not provide. `memory-mariadb` and `memory-mysql` are
+# config-driven for now and are not exposed through release presets until
+# fresh onboarding can collect a `db_url` and verify the compiled feature.
+# Both remain available via source `--features`, a nix override, and the
+# `ci-all` build. Not derivable from the feature graph, so the list lives in
+# the canonical registry.
 container_excluded_features = [
     "voice-wake",
     "memory-mariadb",
+    "memory-mysql",
 ]
 
 # Features left out of the CLI-only build: the same features as the standard
@@ -519,6 +521,7 @@ whatsapp-web = ["zeroclaw-channels/whatsapp-web", "zeroclaw-gateway?/whatsapp-we
 voice-wake = ["zeroclaw-channels/voice-wake"]
 memory-postgres = ["zeroclaw-memory/memory-postgres"]
 memory-mariadb = ["zeroclaw-memory/memory-mariadb"]
+memory-mysql = ["zeroclaw-memory/memory-mysql"]
 
 # Backends and platform flags — each forwards to ONE crate
 observability-prometheus = [
@@ -598,7 +601,7 @@ ci-all = [
     "sandbox-landlock", "sandbox-bubblewrap",
     "browser-native", "probe",
     "plugins-wasm", "plugins-wasm-cranelift",
-    "webauthn", "memory-postgres", "memory-mariadb",
+    "webauthn", "memory-postgres", "memory-mariadb", "memory-mysql",
     "tools-saas", "tools-coding-cli", "tools-external",
 ]
 

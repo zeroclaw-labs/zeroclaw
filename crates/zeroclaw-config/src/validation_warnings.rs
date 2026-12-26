@@ -20,6 +20,11 @@ use serde::{Deserialize, Serialize};
 /// and the wording is not.
 pub const VERIFIABLE_INTENT_TOOL_WITHHELD: &str = "verifiable_intent_tool_withheld";
 
+/// Stable code for `memory.backend = "mysql.<alias>"` resolving to the legacy
+/// `[storage.mariadb.<alias>]` entry because `[storage.mysql.<alias>]` is
+/// absent.
+pub const MEMORY_MYSQL_LEGACY_STORAGE_FALLBACK: &str = "memory_mysql_legacy_storage_fallback";
+
 /// Stable code for the empty `server_fallback_models` entry notice.
 pub const EMPTY_SERVER_FALLBACK_MODEL: &str = "empty_server_fallback_model";
 
@@ -89,6 +94,10 @@ pub const KNOWLEDGE_BUNDLES_UNSUPPORTED: &str = "knowledge_bundles_unsupported";
 ///   notice about lost capability, not a fail-open alarm. `"all"` admits every
 ///   group before and after, and `"ignore"` rejects every group before and
 ///   after under BOTH modes, so neither is reported.
+/// - `memory_mysql_legacy_storage_fallback`: `memory.backend` names
+///   `mysql.<alias>` and only `[storage.mariadb.<alias>]` exists, so the
+///   canonical `[storage.mysql.<alias>]` entry is missing. The config still
+///   resolves for backward compatibility, but the path is deprecated.
 /// - `email_smtp_partially_configured`: exactly one of `smtp_host` and
 ///   `from_address` is set on an enabled email channel. SMTP needs both, so
 ///   the channel loads and reads mail but refuses every outbound send until

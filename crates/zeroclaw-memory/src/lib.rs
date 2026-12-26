@@ -27,7 +27,7 @@ pub mod inject_record;
 pub mod knowledge_graph;
 #[cfg(feature = "memory-postgres")]
 pub mod knowledge_graph_pg;
-#[cfg(feature = "memory-mariadb")]
+#[cfg(any(feature = "memory-mariadb", feature = "memory-mysql"))]
 pub mod mariadb;
 pub mod markdown;
 pub mod merge;
@@ -62,7 +62,7 @@ pub use backend::{
     memory_backend_profile, selectable_memory_backends,
 };
 pub use failed::FailedMemory;
-#[cfg(feature = "memory-mariadb")]
+#[cfg(any(feature = "memory-mariadb", feature = "memory-mysql"))]
 pub use mariadb::MariadbMemory;
 pub use markdown::MarkdownMemory;
 pub use none::NoneMemory;
@@ -88,9 +88,11 @@ pub use traits::{
 };
 pub use zeroclaw_api::embedding::EmbeddingIdentity;
 use zeroclaw_config::providers::ModelProviders;
+#[cfg(any(feature = "memory-mariadb", feature = "memory-mysql"))]
+use zeroclaw_config::schema::MariadbStorageConfig;
 use zeroclaw_config::schema::{
-    ActiveStorage, Config, EmbeddingRouteConfig, MariadbStorageConfig, MemoryConfig,
-    MemoryPolicyConfig, PostgresStorageConfig,
+    ActiveStorage, Config, EmbeddingRouteConfig, MemoryConfig, MemoryPolicyConfig,
+    PostgresStorageConfig,
 };
 
 #[cfg(feature = "memory-postgres")]
@@ -121,28 +123,43 @@ fn build_postgres_memory(_storage: &PostgresStorageConfig) -> anyhow::Result<Box
     )
 }
 
-#[cfg(feature = "memory-mariadb")]
-fn build_mariadb_memory(storage: &MariadbStorageConfig) -> anyhow::Result<mariadb::MariadbMemory> {
+#[cfg(any(feature = "memory-mariadb", feature = "memory-mysql"))]
+fn build_sql_memory(
+    storage: &MariadbStorageConfig,
+    backend_name: &'static str,
+    section: &'static str,
+    flavor: mariadb::SqlFlavor,
+) -> anyhow::Result<mariadb::MariadbMemory> {
     use mariadb::MariadbMemory;
-    let db_url = storage
-        .db_url
-        .as_deref()
-        .context("memory backend 'mariadb' requires [storage.mariadb.<alias>].db_url")?;
-    MariadbMemory::new(
-        "mariadb",
+    let db_url = storage.db_url.as_deref().with_context(|| {
+        format!("memory backend '{backend_name}' requires [{section}.<alias>].db_url")
+    })?;
+    MariadbMemory::new_with_flavor(
+        backend_name,
         db_url,
         &storage.schema,
         &storage.table,
         storage.connect_timeout_secs,
         storage.tls,
+        flavor,
     )
 }
 
 #[cfg(not(feature = "memory-mariadb"))]
-fn build_mariadb_memory(_storage: &MariadbStorageConfig) -> anyhow::Result<Box<dyn Memory>> {
-    anyhow::bail!(
+fn mariadb_without_feature_error() -> anyhow::Error {
+    anyhow::anyhow!(
         "memory backend 'mariadb' requested but this build was compiled without \
-         `memory-mariadb`; rebuild with `--features memory-mariadb`"
+         `memory-mariadb`; rebuild with `--features memory-mariadb` to use \
+         [storage.mariadb.<alias>]"
+    )
+}
+
+#[cfg(not(feature = "memory-mysql"))]
+fn mysql_without_feature_error() -> anyhow::Error {
+    anyhow::anyhow!(
+        "memory backend 'mysql' requested but this build was compiled without \
+         `memory-mysql`; rebuild with `--features memory-mysql` to use \
+         [storage.mysql.<alias>]"
     )
 }
 
@@ -218,6 +235,12 @@ where
         MemoryBackendKind::Mariadb => {
             anyhow::bail!(
                 "mariadb backend requires storage config; \
+                 call create_memory_with_storage_and_routes instead of create_memory_with_builders"
+            )
+        }
+        MemoryBackendKind::Mysql => {
+            anyhow::bail!(
+                "mysql backend requires storage config; \
                  call create_memory_with_storage_and_routes instead of create_memory_with_builders"
             )
         }
@@ -866,7 +889,12 @@ fn build_memory_with_storage(
         #[cfg(feature = "memory-mariadb")]
         {
             return wrap_scanned_and_audit(
-                build_mariadb_memory(maria_cfg)?,
+                build_sql_memory(
+                    maria_cfg,
+                    "mariadb",
+                    "storage.mariadb",
+                    mariadb::SqlFlavor::MariaDb,
+                )?,
                 &config.policy,
                 workspace_dir,
                 config.audit_enabled,
@@ -874,7 +902,72 @@ fn build_memory_with_storage(
         }
         #[cfg(not(feature = "memory-mariadb"))]
         {
-            return build_mariadb_memory(maria_cfg);
+            let _ = maria_cfg;
+            return Err(mariadb_without_feature_error());
+        }
+    }
+
+    if matches!(backend_kind, MemoryBackendKind::Mysql) {
+        match active_storage {
+            ActiveStorage::Mysql(mysql_cfg) => {
+                #[cfg(feature = "memory-mysql")]
+                {
+                    return wrap_scanned_and_audit(
+                        build_sql_memory(
+                            mysql_cfg,
+                            "mysql",
+                            "storage.mysql",
+                            mariadb::SqlFlavor::MySql,
+                        )?,
+                        &config.policy,
+                        workspace_dir,
+                        config.audit_enabled,
+                    );
+                }
+                #[cfg(not(feature = "memory-mysql"))]
+                {
+                    let _ = mysql_cfg;
+                    return Err(mysql_without_feature_error());
+                }
+            }
+            ActiveStorage::Mariadb(legacy_cfg) => {
+                // Legacy config: `mysql.<alias>` resolved to
+                // `[storage.mariadb.<alias>]` because no `[storage.mysql.<alias>]`
+                // entry exists. It belongs to the `memory-mariadb` feature.
+                #[cfg(feature = "memory-mariadb")]
+                {
+                    return wrap_scanned_and_audit(
+                        build_sql_memory(
+                            legacy_cfg,
+                            "mysql",
+                            "storage.mariadb",
+                            mariadb::SqlFlavor::MySql,
+                        )?,
+                        &config.policy,
+                        workspace_dir,
+                        config.audit_enabled,
+                    );
+                }
+                #[cfg(all(not(feature = "memory-mariadb"), feature = "memory-mysql"))]
+                {
+                    let _ = legacy_cfg;
+                    anyhow::bail!(
+                        "legacy memory backend 'mysql' resolved to [storage.mariadb.<alias>], \
+                         which requires `memory-mariadb`; move the entry to \
+                         [storage.mysql.<alias>] for `memory-mysql`, or rebuild with \
+                         `--features memory-mariadb`"
+                    );
+                }
+                #[cfg(all(not(feature = "memory-mariadb"), not(feature = "memory-mysql")))]
+                {
+                    let _ = legacy_cfg;
+                    return Err(mysql_without_feature_error());
+                }
+            }
+            _ => anyhow::bail!(
+                "memory backend 'mysql' requires a `[storage.mysql.<alias>]` entry \
+                 referenced by `memory.backend = \"mysql.<alias>\"`"
+            ),
         }
     }
 
@@ -2121,33 +2214,147 @@ User: how was the deploy?
         );
     }
 
+    fn factory_error_for(backend: &str, storage: ActiveStorage<'_>) -> anyhow::Error {
+        let tmp = TempDir::new().unwrap();
+        let cfg = MemoryConfig {
+            backend: backend.into(),
+            ..MemoryConfig::default()
+        };
+        create_memory_with_storage_and_routes(&cfg, &[], storage, tmp.path(), None, None)
+            .err()
+            .expect("factory call should fail")
+    }
+
     #[cfg(not(feature = "memory-mariadb"))]
     #[test]
     fn factory_mariadb_without_feature_gives_clear_error() {
         use zeroclaw_config::schema::MariadbStorageConfig;
-        let tmp = TempDir::new().unwrap();
-        let cfg = MemoryConfig {
-            backend: "mariadb.default".into(),
-            ..MemoryConfig::default()
-        };
         let storage = MariadbStorageConfig {
             db_url: Some("mysql://placeholder".into()),
             ..MariadbStorageConfig::default()
         };
-        let error = create_memory_with_storage_and_routes(
-            &cfg,
-            &[],
-            ActiveStorage::Mariadb(&storage),
-            tmp.path(),
-            None,
-            None,
-        )
-        .err()
-        .expect("backend=mariadb without memory-mariadb feature should fail");
+        let error = factory_error_for("mariadb.default", ActiveStorage::Mariadb(&storage));
+        let message = error.to_string();
+        assert!(message.contains("memory-mariadb"), "{message}");
+        assert!(message.contains("[storage.mariadb"), "{message}");
+    }
+
+    #[cfg(not(feature = "memory-mysql"))]
+    #[test]
+    fn factory_mysql_without_feature_gives_clear_error() {
+        use zeroclaw_config::schema::MariadbStorageConfig;
+        let storage = MariadbStorageConfig {
+            db_url: Some("mysql://placeholder".into()),
+            ..MariadbStorageConfig::default()
+        };
+        let error = factory_error_for("mysql.default", ActiveStorage::Mysql(&storage));
+        let message = error.to_string();
+        assert!(message.contains("memory-mysql"), "{message}");
+        assert!(message.contains("[storage.mysql"), "{message}");
+        assert!(!message.contains("memory-mariadb"), "{message}");
+    }
+
+    #[cfg(all(feature = "memory-mariadb", not(feature = "memory-mysql")))]
+    #[test]
+    fn canonical_mysql_requires_memory_mysql_even_when_mariadb_enabled() {
+        use zeroclaw_config::schema::MariadbStorageConfig;
+        let storage = MariadbStorageConfig {
+            db_url: Some("mysql://placeholder".into()),
+            ..MariadbStorageConfig::default()
+        };
+        let error = factory_error_for("mysql.default", ActiveStorage::Mysql(&storage));
+        let message = error.to_string();
+        assert!(message.contains("memory-mysql"), "{message}");
+        assert!(message.contains("[storage.mysql"), "{message}");
+    }
+
+    #[cfg(feature = "memory-mariadb")]
+    #[test]
+    fn legacy_mysql_fallback_over_mariadb_storage_is_allowed() {
+        use zeroclaw_config::schema::MariadbStorageConfig;
+        let storage = MariadbStorageConfig {
+            db_url: None,
+            ..MariadbStorageConfig::default()
+        };
+        let error = factory_error_for("mysql.default", ActiveStorage::Mariadb(&storage));
+        let message = error.to_string();
         assert!(
-            error.to_string().contains("memory-mariadb"),
-            "error should mention the feature flag: {error}"
+            message.contains("[storage.mariadb.<alias>].db_url"),
+            "fallback should reach the MariaDB storage builder: {message}"
         );
+        assert!(!message.contains("compiled without"), "{message}");
+    }
+
+    #[cfg(feature = "memory-mysql")]
+    #[test]
+    fn canonical_mysql_missing_db_url_names_mysql_section() {
+        use zeroclaw_config::schema::MariadbStorageConfig;
+        let storage = MariadbStorageConfig {
+            db_url: None,
+            ..MariadbStorageConfig::default()
+        };
+        let error = factory_error_for("mysql.default", ActiveStorage::Mysql(&storage));
+        let message = error.to_string();
+        assert!(
+            message.contains("[storage.mysql.<alias>].db_url"),
+            "{message}"
+        );
+    }
+
+    #[cfg(all(feature = "memory-mysql", not(feature = "memory-mariadb")))]
+    #[test]
+    fn mariadb_and_legacy_mysql_storage_require_memory_mariadb() {
+        use zeroclaw_config::schema::MariadbStorageConfig;
+        let storage = MariadbStorageConfig {
+            db_url: Some("mysql://placeholder".into()),
+            ..MariadbStorageConfig::default()
+        };
+        let mariadb =
+            factory_error_for("mariadb.default", ActiveStorage::Mariadb(&storage)).to_string();
+        assert!(mariadb.contains("memory-mariadb"), "{mariadb}");
+        assert!(mariadb.contains("[storage.mariadb"), "{mariadb}");
+        let legacy =
+            factory_error_for("mysql.default", ActiveStorage::Mariadb(&storage)).to_string();
+        assert!(legacy.contains("memory-mariadb"), "{legacy}");
+        assert!(legacy.contains("[storage.mariadb"), "{legacy}");
+        assert!(legacy.contains("[storage.mysql"), "{legacy}");
+    }
+
+    #[cfg(all(feature = "memory-mariadb", feature = "memory-mysql"))]
+    #[test]
+    fn both_features_route_canonical_and_legacy_sql_sections() {
+        use zeroclaw_config::schema::MariadbStorageConfig;
+        let storage = MariadbStorageConfig {
+            db_url: None,
+            ..MariadbStorageConfig::default()
+        };
+        let canonical =
+            factory_error_for("mysql.default", ActiveStorage::Mysql(&storage)).to_string();
+        assert!(
+            canonical.contains("[storage.mysql.<alias>].db_url"),
+            "{canonical}"
+        );
+        let legacy =
+            factory_error_for("mysql.default", ActiveStorage::Mariadb(&storage)).to_string();
+        assert!(
+            legacy.contains("[storage.mariadb.<alias>].db_url"),
+            "{legacy}"
+        );
+        let mariadb =
+            factory_error_for("mariadb.default", ActiveStorage::Mariadb(&storage)).to_string();
+        assert!(
+            mariadb.contains("[storage.mariadb.<alias>].db_url"),
+            "{mariadb}"
+        );
+    }
+
+    #[cfg(feature = "memory-mysql")]
+    #[test]
+    fn factory_mysql_missing_storage_alias_errors() {
+        let error = factory_error_for("mysql.default", ActiveStorage::None);
+        let message = error.to_string();
+        assert!(message.contains("[storage.mysql.<alias>]"), "{message}");
+        assert!(message.contains("mysql.<alias>"), "{message}");
     }
 
     #[test]
@@ -2171,6 +2378,22 @@ User: how was the deploy?
         let tmp = TempDir::new().unwrap();
         let cfg = MemoryConfig {
             backend: "mariadb.default".into(),
+            ..MemoryConfig::default()
+        };
+        let error = create_memory(&cfg, tmp.path(), None)
+            .err()
+            .expect("dotted backend references require the full Config");
+        assert!(
+            error.to_string().contains("full Config"),
+            "error should require config-aware construction: {error}"
+        );
+    }
+
+    #[test]
+    fn factory_mysql_without_storage_alias_errors() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = MemoryConfig {
+            backend: "mysql.default".into(),
             ..MemoryConfig::default()
         };
         let error = create_memory(&cfg, tmp.path(), None)

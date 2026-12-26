@@ -8,6 +8,9 @@
 //!
 //! Vector/semantic recall is not implemented; adding MariaDB `VECTOR`/HNSW
 //! needs version gating (11.7 rolling, 11.8 LTS) and scope-aware retrieval.
+//! The shared backend is compiled by either the `memory-mariadb` or
+//! `memory-mysql` feature; both use the same parameterized SQL against their
+//! respective `[storage.mariadb.<alias>]` / `[storage.mysql.<alias>]` entry.
 
 use super::traits::{Memory, MemoryCategory, MemoryEntry, normalize_recent_recall_query};
 use anyhow::{Context, Result};
@@ -21,6 +24,55 @@ use uuid::Uuid;
 
 /// Maximum allowed connect timeout (seconds) to avoid unreasonable waits.
 const MARIADB_CONNECT_TIMEOUT_CAP_SECS: u64 = 300;
+
+/// Minimum supported server versions. MariaDB 11.4.5+ and MySQL 8.0.17+ are
+/// accepted; MySQL 8.4 LTS is the primary MySQL target.
+const MIN_MARIADB_VERSION: (u32, u32, u32) = (11, 4, 5);
+const MIN_MYSQL_VERSION: (u32, u32, u32) = (8, 0, 17);
+
+/// Which SQL server flavor the configured backend represents. Used only for
+/// user-facing messages and attribution; the dialect and schema are shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlFlavor {
+    MariaDb,
+    MySql,
+}
+
+impl SqlFlavor {
+    fn label(self) -> &'static str {
+        match self {
+            Self::MariaDb => "MariaDB",
+            Self::MySql => "MySQL",
+        }
+    }
+
+    fn backend_name(self) -> &'static str {
+        match self {
+            Self::MariaDb => "mariadb",
+            Self::MySql => "mysql",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerFlavor {
+    MariaDb,
+    MySql,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ServerVersion {
+    flavor: ServerFlavor,
+    major: u32,
+    minor: u32,
+    patch: u32,
+}
+
+impl ServerVersion {
+    fn tuple(self) -> (u32, u32, u32) {
+        (self.major, self.minor, self.patch)
+    }
+}
 
 /// Shared identity table holding agent aliases and their generated UUIDs.
 const AGENTS_TABLE: &str = "agents";
@@ -61,6 +113,67 @@ const BINARY_COLLATION_COLUMNS: &[&str] = &[
 
 /// Timestamp columns that must be `DATETIME`, not the legacy text form.
 const TIMESTAMP_COLUMNS: &[&str] = &["created_at", "updated_at"];
+
+fn parse_server_version(raw: &str) -> Option<ServerVersion> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let flavor = if lower.contains("mariadb") {
+        ServerFlavor::MariaDb
+    } else {
+        ServerFlavor::MySql
+    };
+    // MariaDB can prepend a replication-compatibility prefix (`5.5.5-10.x`).
+    let version = if flavor == ServerFlavor::MariaDb {
+        trimmed.strip_prefix("5.5.5-").unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let (start, _) = version.char_indices().find(|(_, ch)| ch.is_ascii_digit())?;
+    let version = version.get(start..)?;
+    let mut parts = version.split(|ch: char| !ch.is_ascii_digit());
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts
+        .next()
+        .filter(|part| !part.is_empty())?
+        .parse::<u32>()
+        .ok()?;
+    let patch = parts
+        .next()
+        .filter(|part| !part.is_empty())
+        .and_then(|part| part.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some(ServerVersion {
+        flavor,
+        major,
+        minor,
+        patch,
+    })
+}
+
+fn validate_server_version(raw: &str) -> Result<ServerVersion> {
+    let parsed = parse_server_version(raw)
+        .with_context(|| format!("unable to determine database server version from `{raw}`"))?;
+    match parsed.flavor {
+        ServerFlavor::MariaDb if parsed.tuple() < MIN_MARIADB_VERSION => {
+            anyhow::bail!(
+                "unsupported MariaDB server version `{raw}`: MariaDB {}.{}.{}+ is required",
+                MIN_MARIADB_VERSION.0,
+                MIN_MARIADB_VERSION.1,
+                MIN_MARIADB_VERSION.2
+            );
+        }
+        ServerFlavor::MySql if parsed.tuple() < MIN_MYSQL_VERSION => {
+            anyhow::bail!(
+                "unsupported MySQL server version `{raw}`: MySQL {}.{}.{}+ is required \
+                 (MySQL 8.4 LTS is supported; MySQL 5.7 and older 8.0 releases are not)",
+                MIN_MYSQL_VERSION.0,
+                MIN_MYSQL_VERSION.1,
+                MIN_MYSQL_VERSION.2
+            );
+        }
+        _ => Ok(parsed),
+    }
+}
 
 fn url_query_value<'a>(url: &'a str, key: &str) -> Option<&'a str> {
     let query = url.split_once('?')?.1;
@@ -122,6 +235,7 @@ fn check_binary_column_collations(
     collations: &HashMap<String, Option<String>>,
     columns: &[&str],
     qualified_table: &str,
+    label: &str,
 ) -> Result<()> {
     for column in columns {
         let collation = collations.get(*column).and_then(Option::as_deref);
@@ -129,6 +243,7 @@ fn check_binary_column_collations(
             let found = collation.unwrap_or("none");
             return Err(incompatible_schema_error(
                 qualified_table,
+                label,
                 &format!("column `{column}` must use utf8mb4_0900_bin, found {found}"),
             ));
         }
@@ -136,17 +251,45 @@ fn check_binary_column_collations(
     Ok(())
 }
 
+fn check_content_collation(
+    collations: &HashMap<String, Option<String>>,
+    qualified_table: &str,
+    label: &str,
+) -> Result<()> {
+    let collation = collations.get("content").and_then(Option::as_deref);
+    if !collation.is_some_and(|value| value.eq_ignore_ascii_case("utf8mb4_unicode_ci")) {
+        let found = collation.unwrap_or("none");
+        return Err(incompatible_schema_error(
+            qualified_table,
+            label,
+            &format!("column `content` must use utf8mb4_unicode_ci, found {found}"),
+        ));
+    }
+    Ok(())
+}
+
 fn check_datetime_columns(
     data_types: &HashMap<String, String>,
+    column_types: &HashMap<String, String>,
     columns: &[&str],
     qualified_table: &str,
+    label: &str,
 ) -> Result<()> {
     for column in columns {
         let data_type = data_types.get(*column).map(String::as_str).unwrap_or("");
-        if !data_type.eq_ignore_ascii_case("datetime") {
+        let column_type = column_types.get(*column).map(String::as_str).unwrap_or("");
+        if !data_type.eq_ignore_ascii_case("datetime")
+            || !column_type.eq_ignore_ascii_case("datetime(6)")
+        {
+            let found = if column_type.is_empty() {
+                data_type
+            } else {
+                column_type
+            };
             return Err(incompatible_schema_error(
                 qualified_table,
-                &format!("column `{column}` must be DATETIME, found {data_type}"),
+                label,
+                &format!("column `{column}` must be DATETIME(6), found {found}"),
             ));
         }
     }
@@ -173,6 +316,7 @@ fn check_memory_schema(
     existing: &HashSet<String>,
     unique_indexes: &[UniqueIndex],
     qualified_table: &str,
+    label: &str,
 ) -> Result<()> {
     let missing: Vec<&str> = MEMORY_SCHEMA_COLUMNS
         .iter()
@@ -182,7 +326,21 @@ fn check_memory_schema(
     if !missing.is_empty() {
         return Err(incompatible_schema_error(
             qualified_table,
+            label,
             &format!("missing columns: {}", missing.join(", ")),
+        ));
+    }
+    let mut unexpected: Vec<&str> = existing
+        .iter()
+        .map(String::as_str)
+        .filter(|column| !MEMORY_SCHEMA_COLUMNS.contains(column))
+        .collect();
+    unexpected.sort_unstable();
+    if !unexpected.is_empty() {
+        return Err(incompatible_schema_error(
+            qualified_table,
+            label,
+            &format!("unexpected columns: {}", unexpected.join(", ")),
         ));
     }
 
@@ -192,6 +350,7 @@ fn check_memory_schema(
     if !has_primary {
         return Err(incompatible_schema_error(
             qualified_table,
+            label,
             "the primary key on `id` is missing or uses prefix columns",
         ));
     }
@@ -207,6 +366,7 @@ fn check_memory_schema(
         {
             return Err(incompatible_schema_error(
                 qualified_table,
+                label,
                 "the unique index on (agent_id, `key`) must use full columns",
             ));
         }
@@ -216,11 +376,13 @@ fn check_memory_schema(
         {
             return Err(incompatible_schema_error(
                 qualified_table,
+                label,
                 "the old unique index on `key` is still present",
             ));
         }
         return Err(incompatible_schema_error(
             qualified_table,
+            label,
             "the unique index on (agent_id, `key`) is missing",
         ));
     }
@@ -233,11 +395,13 @@ fn check_memory_schema(
         if columns_are(extra, &["key"]) {
             return Err(incompatible_schema_error(
                 qualified_table,
+                label,
                 "the old unique index on `key` is still present",
             ));
         }
         return Err(incompatible_schema_error(
             qualified_table,
+            label,
             &format!(
                 "unexpected unique index `{}` on ({})",
                 extra.name,
@@ -249,13 +413,18 @@ fn check_memory_schema(
     Ok(())
 }
 
-fn check_agents_schema(unique_indexes: &[UniqueIndex], qualified_agents: &str) -> Result<()> {
+fn check_agents_schema(
+    unique_indexes: &[UniqueIndex],
+    qualified_agents: &str,
+    label: &str,
+) -> Result<()> {
     let has_primary = unique_indexes
         .iter()
         .any(|index| index.name == "primary" && index.full_columns && columns_are(index, &["id"]));
     if !has_primary {
         return Err(incompatible_schema_error(
             qualified_agents,
+            label,
             "the primary key on `id` is missing or uses prefix columns",
         ));
     }
@@ -270,11 +439,13 @@ fn check_agents_schema(unique_indexes: &[UniqueIndex], qualified_agents: &str) -
         {
             return Err(incompatible_schema_error(
                 qualified_agents,
+                label,
                 "the unique index on `alias` must use full columns",
             ));
         }
         return Err(incompatible_schema_error(
             qualified_agents,
+            label,
             "the unique index on `alias` is missing",
         ));
     }
@@ -286,6 +457,7 @@ fn check_agents_schema(unique_indexes: &[UniqueIndex], qualified_agents: &str) -
     }) {
         return Err(incompatible_schema_error(
             qualified_agents,
+            label,
             &format!(
                 "unexpected unique index `{}` on ({})",
                 extra.name,
@@ -297,9 +469,9 @@ fn check_agents_schema(unique_indexes: &[UniqueIndex], qualified_agents: &str) -
     Ok(())
 }
 
-fn incompatible_schema_error(qualified_table: &str, detail: &str) -> anyhow::Error {
+fn incompatible_schema_error(qualified_table: &str, label: &str, detail: &str) -> anyhow::Error {
     anyhow::Error::msg(format!(
-        "legacy or incompatible MariaDB memory table {qualified_table}: {detail}. \
+        "legacy or incompatible {label} memory table {qualified_table}: {detail}. \
          Automatic upgrades are disabled; create a new table or storage alias, \
          or migrate the existing rows manually"
     ))
@@ -311,6 +483,7 @@ fn incompatible_schema_error(qualified_table: &str, detail: &str) -> anyhow::Err
 /// quoted because they cannot be bound as values.
 pub struct MariadbMemory {
     alias: String,
+    flavor: SqlFlavor,
     pool: Pool,
     qualified_table: String,
     qualified_agents: String,
@@ -325,10 +498,31 @@ impl MariadbMemory {
         connect_timeout_secs: Option<u64>,
         tls: bool,
     ) -> Result<Self> {
+        Self::new_with_flavor(
+            alias,
+            db_url,
+            schema,
+            table,
+            connect_timeout_secs,
+            tls,
+            SqlFlavor::MariaDb,
+        )
+    }
+
+    pub fn new_with_flavor(
+        alias: &str,
+        db_url: &str,
+        schema: &str,
+        table: &str,
+        connect_timeout_secs: Option<u64>,
+        tls: bool,
+        flavor: SqlFlavor,
+    ) -> Result<Self> {
+        let label = flavor.label();
         validate_identifier(table, "storage table")?;
         if table.eq_ignore_ascii_case(AGENTS_TABLE) {
             anyhow::bail!(
-                "storage table name `{table}` is reserved for MariaDB agent identities; \
+                "storage table name `{table}` is reserved for {label} agent identities; \
                  choose another table name"
             );
         }
@@ -356,10 +550,12 @@ impl MariadbMemory {
             table,
             &qualified_table,
             &qualified_agents,
+            flavor,
         )?;
 
         Ok(Self {
             alias: alias.to_string(),
+            flavor,
             pool,
             qualified_table,
             qualified_agents,
@@ -374,7 +570,9 @@ impl MariadbMemory {
         table: &str,
         qualified_table: &str,
         qualified_agents: &str,
+        flavor: SqlFlavor,
     ) -> Result<Pool> {
+        let label = flavor.label();
         let db_url = db_url.to_string();
         let schema = schema.map(str::to_string);
         let table = table.to_string();
@@ -385,12 +583,13 @@ impl MariadbMemory {
         // plain OS thread so constructing the backend from inside a Tokio
         // runtime cannot block a worker or deadlock on the runtime.
         let init_handle = std::thread::Builder::new()
-            .name("mariadb-memory-init".to_string())
+            .name("sql-memory-init".to_string())
             .spawn(move || -> Result<Pool> {
                 if tls {
                     reject_tls_url_options(&db_url)?;
                 }
-                let opts = Opts::from_url(&db_url).context("invalid MariaDB connection URL")?;
+                let opts = Opts::from_url(&db_url)
+                    .with_context(|| format!("invalid {label} connection URL"))?;
                 if tls {
                     reject_tls_parsed_options(&opts)?;
                 }
@@ -407,30 +606,38 @@ impl MariadbMemory {
                         .ssl_opts(Some(SslOpts::default()));
                 }
 
-                let pool = Pool::new(builder).context("failed to create MariaDB pool")?;
+                let pool =
+                    Pool::new(builder).with_context(|| format!("failed to create {label} pool"))?;
                 let mut conn = pool
                     .get_conn()
-                    .context("failed to connect to MariaDB memory backend")?;
+                    .with_context(|| format!("failed to connect to {label} memory backend"))?;
+                let server_version: Option<String> = conn
+                    .query_first("SELECT VERSION()")
+                    .with_context(|| format!("failed to query {label} server version"))?;
+                let server_version = server_version
+                    .with_context(|| format!("{label} server returned no version string"))?;
+                validate_server_version(&server_version)?;
                 Self::init_schema(
                     &mut conn,
                     schema.as_deref(),
                     &table,
                     &qualified_table,
                     &qualified_agents,
+                    label,
                 )?;
                 drop(conn);
                 Ok(pool)
             })
-            .context("failed to spawn MariaDB initializer thread")?;
+            .with_context(|| format!("failed to spawn {label} initializer thread"))?;
 
         init_handle.join().map_err(|_| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                     .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                "MariaDB initializer thread panicked"
+                "SQL memory initializer thread panicked"
             );
-            anyhow::Error::msg("MariaDB initializer thread panicked")
+            anyhow::Error::msg("SQL memory initializer thread panicked")
         })?
     }
 
@@ -440,6 +647,7 @@ impl MariadbMemory {
         table: &str,
         qualified_table: &str,
         qualified_agents: &str,
+        label: &str,
     ) -> Result<()> {
         if let Some(schema_name) = schema {
             let create_schema = format!(
@@ -451,10 +659,10 @@ impl MariadbMemory {
 
         let table_existed = Self::table_exists(conn, schema, table)?;
         if table_existed {
-            Self::validate_existing_memory_schema(conn, schema, table, qualified_table)?;
+            Self::validate_existing_memory_schema(conn, schema, table, qualified_table, label)?;
         }
         if Self::table_exists(conn, schema, AGENTS_TABLE)? {
-            Self::validate_existing_agents_schema(conn, schema, qualified_agents)?;
+            Self::validate_existing_agents_schema(conn, schema, qualified_agents, label)?;
         }
 
         conn.query_drop(format!(
@@ -503,11 +711,12 @@ impl MariadbMemory {
         conn.exec_drop(
             format!(
                 "INSERT INTO {qualified_agents} (id, alias, created_at) \
-                 VALUES (:id, 'default', :created_at) \
-                 ON DUPLICATE KEY UPDATE alias = VALUES(alias)"
+                 VALUES (:id, :alias, :created_at) \
+                 ON DUPLICATE KEY UPDATE alias = :alias"
             ),
             params! {
                 "id" => Uuid::new_v4().to_string(),
+                "alias" => "default",
                 "created_at" => now,
             },
         )?;
@@ -565,65 +774,96 @@ impl MariadbMemory {
         schema: Option<&str>,
         table: &str,
         qualified_table: &str,
+        label: &str,
     ) -> Result<()> {
-        let columns: Vec<(String, Option<String>, String)> = conn.exec(
-            "SELECT column_name, collation_name, data_type FROM information_schema.columns \
+        let columns: Vec<(String, Option<String>, String, String)> = conn.exec(
+            "SELECT column_name, collation_name, data_type, column_type \
+             FROM information_schema.columns \
              WHERE table_schema = COALESCE(?, DATABASE()) AND table_name = ?",
             (schema, table),
         )?;
         let existing: HashSet<String> = columns
             .iter()
-            .map(|(name, _, _)| name.to_ascii_lowercase())
+            .map(|(name, _, _, _)| name.to_ascii_lowercase())
             .collect();
         let collations: HashMap<String, Option<String>> = columns
             .iter()
-            .map(|(name, collation, _)| (name.to_ascii_lowercase(), collation.clone()))
+            .map(|(name, collation, _, _)| (name.to_ascii_lowercase(), collation.clone()))
             .collect();
         let data_types: HashMap<String, String> = columns
+            .iter()
+            .map(|(name, _, data_type, _)| (name.to_ascii_lowercase(), data_type.clone()))
+            .collect();
+        let column_types: HashMap<String, String> = columns
             .into_iter()
-            .map(|(name, _, data_type)| (name.to_ascii_lowercase(), data_type))
+            .map(|(name, _, _, column_type)| (name.to_ascii_lowercase(), column_type))
             .collect();
 
         let unique = Self::unique_indexes(conn, schema, table)?;
-        check_memory_schema(&existing, &unique, qualified_table)?;
-        check_binary_column_collations(&collations, BINARY_COLLATION_COLUMNS, qualified_table)?;
-        check_datetime_columns(&data_types, TIMESTAMP_COLUMNS, qualified_table)
+        check_memory_schema(&existing, &unique, qualified_table, label)?;
+        check_binary_column_collations(
+            &collations,
+            BINARY_COLLATION_COLUMNS,
+            qualified_table,
+            label,
+        )?;
+        check_content_collation(&collations, qualified_table, label)?;
+        check_datetime_columns(
+            &data_types,
+            &column_types,
+            TIMESTAMP_COLUMNS,
+            qualified_table,
+            label,
+        )
     }
 
     fn validate_existing_agents_schema(
         conn: &mut mysql::PooledConn,
         schema: Option<&str>,
         qualified_agents: &str,
+        label: &str,
     ) -> Result<()> {
-        let columns: Vec<(String, Option<String>, String)> = conn.exec(
-            "SELECT column_name, collation_name, data_type FROM information_schema.columns \
+        let columns: Vec<(String, Option<String>, String, String)> = conn.exec(
+            "SELECT column_name, collation_name, data_type, column_type \
+             FROM information_schema.columns \
              WHERE table_schema = COALESCE(?, DATABASE()) AND table_name = ?",
             (schema, AGENTS_TABLE),
         )?;
         let existing: HashSet<String> = columns
             .iter()
-            .map(|(name, _, _)| name.to_ascii_lowercase())
+            .map(|(name, _, _, _)| name.to_ascii_lowercase())
             .collect();
         for required in ["id", "alias", "created_at"] {
             if !existing.contains(required) {
                 return Err(incompatible_schema_error(
                     qualified_agents,
+                    label,
                     &format!("missing column: {required}"),
                 ));
             }
         }
         let collations: HashMap<String, Option<String>> = columns
             .iter()
-            .map(|(name, collation, _)| (name.to_ascii_lowercase(), collation.clone()))
+            .map(|(name, collation, _, _)| (name.to_ascii_lowercase(), collation.clone()))
             .collect();
         let data_types: HashMap<String, String> = columns
-            .into_iter()
-            .map(|(name, _, data_type)| (name.to_ascii_lowercase(), data_type))
+            .iter()
+            .map(|(name, _, data_type, _)| (name.to_ascii_lowercase(), data_type.clone()))
             .collect();
-        check_binary_column_collations(&collations, &["id", "alias"], qualified_agents)?;
-        check_datetime_columns(&data_types, &["created_at"], qualified_agents)?;
+        let column_types: HashMap<String, String> = columns
+            .into_iter()
+            .map(|(name, _, _, column_type)| (name.to_ascii_lowercase(), column_type))
+            .collect();
+        check_binary_column_collations(&collations, &["id", "alias"], qualified_agents, label)?;
+        check_datetime_columns(
+            &data_types,
+            &column_types,
+            &["created_at"],
+            qualified_agents,
+            label,
+        )?;
         let unique = Self::unique_indexes(conn, schema, AGENTS_TABLE)?;
-        check_agents_schema(&unique, qualified_agents)
+        check_agents_schema(&unique, qualified_agents, label)
     }
 
     fn category_to_str(category: &MemoryCategory) -> String {
@@ -839,7 +1079,7 @@ fn quote_identifier(value: &str) -> String {
 #[async_trait]
 impl Memory for MariadbMemory {
     fn name(&self) -> &str {
-        "mariadb"
+        self.flavor.backend_name()
     }
 
     async fn store(
@@ -1182,7 +1422,7 @@ impl Memory for MariadbMemory {
         let content = content.to_string();
         let category = Self::category_to_str(&category);
         let session_id = session_id.map(str::to_string);
-        let namespace = namespace.map(str::to_string);
+        let namespace = namespace.unwrap_or("default").to_string();
         let agent_id = agent_id.map(str::to_string);
 
         tokio::task::spawn_blocking(move || -> Result<()> {
@@ -1202,14 +1442,14 @@ impl Memory for MariadbMemory {
                      agent_id, namespace, importance) \
                  VALUES \
                     (:id, :key, :content, :category, :created_at, :updated_at, :session_id, \
-                     :agent_id, COALESCE(:namespace, 'default'), :importance) \
+                     :agent_id, :namespace, :importance) \
                  ON DUPLICATE KEY UPDATE \
-                    content = VALUES(content), \
-                    category = VALUES(category), \
-                    updated_at = VALUES(updated_at), \
-                    session_id = VALUES(session_id), \
-                    namespace = VALUES(namespace), \
-                    importance = VALUES(importance)"
+                    content = :content, \
+                    category = :category, \
+                    updated_at = :updated_at, \
+                    session_id = :session_id, \
+                    namespace = :namespace, \
+                    importance = :importance"
             );
             conn.exec_drop(
                 sql,
@@ -1259,7 +1499,7 @@ impl Memory for MariadbMemory {
                 format!(
                     "INSERT INTO {qualified_agents} (id, alias, created_at) \
                      VALUES (:id, :alias, :created_at) \
-                     ON DUPLICATE KEY UPDATE alias = VALUES(alias)"
+                     ON DUPLICATE KEY UPDATE alias = :alias"
                 ),
                 params! {
                     "id" => Uuid::new_v4().to_string(),
@@ -1292,6 +1532,20 @@ mod tests {
     use super::*;
     use crate::traits::StoreOptions;
     use chrono::{Duration, FixedOffset, SecondsFormat};
+
+    fn test_db_url() -> String {
+        #[cfg(feature = "memory-mysql")]
+        if std::env::var_os("ZEROCLAW_TEST_MYSQL_URL").is_some() {
+            return std::env::var("ZEROCLAW_TEST_MYSQL_URL").unwrap_or_default();
+        }
+        let env_name = if cfg!(feature = "memory-mariadb") {
+            "ZEROCLAW_TEST_MARIADB_URL"
+        } else {
+            "ZEROCLAW_TEST_MYSQL_URL"
+        };
+        std::env::var(env_name)
+            .unwrap_or_else(|_| panic!("set {env_name} to run ignored SQL memory tests"))
+    }
 
     #[test]
     fn valid_identifiers_pass_validation() {
@@ -1366,7 +1620,8 @@ mod tests {
             check_binary_column_collations(
                 &collations,
                 BINARY_COLLATION_COLUMNS,
-                "`db`.`memories`"
+                "`db`.`memories`",
+                "MariaDB",
             )
             .is_ok()
         );
@@ -1376,6 +1631,7 @@ mod tests {
             &collations,
             BINARY_COLLATION_COLUMNS,
             "`db`.`memories`",
+            "MariaDB",
         )
         .expect_err("unicode_ci must be rejected");
         let message = error.to_string();
@@ -1387,6 +1643,7 @@ mod tests {
             &collations,
             BINARY_COLLATION_COLUMNS,
             "`db`.`memories`",
+            "MariaDB",
         )
         .expect_err("the PAD SPACE utf8mb4_bin collation must be rejected");
         assert!(error.to_string().contains("utf8mb4_0900_bin"), "{error}");
@@ -1398,14 +1655,75 @@ mod tests {
             ("created_at".to_string(), "datetime".to_string()),
             ("updated_at".to_string(), "datetime".to_string()),
         ]);
-        assert!(check_datetime_columns(&types, TIMESTAMP_COLUMNS, "`db`.`memories`").is_ok());
+        let mut column_types = HashMap::from([
+            ("created_at".to_string(), "datetime(6)".to_string()),
+            ("updated_at".to_string(), "datetime(6)".to_string()),
+        ]);
+        assert!(
+            check_datetime_columns(
+                &types,
+                &column_types,
+                TIMESTAMP_COLUMNS,
+                "`db`.`memories`",
+                "MariaDB"
+            )
+            .is_ok()
+        );
 
         types.insert("updated_at".to_string(), "varchar".to_string());
-        let error = check_datetime_columns(&types, TIMESTAMP_COLUMNS, "`db`.`memories`")
-            .expect_err("VARCHAR timestamps must be rejected");
+        column_types.insert("updated_at".to_string(), "varchar(40)".to_string());
+        let error = check_datetime_columns(
+            &types,
+            &column_types,
+            TIMESTAMP_COLUMNS,
+            "`db`.`memories`",
+            "MariaDB",
+        )
+        .expect_err("VARCHAR timestamps must be rejected");
         let message = error.to_string();
         assert!(message.contains("`updated_at`"), "{message}");
         assert!(message.contains("DATETIME"), "{message}");
+
+        types.insert("updated_at".to_string(), "datetime".to_string());
+        column_types.insert("updated_at".to_string(), "datetime".to_string());
+        let error = check_datetime_columns(
+            &types,
+            &column_types,
+            TIMESTAMP_COLUMNS,
+            "`db`.`memories`",
+            "MariaDB",
+        )
+        .expect_err("DATETIME without microseconds must be rejected");
+        assert!(error.to_string().contains("DATETIME(6)"), "{error}");
+    }
+
+    #[test]
+    fn parses_mysql_and_mariadb_server_versions() {
+        assert_eq!(
+            parse_server_version("8.4.3"),
+            Some(ServerVersion {
+                flavor: ServerFlavor::MySql,
+                major: 8,
+                minor: 4,
+                patch: 3,
+            })
+        );
+        assert!(validate_server_version("8.4.3").is_ok());
+        assert!(validate_server_version("8.0.17").is_ok());
+        let error = validate_server_version("8.0.16")
+            .expect_err("MySQL 8.0.16 is below the supported floor");
+        assert!(error.to_string().contains("8.0.17"), "{error}");
+        let error = validate_server_version("5.7.44").expect_err("MySQL 5.7 is not supported");
+        assert!(error.to_string().contains("unsupported MySQL"), "{error}");
+
+        let mariadb = parse_server_version("11.8.2-MariaDB-ubu2404").unwrap();
+        assert_eq!(mariadb.flavor, ServerFlavor::MariaDb);
+        assert_eq!(mariadb.tuple(), (11, 8, 2));
+        assert!(validate_server_version("11.8.2-MariaDB-ubu2404").is_ok());
+        assert!(validate_server_version("5.5.5-11.4.5-MariaDB").is_ok());
+        let error = validate_server_version("10.11.6-MariaDB")
+            .expect_err("MariaDB below 11.4.5 is rejected");
+        assert!(error.to_string().contains("unsupported MariaDB"), "{error}");
     }
 
     #[test]
@@ -1499,7 +1817,8 @@ mod tests {
             check_memory_schema(
                 &fresh_memory_columns(),
                 &fresh_unique_indexes(),
-                "`db`.`memories`"
+                "`db`.`memories`",
+                "MariaDB"
             )
             .is_ok()
         );
@@ -1509,8 +1828,13 @@ mod tests {
     fn legacy_memory_schema_is_rejected() {
         let mut columns = fresh_memory_columns();
         columns.remove("agent_id");
-        let error = check_memory_schema(&columns, &fresh_unique_indexes(), "`db`.`memories`")
-            .expect_err("missing agent_id must be rejected");
+        let error = check_memory_schema(
+            &columns,
+            &fresh_unique_indexes(),
+            "`db`.`memories`",
+            "MariaDB",
+        )
+        .expect_err("missing agent_id must be rejected");
         let message = error.to_string();
         assert!(message.contains("legacy"), "{message}");
         assert!(message.contains("migrate"), "{message}");
@@ -1521,8 +1845,13 @@ mod tests {
     fn old_global_key_index_is_rejected() {
         let mut indexes = fresh_unique_indexes();
         indexes.push(unique_index("key", &["key"], true));
-        let error = check_memory_schema(&fresh_memory_columns(), &indexes, "`db`.`memories`")
-            .expect_err("the old unique key index must be rejected");
+        let error = check_memory_schema(
+            &fresh_memory_columns(),
+            &indexes,
+            "`db`.`memories`",
+            "MariaDB",
+        )
+        .expect_err("the old unique key index must be rejected");
         assert!(error.to_string().contains("old unique index"), "{error}");
     }
 
@@ -1534,8 +1863,13 @@ mod tests {
             &["namespace", "key"],
             true,
         ));
-        let error = check_memory_schema(&fresh_memory_columns(), &indexes, "`db`.`memories`")
-            .expect_err("an extra unique index must be rejected");
+        let error = check_memory_schema(
+            &fresh_memory_columns(),
+            &indexes,
+            "`db`.`memories`",
+            "MariaDB",
+        )
+        .expect_err("an extra unique index must be rejected");
         assert!(
             error.to_string().contains("unexpected unique index"),
             "{error}"
@@ -1548,8 +1882,13 @@ mod tests {
             unique_index("primary", &["id"], true),
             unique_index("uq_memories_agent_key", &["agent_id", "key"], false),
         ];
-        let error = check_memory_schema(&fresh_memory_columns(), &indexes, "`db`.`memories`")
-            .expect_err("a prefix composite index must be rejected");
+        let error = check_memory_schema(
+            &fresh_memory_columns(),
+            &indexes,
+            "`db`.`memories`",
+            "MariaDB",
+        )
+        .expect_err("a prefix composite index must be rejected");
         assert!(error.to_string().contains("full columns"), "{error}");
     }
 
@@ -1561,8 +1900,13 @@ mod tests {
             &["agent_id", "key"],
             false,
         ));
-        let error = check_memory_schema(&fresh_memory_columns(), &indexes, "`db`.`memories`")
-            .expect_err("an extra prefix unique index must be rejected");
+        let error = check_memory_schema(
+            &fresh_memory_columns(),
+            &indexes,
+            "`db`.`memories`",
+            "MariaDB",
+        )
+        .expect_err("an extra prefix unique index must be rejected");
         assert!(
             error
                 .to_string()
@@ -1574,8 +1918,13 @@ mod tests {
     #[test]
     fn missing_composite_index_is_rejected() {
         let indexes = vec![unique_index("primary", &["id"], true)];
-        let error = check_memory_schema(&fresh_memory_columns(), &indexes, "`db`.`memories`")
-            .expect_err("the composite unique index must be required");
+        let error = check_memory_schema(
+            &fresh_memory_columns(),
+            &indexes,
+            "`db`.`memories`",
+            "MariaDB",
+        )
+        .expect_err("the composite unique index must be required");
         assert!(error.to_string().contains("(agent_id"), "{error}");
     }
 
@@ -1585,10 +1934,10 @@ mod tests {
             unique_index("primary", &["id"], true),
             unique_index("uq_agents_alias", &["alias"], true),
         ];
-        assert!(check_agents_schema(&fresh, "`db`.`agents`").is_ok());
+        assert!(check_agents_schema(&fresh, "`db`.`agents`", "MariaDB").is_ok());
 
         let no_alias = vec![unique_index("primary", &["id"], true)];
-        let error = check_agents_schema(&no_alias, "`db`.`agents`")
+        let error = check_agents_schema(&no_alias, "`db`.`agents`", "MariaDB")
             .expect_err("missing unique alias index must be rejected");
         assert!(
             error.to_string().contains("unique index on `alias`"),
@@ -1599,13 +1948,13 @@ mod tests {
             unique_index("primary", &["id"], true),
             unique_index("uq_agents_alias", &["alias"], false),
         ];
-        let error = check_agents_schema(&prefix_alias, "`db`.`agents`")
+        let error = check_agents_schema(&prefix_alias, "`db`.`agents`", "MariaDB")
             .expect_err("prefix alias index must be rejected");
         assert!(error.to_string().contains("full columns"), "{error}");
 
         let mut extra_prefix_alias = fresh.clone();
         extra_prefix_alias.push(unique_index("uq_agents_alias_prefix", &["alias"], false));
-        let error = check_agents_schema(&extra_prefix_alias, "`db`.`agents`")
+        let error = check_agents_schema(&extra_prefix_alias, "`db`.`agents`", "MariaDB")
             .expect_err("extra prefix alias index must be rejected");
         assert!(
             error.to_string().contains("unexpected unique index"),
@@ -1665,8 +2014,7 @@ mod tests {
     #[test]
     #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
     fn mariadb_backend_round_trip_uses_isolated_database() {
-        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
-            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let db_url = test_db_url();
         let schema = format!("zc_mem_test_{}", Uuid::new_v4().simple());
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1693,6 +2041,27 @@ mod tests {
             assert_eq!(stored.namespace, "default");
             assert_eq!(memory.count().await.unwrap(), 1);
             assert!(memory.health_check().await);
+
+            let original = memory.get("ci_key").await.unwrap().unwrap();
+            memory
+                .store_with_metadata(
+                    "ci_key",
+                    "MariaDB CI value updated",
+                    MemoryCategory::Daily,
+                    Some("ci_session_2"),
+                    Some("team_a"),
+                    Some(0.8),
+                )
+                .await
+                .unwrap();
+            let updated = memory.get("ci_key").await.unwrap().unwrap();
+            assert_eq!(updated.content, "MariaDB CI value updated");
+            assert_eq!(updated.category, MemoryCategory::Daily);
+            assert_eq!(updated.session_id.as_deref(), Some("ci_session_2"));
+            assert_eq!(updated.namespace, "team_a");
+            assert_eq!(updated.importance, Some(0.8));
+            assert_eq!(updated.timestamp, original.timestamp);
+            assert_eq!(memory.count().await.unwrap(), 1);
 
             let reopened = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
                 .expect("fresh schema should validate on reopen");
@@ -1737,7 +2106,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(core.iter().any(|entry| entry.key == "ci_key"));
-            let session_rows = memory.list(None, Some("ci_session")).await.unwrap();
+            let session_rows = memory.list(None, Some("ci_session_2")).await.unwrap();
             assert_eq!(session_rows.len(), 1);
 
             // Key matches outrank content matches.
@@ -1997,8 +2366,7 @@ mod tests {
     #[test]
     #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
     fn legacy_memory_table_is_rejected_without_changes() {
-        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
-            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let db_url = test_db_url();
         let password = Opts::from_url(&db_url)
             .ok()
             .and_then(|opts| opts.get_pass().map(str::to_owned));
@@ -2070,8 +2438,7 @@ mod tests {
     #[test]
     #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
     fn mariadb_exact_equality_and_like_escaping() {
-        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
-            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let db_url = test_db_url();
         let schema = format!("zc_mem_exact_{}", Uuid::new_v4().simple());
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -2260,8 +2627,7 @@ mod tests {
     #[test]
     #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
     fn mariadb_existing_index_validation_rejects_bad_indexes() {
-        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
-            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let db_url = test_db_url();
         let schema = format!("zc_mem_indexes_{}", Uuid::new_v4().simple());
 
         let memory = MariadbMemory::new("ci", &db_url, &schema, "memories", Some(5), false)
@@ -2351,8 +2717,7 @@ mod tests {
     #[test]
     #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
     fn mariadb_rename_refuses_existing_alias_in_shared_agents() {
-        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
-            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let db_url = test_db_url();
         let schema = format!("zc_mem_rename_{}", Uuid::new_v4().simple());
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -2425,8 +2790,7 @@ mod tests {
     #[test]
     #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
     fn mariadb_unscoped_store_requires_default_agent() {
-        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
-            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let db_url = test_db_url();
         let schema = format!("zc_mem_default_{}", Uuid::new_v4().simple());
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -2474,8 +2838,7 @@ mod tests {
     #[test]
     #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
     fn mariadb_recall_time_bounds_compare_instants() {
-        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
-            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let db_url = test_db_url();
         let schema = format!("zc_mem_time_{}", Uuid::new_v4().simple());
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -2544,8 +2907,7 @@ mod tests {
     #[test]
     #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
     fn mariadb_fresh_schema_acceptance() {
-        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
-            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let db_url = test_db_url();
         let schema = format!("zc_mem_schema_{}", Uuid::new_v4().simple());
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -2662,8 +3024,7 @@ mod tests {
     #[test]
     #[ignore = "requires ZEROCLAW_TEST_MARIADB_URL"]
     fn mariadb_text_timestamp_schema_is_rejected() {
-        let db_url = std::env::var("ZEROCLAW_TEST_MARIADB_URL")
-            .expect("set ZEROCLAW_TEST_MARIADB_URL to run ignored MariaDB tests");
+        let db_url = test_db_url();
         let schema = format!("zc_mem_text_time_{}", Uuid::new_v4().simple());
 
         let opts = Opts::from_url(&db_url).expect("test URL should parse");

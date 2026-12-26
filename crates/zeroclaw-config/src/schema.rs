@@ -6543,12 +6543,25 @@ impl Config {
                 .get(alias)
                 .map(ActiveStorage::Postgres)
                 .unwrap_or(ActiveStorage::None),
-            "mariadb" | "mysql" => self
+            "mariadb" => self
                 .storage
                 .mariadb
                 .get(alias)
                 .map(ActiveStorage::Mariadb)
                 .unwrap_or(ActiveStorage::None),
+            "mysql" => {
+                if let Some(mysql) = self.storage.mysql.get(alias) {
+                    ActiveStorage::Mysql(mysql)
+                } else if let Some(legacy) = self.storage.mariadb.get(alias) {
+                    // Legacy configs used `mysql.<alias>` with
+                    // `[storage.mariadb.<alias>]`; keep resolving it while
+                    // `[storage.mysql.<alias>]` is absent. `collect_warnings`
+                    // reports the deprecation.
+                    ActiveStorage::Mariadb(legacy)
+                } else {
+                    ActiveStorage::None
+                }
+            }
             "qdrant" => self
                 .storage
                 .qdrant
@@ -6578,8 +6591,10 @@ pub enum ActiveStorage<'a> {
     Sqlite(&'a SqliteStorageConfig),
     /// PostgreSQL storage instance.
     Postgres(&'a PostgresStorageConfig),
-    /// MariaDB/MySQL storage instance.
+    /// MariaDB storage instance.
     Mariadb(&'a MariadbStorageConfig),
+    /// MySQL storage instance (delegates to the shared SQL memory backend).
+    Mysql(&'a MariadbStorageConfig),
     /// Qdrant storage instance.
     Qdrant(&'a QdrantStorageConfig),
     /// Markdown directory storage instance.
@@ -6595,6 +6610,7 @@ impl ActiveStorage<'_> {
             ActiveStorage::Sqlite(_) => "sqlite",
             ActiveStorage::Postgres(_) => "postgres",
             ActiveStorage::Mariadb(_) => "mariadb",
+            ActiveStorage::Mysql(_) => "mysql",
             ActiveStorage::Qdrant(_) => "qdrant",
             ActiveStorage::Markdown(_) => "markdown",
         }
@@ -14639,7 +14655,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 /// config struct. `MemoryConfig.backend` carries a dotted reference (`"sqlite.default"`,
 /// `"postgres.work"`) that resolves to one of these entries via
 /// [`Config::resolve_active_storage`]. Supported kinds: SQLite (default),
-/// PostgreSQL, MariaDB/MySQL, Qdrant, and Markdown.
+/// PostgreSQL, MariaDB, MySQL, Qdrant, and Markdown.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "storage"]
@@ -14652,11 +14668,16 @@ pub struct StorageConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub postgres: HashMap<String, PostgresStorageConfig>,
-    /// MariaDB/MySQL storage instances (`[storage.mariadb.<alias>]`).
+    /// MariaDB storage instances (`[storage.mariadb.<alias>]`).
     /// Keyword recall only; embeddings/vector search are not stored.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub mariadb: HashMap<String, MariadbStorageConfig>,
+    /// MySQL storage instances (`[storage.mysql.<alias>]`).
+    /// Shares the SQL backend implementation with MariaDB; keyword recall only.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub mysql: HashMap<String, MariadbStorageConfig>,
     /// Qdrant storage instances (`[storage.qdrant.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -14721,14 +14742,16 @@ impl Default for PostgresStorageConfig {
     }
 }
 
-/// MariaDB/MySQL storage backend (`[storage.mariadb.<alias>]`).
+/// Shared MariaDB/MySQL storage backend configuration
+/// (`[storage.mariadb.<alias>]` or `[storage.mysql.<alias>]`).
 ///
 /// Mirrors the PostgreSQL connection fields. Persists memory rows without
 /// embeddings: CRUD plus case-insensitive substring recall. `[memory]
 /// embedding_*`, `search_mode`, and vector settings have no effect while this
-/// backend is active. Native MariaDB `VECTOR` support is not implemented.
-/// Requires MariaDB 11.4.5+ (CI tests 11.8) or MySQL 8.0.17+ for the NO PAD
-/// collation used by exact keys and scope identifiers; recall also uses
+/// backend is active. Native MariaDB `VECTOR` / MySQL vector search is not
+/// implemented. MariaDB 11.4.5+ (CI tests 11.8) and MySQL 8.4 LTS are
+/// supported; MySQL 8.0.17+ is best-effort and older MySQL is rejected. Exact
+/// keys use the NO PAD `utf8mb4_0900_bin` collation; recall uses
 /// `CAST(... AS DOUBLE)`.
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -14745,11 +14768,12 @@ pub struct MariadbStorageConfig {
     /// the PostgreSQL default `"public"` is treated as unset for
     /// MariaDB/MySQL compatibility.
     pub schema: String,
-    /// Table name for memory entries.
+    /// Table name for memory entries. `agents` is reserved case-insensitively
+    /// for the agent identity table.
     pub table: String,
     /// Optional connection timeout in seconds.
     pub connect_timeout_secs: Option<u64>,
-    /// Require TLS for the connection.
+    /// Require a verified TLS connection; downgrade URL options are rejected.
     pub tls: bool,
 }
 
@@ -28383,6 +28407,22 @@ impl Config {
         }
     }
 
+    /// Aliases for which `memory.backend = "mysql.<alias>"` falls back to
+    /// `[storage.mariadb.<alias>]` because no `[storage.mysql.<alias>]` entry
+    /// exists. Used by [`Self::collect_warnings`] to report the deprecated
+    /// config path.
+    fn mysql_legacy_fallback_aliases(&self) -> Vec<String> {
+        let backend = self.memory.backend.trim();
+        let (kind, alias) = backend.split_once('.').unwrap_or((backend, "default"));
+        if kind != "mysql"
+            || self.storage.mysql.contains_key(alias)
+            || !self.storage.mariadb.contains_key(alias)
+        {
+            return Vec::new();
+        }
+        vec![alias.to_string()]
+    }
+
     /// Collect non-fatal validation warnings — config that loads and
     /// validates successfully (`validate()` returns `Ok(())`) but will fail
     /// at runtime because of a logical inconsistency the schema cannot
@@ -28422,6 +28462,18 @@ impl Config {
         }
         for (alias, em) in &self.channels.email {
             warnings.extend(validate_email_smtp_semantics(alias, em));
+        }
+        for alias in self.mysql_legacy_fallback_aliases() {
+            warnings.push(crate::validation_warnings::ValidationWarning::new(
+                crate::validation_warnings::MEMORY_MYSQL_LEGACY_STORAGE_FALLBACK,
+                format!(
+                    "memory.backend = \"mysql.{alias}\" resolves to the legacy \
+                     [storage.mariadb.{alias}] entry because [storage.mysql.{alias}] is \
+                     missing; move the MySQL configuration to [storage.mysql.{alias}] and \
+                     build with `--features memory-mysql`."
+                ),
+                "memory.backend",
+            ));
         }
         for (alias, entry) in &self.providers.tts.openai {
             if entry
@@ -43061,6 +43113,7 @@ auto_save = true
         assert!(storage.sqlite.is_empty());
         assert!(storage.postgres.is_empty());
         assert!(storage.mariadb.is_empty());
+        assert!(storage.mysql.is_empty());
         assert!(storage.qdrant.is_empty());
         assert!(storage.markdown.is_empty());
     }
@@ -43126,24 +43179,114 @@ auto_save = true
     }
 
     #[test]
-    async fn resolve_active_storage_accepts_mariadb_and_mysql_names() {
+    async fn storage_mysql_defaults_and_roundtrip() {
+        let toml = r#"
+            [mysql.default]
+            dbURL = "mysql://user:pw@host:3306/zeroclaw"
+        "#;
+        let parsed: StorageConfig = toml::from_str(toml).unwrap();
+        let db = parsed.mysql.get("default").expect("alias present");
+        assert_eq!(
+            db.db_url.as_deref(),
+            Some("mysql://user:pw@host:3306/zeroclaw")
+        );
+        assert_eq!(db.table, "memories");
+        assert!(!db.tls);
+
+        let toml = r#"
+            [mysql.work]
+            db_url = "mysql://user:pw@host:3306/zeroclaw"
+            schema = "zeroclaw_mem"
+            table = "agent_memories"
+            connect_timeout_secs = 5
+            tls = true
+        "#;
+        let parsed: StorageConfig = toml::from_str(toml).unwrap();
+        let db = parsed.mysql.get("work").expect("alias present");
+        assert_eq!(db.schema, "zeroclaw_mem");
+        assert_eq!(db.table, "agent_memories");
+        assert_eq!(db.connect_timeout_secs, Some(5));
+        assert!(db.tls);
+    }
+
+    #[test]
+    async fn resolve_active_storage_routes_mariadb_and_mysql_to_their_maps() {
+        let mut config = Config::default();
+        config.storage.mariadb.insert(
+            "default".to_string(),
+            MariadbStorageConfig {
+                db_url: Some("mysql://mariadb".into()),
+                ..MariadbStorageConfig::default()
+            },
+        );
+
+        config.memory.backend = "mariadb.default".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mariadb(entry) if entry.db_url.as_deref() == Some("mysql://mariadb")
+        ));
+
+        // Legacy configs using `mysql.<alias>` with only
+        // `[storage.mariadb.<alias>]` keep resolving as a deprecated fallback.
+        config.memory.backend = "mysql.default".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mariadb(entry) if entry.db_url.as_deref() == Some("mysql://mariadb")
+        ));
+
+        config.storage.mysql.insert(
+            "default".to_string(),
+            MariadbStorageConfig {
+                db_url: Some("mysql://mysql".into()),
+                ..MariadbStorageConfig::default()
+            },
+        );
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mysql(entry) if entry.db_url.as_deref() == Some("mysql://mysql")
+        ));
+        // Canonical MariaDB never crosses into the MySQL map.
+        config.memory.backend = "mariadb.default".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::Mariadb(entry) if entry.db_url.as_deref() == Some("mysql://mariadb")
+        ));
+        // Unknown aliases stay unresolved.
+        config.memory.backend = "mysql.missing".into();
+        assert!(matches!(
+            config.resolve_active_storage(),
+            ActiveStorage::None
+        ));
+    }
+
+    #[test]
+    async fn collect_warnings_flags_legacy_mysql_storage_fallback() {
         let mut config = Config::default();
         config
             .storage
             .mariadb
             .insert("default".to_string(), MariadbStorageConfig::default());
-
-        config.memory.backend = "mariadb.default".into();
-        assert!(matches!(
-            config.resolve_active_storage(),
-            ActiveStorage::Mariadb(_)
-        ));
-
         config.memory.backend = "mysql.default".into();
-        assert!(matches!(
-            config.resolve_active_storage(),
-            ActiveStorage::Mariadb(_)
-        ));
+        let warnings = config.collect_warnings();
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.code == crate::validation_warnings::MEMORY_MYSQL_LEGACY_STORAGE_FALLBACK
+                    && warning.message.contains("[storage.mysql.default]")
+            }),
+            "{warnings:?}"
+        );
+
+        config
+            .storage
+            .mysql
+            .insert("default".to_string(), MariadbStorageConfig::default());
+        let warnings = config.collect_warnings();
+        assert!(
+            !warnings.iter().any(|warning| {
+                warning.code == crate::validation_warnings::MEMORY_MYSQL_LEGACY_STORAGE_FALLBACK
+            }),
+            "{warnings:?}"
+        );
     }
 
     #[test]
@@ -57722,28 +57865,41 @@ channel = "notion"
             "{written}"
         );
 
-        // The same aliases for a MariaDB store's `db_url`, under a keyed alias.
-        for alias in ["dbURL", "database_url", "databaseUrl"] {
-            let (written, reloaded) = edit_incrementally(
-                &format!("{current}\n[storage.mariadb.main]\n{alias} = \"mysql://keep\"\n"),
-                |config| {
-                    config.storage.mariadb.get_mut("main").unwrap().db_url =
-                        Some("mysql://edited".to_string());
-                    vec!["storage.mariadb.main.db_url"]
-                },
-            )
-            .await;
-            assert_eq!(
-                reloaded.storage.mariadb["main"].db_url.as_deref(),
-                Some("mysql://edited"),
-                "alias `{alias}`:\n{written}"
-            );
-            let parsed: toml::Value = toml::from_str(&written).unwrap();
-            let main = parsed["storage"]["mariadb"]["main"].as_table().unwrap();
-            assert!(
-                main.contains_key("db_url") && !main.contains_key(alias),
-                "edit must replace alias `{alias}` with `db_url`:\n{written}"
-            );
+        // The same aliases for MariaDB and MySQL stores' `db_url`, under keyed aliases.
+        for section in ["mariadb", "mysql"] {
+            for alias in ["dbURL", "database_url", "databaseUrl"] {
+                let (written, reloaded) = edit_incrementally(
+                    &format!("{current}\n[storage.{section}.main]\n{alias} = \"mysql://keep\"\n"),
+                    |config| {
+                        if section == "mariadb" {
+                            config.storage.mariadb.get_mut("main").unwrap().db_url =
+                                Some("mysql://edited".to_string());
+                            vec!["storage.mariadb.main.db_url"]
+                        } else {
+                            config.storage.mysql.get_mut("main").unwrap().db_url =
+                                Some("mysql://edited".to_string());
+                            vec!["storage.mysql.main.db_url"]
+                        }
+                    },
+                )
+                .await;
+                let reloaded_url = if section == "mariadb" {
+                    reloaded.storage.mariadb["main"].db_url.as_deref()
+                } else {
+                    reloaded.storage.mysql["main"].db_url.as_deref()
+                };
+                assert_eq!(
+                    reloaded_url,
+                    Some("mysql://edited"),
+                    "section `{section}` alias `{alias}`:\n{written}"
+                );
+                let parsed: toml::Value = toml::from_str(&written).unwrap();
+                let main = parsed["storage"][section]["main"].as_table().unwrap();
+                assert!(
+                    main.contains_key("db_url") && !main.contains_key(alias),
+                    "edit must replace alias `{alias}` with `db_url`:\n{written}"
+                );
+            }
         }
 
         // `allowed_paths` for a risk profile's `allowed_roots`.
@@ -58330,6 +58486,7 @@ channel = "notion"
         for (backend, values) in [
             ("postgres", ["\"postgres://keep\"", "\"postgres://other\""]),
             ("mariadb", ["\"mysql://keep\"", "\"mysql://other\""]),
+            ("mysql", ["\"mysql://keep\"", "\"mysql://other\""]),
         ] {
             for spellings in [
                 ["db_url", "dbURL"],
