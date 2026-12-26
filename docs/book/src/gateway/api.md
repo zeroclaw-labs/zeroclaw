@@ -230,8 +230,11 @@ saying whether the daemon applied the batch;
 [Authentication & principals](../security/authentication.md#when-authorization-edits-take-effect)
 lists the reason codes for a batch left pending reload.
 
-Unlike the HTTP editor, the CLI uses strict `Config::validate()` and rejects
-any validation error, including pre-existing errors unrelated to the edit.
+Unlike the HTTP editor, `zeroclaw config patch` requires the entire
+configuration to pass validation, even when an error predates the edit.
+`zeroclaw config set` can save a single-property edit while retaining an
+unrelated pre-existing error that it can safely keep. It reports the
+retained error on stderr, leaving `--json` output on stdout.
 
 ## Secrets: write-only over HTTP
 
