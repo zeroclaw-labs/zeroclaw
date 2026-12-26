@@ -137,6 +137,10 @@ pub struct DiscordChannel {
     /// each `guild_ids` entry (instant propagation); empty `guild_ids` falls
     /// back to global at reconcile time.
     slash_command_scope: zeroclaw_config::schema::SlashCommandScope,
+    /// Resolves whether the built-in `/ask` joins the registered command set.
+    /// READY calls this when it builds the command list, matching the skill
+    /// slash-command resolver: live config stays the source of truth.
+    slash_builtin_ask: DiscordSlashBuiltinAskResolver,
     /// Live interaction credentials, held channel-locally so the bearer
     /// token never enters reply targets, logs, session keys, or memory
     /// rows. Keyed by interaction id; swept on insert; entries expire with
@@ -197,6 +201,7 @@ impl DiscordChannel {
             gateway_session: Mutex::new(DiscordGatewaySession::default()),
             slash_commands: false,
             slash_command_scope: zeroclaw_config::schema::SlashCommandScope::Global,
+            slash_builtin_ask: Arc::new(|| true),
             pending_interactions: Arc::new(Mutex::new(HashMap::new())),
             pending_components: Arc::new(Mutex::new(pending::PendingComponents::default())),
             slash_command_resolver: None,
@@ -225,6 +230,32 @@ impl DiscordChannel {
     ) -> Self {
         self.slash_command_scope = scope;
         self
+    }
+
+    /// Include or omit the built-in `/ask` in the registered command set.
+    /// Direct constructions that have no live config use this constant.
+    /// Only consulted when slash commands are enabled.
+    pub fn with_slash_builtin_ask(mut self, enabled: bool) -> Self {
+        self.slash_builtin_ask = Arc::new(move || enabled);
+        self
+    }
+
+    /// Resolve `/ask` registration from live config on each READY.
+    pub fn with_slash_builtin_ask_resolver(
+        mut self,
+        resolver: DiscordSlashBuiltinAskResolver,
+    ) -> Self {
+        self.slash_builtin_ask = resolver;
+        self
+    }
+
+    /// Command list READY registers. Reads `slash_builtin_ask` at call time.
+    #[cfg(test)]
+    pub(crate) fn ready_slash_registration_body(
+        &self,
+        specs: &[DiscordSlashCommandSpec],
+    ) -> serde_json::Value {
+        slash_command_registration_body(specs, (self.slash_builtin_ask)())
     }
 
     /// Set a per-channel proxy URL that overrides the global proxy config.
@@ -2463,6 +2494,7 @@ impl Channel for DiscordChannel {
                                     let resolver = self.slash_command_resolver.clone();
                                     let workspace_dir = self.workspace_dir.clone();
                                     let slash_command_scope = self.slash_command_scope;
+                                    let slash_builtin_ask = self.slash_builtin_ask.clone();
                                     let guild_ids = self.guild_ids.clone();
                                     zeroclaw_spawn::spawn!(async move {
                                         let specs = match resolver {
@@ -2477,7 +2509,11 @@ impl Channel for DiscordChannel {
                                             }
                                             None => Vec::new(),
                                         };
-                                        let body = slash_command_registration_body(&specs);
+                                        let body = slash_command_registration_body(
+                                            &specs,
+                                            slash_builtin_ask(),
+                                        );
+                                        let command_count = body.as_array().map_or(0, Vec::len);
                                         // Resolve the registration target: `guild` with no guild_ids
                                         // can't register anywhere, so fall back to global.
                                         let effective_scope = match slash_command_scope {
@@ -2524,13 +2560,13 @@ impl Channel for DiscordChannel {
                                         // reconcile. The fingerprint is persisted, so an unchanged
                                         // set is skipped after a restart too (no daily-budget churn).
                                         if state.fingerprint == Some(fingerprint) {
-                                            ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"commands": specs.len() + 1})), "discord slash command set unchanged; skipping re-registration");
+                                            ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"commands": command_count})), "discord slash command set unchanged; skipping re-registration");
                                             return;
                                         }
                                         match reconcile_slash_commands(&client, &bot_token, &app_id, &body, DISCORD_API_BASE, effective_scope, &guild_ids).await {
                                             Ok(ReconcileOutcome::Reconciled) => {
                                                 SlashReconcileState::record_success(workspace_dir.as_deref(), &app_id, fingerprint, now);
-                                                ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"commands": specs.len() + 1})), "discord slash commands registered");
+                                                ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"commands": command_count})), "discord slash commands registered");
                                             }
                                             Ok(ReconcileOutcome::RateLimited { until }) => {
                                                 // Persist the cooldown (keeping the prior fingerprint)
@@ -5494,7 +5530,7 @@ mod tests {
             description_localizations: Default::default(),
             options: Vec::new(),
         }];
-        let body = slash_command_registration_body(&specs);
+        let body = slash_command_registration_body(&specs, true);
         let commands = body.as_array().unwrap();
         assert_eq!(commands.len(), 2 + builtin_slash_commands().count());
         assert_eq!(commands[0]["name"], "ask");
@@ -5557,7 +5593,7 @@ mod tests {
 
     #[test]
     fn registration_offers_the_runtime_builtins_only() {
-        let body = slash_command_registration_body(&[]);
+        let body = slash_command_registration_body(&[], true);
         for name in [
             "new", "clear", "stop", "model", "models", "config", "thinking",
         ] {
@@ -5711,7 +5747,7 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
-        let desired = slash_command_registration_body(&[]);
+        let desired = slash_command_registration_body(&[], true);
         let mut our_model = registered_command(&desired, "model").unwrap().clone();
         our_model["id"] = serde_json::json!("m1");
         let foreign_stop = serde_json::json!({
@@ -5802,7 +5838,7 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let desired = slash_command_registration_body(&[]);
+        let desired = slash_command_registration_body(&[], true);
         let err = reconcile_slash_commands(
             &client,
             "tok",
@@ -5843,7 +5879,7 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let desired = slash_command_registration_body(&[]);
+        let desired = slash_command_registration_body(&[], true);
         reconcile_slash_commands(
             &client,
             "tok",
@@ -5881,7 +5917,7 @@ mod tests {
             .and(path("/applications/app1/guilds/g1/commands"))
             .respond_with(ResponseTemplate::new(200))
             .expect(
-                slash_command_registration_body(&[])
+                slash_command_registration_body(&[], true)
                     .as_array()
                     .unwrap()
                     .len() as u64,
@@ -5890,7 +5926,7 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let desired = slash_command_registration_body(&[]);
+        let desired = slash_command_registration_body(&[], true);
         reconcile_slash_commands(
             &client,
             "tok",
@@ -5916,7 +5952,10 @@ mod tests {
         // `description_localizations`, which the reaper's listing requests via
         // `with_localizations=true`) plus a server-side id - so its projection
         // matches ours and the ownership check reaps it
-        let mut stale_ask = slash_command_registration_body(&[]).as_array().unwrap()[0].clone();
+        let mut stale_ask = slash_command_registration_body(&[], true)
+            .as_array()
+            .unwrap()[0]
+            .clone();
         stale_ask["id"] = serde_json::json!("a1");
         Mock::given(method("GET"))
             .and(path("/applications/app1/commands"))
@@ -5951,7 +5990,7 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let desired = slash_command_registration_body(&[]);
+        let desired = slash_command_registration_body(&[], true);
         reconcile_slash_commands(
             &client,
             "tok",
@@ -6015,7 +6054,7 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let desired = slash_command_registration_body(&[]);
+        let desired = slash_command_registration_body(&[], true);
         reconcile_slash_commands(
             &client,
             "tok",
@@ -6037,7 +6076,7 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
-        let mut listing: Vec<serde_json::Value> = slash_command_registration_body(&[])
+        let mut listing: Vec<serde_json::Value> = slash_command_registration_body(&[], true)
             .as_array()
             .unwrap()
             .iter()
@@ -6066,7 +6105,7 @@ mod tests {
         // would 404 the mock server and fail the reconcile.
 
         let client = reqwest::Client::new();
-        let desired = slash_command_registration_body(&[]);
+        let desired = slash_command_registration_body(&[], true);
         reconcile_slash_commands(
             &client,
             "tok",
@@ -6078,6 +6117,519 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// A `/ask` as an earlier build registered it: same signature as today's
+    /// built-in, different wording and no localizations.
+    fn older_builds_ask(id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "name": "ask", "description": "Ask the bot", "type": 1,
+            "options": [{
+                "name": "prompt", "type": 3, "required": true,
+                "description": "Your question"
+            }]
+        })
+    }
+
+    /// Desired commands as Discord would list them after a successful
+    /// reconcile, with synthetic ids so a later pass can skip upserts.
+    fn listed_desired_commands(desired: &serde_json::Value) -> Vec<serde_json::Value> {
+        desired
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, cmd)| {
+                let mut cmd = cmd.clone();
+                cmd["id"] = serde_json::json!(format!("d{i}"));
+                cmd
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn disabled_builtin_ask_is_reaped_from_the_active_endpoint() {
+        // slash_builtin_ask = false: our `/ask` must be deregistered even when
+        // an older build registered it with different wording, and nothing is
+        // upserted in its place.
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let desired = slash_command_registration_body(&[], false);
+        assert!(registered_command(&desired, "ask").is_none());
+        let mut listing = listed_desired_commands(&desired);
+        listing.insert(0, older_builds_ask("a1"));
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/commands"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(listing))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/applications/app1/commands/a1"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        reconcile_slash_commands(
+            &client,
+            "tok",
+            "app1",
+            &desired,
+            &server.uri(),
+            SlashScope::Global,
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn disabled_builtin_ask_keeps_skill_commands_and_spares_a_foreign_ask() {
+        // Opting out removes only our `/ask`. A `/ask` with a different option
+        // set belongs to other tooling and stays; the skill command is
+        // registered as usual.
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let foreign_ask = serde_json::json!({
+            "id": "f1", "name": "ask", "description": "other tool", "type": 1,
+            "options": [{"name": "query", "type": 3, "required": true, "description": "q"}]
+        });
+        let mut listing = listed_desired_commands(&slash_command_registration_body(&[], false));
+        listing.insert(0, foreign_ask);
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/commands"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(listing))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/applications/app1/commands"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"name": "zeroclaw"}),
+            ))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let spec = DiscordSlashCommandSpec {
+            skill_name: "zeroclaw".to_string(),
+            slug: "zeroclaw".to_string(),
+            description: "Ask the community assistant".to_string(),
+            description_localizations: Default::default(),
+            options: Vec::new(),
+        };
+        let client = reqwest::Client::new();
+        let desired = slash_command_registration_body(&[spec], false);
+        reconcile_slash_commands(
+            &client,
+            "tok",
+            "app1",
+            &desired,
+            &server.uri(),
+            SlashScope::Global,
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn enabled_builtin_ask_is_never_deleted() {
+        // Default behaviour is unchanged: with the built-in enabled, an `/ask`
+        // registered by an older build is updated in place (POST upsert),
+        // never deleted.
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let mut listing = listed_desired_commands(&slash_command_registration_body(&[], false));
+        listing.insert(0, older_builds_ask("a1"));
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/commands"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(listing))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/applications/app1/commands"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"name": "ask"}),
+            ))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let desired = slash_command_registration_body(&[], true);
+        reconcile_slash_commands(
+            &client,
+            "tok",
+            "app1",
+            &desired,
+            &server.uri(),
+            SlashScope::Global,
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn disabled_builtin_ask_is_reaped_from_the_inactive_scope_too() {
+        // Guild scope with the built-in disabled: our canonical `/ask` left on
+        // the now-inactive global endpoint is still reaped, so the opt-out
+        // does not leave a stray global `/ask` behind.
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let mut stale_ask = builtin_ask_command();
+        stale_ask["id"] = serde_json::json!("a1");
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/commands"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([stale_ask])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/applications/app1/commands/a1"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let desired = slash_command_registration_body(&[], false);
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/guilds/g1/commands"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(listed_desired_commands(&desired)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        reconcile_slash_commands(
+            &client,
+            "tok",
+            "app1",
+            &desired,
+            &server.uri(),
+            SlashScope::Guild,
+            &["g1".to_string()],
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn check_inactive_builtin_ask_ownership(
+        scope: SlashScope,
+        stale_ask: serde_json::Value,
+        enabled: bool,
+        should_delete: bool,
+    ) {
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let global = "/applications/app1/commands";
+        let guild = "/applications/app1/guilds/g1/commands";
+        let (active, inactive) = match scope {
+            SlashScope::Global => (global, guild),
+            SlashScope::Guild => (guild, global),
+        };
+        let id = stale_ask["id"].as_str().unwrap();
+        let delete_path = format!("{inactive}/{id}");
+        let desired = slash_command_registration_body(&[], enabled);
+        for (endpoint, listing) in [
+            (inactive, serde_json::json!([stale_ask])),
+            (
+                active,
+                serde_json::Value::Array(listed_desired_commands(&desired)),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(endpoint))
+                .and(query_param("with_localizations", "true"))
+                .and(header("Authorization", "Bot synthetic-token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(listing))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("DELETE"))
+            .and(path(&delete_path))
+            .and(header("Authorization", "Bot synthetic-token"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(u64::from(should_delete))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let outcome = reconcile_slash_commands(
+            &reqwest::Client::new(),
+            "synthetic-token",
+            "app1",
+            &desired,
+            &server.uri(),
+            scope,
+            &["g1".to_string()],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, ReconcileOutcome::Reconciled));
+        let requests = server.received_requests().await.unwrap();
+        let deleted: Vec<_> = requests
+            .iter()
+            .filter(|request| request.method.as_str() == "DELETE")
+            .map(|request| request.url.path())
+            .collect();
+        let expected = if should_delete {
+            vec![delete_path.as_str()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(deleted, expected);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn disabled_builtin_ask_reaps_older_inactive_commands_in_both_scopes() {
+        for scope in [SlashScope::Global, SlashScope::Guild] {
+            check_inactive_builtin_ask_ownership(scope, older_builds_ask("old"), false, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_builtin_ask_spares_foreign_inactive_shapes_in_both_scopes() {
+        let mut query = older_builds_ask("query");
+        query["options"][0]["name"] = serde_json::json!("query");
+        let mut optional = older_builds_ask("optional");
+        optional["options"][0]["required"] = serde_json::json!(false);
+        let mut extra = older_builds_ask("extra");
+        extra["options"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": "other", "type": 3, "required": false, "description": "Other input"
+            }));
+        for scope in [SlashScope::Global, SlashScope::Guild] {
+            for command in [&query, &optional, &extra] {
+                check_inactive_builtin_ask_ownership(scope, command.clone(), false, false).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn enabled_builtin_ask_keeps_exact_inactive_projection_ownership() {
+        for scope in [SlashScope::Global, SlashScope::Guild] {
+            check_inactive_builtin_ask_ownership(scope, older_builds_ask("old"), true, false).await;
+            let mut canonical = builtin_ask_command();
+            canonical["id"] = serde_json::json!("canonical");
+            check_inactive_builtin_ask_ownership(scope, canonical, true, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_builtin_ask_inactive_delete_failure_fails_reconcile() {
+        // Opting out must not treat a failed inactive `/ask` DELETE as success.
+        // Otherwise the caller records the fingerprint and later READY events
+        // skip cleanup, leaving the disabled command registered.
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let desired = slash_command_registration_body(&[], false);
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/commands"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([older_builds_ask("old")])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/applications/app1/commands/old"))
+            .respond_with(ResponseTemplate::new(429))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/guilds/g1/commands"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(listed_desired_commands(&desired)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let err = reconcile_slash_commands(
+            &reqwest::Client::new(),
+            "tok",
+            "app1",
+            &desired,
+            &server.uri(),
+            SlashScope::Guild,
+            &["g1".to_string()],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("disabled /ask delete(s) failed in the inactive slash scope")
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_builtin_ask_inactive_delete_retries_after_failure() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let desired = slash_command_registration_body(&[], false);
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/commands"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([older_builds_ask("old")])),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/applications/app1/commands/old"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/applications/app1/commands/old"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/guilds/g1/commands"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(listed_desired_commands(&desired)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let first = reconcile_slash_commands(
+            &client,
+            "tok",
+            "app1",
+            &desired,
+            &server.uri(),
+            SlashScope::Guild,
+            &["g1".to_string()],
+        )
+        .await;
+        assert!(
+            first.is_err(),
+            "a failed inactive delete must not record success"
+        );
+
+        let second = reconcile_slash_commands(
+            &client,
+            "tok",
+            "app1",
+            &desired,
+            &server.uri(),
+            SlashScope::Guild,
+            &["g1".to_string()],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(second, ReconcileOutcome::Reconciled));
+        let deletes = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.method.as_str() == "DELETE")
+            .count();
+        assert_eq!(deletes, 2);
+    }
+
+    #[tokio::test]
+    async fn enabled_builtin_ask_inactive_delete_failure_stays_best_effort() {
+        // Scope-switch cleanup of an enabled `/ask` keeps the existing
+        // best-effort inactive DELETE path: a failed delete is logged, and
+        // the pass still reports success.
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let desired = slash_command_registration_body(&[], true);
+        let mut canonical = builtin_ask_command();
+        canonical["id"] = serde_json::json!("canonical");
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/commands"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([canonical])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/applications/app1/commands/canonical"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/guilds/g1/commands"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(listed_desired_commands(&desired)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = reconcile_slash_commands(
+            &reqwest::Client::new(),
+            "tok",
+            "app1",
+            &desired,
+            &server.uri(),
+            SlashScope::Guild,
+            &["g1".to_string()],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, ReconcileOutcome::Reconciled));
     }
 
     #[tokio::test]
@@ -6102,7 +6654,7 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let desired = slash_command_registration_body(&[]); // /ask → one POST
+        let desired = slash_command_registration_body(&[], true);
         let now = crate::discord_slash_state::now_unix();
         let outcome = reconcile_slash_commands(
             &client,
@@ -6168,6 +6720,82 @@ mod tests {
         });
         assert_eq!(interaction_string_option(&d, "input"), "check prod");
         assert_eq!(interaction_string_option(&d, "missing"), "");
+    }
+
+    fn slash_command_names(body: &serde_json::Value) -> Vec<&str> {
+        body.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|command| command.get("name").and_then(|name| name.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn ready_observes_published_slash_builtin_ask_without_channel_rebuild() {
+        // READY must read slash_builtin_ask from live config, not a
+        // construction-time copy. Publishing a new value without rebuilding
+        // the channel has to change the next READY command list.
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.discord.insert(
+            "community".to_string(),
+            zeroclaw_config::schema::DiscordConfig {
+                enabled: true,
+                bot_token: "test-token".into(),
+                slash_commands: true,
+                slash_builtin_ask: true,
+                ..Default::default()
+            },
+        );
+        let live = zeroclaw_config::live::LiveConfig::new(config);
+        let handle = live.handle();
+        let alias = "community".to_string();
+        let channel = DiscordChannel::new(
+            "test-token".into(),
+            vec![],
+            alias.clone(),
+            Arc::new(Vec::new),
+            false,
+            false,
+        )
+        .with_slash_commands(true)
+        .with_slash_builtin_ask_resolver({
+            let handle = handle.clone();
+            Arc::new(move || {
+                handle
+                    .read()
+                    .channels
+                    .discord
+                    .get(&alias)
+                    .map(|dc| dc.slash_builtin_ask)
+                    .unwrap_or(true)
+            })
+        });
+
+        let first = channel.ready_slash_registration_body(&[]);
+        assert!(
+            slash_command_names(&first).contains(&"ask"),
+            "initial READY body should include /ask"
+        );
+
+        let mut updated = live.snapshot();
+        updated
+            .channels
+            .discord
+            .get_mut("community")
+            .expect("discord alias")
+            .slash_builtin_ask = false;
+        let revision = live.next_revision().expect("next revision");
+        live.publish(revision, updated).expect("publish opt-out");
+
+        let second = channel.ready_slash_registration_body(&[]);
+        assert!(
+            !slash_command_names(&second).contains(&"ask"),
+            "published slash_builtin_ask=false must be observed on the next READY without rebuilding the channel"
+        );
+        assert!(
+            slash_command_names(&second).contains(&"model"),
+            "opting out of /ask must keep the built-in chat commands"
+        );
     }
 
     #[test]

@@ -93,7 +93,11 @@ routes: an external peer is a user ID, so sends to one need a route.
 
 Set `slash_commands = true` to add the bot to Discord's `/` menu:
 
-- `/ask <prompt>` asks a one-off question.
+- `/ask <prompt>` asks a one-off question. Set `slash_builtin_ask = false`
+  when several ZeroClaw applications share one server and each would
+  otherwise register its own `/ask`. The next READY then removes this
+  application's previously registered `/ask`. The built-in chat commands
+  and skill commands stay registered.
 - The built-in chat commands (`/model`, `/models`, `/thinking`, `/new`,
   `/clear`, `/stop` and `/config`) appear with their descriptions. Picking
   one runs it exactly as if you had typed it in that channel or thread, so it
