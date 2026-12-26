@@ -957,26 +957,22 @@ mod tests {
             "{}",
             cjk.output
         );
-        let mixed = tool
-            .execute(serde_json::json!({"query": "查询milestone"}))
-            .await
-            .unwrap();
-        assert_eq!(
-            returned_schemas(&mixed)[0]["name"],
-            "issues__list",
-            "{}",
-            mixed.output
-        );
-        let single = tool
-            .execute(serde_json::json!({"query": "搜"}))
-            .await
-            .unwrap();
-        assert_eq!(
-            returned_schemas(&single)[0]["name"],
-            "notes__search",
-            "{}",
-            single.output
-        );
+        for (query, expected) in [
+            ("查询milestone", "issues__list"),
+            // One character is dropped beside other words, and searched when it is alone.
+            ("milestone搜", "issues__list"),
+            ("搜", "notes__search"),
+        ] {
+            let result = tool
+                .execute(serde_json::json!({"query": query}))
+                .await
+                .unwrap();
+            let names: Vec<_> = returned_schemas(&result)
+                .iter()
+                .map(|schema| schema["name"].clone())
+                .collect();
+            assert_eq!(names, [expected], "{query}: {}", result.output);
+        }
     }
 
     #[tokio::test]
