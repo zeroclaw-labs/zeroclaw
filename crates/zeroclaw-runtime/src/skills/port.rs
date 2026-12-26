@@ -134,6 +134,7 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
         skills: &[Skill],
         security: Arc<SecurityPolicy>,
         runtime: Arc<dyn RuntimeAdapter>,
+        sandbox: Option<Arc<dyn crate::security::Sandbox>>,
         nat64_prefixes: Option<&[Nat64Prefix]>,
         resolve_elevation: &mut dyn FnMut(&str, &SkillTool, &str) -> Option<PreparedSkillEntry>,
     ) -> Vec<PreparedSkillEntry> {
@@ -141,6 +142,7 @@ impl SkillRuntimePort for DefaultSkillRuntimePort {
             skills,
             security,
             runtime,
+            sandbox,
             nat64_prefixes,
             PreparedSkillEntry::Ready,
             resolve_elevation,
