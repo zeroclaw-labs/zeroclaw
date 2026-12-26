@@ -137,6 +137,13 @@ impl RecipientState {
 
 pub struct PacedChannel {
     inner: Arc<dyn Channel>,
+    // The supervisor owns this alias lifetime. Cloned senders and queued
+    // workers all observe the same retirement, even after an alias is reused.
+    retired: Option<CancellationToken>,
+    pacing: Option<Pacing>,
+}
+
+struct Pacing {
     min_interval: Duration,
     queue_depth: usize,
     /// Per-recipient state. `tokio::sync::Mutex` so the worker can hold
@@ -200,31 +207,64 @@ impl PacedChannel {
     /// unchanged so the default config has zero overhead — no wrapper,
     /// no mutex, no allocation.
     pub fn wrap(inner: Arc<dyn Channel>, cfg: &dyn HasReplyPacing) -> Arc<dyn Channel> {
-        let min_interval_secs = cfg.reply_min_interval_secs();
-        if min_interval_secs == 0 {
+        if cfg.reply_min_interval_secs() == 0 {
             return inner;
         }
-        let depth_cfg = cfg.reply_queue_depth_max();
-        let queue_depth = if depth_cfg == 0 {
-            usize::from(DEFAULT_REPLY_QUEUE_DEPTH)
-        } else {
-            usize::from(depth_cfg)
-        };
+        Self::assemble(inner, cfg, None)
+    }
+
+    /// Keep a revocation boundary even at zero pacing. The zero-interval
+    /// path forwards the borrowed message and allocates no queue or mutex.
+    #[cfg(any(test, feature = "channel-telegram", feature = "channel-slack"))]
+    pub(crate) fn wrap_supervised(
+        inner: Arc<dyn Channel>,
+        cfg: &dyn HasReplyPacing,
+        retired: CancellationToken,
+    ) -> Arc<dyn Channel> {
+        Self::assemble(inner, cfg, Some(retired))
+    }
+
+    fn assemble(
+        inner: Arc<dyn Channel>,
+        cfg: &dyn HasReplyPacing,
+        retired: Option<CancellationToken>,
+    ) -> Arc<dyn Channel> {
+        let interval = cfg.reply_min_interval_secs();
         Arc::new(Self {
             inner,
-            min_interval: Duration::from_secs(min_interval_secs),
-            queue_depth,
-            recipients: Arc::new(Mutex::new(RecipientMap::new())),
+            retired,
+            pacing: (interval != 0).then(|| Pacing {
+                min_interval: Duration::from_secs(interval),
+                queue_depth: usize::from(match cfg.reply_queue_depth_max() {
+                    0 => DEFAULT_REPLY_QUEUE_DEPTH,
+                    depth => depth,
+                }),
+                recipients: Arc::new(Mutex::new(RecipientMap::new())),
+            }),
         })
     }
 
-    async fn paced_dispatch(&self, op: PacedOp) -> Result<()> {
+    async fn active<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        while_active(self.retired.as_ref(), operation).await
+    }
+
+    async fn paced_dispatch(&self, pacing: &Pacing, op: PacedOp) -> Result<()> {
         let recipient_key = op.recipient().to_string();
         let expires_with_caller = EPHEMERAL_PROGRESS.try_with(|_| ()).is_ok();
 
         let mut dropped = None;
         let (immediate, awaited) = {
-            let mut map = self.recipients.lock().await;
+            let mut map = pacing.recipients.lock().await;
+            if self
+                .retired
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                anyhow::bail!("channel listener retired");
+            }
             map.evict_if_over_cap();
             let now = Instant::now();
             let touch = map.touch();
@@ -256,7 +296,7 @@ impl PacedChannel {
                 }
             }
             // A cancelled poll no longer needs a slot. Scan only on pressure.
-            if state.queue.len() >= self.queue_depth {
+            if state.queue.len() >= pacing.queue_depth {
                 state.queue.retain(|pending| !pending.is_cancelled_poll());
             }
 
@@ -266,11 +306,11 @@ impl PacedChannel {
                 && !state.in_flight()
                 && now >= state.next_allowed_at;
             if ready && !matches!(op, PacedOp::SendPoll(_)) {
-                state.next_allowed_at = now + self.min_interval;
+                state.next_allowed_at = now + pacing.min_interval;
                 let dispatching = Arc::new(());
                 state.in_flight = Arc::downgrade(&dispatching);
                 (Some((op, dispatching)), None)
-            } else if state.queue.len() >= self.queue_depth {
+            } else if state.queue.len() >= pacing.queue_depth {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject,)
@@ -279,7 +319,7 @@ impl PacedChannel {
                             "channel_alias": self.inner.alias(),
                             "recipient": redact_recipient(&recipient_key),
                             "queue_depth": state.queue.len(),
-                            "queue_max": self.queue_depth,
+                            "queue_max": pacing.queue_depth,
                             "dropped_chars": op.payload_chars(),
                         })),
                     "paced channel queue full: dropping newest outbound message"
@@ -308,7 +348,7 @@ impl PacedChannel {
                 };
                 if !state.worker_running {
                     state.worker_running = true;
-                    self.spawn_drain_worker(recipient_key.clone(), first);
+                    self.spawn_drain_worker(pacing, recipient_key.clone(), first);
                 }
                 (None, Some(rx))
             }
@@ -322,8 +362,7 @@ impl PacedChannel {
             ..
         }) = dropped
         {
-            crate::util::cancel_draft_best_effort(self.inner.as_ref(), &recipient, &message_id)
-                .await;
+            crate::util::cancel_draft_best_effort(self, &recipient, &message_id).await;
             if force_voice {
                 // The orchestrator's ordinary fallback would resend a voice reply as text.
                 return Err(zeroclaw_api::channel::FinalizeUndelivered {
@@ -334,12 +373,12 @@ impl PacedChannel {
         }
 
         if let Some((op, dispatching)) = immediate {
-            let result = op.dispatch(&self.inner).await;
+            let result = self.active(op.dispatch(&self.inner)).await;
             // Clear the in-flight marker under the lock. Sends that arrived
             // during this dispatch enqueued behind it (the `in_flight` gate);
             // hand them to a drain worker so they still observe the floor.
             let spawn = {
-                let mut map = self.recipients.lock().await;
+                let mut map = pacing.recipients.lock().await;
                 if let Some(state) = map.inner.get_mut(&recipient_key) {
                     state.in_flight = Weak::new();
                     let needs_worker = !state.queue.is_empty() && !state.worker_running;
@@ -353,7 +392,7 @@ impl PacedChannel {
             };
             drop(dispatching);
             if spawn {
-                self.spawn_drain_worker(recipient_key, None);
+                self.spawn_drain_worker(pacing, recipient_key, None);
             }
             return result;
         }
@@ -372,17 +411,23 @@ impl PacedChannel {
         // while the message was thrown away inside this process.
         Err(anyhow::Error::msg(format!(
             "paced channel queue full for this recipient (max {}): outbound message dropped without being sent",
-            self.queue_depth
+            pacing.queue_depth
         )))
     }
 
     /// Spawn the worker that drains a recipient's queue at the floor rate.
     /// One worker per recipient — re-entry is prevented by the
     /// `worker_running` flag held under the same lock that enqueues.
-    fn spawn_drain_worker(&self, recipient: String, mut first: Option<PendingSend>) {
-        let recipients = Arc::clone(&self.recipients);
+    fn spawn_drain_worker(
+        &self,
+        pacing: &Pacing,
+        recipient: String,
+        mut first: Option<PendingSend>,
+    ) {
+        let recipients = Arc::clone(&pacing.recipients);
         let inner = Arc::clone(&self.inner);
-        let min_interval = self.min_interval;
+        let min_interval = pacing.min_interval;
+        let retired = self.retired.clone();
         zeroclaw_spawn::spawn!(async move {
             loop {
                 let PendingSend {
@@ -391,6 +436,15 @@ impl PacedChannel {
                     expires_with_caller,
                 } = {
                     let mut map = recipients.lock().await;
+                    if retired
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        // Drop all queued operations and release their waiters
+                        // immediately, even if this recipient has a long floor.
+                        map.inner.remove(&recipient);
+                        return;
+                    }
                     let Some(state) = map.inner.get_mut(&recipient) else {
                         return;
                     };
@@ -401,7 +455,14 @@ impl PacedChannel {
                     let deadline = state.next_allowed_at;
                     if (first.is_some() || !state.queue.is_empty()) && now < deadline {
                         drop(map);
-                        tokio::time::sleep_until(deadline).await;
+                        if let Some(token) = &retired {
+                            tokio::select! {
+                                () = token.cancelled() => {}
+                                () = tokio::time::sleep_until(deadline) => {}
+                            }
+                        } else {
+                            tokio::time::sleep_until(deadline).await;
+                        }
                         continue;
                     }
                     let Some(pending) = first.take().or_else(|| state.queue.pop_front()) else {
@@ -414,18 +475,34 @@ impl PacedChannel {
                     state.next_allowed_at = now + min_interval;
                     pending
                 };
+                let dispatch = while_active(retired.as_ref(), op.dispatch(&inner));
                 if expires_with_caller {
                     tokio::select! {
                         biased;
                         _ = reply.closed() => {},
-                        result = op.dispatch(&inner) => { let _ = reply.send(result); }
+                        result = dispatch => { let _ = reply.send(result); }
                     }
                 } else {
-                    let result = op.dispatch(&inner).await;
-                    let _ = reply.send(result);
+                    let _ = reply.send(dispatch.await);
                 }
             }
         });
+    }
+}
+
+/// Cancellation wins over a ready operation. Dropping an in-flight future
+/// stops further local work, but cannot retract an already delivered request.
+async fn while_active<T>(
+    retired: Option<&CancellationToken>,
+    operation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let Some(token) = retired else {
+        return operation.await;
+    };
+    tokio::select! {
+        biased;
+        () = token.cancelled() => Err(anyhow::Error::msg("channel listener retired")),
+        result = operation => result,
     }
 }
 
@@ -450,27 +527,64 @@ impl Channel for PacedChannel {
     }
 
     async fn send(&self, message: &SendMessage) -> Result<()> {
-        self.paced_dispatch(PacedOp::Send(message.clone())).await
+        let Some(pacing) = &self.pacing else {
+            return self.active(self.inner.send(message)).await;
+        };
+        self.paced_dispatch(pacing, PacedOp::Send(message.clone()))
+            .await
     }
 
     async fn send_final(&self, message: &SendMessage) -> Result<()> {
-        self.paced_dispatch(PacedOp::SendFinal(message.clone()))
+        let Some(pacing) = &self.pacing else {
+            return self.active(self.inner.send_final(message)).await;
+        };
+        self.paced_dispatch(pacing, PacedOp::SendFinal(message.clone()))
             .await
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
+        // Once started, the supervisor owns cancellation and cleanup grace.
+        if self
+            .retired
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            anyhow::bail!("channel listener retired");
+        }
         self.inner.listen(tx).await
     }
 
     async fn health_check(&self) -> bool {
-        self.inner.health_check().await
+        self.active(async { Ok(self.inner.health_check().await) })
+            .await
+            .unwrap_or(false)
+    }
+
+    fn self_handle(&self) -> Option<String> {
+        self.inner.self_handle()
+    }
+
+    fn self_addressed_mention(&self) -> Option<String> {
+        self.inner.self_addressed_mention()
+    }
+
+    fn is_direct_message(&self, msg: &ChannelMessage) -> bool {
+        self.inner.is_direct_message(msg)
+    }
+
+    fn supports_outbound_send(&self) -> bool {
+        !self
+            .retired
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+            && self.inner.supports_outbound_send()
     }
 
     /// The picker is an interactive control surface, not paced outbound
     /// traffic. Without this forward the trait default's `Ok(false)` would
     /// silently swallow the picker whenever pacing wraps the channel.
     async fn present_model_picker(&self, request: &ChannelModelPickerRequest) -> Result<bool> {
-        self.inner.present_model_picker(request).await
+        self.active(self.inner.present_model_picker(request)).await
     }
 
     /// Forward the inner channel's passive observation.
@@ -480,11 +594,18 @@ impl Channel for PacedChannel {
     /// a delivery concern; it says nothing about whether the listener is
     /// reaching the service.
     fn listener_health(&self) -> Option<zeroclaw_api::channel::ListenerHealth> {
+        if self
+            .retired
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Some(zeroclaw_api::channel::ListenerHealth::Unhealthy);
+        }
         self.inner.listener_health()
     }
 
     async fn start_typing(&self, recipient: &str) -> Result<()> {
-        self.inner.start_typing(recipient).await
+        self.active(self.inner.start_typing(recipient)).await
     }
 
     fn set_cancel_token(&self, token: CancellationToken) {
@@ -496,6 +617,8 @@ impl Channel for PacedChannel {
     }
 
     async fn stop_typing(&self, recipient: &str) -> Result<()> {
+        // Keep local cleanup available after retirement. Telegram aborts the
+        // recurring indication task here, and Slack has no task to stop.
         self.inner.stop_typing(recipient).await
     }
 
@@ -535,11 +658,12 @@ impl Channel for PacedChannel {
     async fn send_draft(&self, message: &SendMessage) -> Result<Option<String>> {
         // Drafts are streaming UX, not final outbound replies — pacing
         // them would freeze the live preview. Forward unchanged.
-        self.inner.send_draft(message).await
+        self.active(self.inner.send_draft(message)).await
     }
 
     async fn update_draft(&self, recipient: &str, message_id: &str, text: &str) -> Result<()> {
-        self.inner.update_draft(recipient, message_id, text).await
+        self.active(self.inner.update_draft(recipient, message_id, text))
+            .await
     }
 
     async fn prepare_voice_draft(
@@ -549,9 +673,11 @@ impl Channel for PacedChannel {
         text: &str,
         force_voice: bool,
     ) -> Result<()> {
-        self.inner
-            .prepare_voice_draft(recipient, message_id, text, force_voice)
-            .await
+        self.active(
+            self.inner
+                .prepare_voice_draft(recipient, message_id, text, force_voice),
+        )
+        .await
     }
 
     /// Forward the reasoning-bearing draft edit unchanged.
@@ -567,9 +693,11 @@ impl Channel for PacedChannel {
         answer: &str,
         reasoning: &str,
     ) -> Result<()> {
-        self.inner
-            .update_draft_with_reasoning(recipient, message_id, answer, reasoning)
-            .await
+        self.active(
+            self.inner
+                .update_draft_with_reasoning(recipient, message_id, answer, reasoning),
+        )
+        .await
     }
 
     async fn update_draft_progress(
@@ -578,9 +706,11 @@ impl Channel for PacedChannel {
         message_id: &str,
         text: &str,
     ) -> Result<()> {
-        self.inner
-            .update_draft_progress(recipient, message_id, text)
-            .await
+        self.active(
+            self.inner
+                .update_draft_progress(recipient, message_id, text),
+        )
+        .await
     }
 
     async fn update_draft_progress_batch(
@@ -589,9 +719,11 @@ impl Channel for PacedChannel {
         message_id: &str,
         texts: &[String],
     ) -> Result<()> {
-        self.inner
-            .update_draft_progress_batch(recipient, message_id, texts)
-            .await
+        self.active(
+            self.inner
+                .update_draft_progress_batch(recipient, message_id, texts),
+        )
+        .await
     }
 
     async fn update_typed_draft_progress_batch(
@@ -602,9 +734,11 @@ impl Channel for PacedChannel {
     ) -> Result<()> {
         // Draft progress bypasses outbound reply pacing, but source identity
         // must survive this wrapper for channels that coalesce by semantic kind.
-        self.inner
-            .update_typed_draft_progress_batch(recipient, message_id, progress)
-            .await
+        self.active(
+            self.inner
+                .update_typed_draft_progress_batch(recipient, message_id, progress),
+        )
+        .await
     }
 
     async fn update_draft_lifecycle(
@@ -613,14 +747,15 @@ impl Channel for PacedChannel {
         message_id: &str,
         event: ProgressEvent,
     ) -> Result<()> {
-        self.inner
-            .update_draft_lifecycle(recipient, message_id, event)
-            .await
+        self.active(
+            self.inner
+                .update_draft_lifecycle(recipient, message_id, event),
+        )
+        .await
     }
 
     async fn flush_draft_turn(&self, recipient: &str, message_id: &str, text: &str) -> Result<()> {
-        self.inner
-            .flush_draft_turn(recipient, message_id, text)
+        self.active(self.inner.flush_draft_turn(recipient, message_id, text))
             .await
     }
 
@@ -630,8 +765,7 @@ impl Channel for PacedChannel {
         message_id: &str,
         text: &str,
     ) -> Result<()> {
-        self.inner
-            .discard_draft_turn(recipient, message_id, text)
+        self.active(self.inner.discard_draft_turn(recipient, message_id, text))
             .await
     }
 
@@ -642,13 +776,24 @@ impl Channel for PacedChannel {
         text: &str,
         suppress_voice: bool,
     ) -> Result<()> {
-        self.paced_dispatch(PacedOp::FinalizeDraft {
-            recipient: recipient.to_string(),
-            message_id: message_id.to_string(),
-            text: text.to_string(),
-            suppress_voice,
-            force_voice: false,
-        })
+        let Some(pacing) = &self.pacing else {
+            return self
+                .active(
+                    self.inner
+                        .finalize_draft(recipient, message_id, text, suppress_voice),
+                )
+                .await;
+        };
+        self.paced_dispatch(
+            pacing,
+            PacedOp::FinalizeDraft {
+                recipient: recipient.to_string(),
+                message_id: message_id.to_string(),
+                text: text.to_string(),
+                suppress_voice,
+                force_voice: false,
+            },
+        )
         .await
     }
 
@@ -664,27 +809,42 @@ impl Channel for PacedChannel {
         suppress_voice: bool,
         force_voice: bool,
     ) -> Result<()> {
-        self.paced_dispatch(PacedOp::FinalizeDraft {
-            recipient: recipient.to_owned(),
-            message_id: message_id.to_owned(),
-            text: text.to_owned(),
-            suppress_voice,
-            force_voice,
-        })
+        let Some(pacing) = &self.pacing else {
+            return self
+                .active(self.inner.finalize_draft_with_modality(
+                    recipient,
+                    message_id,
+                    text,
+                    suppress_voice,
+                    force_voice,
+                ))
+                .await;
+        };
+        self.paced_dispatch(
+            pacing,
+            PacedOp::FinalizeDraft {
+                recipient: recipient.to_owned(),
+                message_id: message_id.to_owned(),
+                text: text.to_owned(),
+                suppress_voice,
+                force_voice,
+            },
+        )
         .await
     }
 
     async fn cancel_draft(&self, recipient: &str, message_id: &str) -> Result<()> {
-        self.inner.cancel_draft(recipient, message_id).await
+        self.active(self.inner.cancel_draft(recipient, message_id))
+            .await
     }
 
     async fn add_reaction(&self, channel_id: &str, message_id: &str, emoji: &str) -> Result<()> {
-        self.inner.add_reaction(channel_id, message_id, emoji).await
+        self.active(self.inner.add_reaction(channel_id, message_id, emoji))
+            .await
     }
 
     async fn remove_reaction(&self, channel_id: &str, message_id: &str, emoji: &str) -> Result<()> {
-        self.inner
-            .remove_reaction(channel_id, message_id, emoji)
+        self.active(self.inner.remove_reaction(channel_id, message_id, emoji))
             .await
     }
 
@@ -697,11 +857,13 @@ impl Channel for PacedChannel {
     }
 
     async fn pin_message(&self, channel_id: &str, message_id: &str) -> Result<()> {
-        self.inner.pin_message(channel_id, message_id).await
+        self.active(self.inner.pin_message(channel_id, message_id))
+            .await
     }
 
     async fn unpin_message(&self, channel_id: &str, message_id: &str) -> Result<()> {
-        self.inner.unpin_message(channel_id, message_id).await
+        self.active(self.inner.unpin_message(channel_id, message_id))
+            .await
     }
 
     async fn redact_message(
@@ -710,17 +872,16 @@ impl Channel for PacedChannel {
         message_id: &str,
         reason: Option<String>,
     ) -> Result<()> {
-        self.inner
-            .redact_message(channel_id, message_id, reason)
+        self.active(self.inner.redact_message(channel_id, message_id, reason))
             .await
     }
 
     async fn create_room(&self, options: &RoomCreationOptions) -> Result<String> {
-        self.inner.create_room(options).await
+        self.active(self.inner.create_room(options)).await
     }
 
     async fn invite_user(&self, room_id: &str, user_id: &str) -> Result<()> {
-        self.inner.invite_user(room_id, user_id).await
+        self.active(self.inner.invite_user(room_id, user_id)).await
     }
 
     fn supports_native_polls(&self) -> bool {
@@ -728,10 +889,15 @@ impl Channel for PacedChannel {
     }
 
     async fn send_poll(&self, poll: &PollRequest) -> Result<()> {
-        if !self.inner.supports_native_polls() {
-            return self.inner.send_poll(poll).await;
-        }
-        self.paced_dispatch(PacedOp::SendPoll(poll.clone())).await
+        let Some(pacing) = self
+            .pacing
+            .as_ref()
+            .filter(|_| self.inner.supports_native_polls())
+        else {
+            return self.active(self.inner.send_poll(poll)).await;
+        };
+        self.paced_dispatch(pacing, PacedOp::SendPoll(poll.clone()))
+            .await
     }
 
     /// Must be forwarded explicitly: the trait default returns `None`, so
@@ -747,7 +913,8 @@ impl Channel for PacedChannel {
         recipient: &str,
         request: &ChannelApprovalRequest,
     ) -> Result<Option<ChannelApprovalResponse>> {
-        self.inner.request_approval(recipient, request).await
+        self.active(self.inner.request_approval(recipient, request))
+            .await
     }
 
     /// Must be forwarded explicitly: without this the trait default would call
@@ -758,8 +925,7 @@ impl Channel for PacedChannel {
         recipient: &str,
         request: &ChannelApprovalRequest,
     ) -> Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
-        self.inner
-            .request_approval_attributed(recipient, request)
+        self.active(self.inner.request_approval_attributed(recipient, request))
             .await
     }
 
@@ -769,9 +935,11 @@ impl Channel for PacedChannel {
         request: &ChannelApprovalRequest,
         timeout: Duration,
     ) -> Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
-        self.inner
-            .request_approval_attributed_with_timeout(recipient, request, timeout)
-            .await
+        self.active(
+            self.inner
+                .request_approval_attributed_with_timeout(recipient, request, timeout),
+        )
+        .await
     }
 
     /// Must be forwarded explicitly: the trait default returns `false`, so
@@ -782,11 +950,13 @@ impl Channel for PacedChannel {
         recipient: &str,
         prompt: &zeroclaw_api::channel::ChannelGatePrompt,
     ) -> Result<bool> {
-        self.inner.send_gate_prompt(recipient, prompt).await
+        self.active(self.inner.send_gate_prompt(recipient, prompt))
+            .await
     }
 
     async fn finalize_gate_prompt(&self, reference: &str, outcome: &str) -> Result<bool> {
-        self.inner.finalize_gate_prompt(reference, outcome).await
+        self.active(self.inner.finalize_gate_prompt(reference, outcome))
+            .await
     }
 
     async fn request_choice(
@@ -795,7 +965,8 @@ impl Channel for PacedChannel {
         choices: &[String],
         timeout: Duration,
     ) -> Result<Option<String>> {
-        self.inner.request_choice(question, choices, timeout).await
+        self.active(self.inner.request_choice(question, choices, timeout))
+            .await
     }
 
     async fn request_multi_choice(
@@ -806,9 +977,11 @@ impl Channel for PacedChannel {
         max_items: usize,
         timeout: Duration,
     ) -> Result<Option<Vec<String>>> {
-        self.inner
-            .request_multi_choice(question, choices, min_items, max_items, timeout)
-            .await
+        self.active(
+            self.inner
+                .request_multi_choice(question, choices, min_items, max_items, timeout),
+        )
+        .await
     }
 
     fn supports_free_form_ask(&self) -> bool {
@@ -826,7 +999,8 @@ impl Channel for PacedChannel {
         choices: &[String],
         timeout: Duration,
     ) -> Result<zeroclaw_api::channel::AskOutcome> {
-        self.inner.request_answer(question, choices, timeout).await
+        self.active(self.inner.request_answer(question, choices, timeout))
+            .await
     }
 }
 
@@ -855,12 +1029,33 @@ mod tests {
     /// A paced wrapper whose queue the test can read, built as `wrap` builds
     /// one for a non-zero interval and depth.
     fn inspectable(inner: Arc<dyn Channel>, cfg: &PacingFixture) -> Arc<PacedChannel> {
+        paced_every(
+            inner,
+            Duration::from_secs(cfg.interval_secs),
+            usize::from(cfg.depth),
+        )
+    }
+
+    /// `inspectable`, for an interval shorter than the config can express.
+    fn paced_every(
+        inner: Arc<dyn Channel>,
+        min_interval: Duration,
+        queue_depth: usize,
+    ) -> Arc<PacedChannel> {
         Arc::new(PacedChannel {
             inner,
-            min_interval: Duration::from_secs(cfg.interval_secs),
-            queue_depth: usize::from(cfg.depth),
-            recipients: Arc::new(Mutex::new(RecipientMap::new())),
+            retired: None,
+            pacing: Some(Pacing {
+                min_interval,
+                queue_depth,
+                recipients: Arc::new(Mutex::new(RecipientMap::new())),
+            }),
         })
+    }
+
+    async fn recipients(paced: &PacedChannel) -> tokio::sync::MutexGuard<'_, RecipientMap> {
+        let pacing = paced.pacing.as_ref().expect("the wrapper has pacing");
+        pacing.recipients.lock().await
     }
 
     /// Yield until `recipient` has `depth` sends queued. Callers run on a
@@ -869,9 +1064,7 @@ mod tests {
     /// cannot end and empty the queue before the caller acts on it.
     async fn wait_until_queued(paced: &PacedChannel, recipient: &str, depth: usize) {
         for _ in 0..10_000 {
-            let queued = paced
-                .recipients
-                .lock()
+            let queued = recipients(paced)
                 .await
                 .inner
                 .get(recipient)
@@ -1142,12 +1335,7 @@ mod tests {
             cancellations: AtomicUsize::new(0),
             cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
-        let paced = Arc::new(PacedChannel {
-            inner: inner.clone(),
-            min_interval: Duration::from_millis(80),
-            queue_depth,
-            recipients: Arc::new(Mutex::new(RecipientMap::new())),
-        });
+        let paced = paced_every(inner.clone(), Duration::from_millis(80), queue_depth);
         paced
             .send(&SendMessage::new("initial", "peer"))
             .await
@@ -1158,7 +1346,7 @@ mod tests {
         });
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if !paced.recipients.lock().await.inner["peer"].queue.is_empty() {
+                if !recipients(&paced).await.inner["peer"].queue.is_empty() {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -1174,7 +1362,7 @@ mod tests {
         assert_eq!(inner.sends.load(Ordering::SeqCst), 1);
         assert_eq!(inner.final_sends.load(Ordering::SeqCst), 1);
         // A discarded notice must not reserve another pacing interval.
-        assert!(paced.recipients.lock().await.inner["peer"].queue.is_empty());
+        assert!(recipients(&paced).await.inner["peer"].queue.is_empty());
     }
 
     #[tokio::test]
@@ -1187,12 +1375,7 @@ mod tests {
             cancellations: AtomicUsize::new(0),
             cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
-        let paced = Arc::new(PacedChannel {
-            inner: inner.clone(),
-            min_interval: Duration::from_millis(80),
-            queue_depth: 8,
-            recipients: Arc::new(Mutex::new(RecipientMap::new())),
-        });
+        let paced = paced_every(inner.clone(), Duration::from_millis(80), 8);
         paced
             .send(&SendMessage::new("initial", "peer"))
             .await
@@ -1203,7 +1386,7 @@ mod tests {
         });
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if !paced.recipients.lock().await.inner["peer"].queue.is_empty() {
+                if !recipients(&paced).await.inner["peer"].queue.is_empty() {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -1220,7 +1403,7 @@ mod tests {
         assert_eq!(inner.sends.load(Ordering::SeqCst), 1);
         assert_eq!(inner.final_sends.load(Ordering::SeqCst), 1);
         // A discarded notice must not reserve another pacing interval.
-        assert!(paced.recipients.lock().await.inner["peer"].queue.is_empty());
+        assert!(recipients(&paced).await.inner["peer"].queue.is_empty());
     }
 
     #[tokio::test]
@@ -1233,12 +1416,7 @@ mod tests {
             cancellations: AtomicUsize::new(0),
             cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
-        let paced = Arc::new(PacedChannel {
-            inner: inner.clone(),
-            min_interval: Duration::from_millis(80),
-            queue_depth: 8,
-            recipients: Arc::new(Mutex::new(RecipientMap::new())),
-        });
+        let paced = paced_every(inner.clone(), Duration::from_millis(80), 8);
         paced
             .send(&SendMessage::new("initial", "peer"))
             .await
@@ -1259,7 +1437,7 @@ mod tests {
         });
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if paced.recipients.lock().await.inner["peer"]
+                if recipients(&paced).await.inner["peer"]
                     .queue
                     .iter()
                     .any(|p| !p.expires_with_caller)
@@ -1300,6 +1478,264 @@ mod tests {
         // wrapper allocated, no atomic overhead, the default config pays
         // nothing for pacing it never asked for.
         assert!(Arc::ptr_eq(&wrapped, &(inner as Arc<dyn Channel>)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervised_retirement_interrupts_pacing_sleep_and_discards_the_queue() {
+        let inner = Arc::new(RoomManagementChannel::default());
+        let retired = CancellationToken::new();
+        let sender = PacedChannel::wrap_supervised(
+            inner.clone(),
+            &PacingFixture {
+                interval_secs: 3600,
+                depth: 4,
+            },
+            retired.clone(),
+        );
+        let poll = tasting_poll();
+        let message = SendMessage::new("queued", poll.recipient.clone());
+        sender.send(&message).await.unwrap();
+        let mut queued = sender.send(&message);
+        let mut queued_poll = sender.send_poll(&poll);
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        assert!(futures_util::poll!(&mut queued_poll).is_pending());
+        tokio::task::yield_now().await;
+        retired.cancel();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(queued.await.is_err());
+            assert!(queued_poll.await.is_err());
+        })
+        .await
+        .unwrap();
+        tokio::time::advance(Duration::from_secs(7200)).await;
+        assert!(sender.send(&message).await.is_err());
+        assert_eq!(inner.sends.load(Ordering::SeqCst), 1);
+        assert_eq!(inner.polls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Retirement also ends a delivery that has already started, whether it
+    /// was sent at once or by the queue worker.
+    #[tokio::test(start_paused = true)]
+    async fn supervised_retirement_ends_a_delivery_under_way() {
+        for (queued, progress) in [(false, false), (true, false), (true, true)] {
+            let inner = Arc::new(GatedChannel {
+                calls: AtomicUsize::new(0),
+                sends: AtomicUsize::new(0),
+                gate: tokio::sync::Semaphore::new(usize::from(queued)),
+            });
+            let retired = CancellationToken::new();
+            let cfg = PacingFixture {
+                interval_secs: 1,
+                depth: 4,
+            };
+            let sender = PacedChannel::wrap_supervised(inner.clone(), &cfg, retired.clone());
+            let message = SendMessage::new("test", "fixture");
+            if queued {
+                // This send uses the only permit. The next one waits for the
+                // worker and then blocks in the channel.
+                sender.send(&message).await.unwrap();
+            }
+            let delivery = async {
+                if progress {
+                    scope_progress_send(sender.send(&message)).await
+                } else {
+                    sender.send(&message).await
+                }
+            };
+            tokio::pin!(delivery);
+            assert!(futures_util::poll!(&mut delivery).is_pending());
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let started = inner.calls.load(Ordering::SeqCst);
+            assert_eq!(started, usize::from(queued) + 1);
+            retired.cancel();
+            // Both the delivery and its retirement can now make progress.
+            inner.gate.add_permits(1);
+            assert!(
+                delivery.await.is_err(),
+                "outlived its listener (queued: {queued}, progress: {progress})"
+            );
+            assert_eq!(inner.sends.load(Ordering::SeqCst), usize::from(queued));
+        }
+    }
+
+    #[tokio::test]
+    async fn supervised_zero_interval_revokes_old_handles_without_delaying_a_successor() {
+        let inner = Arc::new(GatedChannel {
+            calls: AtomicUsize::new(0),
+            sends: AtomicUsize::new(0),
+            gate: tokio::sync::Semaphore::new(0),
+        });
+        let root = CancellationToken::new();
+        let old = root.child_token();
+        let cfg = PacingFixture {
+            interval_secs: 0,
+            depth: 1,
+        };
+        let sender = PacedChannel::wrap_supervised(inner.clone(), &cfg, old.clone());
+        let saved = sender.clone();
+        let message = SendMessage::new("test", "fixture");
+        let mut inflight = sender.send(&message);
+        assert!(futures_util::poll!(&mut inflight).is_pending());
+        old.cancel();
+        // Both the operation and its retirement can now make progress.
+        inner.gate.add_permits(1);
+        assert!(inflight.await.is_err());
+        assert!(!saved.supports_outbound_send());
+        assert!(!saved.health_check().await);
+        assert!(saved.send(&message).await.is_err());
+        assert!(saved.send_final(&message).await.is_err());
+        assert!(saved.send_draft(&message).await.is_err());
+        assert!(
+            saved
+                .finalize_draft("fixture", "draft", "text", false)
+                .await
+                .is_err()
+        );
+        assert!(
+            saved
+                .add_reaction("fixture", "msg", "reaction")
+                .await
+                .is_err()
+        );
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(inner.sends.load(Ordering::SeqCst), 0);
+        let replacement = PacedChannel::wrap_supervised(inner.clone(), &cfg, root.child_token());
+        replacement.send(&message).await.unwrap();
+        assert_eq!(inner.sends.load(Ordering::SeqCst), 1);
+        assert!(saved.send(&message).await.is_err());
+        root.cancel();
+        assert!(replacement.send(&message).await.is_err());
+    }
+
+    #[derive(Default)]
+    struct SupervisedProbe {
+        shutdown: std::sync::OnceLock<CancellationToken>,
+        cleaned_up: AtomicUsize,
+    }
+
+    impl Attributable for SupervisedProbe {
+        fn role(&self) -> Role {
+            Role::Channel(zeroclaw_api::attribution::ChannelKind::Cli)
+        }
+
+        fn alias(&self) -> &str {
+            "fixture"
+        }
+    }
+
+    #[async_trait]
+    impl Channel for SupervisedProbe {
+        fn name(&self) -> &str {
+            "probe"
+        }
+
+        fn self_handle(&self) -> Option<String> {
+            Some("fixture".into())
+        }
+
+        fn self_addressed_mention(&self) -> Option<String> {
+            Some("<@fixture>".into())
+        }
+
+        fn is_direct_message(&self, _: &ChannelMessage) -> bool {
+            true
+        }
+
+        async fn send(&self, _: &SendMessage) -> Result<()> {
+            Ok(())
+        }
+
+        fn set_cancel_token(&self, token: CancellationToken) {
+            self.shutdown.set(token).unwrap();
+        }
+
+        fn uses_cancel_token(&self) -> bool {
+            true
+        }
+
+        async fn listen(&self, _: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
+            self.shutdown.get().unwrap().cancelled().await;
+            self.cleaned_up.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn request_approval_attributed(
+            &self,
+            _: &str,
+            _: &ChannelApprovalRequest,
+        ) -> Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
+            std::future::pending().await
+        }
+
+        async fn request_approval_attributed_with_timeout(
+            &self,
+            _: &str,
+            _: &ChannelApprovalRequest,
+            timeout: Duration,
+        ) -> Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
+            assert_eq!(timeout, Duration::from_secs(3));
+            Ok(Some(
+                zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
+                    ChannelApprovalResponse::Deny,
+                    zeroclaw_api::channel::ApprovalSource::TimedOut,
+                ),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn supervised_retirement_preserves_identity_approval_provenance_and_listener_cleanup() {
+        use zeroclaw_api::channel::ApprovalSource;
+        let inner = Arc::new(SupervisedProbe::default());
+        let token = CancellationToken::new();
+        let sender = PacedChannel::wrap_supervised(
+            inner.clone(),
+            &PacingFixture {
+                interval_secs: 0,
+                depth: 0,
+            },
+            token.clone(),
+        );
+        let msg = ChannelMessage::new("id", "fixture", "", "text", "probe", 0);
+        assert_eq!(
+            sender.self_addressed_mention().as_deref(),
+            Some("<@fixture>")
+        );
+        assert!(sender.drop_self_messages(&msg));
+        assert!(sender.is_direct_message(&msg));
+        assert!(sender.uses_cancel_token());
+        sender.set_cancel_token(token.clone());
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut listening = sender.listen(tx.clone());
+        assert!(futures_util::poll!(&mut listening).is_pending());
+
+        let request = ChannelApprovalRequest {
+            tool_name: "fixture".into(),
+            arguments_summary: String::new(),
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: false,
+        };
+        let response = sender
+            .request_approval_attributed_with_timeout("recipient", &request, Duration::from_secs(3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.source, ApprovalSource::TimedOut);
+        let mut waiting = sender.request_approval_attributed("recipient", &request);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        token.cancel();
+        assert!(waiting.await.is_err());
+        assert!(
+            sender
+                .request_approval("recipient", &request)
+                .await
+                .is_err()
+        );
+        listening.await.unwrap();
+        assert_eq!(inner.cleaned_up.load(Ordering::SeqCst), 1);
+        assert!(sender.listen(tx).await.is_err());
     }
 
     #[tokio::test]
@@ -1579,12 +2015,7 @@ mod tests {
             cancellations: AtomicUsize::new(0),
             cleanup_fails: std::sync::atomic::AtomicBool::new(false),
         });
-        let paced = Arc::new(PacedChannel {
-            inner: counting.clone(),
-            min_interval: Duration::from_secs(3600),
-            queue_depth: 1,
-            recipients: Arc::new(Mutex::new(RecipientMap::new())),
-        });
+        let paced = paced_every(counting.clone(), Duration::from_secs(3600), 1);
         paced
             .send(&SendMessage::new("first", "alice"))
             .await
@@ -1596,9 +2027,7 @@ mod tests {
                 .await
         });
         tokio::time::timeout(Duration::from_secs(2), async {
-            while paced
-                .recipients
-                .lock()
+            while recipients(&paced)
                 .await
                 .inner
                 .get("alice")
@@ -2326,6 +2755,58 @@ mod forwarding_tests {
             depth: 4,
         };
         PacedChannel::wrap(Arc::new(inner), &cfg)
+    }
+
+    /// Each method in the source of `impl Channel for <channel>`, with its body.
+    fn channel_methods<'a>(source: &'a str, channel: &str) -> Vec<(&'a str, &'a str)> {
+        let header = format!("\nimpl Channel for {channel} {{\n");
+        let (_, rest) = source.split_once(&header).expect("the channel impl");
+        let (body, _) = rest.split_once("\n}\n").expect("the end of the impl");
+        body.split("\n    }\n")
+            .filter_map(|method| {
+                let (_, signature) = method
+                    .split_once("\n    async fn ")
+                    .or_else(|| method.split_once("    fn "))?;
+                Some((signature.split('(').next()?, method))
+            })
+            .collect()
+    }
+
+    /// The supervisor wraps every Telegram and Slack listener, paced or not, so
+    /// a method missing here falls back to the trait default for all of them.
+    #[test]
+    fn every_method_of_a_supervised_channel_is_forwarded() {
+        let forwarded = channel_methods(include_str!("paced_channel.rs"), "PacedChannel");
+        for (source, channel) in [
+            (include_str!("telegram.rs"), "TelegramChannel"),
+            (include_str!("slack.rs"), "SlackChannel"),
+        ] {
+            let implemented = channel_methods(source, channel);
+            assert!(implemented.len() > 15, "{channel}: {}", implemented.len());
+            for (method, _) in implemented {
+                assert!(
+                    forwarded.iter().any(|(name, _)| *name == method),
+                    "PacedChannel does not forward {channel}::{method}"
+                );
+            }
+        }
+    }
+
+    /// Whatever can reach the service must stop with the listener.
+    #[test]
+    fn every_outbound_method_stops_with_the_listener() {
+        for (method, body) in channel_methods(include_str!("paced_channel.rs"), "PacedChannel") {
+            // The supervisor ends `listen`. The others read or clean up state in
+            // this process.
+            let local = matches!(
+                method,
+                "listen" | "stop_typing" | "multi_message_confirmed_offset"
+            );
+            assert!(
+                local || !body.contains("async fn ") || body.contains(".active("),
+                "PacedChannel::{method} outlives its listener"
+            );
+        }
     }
 
     /// The inner channel's answer must survive the wrapper.

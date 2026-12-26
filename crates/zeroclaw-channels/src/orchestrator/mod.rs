@@ -5,6 +5,8 @@ pub mod acp_embedded;
 #[cfg(feature = "channel-acp-server")]
 pub mod acp_server;
 pub mod consolidation;
+mod listener_tasks;
+use listener_tasks::ListenerTasks;
 pub mod media_pipeline;
 #[cfg(feature = "channel-mqtt")]
 pub mod mqtt;
@@ -17140,6 +17142,7 @@ fn collect_configured_channels(
     collect_configured_channels_with_authority(
         config_arc,
         &authority,
+        None,
         #[cfg(feature = "channel-mattermost")]
         None,
         matrix_skip_context,
@@ -17153,6 +17156,7 @@ fn collect_configured_channels(
 fn collect_configured_channels_with_authority(
     config_arc: &zeroclaw_config::live::LiveConfigHandle,
     authority: &zeroclaw_runtime::LiveConfigAuthority,
+    listeners: Option<&mut ListenerTasks>,
     #[cfg(feature = "channel-mattermost")] dispatch_config: Option<&Config>,
     matrix_skip_context: &str,
     tool_specs: &[(String, String)],
@@ -17160,6 +17164,10 @@ fn collect_configured_channels_with_authority(
     sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
 ) -> Vec<ConfiguredChannel> {
+    #[cfg(any(feature = "channel-telegram", feature = "channel-slack"))]
+    let mut listeners = listeners;
+    #[cfg(not(any(feature = "channel-telegram", feature = "channel-slack")))]
+    let _ = listeners;
     let _ = authority;
     let _ = matrix_skip_context;
     let _ = tool_specs;
@@ -17277,7 +17285,8 @@ fn collect_configured_channels_with_authority(
         channels.push(ConfiguredChannel {
             display_name: "Telegram",
             alias: Some(alias.clone()),
-            channel: crate::paced_channel::PacedChannel::wrap(
+            channel: ListenerTasks::wrap(
+                &mut listeners,
                 Arc::new(
                     TelegramChannel::new(
                         tg.bot_token.clone(),
@@ -17306,6 +17315,7 @@ fn collect_configured_channels_with_authority(
                     .with_rich_messages(tg.rich_messages)
                     .with_send_transcript(tg.send_transcript),
                 ),
+                alias,
                 tg,
             ),
         });
@@ -17415,7 +17425,8 @@ fn collect_configured_channels_with_authority(
         channels.push(ConfiguredChannel {
             display_name: "Slack",
             alias: Some(alias.clone()),
-            channel: crate::paced_channel::PacedChannel::wrap(
+            channel: ListenerTasks::wrap(
+                &mut listeners,
                 Arc::new(
                     SlackChannel::new(
                         bot_token,
@@ -17443,6 +17454,7 @@ fn collect_configured_channels_with_authority(
                     .with_cancel_reaction(sl.cancel_reaction.clone())
                     .with_approval_timeout_secs(sl.approval_timeout_secs),
                 ),
+                alias,
                 sl,
             ),
         });
@@ -19755,6 +19767,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
         };
 
     let mut channels_by_name_shared: Option<Arc<HashMap<String, Arc<dyn Channel>>>> = None;
+    let mut listeners = ListenerTasks::new(cancel.clone());
     let mut prepared_channels = Vec::new();
     let mut collected_channel_keys: Vec<String> = Vec::new();
     let mut max_in_flight_messages: Option<usize> = None;
@@ -20076,6 +20089,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                 collect_configured_channels_with_authority(
                     &config_arc,
                     &authority,
+                    Some(&mut listeners),
                     #[cfg(feature = "channel-mattermost")]
                     Some(&config),
                     "runtime startup",
@@ -20525,29 +20539,21 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             )
         })
         .collect();
-    for cc in &prepared_channels {
-        prepare_supervised_channel(&cc.channel, &cancel);
-    }
     let (tx, rx) = tokio::sync::mpsc::channel::<zeroclaw_api::channel::ChannelMessage>(100);
-    let listener_handles: Vec<_> = prepared_channels
-        .iter()
-        .map(|cc| {
-            spawn_supervised_listener(
-                Arc::clone(&cc.channel),
-                cc.alias.clone(),
-                tx.clone(),
-                config
-                    .reliability
-                    .channel_initial_backoff_secs
-                    .max(DEFAULT_CHANNEL_INITIAL_BACKOFF_SECS),
-                config
-                    .reliability
-                    .channel_max_backoff_secs
-                    .max(DEFAULT_CHANNEL_MAX_BACKOFF_SECS),
-                cancel.clone(),
-            )
-        })
-        .collect();
+    for cc in &prepared_channels {
+        listeners.start(
+            cc,
+            tx.clone(),
+            config
+                .reliability
+                .channel_initial_backoff_secs
+                .max(DEFAULT_CHANNEL_INITIAL_BACKOFF_SECS),
+            config
+                .reliability
+                .channel_max_backoff_secs
+                .max(DEFAULT_CHANNEL_MAX_BACKOFF_SECS),
+        );
+    }
     drop(tx);
     drop(publication_guard);
     zeroclaw_runtime::health::mark_component_ok("channels");
@@ -20562,9 +20568,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     let _picker_ack_cleanup = ModelPickerAckCleanupGuard;
     run_message_dispatch_loop_until_cancelled(rx, router, max_in_flight, cancel.clone()).await;
 
-    for h in listener_handles {
-        let _ = h.await;
-    }
+    listeners.shutdown().await;
     drop(cron_channel_registry_lease);
     drop(conversation_owner_leases);
 
@@ -62488,12 +62492,11 @@ This is an example JSON object for profile settings."#;
 
     #[tokio::test]
     async fn paced_wrapper_preserves_listener_health_through_to_the_registry() {
-        // Telegram is registered through `PacedChannel::wrap`, which returns a
-        // wrapper whenever `reply_min_interval_secs > 0`. If the wrapper does
+        // Telegram is always registered inside this wrapper. If the wrapper does
         // not forward `listener_health`, dynamic dispatch hits the trait
         // default `None`, the supervisor maps that to `ok`, and the false-health
-        // bug survives for anyone with reply pacing configured. This drives the
-        // real production wrapper rather than the bare channel.
+        // bug survives for every Telegram bot. This drives the real production
+        // wrapper rather than the bare channel.
         struct Pacing;
         impl zeroclaw_config::schema::HasReplyPacing for Pacing {
             fn reply_min_interval_secs(&self) -> u64 {
