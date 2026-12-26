@@ -891,6 +891,21 @@ impl Drop for ModelPickerDispatchOwnership {
     fn drop(&mut self) {}
 }
 
+/// Per-lane backlog reservation held while a turn is waiting in a lane's
+/// `mpsc` queue, local `pending_queue`, or an active turn's `SteeringSession`.
+/// Dropped as soon as the turn starts executing, is consumed by steering, or
+/// is cancelled/revoked.
+struct LaneBacklogPermit {
+    budget: Arc<tokio::sync::Semaphore>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl LaneBacklogPermit {
+    fn belongs_to(&self, budget: &Arc<tokio::sync::Semaphore>) -> bool {
+        Arc::ptr_eq(&self.budget, budget)
+    }
+}
+
 /// A turn waiting for its conversation lane.
 struct PendingTurn {
     ctx: Arc<ChannelRuntimeContext>,
@@ -917,6 +932,10 @@ struct PendingTurn {
     /// separate from the execution permit: waiting hooks and queued lanes do
     /// not consume execution capacity, but they still retain bounded memory.
     pending_work: tokio::sync::OwnedSemaphorePermit,
+    /// Per-lane backlog reservation held while this turn is waiting in a lane
+    /// queue or an active turn's steering queue, released when execution starts
+    /// or when the turn is consumed/dropped.
+    lane_backlog_permit: Option<LaneBacklogPermit>,
 }
 
 /// A turn waiting for debounce resolution and post-hook routing.
@@ -1189,8 +1208,14 @@ impl IngressTaskTracker {
 /// flooding sender would let one conversation retain an unbounded number of
 /// pending messages — content and attachments included. A separate global
 /// pending-work budget bounds the aggregate across distinct conversations.
+struct ConversationLaneHandle {
+    tx: tokio::sync::mpsc::Sender<Box<PendingTurn>>,
+    backlog_budget: Arc<tokio::sync::Semaphore>,
+}
+
 struct ConversationLaneRegistry {
-    lanes: std::sync::Mutex<HashMap<String, tokio::sync::mpsc::Sender<Box<PendingTurn>>>>,
+    lanes: std::sync::Mutex<HashMap<String, ConversationLaneHandle>>,
+    next_admission_seq: AtomicU64,
     drained: tokio::sync::Notify,
     semaphore: Arc<tokio::sync::Semaphore>,
     agent_lifecycle: zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator,
@@ -1275,12 +1300,37 @@ impl ConversationLaneRegistry {
     ) -> Arc<Self> {
         Arc::new(Self {
             lanes: std::sync::Mutex::new(HashMap::new()),
+            next_admission_seq: AtomicU64::new(1),
             drained: tokio::sync::Notify::new(),
             semaphore,
             agent_lifecycle,
             cancel,
             tasks: IngressTaskTracker::new(),
         })
+    }
+
+    fn next_admission_seq(&self) -> u64 {
+        self.next_admission_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Reserve one backlog slot in `key`'s active lane before admitting a
+    /// mid-turn steering entry, so unconsumed steering turns can always settle
+    /// back into the lane without exceeding `CONVERSATION_LANE_BACKLOG_LIMIT`.
+    fn try_reserve_lane_backlog(&self, key: &str) -> Result<Option<LaneBacklogPermit>, ()> {
+        let lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(handle) = lanes.get(key) else {
+            return Ok(None);
+        };
+        if handle.tx.is_closed() {
+            return Ok(None);
+        }
+        match Arc::clone(&handle.backlog_budget).try_acquire_owned() {
+            Ok(permit) => Ok(Some(LaneBacklogPermit {
+                budget: Arc::clone(&handle.backlog_budget),
+                _permit: permit,
+            })),
+            Err(_) => Err(()),
+        }
     }
 
     /// Append a turn to its conversation lane, starting the lane if idle.
@@ -1294,7 +1344,7 @@ impl ConversationLaneRegistry {
     /// can release the turn's registration and apply the drop policy instead
     /// of leaking the turn, and [`LaneAdmission::Canceled`] when the turn was
     /// canceled before admission and must be dropped without a busy notice.
-    fn enqueue(self: &Arc<Self>, key: &str, turn: Box<PendingTurn>) -> LaneAdmission {
+    fn enqueue(self: &Arc<Self>, key: &str, mut turn: Box<PendingTurn>) -> LaneAdmission {
         use tokio::sync::mpsc::error::TrySendError;
         let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
         // The cancellation check and the append are one atomic step under the
@@ -1314,22 +1364,66 @@ impl ConversationLaneRegistry {
         {
             return LaneAdmission::Canceled(turn);
         }
-        let turn = match lanes.get(key) {
-            Some(tx) => match tx.try_send(turn) {
-                Ok(()) => return LaneAdmission::Enqueued,
-                // The bounded backlog is the point: a full lane refuses the
-                // turn instead of retaining unbounded pending work.
-                Err(TrySendError::Full(returned)) => return LaneAdmission::Refused(returned),
-                Err(TrySendError::Closed(returned)) => returned,
-            },
-            None => turn,
+        if let Some(registration) = turn.registration.as_mut()
+            && registration.lane_admission_seq.is_none()
+        {
+            registration.lane_admission_seq = Some(self.next_admission_seq());
+        }
+        let mut turn = match lanes.get(key) {
+            Some(handle) if !handle.tx.is_closed() => {
+                // Every waiting turn in this lane (buffered in `rx`, retained
+                // in `pending_queue`, or parked in `SteeringSession`) holds
+                // one permit from `handle.backlog_budget`. Reuse an existing
+                // reservation for this lane if steering pre-reserved it.
+                if turn
+                    .lane_backlog_permit
+                    .as_ref()
+                    .is_none_or(|permit| !permit.belongs_to(&handle.backlog_budget))
+                {
+                    turn.lane_backlog_permit = None;
+                    let Ok(permit) = Arc::clone(&handle.backlog_budget).try_acquire_owned() else {
+                        return LaneAdmission::Refused(turn);
+                    };
+                    turn.lane_backlog_permit = Some(LaneBacklogPermit {
+                        budget: Arc::clone(&handle.backlog_budget),
+                        _permit: permit,
+                    });
+                }
+                match handle.tx.try_send(turn) {
+                    Ok(()) => return LaneAdmission::Enqueued,
+                    // The bounded backlog is the point: a full lane refuses the
+                    // turn instead of retaining unbounded pending work.
+                    Err(TrySendError::Full(returned)) => return LaneAdmission::Refused(returned),
+                    Err(TrySendError::Closed(mut returned)) => {
+                        returned.lane_backlog_permit = None;
+                        returned
+                    }
+                }
+            }
+            Some(_) | None => {
+                turn.lane_backlog_permit = None;
+                turn
+            }
         };
 
         let (tx, rx) = tokio::sync::mpsc::channel(CONVERSATION_LANE_BACKLOG_LIMIT);
+        let backlog_budget = Arc::new(tokio::sync::Semaphore::new(CONVERSATION_LANE_BACKLOG_LIMIT));
+        if let Ok(permit) = Arc::clone(&backlog_budget).try_acquire_owned() {
+            turn.lane_backlog_permit = Some(LaneBacklogPermit {
+                budget: Arc::clone(&backlog_budget),
+                _permit: permit,
+            });
+        }
         // A closed lane can only appear here if its runner retired between the
         // lookup and now, which the registry lock prevents; re-inserting keeps
         // the invariant that a registered lane always has a live runner.
-        lanes.insert(key.to_string(), tx.clone());
+        lanes.insert(
+            key.to_string(),
+            ConversationLaneHandle {
+                tx: tx.clone(),
+                backlog_budget,
+            },
+        );
         let registry = Arc::clone(self);
         let lane_key = key.to_string();
         self.tasks.spawn(registry.run_lane(lane_key, rx));
@@ -1358,10 +1452,23 @@ impl ConversationLaneRegistry {
         key: String,
         mut rx: tokio::sync::mpsc::Receiver<Box<PendingTurn>>,
     ) {
+        let mut pending_queue: std::collections::VecDeque<Box<PendingTurn>> =
+            std::collections::VecDeque::new();
         loop {
-            let Some(turn) = self.next_slot(&key, &mut rx) else {
+            let Some(mut turn) = pending_queue
+                .pop_front()
+                .or_else(|| self.next_slot(&key, &mut rx))
+            else {
                 break;
             };
+            // Release the per-lane backlog reservation now that this turn is
+            // being processed rather than waiting in the backlog.
+            turn.lane_backlog_permit = None;
+
+            let steering_session = turn
+                .registration
+                .as_ref()
+                .and_then(|registration| registration.steering.clone());
 
             // Contain a turn panic inside its lane without spawning an
             // unowned descendant that could outlive generation shutdown.
@@ -1377,6 +1484,30 @@ impl ConversationLaneRegistry {
                         .with_outcome(::zeroclaw_log::EventOutcome::Failure),
                     "Channel message worker crashed"
                 );
+            }
+
+            if let Some(session) = steering_session {
+                let same_lane_settled = self.settle_unconsumed_steering(&session, &key).await;
+                if !same_lane_settled.is_empty() {
+                    // Drain every currently queued turn from this lane and
+                    // merge with retained steering turns in post-hook
+                    // lane-admission order. Each turn already carries its
+                    // `lane_backlog_permit`, so draining `rx` never frees
+                    // extra backlog capacity and settled turns never compete
+                    // for a bounded channel slot.
+                    let mut merged: Vec<Box<PendingTurn>> =
+                        pending_queue.drain(..).chain(same_lane_settled).collect();
+                    while let Ok(queued) = rx.try_recv() {
+                        merged.push(queued);
+                    }
+                    merged.sort_by_key(|turn| {
+                        turn.registration
+                            .as_ref()
+                            .and_then(|registration| registration.lane_admission_seq)
+                            .unwrap_or(u64::MAX)
+                    });
+                    pending_queue.extend(merged);
+                }
             }
         }
     }
@@ -1444,6 +1575,78 @@ impl ConversationLaneRegistry {
             return;
         };
         run_conversation_turn(*turn, permit, self.cancel.clone(), Arc::new(turn_lease)).await;
+    }
+
+    async fn re_enqueue_settled(self: &Arc<Self>, key: &str, turn: Box<PendingTurn>) {
+        match self.enqueue(key, turn) {
+            LaneAdmission::Enqueued => {}
+            LaneAdmission::Refused(refused) => {
+                if !self.cancel.is_cancelled()
+                    && let Some(receipt) = &refused.ingress_receipt
+                {
+                    receipt.control_returned("lane_refused").await;
+                }
+                drop(refused);
+            }
+            LaneAdmission::Canceled(canceled) => {
+                if !self.cancel.is_cancelled()
+                    && let Some(receipt) = &canceled.ingress_receipt
+                {
+                    receipt.control_returned("queued_cancelled").await;
+                }
+                drop(canceled);
+            }
+        }
+    }
+
+    async fn settle_unconsumed_steering(
+        self: &Arc<Self>,
+        session: &SteeringSession,
+        current_lane_key: &str,
+    ) -> Vec<Box<PendingTurn>> {
+        let (consumed_receipts, unconsumed_entries) = session.take_settlement();
+        for receipt in consumed_receipts {
+            if !self.cancel.is_cancelled() {
+                receipt.control_returned("steered").await;
+            }
+        }
+
+        let mut same_lane_settled = Vec::new();
+        for entry in unconsumed_entries {
+            if self.cancel.is_cancelled()
+                || entry
+                    .turn
+                    .registration
+                    .as_ref()
+                    .is_some_and(|registration| registration.cancellation.is_cancelled())
+            {
+                if !self.cancel.is_cancelled()
+                    && let Some(receipt) = &entry.turn.ingress_receipt
+                {
+                    receipt.control_returned("queued_cancelled").await;
+                }
+                drop(entry.turn);
+                continue;
+            }
+            if !entry
+                .channel
+                .sender_allowed_for_steering(&entry.turn.msg.sender)
+            {
+                if !self.cancel.is_cancelled()
+                    && let Some(receipt) = &entry.turn.ingress_receipt
+                {
+                    receipt.control_returned("steering_revoked").await;
+                }
+                drop(entry.turn);
+                continue;
+            }
+            if entry.routed_key == current_lane_key {
+                same_lane_settled.push(entry.turn);
+            } else {
+                self.re_enqueue_settled(&entry.routed_key, entry.turn).await;
+            }
+        }
+        same_lane_settled
     }
 
     fn reserve_turn(
@@ -1566,6 +1769,7 @@ fn send_conversation_busy(
 /// conversation; cross-source convergence order follows hook completion.
 async fn route_inbound_slot(
     lanes: Arc<ConversationLaneRegistry>,
+    steering_routes: Arc<Mutex<HashMap<String, Vec<InFlightSteeringState>>>>,
     busy_notice_budget: Arc<tokio::sync::Semaphore>,
     busy_notice_tasks: Arc<IngressTaskTracker>,
     slot: InboundSlot,
@@ -1624,10 +1828,84 @@ async fn route_inbound_slot(
     turn.msg = hooked;
 
     let routed_key = routed_conversation_key(&ctx, &turn.msg);
+    // The registration scope remains the cancellation scope from ingress, but
+    // steering follows the hook's final route. Keep the two registries
+    // separate so a routed turn cannot affect `/stop` or interruption
+    // predecessor selection for an unrelated ingress scope.
+    if let Some(registration) = turn.registration.as_mut() {
+        registration.bind_steering_route(runtime_interruption_scope_key(ctx.as_ref(), &turn.msg));
+    }
+
     // Hooks run concurrently, but final route admission is an ordered commit
     // within the source conversation. Waiting here holds neither an execution
     // permit nor a conversation lane, and never waits on another conversation.
     order.wait_admission().await;
+    if turn
+        .registration
+        .as_ref()
+        .is_some_and(|registration| registration.cancellation.is_cancelled())
+    {
+        if !lanes.cancel.is_cancelled()
+            && let Some(receipt) = &turn.ingress_receipt
+        {
+            receipt.control_returned("queued_cancelled").await;
+        }
+        order.finish();
+        drop(turn);
+        return;
+    }
+
+    // Steering is decided only after the modifying message hook so hook-based
+    // cancellation, content rewrites, and route rewrites apply equally to
+    // normal turns and WeChat follow-ups. Assign the post-hook lane-admission
+    // sequence here so steering settlement preserves actual lane-admission
+    // order even when concurrent hooks merge distinct source conversations.
+    if let Some(registration) = turn.registration.as_mut() {
+        registration.lane_admission_seq = Some(lanes.next_admission_seq());
+    }
+    if !turn.msg.passive_context {
+        let explicit_steering = if turn.msg.channel == "wechat" {
+            parse_wechat_steering_command(&turn.msg.content)
+        } else {
+            None
+        };
+        let steering_content = explicit_steering
+            .as_deref()
+            .unwrap_or(&turn.msg.content)
+            .to_string();
+        let should_try_steering =
+            explicit_steering.is_some() || !turn.msg.content.trim_start().starts_with('/');
+        if should_try_steering {
+            let scope_key = runtime_interruption_scope_key(turn.ctx.as_ref(), &turn.msg);
+            // If `try_reserve_lane_backlog` returns `Err(())`, the destination
+            // lane is already at `CONVERSATION_LANE_BACKLOG_LIMIT`; fall
+            // through to `lanes.enqueue` so the turn receives the standard busy
+            // refusal without entering steering.
+            if let Some(channel) =
+                find_channel_for_message(&turn.ctx.channels_by_name, &turn.msg).cloned()
+                && let Ok(reserved_backlog) = lanes.try_reserve_lane_backlog(&routed_key)
+            {
+                turn.lane_backlog_permit = reserved_backlog;
+                match try_steer_running_turn(
+                    &steering_routes,
+                    &scope_key,
+                    &routed_key,
+                    &channel,
+                    turn,
+                    &steering_content,
+                ) {
+                    Ok(()) => {
+                        order.finish();
+                        return;
+                    }
+                    Err(returned_turn) => {
+                        turn = returned_turn;
+                    }
+                }
+            }
+        }
+    }
+
     // The final cancellation check lives inside `enqueue`, under the registry
     // lock: checked here, a cancellation landing between the check and the
     // append could commit this turn into a lane behind the very successor
@@ -1664,6 +1942,7 @@ async fn route_inbound_slot(
 
 fn spawn_inbound_routing(
     lanes: Arc<ConversationLaneRegistry>,
+    steering_routes: Arc<Mutex<HashMap<String, Vec<InFlightSteeringState>>>>,
     tracker: &Arc<IngressTaskTracker>,
     busy_notice_budget: Arc<tokio::sync::Semaphore>,
     busy_notice_tasks: Arc<IngressTaskTracker>,
@@ -1671,6 +1950,7 @@ fn spawn_inbound_routing(
 ) {
     tracker.spawn(route_inbound_slot(
         lanes,
+        steering_routes,
         busy_notice_budget,
         busy_notice_tasks,
         slot,
@@ -1774,6 +2054,360 @@ fn spawn_debounce_forwarder(
     });
 
     (slot_rx, updates_tx)
+}
+
+type SteeringReceiver = tokio::sync::mpsc::Receiver<zeroclaw_runtime::agent::SteeringInput>;
+
+struct PendingSteeringEntry {
+    id: u64,
+    routed_key: String,
+    turn: Box<PendingTurn>,
+    channel: Arc<dyn Channel>,
+}
+
+enum SteeringSendFailure {
+    NotRunning(Option<PendingSteeringEntry>),
+    QueueFull(Option<PendingSteeringEntry>),
+    Closed(Option<PendingSteeringEntry>),
+}
+
+struct SteeringSession {
+    sender: tokio::sync::mpsc::Sender<zeroclaw_runtime::agent::SteeringInput>,
+    receiver: Mutex<Option<SteeringReceiver>>,
+    lifecycle: Mutex<()>,
+    running: AtomicBool,
+    next_entry_id: AtomicU64,
+    pending_fallbacks: Mutex<Vec<PendingSteeringEntry>>,
+    consumed_receipts: Mutex<Vec<IngressReceipt>>,
+}
+
+impl SteeringSession {
+    fn new() -> Arc<Self> {
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        Arc::new(Self {
+            sender,
+            receiver: Mutex::new(Some(receiver)),
+            lifecycle: Mutex::new(()),
+            running: AtomicBool::new(false),
+            next_entry_id: AtomicU64::new(1),
+            pending_fallbacks: Mutex::new(Vec::new()),
+            consumed_receipts: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn take_receiver(&self) -> Option<SteeringReceiver> {
+        self.receiver
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+
+    /// Atomically mark the turn as running so incoming steering messages can
+    /// enqueue while the turn executes.
+    fn start(self: &Arc<Self>) -> SteeringSessionGuard {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.running.store(true, Ordering::Release);
+        SteeringSessionGuard(Arc::clone(self))
+    }
+
+    /// Atomically verify that the turn is still running, record its optional
+    /// fallback entry, and enqueue `input` under the lifecycle lock so a
+    /// finishing turn can settle any accepted-but-unconsumed inputs exactly
+    /// once while consumed entries release their `PendingTurn` and global
+    /// permits immediately on runtime consumption.
+    fn try_send_if_running(
+        self: &Arc<Self>,
+        make_input: impl FnOnce(Arc<Self>, u64) -> zeroclaw_runtime::agent::SteeringInput,
+        mut fallback: Option<PendingSteeringEntry>,
+    ) -> Result<(), SteeringSendFailure> {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.running.load(Ordering::Acquire) {
+            return Err(SteeringSendFailure::NotRunning(fallback));
+        }
+        let entry_id = self.next_entry_id.fetch_add(1, Ordering::Relaxed);
+        let input = make_input(Arc::clone(self), entry_id);
+        let mut guard = self
+            .pending_fallbacks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let pushed = if let Some(mut entry) = fallback.take() {
+            entry.id = entry_id;
+            guard.push(entry);
+            true
+        } else {
+            false
+        };
+        match self.sender.try_send(input) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let returned = if pushed { guard.pop() } else { None };
+                match err {
+                    tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                        Err(SteeringSendFailure::QueueFull(returned))
+                    }
+                    tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                        Err(SteeringSendFailure::Closed(returned))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Release a consumed fallback entry immediately when the kernel pops and
+    /// evaluates its `SteeringInput`, freeing its `PendingTurn` and global
+    /// `pending_work` permit without waiting for the running turn to finish.
+    fn release_consumed(&self, entry_id: u64) {
+        let removed = {
+            let mut guard = self
+                .pending_fallbacks
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard
+                .iter()
+                .position(|entry| entry.id == entry_id)
+                .map(|index| guard.remove(index))
+        };
+        if let Some(mut entry) = removed {
+            if let Some(receipt) = entry.turn.ingress_receipt.take() {
+                self.consumed_receipts
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(receipt);
+            }
+            drop(entry);
+        }
+    }
+
+    fn take_settlement(&self) -> (Vec<IngressReceipt>, Vec<PendingSteeringEntry>) {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let receipts = {
+            let mut guard = self
+                .consumed_receipts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let fallbacks = {
+            let mut guard = self
+                .pending_fallbacks
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        (receipts, fallbacks)
+    }
+}
+
+struct SteeringSessionGuard(Arc<SteeringSession>);
+
+impl Drop for SteeringSessionGuard {
+    fn drop(&mut self) {
+        let _lifecycle = self
+            .0
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.0.running.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Clone)]
+struct InFlightSteeringState {
+    task_id: u64,
+    cancellation: CancellationToken,
+    steering: Arc<SteeringSession>,
+}
+
+fn running_routed_steering_sessions(states: &[InFlightSteeringState]) -> Vec<Arc<SteeringSession>> {
+    states
+        .iter()
+        .rev()
+        .filter(|state| !state.cancellation.is_cancelled())
+        .map(|state| Arc::clone(&state.steering))
+        .collect()
+}
+
+fn try_send_to_running_steering_sessions(
+    sessions: impl IntoIterator<Item = Arc<SteeringSession>>,
+    make_input: impl Fn(Arc<SteeringSession>, u64) -> zeroclaw_runtime::agent::SteeringInput,
+    mut fallback: Option<PendingSteeringEntry>,
+) -> Result<(), SteeringSendFailure> {
+    for session in sessions {
+        match session.try_send_if_running(&make_input, fallback) {
+            Ok(()) => return Ok(()),
+            Err(SteeringSendFailure::NotRunning(returned)) => {
+                fallback = returned;
+                continue;
+            }
+            Err(other @ (SteeringSendFailure::QueueFull(_) | SteeringSendFailure::Closed(_))) => {
+                return Err(other);
+            }
+        }
+    }
+    Err(SteeringSendFailure::NotRunning(fallback))
+}
+
+fn wechat_content_has_attachment_marker(content: &str) -> bool {
+    ["[IMAGE:", "[Document:", "[AUDIO:", "[VIDEO:"]
+        .iter()
+        .any(|marker| content.contains(marker))
+}
+
+/// Parse the explicit WeChat steering command and return its payload.
+///
+/// The command is intentionally channel-specific so existing runtime commands
+/// and ordinary messages on other channels keep their current semantics.
+fn parse_wechat_steering_command(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let command = parts.next()?.split('@').next()?;
+    if !command.eq_ignore_ascii_case("/steer") {
+        return None;
+    }
+
+    let payload = parts.next()?.trim();
+    (!payload.is_empty()).then(|| payload.to_string())
+}
+
+fn is_enabled_wechat_steering_message(
+    ctx: &ChannelRuntimeContext,
+    msg: &zeroclaw_api::channel::ChannelMessage,
+) -> bool {
+    msg.channel == "wechat"
+        && parse_wechat_steering_command(&msg.content).is_some()
+        && find_channel_for_message(&ctx.channels_by_name, msg)
+            .is_some_and(|channel| channel.sender_allowed_for_steering(&msg.sender))
+}
+
+/// Route an eligible follow-up into the sender's currently running turn. The
+/// channel checks admission once before queueing and again when the runtime
+/// consumes the message through `SteeringInput::with_admission`. If the turn
+/// exits before consuming the queued input, the retained `PendingTurn` is
+/// settled back into normal lane processing unless cancelled or revoked.
+fn try_steer_running_turn(
+    steering_routes: &Arc<Mutex<HashMap<String, Vec<InFlightSteeringState>>>>,
+    scope_key: &str,
+    routed_key: &str,
+    channel: &Arc<dyn Channel>,
+    turn: Box<PendingTurn>,
+    content: &str,
+) -> Result<(), Box<PendingTurn>> {
+    if turn.msg.passive_context
+        || !turn.msg.attachments.is_empty()
+        || (turn.msg.channel == "wechat" && wechat_content_has_attachment_marker(content))
+        || !channel.sender_allowed_for_steering(&turn.msg.sender)
+    {
+        return Err(turn);
+    }
+
+    let steering = {
+        let active = steering_routes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        active
+            .get(scope_key)
+            .map(|states| running_routed_steering_sessions(states))
+            .unwrap_or_default()
+    };
+    if steering.is_empty() {
+        return Err(turn);
+    }
+
+    let sender = turn.msg.sender.clone();
+    let log_sender = sender.clone();
+    let message_id = turn.msg.id.clone();
+    let ingress = channel_ingress_context(&turn.msg);
+    let incoming_cancellation = turn
+        .registration
+        .as_ref()
+        .map(|registration| registration.cancellation.clone());
+    let admission_channel = Arc::clone(channel);
+    let content = content.to_string();
+    let fallback = PendingSteeringEntry {
+        id: 0,
+        routed_key: routed_key.to_string(),
+        turn,
+        channel: Arc::clone(channel),
+    };
+
+    match try_send_to_running_steering_sessions(
+        steering,
+        move |session, entry_id| {
+            let sender = sender.clone();
+            let admission_channel = Arc::clone(&admission_channel);
+            let incoming_cancellation = incoming_cancellation.clone();
+            zeroclaw_runtime::agent::SteeringInput::with_admission(
+                content.clone(),
+                Box::new(move || {
+                    let cancelled = incoming_cancellation
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled);
+                    session.release_consumed(entry_id);
+                    if cancelled {
+                        zeroclaw_runtime::agent::SteeringAdmission::Refused(
+                            "steering message was cancelled before runtime consumption".to_string(),
+                        )
+                    } else if admission_channel.sender_allowed_for_steering(&sender) {
+                        zeroclaw_runtime::agent::SteeringAdmission::Admitted(
+                            zeroclaw_runtime::agent::SteeringPosture::default(),
+                        )
+                    } else {
+                        zeroclaw_runtime::agent::SteeringAdmission::Refused(
+                            "sender is no longer authorized to steer this turn".to_string(),
+                        )
+                    }
+                }),
+            )
+            .with_ingress(ingress.clone())
+        },
+        Some(fallback),
+    ) {
+        Ok(()) => {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({
+                        "sender": log_sender,
+                        "message_id": message_id,
+                    })),
+                "channel message routed as steering input"
+            );
+            Ok(())
+        }
+        Err(SteeringSendFailure::QueueFull(Some(returned))) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "sender": returned.turn.msg.sender,
+                        "message_id": returned.turn.msg.id,
+                    })),
+                "running turn steering queue is full; processing message as a new turn"
+            );
+            Err(returned.turn)
+        }
+        Err(
+            SteeringSendFailure::NotRunning(Some(returned))
+            | SteeringSendFailure::Closed(Some(returned)),
+        ) => Err(returned.turn),
+        Err(
+            SteeringSendFailure::NotRunning(None)
+            | SteeringSendFailure::QueueFull(None)
+            | SteeringSendFailure::Closed(None),
+        ) => {
+            unreachable!("try_steer_running_turn always provides a fallback entry")
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -9650,6 +10284,7 @@ async fn process_channel_message_with_delivery_id(
         cancellation_token,
         delivery_message_id,
         inbound_content,
+        None,
         turn_lease,
         receipt,
     )
@@ -9661,6 +10296,7 @@ async fn process_channel_message_with_ingress(
     cancellation_token: CancellationToken,
     delivery_message_id: String,
     inbound_content: String,
+    steering: Option<SteeringReceiver>,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
     receipt: Option<IngressReceipt>,
 ) {
@@ -9685,6 +10321,7 @@ async fn process_channel_message_with_ingress(
         cancellation_token,
         delivery_message_id,
         inbound_content,
+        steering,
         turn_lease,
     )
     .await;
@@ -9710,6 +10347,7 @@ async fn process_channel_message_with_delivery_id_inner(
     cancellation_token: CancellationToken,
     delivery_message_id: String,
     inbound_content: String,
+    steering: Option<SteeringReceiver>,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
 ) {
     if cancellation_token.is_cancelled() {
@@ -9738,6 +10376,7 @@ async fn process_channel_message_with_delivery_id_inner(
                 composite_for_body,
                 delivery_message_id,
                 inbound_content,
+                steering,
                 turn_lease,
             )
             .await;
@@ -10887,6 +11526,7 @@ async fn process_channel_message_body(
     channel_composite: String,
     delivery_message_id: String,
     inbound_content: String,
+    mut steering: Option<SteeringReceiver>,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
 ) {
     ::zeroclaw_log::record!(
@@ -12331,7 +12971,7 @@ async fn process_channel_message_body(
                     .as_ref()
                     .map(|_| tool_receipts_collector.as_ref()),
                 event_tx: None,
-                steering: None,
+                steering: steering.as_mut(),
                 new_messages_out: Some(&mut invocation_messages),
                 image_cache: None,
                 memory: Some(zeroclaw_runtime::agent::memory_inject::TurnMemory {
@@ -12595,6 +13235,14 @@ async fn process_channel_message_body(
         },
     )
     .await;
+
+    // The low-level tool loop closes the receiver on a normal final response.
+    // Close it here as well for timeout, cancellation, provider-error, and
+    // other early exits so racing follow-ups observe `Closed` and any already
+    // queued follow-ups are settled back into normal lane processing.
+    if let Some(rx) = steering.as_mut() {
+        rx.close();
+    }
 
     if matches!(llm_result, LlmExecutionResult::Completed(Ok(_)))
         && let Some(tx) = delta_tx.as_ref()
@@ -13632,6 +14280,7 @@ async fn register_inbound_turn(
     ctx: &Arc<ChannelRuntimeContext>,
     msg: &zeroclaw_api::channel::ChannelMessage,
     in_flight: &Arc<Mutex<HashMap<String, Vec<InFlightSenderTaskState>>>>,
+    steering_routes: &Arc<Mutex<HashMap<String, Vec<InFlightSteeringState>>>>,
     task_sequence: &Arc<AtomicU64>,
     generation_cancel: &CancellationToken,
 ) -> Option<TurnRegistration> {
@@ -13639,6 +14288,9 @@ async fn register_inbound_turn(
         return None;
     }
 
+    let steering = find_channel_for_message(&ctx.channels_by_name, msg)
+        .filter(|channel| channel.sender_allowed_for_steering(&msg.sender))
+        .map(|_| SteeringSession::new());
     let interrupt_enabled = interrupt_on_new_message_enabled(ctx, msg);
     let scope_key = runtime_interruption_scope_key(ctx.as_ref(), msg);
     // The payload this turn is waiting with lives in its debounce bucket until
@@ -13708,7 +14360,11 @@ async fn register_inbound_turn(
     Some(TurnRegistration {
         scope_key,
         task_id,
+        lane_admission_seq: None,
         cancellation,
+        steering,
+        steering_scope_key: None,
+        steering_routes: Arc::clone(steering_routes),
         completion,
         superseded: previous,
         in_flight: Arc::clone(in_flight),
@@ -13720,7 +14376,13 @@ async fn register_inbound_turn(
 struct TurnRegistration {
     scope_key: String,
     task_id: u64,
+    /// Monotonic post-hook admission order used when merging settled steering
+    /// turns with turns already waiting in the destination lane.
+    lane_admission_seq: Option<u64>,
     cancellation: CancellationToken,
+    steering: Option<Arc<SteeringSession>>,
+    steering_scope_key: Option<String>,
+    steering_routes: Arc<Mutex<HashMap<String, Vec<InFlightSteeringState>>>>,
     completion: Arc<InFlightTaskCompletion>,
     /// The in-flight turn this one interrupted, if `interrupt_on_new_message`
     /// is enabled for the channel. Awaited before this turn starts, together
@@ -13729,6 +14391,45 @@ struct TurnRegistration {
     /// interrupted is still winding down.
     superseded: Option<InFlightSenderTaskState>,
     in_flight: Arc<Mutex<HashMap<String, Vec<InFlightSenderTaskState>>>>,
+}
+
+fn remove_steering_route_state(
+    routes: &mut HashMap<String, Vec<InFlightSteeringState>>,
+    scope_key: &str,
+    task_id: u64,
+) {
+    if let Some(states) = routes.get_mut(scope_key) {
+        states.retain(|state| state.task_id != task_id);
+        if states.is_empty() {
+            routes.remove(scope_key);
+        }
+    }
+}
+
+impl TurnRegistration {
+    fn bind_steering_route(&mut self, scope_key: String) {
+        let Some(steering) = self.steering.as_ref() else {
+            return;
+        };
+        if self.steering_scope_key.as_deref() == Some(scope_key.as_str()) {
+            return;
+        }
+
+        let state = InFlightSteeringState {
+            task_id: self.task_id,
+            cancellation: self.cancellation.clone(),
+            steering: Arc::clone(steering),
+        };
+        let mut routes = self
+            .steering_routes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(previous_scope) = self.steering_scope_key.take() {
+            remove_steering_route_state(&mut routes, &previous_scope, self.task_id);
+        }
+        routes.entry(scope_key.clone()).or_default().push(state);
+        self.steering_scope_key = Some(scope_key);
+    }
 }
 
 impl Drop for TurnRegistration {
@@ -13741,6 +14442,13 @@ impl Drop for TurnRegistration {
                     active.remove(&self.scope_key);
                 }
             }
+        }
+        if let Some(scope_key) = self.steering_scope_key.as_deref() {
+            let mut routes = self
+                .steering_routes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            remove_steering_route_state(&mut routes, scope_key, self.task_id);
         }
         self.completion.mark_done();
     }
@@ -13774,6 +14482,7 @@ async fn run_conversation_turn(
             generation_cancel,
             delivery_message_id,
             inbound_content,
+            None,
             Some(Arc::clone(&turn_lease)),
             ingress_receipt,
         )
@@ -13801,16 +14510,22 @@ async fn run_conversation_turn(
         return;
     }
 
+    let steering_guard = registration.steering.as_ref().map(SteeringSession::start);
+    let steering_receiver = steering_guard
+        .as_ref()
+        .and_then(|guard| guard.0.take_receiver());
     process_channel_message_with_ingress(
         ctx,
         msg,
         registration.cancellation.clone(),
         delivery_message_id,
         inbound_content,
+        steering_receiver,
         Some(Arc::clone(&turn_lease)),
         ingress_receipt,
     )
     .await;
+    drop(steering_guard);
     drop(registration);
     dispatch_ownership.release();
     drop(execution_permit);
@@ -14493,6 +15208,9 @@ async fn run_message_dispatch_loop_until_cancelled(
     let in_flight_by_sender = Arc::new(Mutex::new(
         HashMap::<String, Vec<InFlightSenderTaskState>>::new(),
     ));
+    let steering_routes = Arc::new(Mutex::new(
+        HashMap::<String, Vec<InFlightSteeringState>>::new(),
+    ));
     let task_sequence = Arc::new(AtomicU64::new(1));
     let ingress_order = IngressOrderRegistry::new();
     let ingress_tasks = IngressTaskTracker::new();
@@ -14804,6 +15522,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                 .is_some_and(|receipt| receipt.channel.requires_individual_ingress())
             && !msg.passive_context
             && parse_runtime_command(&msg.channel, &msg.content).is_none()
+            && !is_enabled_wechat_steering_message(ctx.as_ref(), &msg)
         {
             let debounce_key =
                 message_debounce_key(runtime_conversation_history_key(ctx.as_ref(), &msg), &msg);
@@ -14879,6 +15598,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                         &ctx,
                         &msg,
                         &in_flight_by_sender,
+                        &steering_routes,
                         &task_sequence,
                         &cancel,
                     )
@@ -14925,11 +15645,13 @@ async fn run_message_dispatch_loop_until_cancelled(
                             dispatch_ownership,
                             registration,
                             pending_work,
+                            lane_backlog_permit: None,
                         }),
                         order: ingress_order.register(&source_key),
                     };
                     spawn_inbound_routing(
                         Arc::clone(&lanes),
+                        Arc::clone(&steering_routes),
                         &ingress_tasks,
                         Arc::clone(&busy_notice_budget),
                         Arc::clone(&notice_tasks),
@@ -14952,8 +15674,15 @@ async fn run_message_dispatch_loop_until_cancelled(
 
         // Hook execution and final routing are detached and globally bounded,
         // so the loop remains free to receive `/stop` and interruptions.
-        let registration =
-            register_inbound_turn(&ctx, &msg, &in_flight_by_sender, &task_sequence, &cancel).await;
+        let registration = register_inbound_turn(
+            &ctx,
+            &msg,
+            &in_flight_by_sender,
+            &steering_routes,
+            &task_sequence,
+            &cancel,
+        )
+        .await;
         // Registering with interruption enabled cancels the turn this one
         // supersedes. A message that bypasses debounce (a runtime command such
         // as `/new`, or a channel with no window) can supersede a turn that is
@@ -14977,6 +15706,7 @@ async fn run_message_dispatch_loop_until_cancelled(
         let source_key = routed_conversation_key(ctx.as_ref(), &msg);
         spawn_inbound_routing(
             Arc::clone(&lanes),
+            Arc::clone(&steering_routes),
             &ingress_tasks,
             Arc::clone(&busy_notice_budget),
             Arc::clone(&notice_tasks),
@@ -14999,6 +15729,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                     dispatch_ownership,
                     registration,
                     pending_work,
+                    lane_backlog_permit: None,
                 }),
                 order: ingress_order.register(&source_key),
             }),
@@ -18629,13 +19360,26 @@ fn collect_configured_channels_with_authority(
                     .unwrap_or_default()
             })
         };
-        match WeChatChannel::new_with_text_format_resolver(
+        let steering_enabled_resolver: Arc<dyn Fn() -> bool + Send + Sync> = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || {
+                cfg_arc
+                    .read()
+                    .channels
+                    .wechat
+                    .get(&alias)
+                    .is_some_and(|config| config.steering)
+            })
+        };
+        match WeChatChannel::new_with_options(
             alias.clone(),
             peer_resolver,
             wechat.api_base_url.clone(),
             wechat.cdn_base_url.clone(),
             Some(WeChatChannel::instance_state_dir(&config, alias)),
             text_format_resolver,
+            steering_enabled_resolver,
         ) {
             Ok(channel) => {
                 channels.push(ConfiguredChannel {
@@ -32541,7 +33285,11 @@ api_key = "anthropic-key"
             let registration = TurnRegistration {
                 scope_key: "fixture".into(),
                 task_id: 1,
+                lane_admission_seq: None,
                 cancellation,
+                steering: None,
+                steering_scope_key: None,
+                steering_routes: Arc::new(Mutex::new(HashMap::new())),
                 completion: completion.clone(),
                 superseded: None,
                 in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -32561,6 +33309,7 @@ api_key = "anthropic-key"
                 dispatch_ownership: ModelPickerDispatchOwnership::hold("queued"),
                 registration: Some(registration),
                 pending_work: budget.clone().try_acquire_owned().unwrap(),
+                lane_backlog_permit: None,
             };
             let generation = CancellationToken::new();
             if shutdown {
@@ -51224,7 +51973,11 @@ api_key = "other-key"
         let registration = TurnRegistration {
             scope_key: "scope".into(),
             task_id: 1,
+            lane_admission_seq: None,
             cancellation,
+            steering: None,
+            steering_scope_key: None,
+            steering_routes: Arc::new(Mutex::new(HashMap::new())),
             completion: Arc::clone(&completion),
             superseded: None,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -51241,6 +51994,7 @@ api_key = "other-key"
             ingress_receipt: None,
             registration: Some(registration),
             pending_work,
+            lane_backlog_permit: None,
         });
 
         match lanes.enqueue("conversation", turn) {
@@ -51313,6 +52067,7 @@ api_key = "other-key"
             ingress_receipt: None,
             registration: None,
             pending_work: Arc::clone(&budget).try_acquire_owned().unwrap(),
+            lane_backlog_permit: None,
         });
         assert!(matches!(
             lanes.enqueue("conversation", turn),
@@ -56100,7 +56855,11 @@ api_key = "other-key"
         let registration = TurnRegistration {
             scope_key,
             task_id: 1,
+            lane_admission_seq: None,
             cancellation: worker_token.clone(),
+            steering: None,
+            steering_scope_key: None,
+            steering_routes: Arc::new(Mutex::new(HashMap::new())),
             completion: Arc::new(InFlightTaskCompletion::new()),
             superseded: Some(InFlightSenderTaskState {
                 task_id: 0,
@@ -56125,6 +56884,7 @@ api_key = "other-key"
             ingress_receipt: None,
             registration: Some(registration),
             pending_work,
+            lane_backlog_permit: None,
         });
         let lanes = ConversationLaneRegistry::new(
             Arc::new(tokio::sync::Semaphore::new(1)),
@@ -65459,6 +66219,1215 @@ This is an example JSON object for profile settings."#;
             Ok(channel) => assert_eq!(channel.name(), "voice_call"),
             Err(e) => panic!("should succeed when voice-call is configured: {e}"),
         }
+    }
+
+    // ── WeChat steering command & settlement tests ────────────────────────
+
+    #[test]
+    fn parse_wechat_steering_command_extracts_payload() {
+        assert_eq!(
+            parse_wechat_steering_command("/steer please use the smaller model"),
+            Some("please use the smaller model".to_string())
+        );
+        assert_eq!(
+            parse_wechat_steering_command(" /STEER@daxi_bot  continue with the export "),
+            Some("continue with the export".to_string())
+        );
+        assert_eq!(
+            parse_wechat_steering_command("/steer /model use the configured route"),
+            Some("/model use the configured route".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_wechat_steering_command_rejects_empty_or_other_commands() {
+        assert_eq!(parse_wechat_steering_command("/steer"), None);
+        assert_eq!(parse_wechat_steering_command("/steer   "), None);
+        assert_eq!(parse_wechat_steering_command("steer continue"), None);
+        assert_eq!(parse_wechat_steering_command("/stop continue"), None);
+    }
+
+    #[test]
+    fn routed_steering_scope_is_separate_from_cancellation_scope() {
+        let steering_routes = Arc::new(Mutex::new(HashMap::new()));
+        let session = SteeringSession::new();
+        let cancellation = CancellationToken::new();
+        let completion = Arc::new(InFlightTaskCompletion::new());
+        let original = shared_topic_message("alice", "m1", "original");
+        let mut routed = original.clone();
+        routed.reply_target = "rewritten-target".into();
+        let cancellation_scope = interruption_scope_key(&original);
+        let steering_scope = interruption_scope_key(&routed);
+
+        let mut registration = TurnRegistration {
+            scope_key: cancellation_scope.clone(),
+            task_id: 7,
+            lane_admission_seq: None,
+            cancellation,
+            steering: Some(session),
+            steering_scope_key: None,
+            steering_routes: Arc::clone(&steering_routes),
+            completion,
+            superseded: None,
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+        };
+        registration.bind_steering_route(interruption_scope_key(&routed));
+
+        let routes = steering_routes.lock().unwrap();
+        assert!(routes.contains_key(&steering_scope));
+        assert!(!routes.contains_key(&cancellation_scope));
+        drop(routes);
+
+        drop(registration);
+        assert!(steering_routes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn steering_session_rejects_input_after_turn_ends() {
+        let session = SteeringSession::new();
+
+        assert!(matches!(
+            session.try_send_if_running(
+                |_, _| zeroclaw_runtime::agent::SteeringInput::new("before"),
+                None,
+            ),
+            Err(SteeringSendFailure::NotRunning(None))
+        ));
+
+        let guard = session.start();
+        assert!(
+            session
+                .try_send_if_running(
+                    |_, _| zeroclaw_runtime::agent::SteeringInput::new("during"),
+                    None,
+                )
+                .is_ok()
+        );
+
+        drop(guard);
+        assert!(matches!(
+            session.try_send_if_running(
+                |_, _| zeroclaw_runtime::agent::SteeringInput::new("after"),
+                None,
+            ),
+            Err(SteeringSendFailure::NotRunning(None))
+        ));
+    }
+
+    #[test]
+    fn steering_queue_full_is_reported_for_normal_turn_fallback() {
+        let session = SteeringSession::new();
+        let _guard = session.start();
+
+        for index in 0..4 {
+            assert!(
+                session
+                    .try_send_if_running(
+                        |_, _| zeroclaw_runtime::agent::SteeringInput::new(format!(
+                            "steer-{index}"
+                        )),
+                        None,
+                    )
+                    .is_ok()
+            );
+        }
+
+        assert!(matches!(
+            session.try_send_if_running(
+                |_, _| zeroclaw_runtime::agent::SteeringInput::new("overflow"),
+                None,
+            ),
+            Err(SteeringSendFailure::QueueFull(None))
+        ));
+    }
+
+    #[test]
+    fn steering_skips_queued_sessions_and_uses_running_session() {
+        let running = SteeringSession::new();
+        let queued = SteeringSession::new();
+        let _guard = running.start();
+
+        let result = try_send_to_running_steering_sessions(
+            [queued.clone(), running.clone()],
+            |_, _| zeroclaw_runtime::agent::SteeringInput::new("during"),
+            None,
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(
+            running
+                .take_receiver()
+                .expect("running session receiver")
+                .try_recv()
+                .expect("steering input")
+                .text(),
+            "during"
+        );
+        assert!(
+            queued
+                .take_receiver()
+                .expect("queued session receiver")
+                .try_recv()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn steering_skips_cancelled_running_session() {
+        let cancellation = CancellationToken::new();
+        let running = SteeringSession::new();
+        let queued = SteeringSession::new();
+        let _running_guard = running.start();
+        let _queued_guard = queued.start();
+
+        let states = vec![
+            InFlightSteeringState {
+                task_id: 1,
+                cancellation: cancellation.clone(),
+                steering: running.clone(),
+            },
+            InFlightSteeringState {
+                task_id: 2,
+                cancellation: CancellationToken::new(),
+                steering: queued.clone(),
+            },
+        ];
+        cancellation.cancel();
+
+        let sessions = running_routed_steering_sessions(&states);
+        assert_eq!(sessions.len(), 1);
+        assert!(Arc::ptr_eq(&sessions[0], &queued));
+        assert!(
+            try_send_to_running_steering_sessions(
+                sessions,
+                |_, _| zeroclaw_runtime::agent::SteeringInput::new("successor"),
+                None,
+            )
+            .is_ok()
+        );
+        assert!(
+            running
+                .take_receiver()
+                .expect("cancelled receiver")
+                .try_recv()
+                .is_err()
+        );
+        assert_eq!(
+            queued
+                .take_receiver()
+                .expect("successor receiver")
+                .try_recv()
+                .expect("steering input")
+                .text(),
+            "successor"
+        );
+    }
+
+    #[tokio::test]
+    async fn consumed_steering_entry_releases_fallback_slot_immediately() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let channel = Arc::new(SteeringWeChatMockChannel {
+            allowed,
+            sent_messages: tokio::sync::Mutex::new(Vec::new()),
+            steering_checks: Arc::new(AtomicUsize::new(0)),
+            check_notify: Arc::new(tokio::sync::Notify::new()),
+        });
+        let provider = Arc::new(DummyModelProvider);
+        let ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel.clone(),
+            provider,
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        let pending_budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::clone(&pending_budget)
+            .try_acquire_owned()
+            .expect("single pending work permit");
+        assert_eq!(pending_budget.available_permits(), 0);
+        let lane_backlog_budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let lane_backlog_permit = LaneBacklogPermit {
+            budget: Arc::clone(&lane_backlog_budget),
+            _permit: Arc::clone(&lane_backlog_budget)
+                .try_acquire_owned()
+                .expect("single lane backlog permit"),
+        };
+        assert_eq!(lane_backlog_budget.available_permits(), 0);
+
+        let session = SteeringSession::new();
+        let _guard = session.start();
+        let steering_routes = Arc::new(Mutex::new(HashMap::from([(
+            "scope".to_string(),
+            vec![InFlightSteeringState {
+                task_id: 1,
+                cancellation: CancellationToken::new(),
+                steering: Arc::clone(&session),
+            }],
+        )])));
+
+        let turn = Box::new(PendingTurn {
+            ctx,
+            agent_generation: 0,
+            msg: ChannelMessage::new("m2", "wx-user", "wx-user", "follow-up", "wechat", 2),
+            delivery_message_id: "m2".to_string(),
+            ingress_receipt: None,
+            inbound_content: "follow-up".to_string(),
+            dispatch_ownership: ModelPickerDispatchOwnership::hold("m2"),
+            registration: None,
+            pending_work: permit,
+            lane_backlog_permit: Some(lane_backlog_permit),
+        });
+        let channel_dyn: Arc<dyn Channel> = channel;
+        assert!(
+            try_steer_running_turn(
+                &steering_routes,
+                "scope",
+                "lane",
+                &channel_dyn,
+                turn,
+                "follow-up",
+            )
+            .is_ok()
+        );
+        // Still queued, so both global and lane backlog permits are held until
+        // the kernel consumes the steering entry.
+        assert_eq!(pending_budget.available_permits(), 0);
+        assert_eq!(lane_backlog_budget.available_permits(), 0);
+
+        let mut rx = session.take_receiver().expect("steering receiver");
+        let input = rx.try_recv().expect("queued steering input");
+        assert!(matches!(
+            input.admit(),
+            zeroclaw_runtime::agent::SteeringAdmission::Admitted(_)
+        ));
+        // Consumed input releases its PendingTurn and both permits immediately
+        // while the running turn is still active.
+        assert_eq!(pending_budget.available_permits(), 1);
+        assert_eq!(lane_backlog_budget.available_permits(), 1);
+        let (_, remaining) = session.take_settlement();
+        assert!(remaining.is_empty());
+    }
+
+    struct SteeringWeChatMockChannel {
+        allowed: Arc<AtomicBool>,
+        sent_messages: tokio::sync::Mutex<Vec<String>>,
+        steering_checks: Arc<AtomicUsize>,
+        check_notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for SteeringWeChatMockChannel {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Channel(
+                ::zeroclaw_api::attribution::ChannelKind::Wechat,
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "default"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Channel for SteeringWeChatMockChannel {
+        fn name(&self) -> &str {
+            "wechat"
+        }
+
+        fn sender_allowed_for_steering(&self, _sender: &str) -> bool {
+            self.steering_checks.fetch_add(1, Ordering::SeqCst);
+            self.check_notify.notify_one();
+            self.allowed.load(Ordering::Acquire)
+        }
+
+        async fn send(&self, message: &zeroclaw_api::channel::SendMessage) -> anyhow::Result<()> {
+            self.sent_messages
+                .lock()
+                .await
+                .push(message.content.clone());
+            Ok(())
+        }
+
+        async fn listen(
+            &self,
+            _tx: tokio::sync::mpsc::Sender<zeroclaw_api::channel::ChannelMessage>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct TimeoutThenReplyProvider {
+        calls: Arc<AtomicUsize>,
+        first_started: tokio::sync::mpsc::Sender<()>,
+        seen_prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for TimeoutThenReplyProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "TimeoutThenReplyProvider"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for TimeoutThenReplyProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            // Pass the pre-turn reply classifier straight through so `call == 1`
+            // always stalls the actual turn's model call under `turn_deadline`.
+            if message.starts_with("Decide whether the assistant should send any visible reply") {
+                return Ok("REPLY".to_string());
+            }
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.seen_prompts.lock().unwrap().push(message.to_string());
+            if call == 1 {
+                let _ = self.first_started.send(()).await;
+                std::future::pending::<anyhow::Result<String>>().await
+            } else {
+                Ok("settled-reply".to_string())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_channel_timeout_settles_queued_steering_as_normal_turn() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let channel = Arc::new(SteeringWeChatMockChannel {
+            allowed: Arc::clone(&allowed),
+            sent_messages: tokio::sync::Mutex::new(Vec::new()),
+            steering_checks: Arc::new(AtomicUsize::new(0)),
+            check_notify: Arc::new(tokio::sync::Notify::new()),
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (first_started_tx, mut first_started_rx) = tokio::sync::mpsc::channel(1);
+        let seen_prompts = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(TimeoutThenReplyProvider {
+            calls: Arc::clone(&calls),
+            first_started: first_started_tx,
+            seen_prompts: Arc::clone(&seen_prompts),
+        });
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel.clone(),
+            provider,
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        {
+            let ctx_mut = Arc::get_mut(&mut ctx).expect("unique test runtime context");
+            ctx_mut.message_timeout_secs = 1;
+            ctx_mut.max_tool_iterations = 1;
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let loop_handle =
+            zeroclaw_spawn::spawn!(run_message_dispatch_loop(rx, AgentRouter::single(ctx), 2,));
+
+        tx.send(ChannelMessage::new(
+            "m1",
+            "wx-user",
+            "wx-user",
+            "first request",
+            "wechat",
+            1,
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), first_started_rx.recv())
+            .await
+            .expect("first turn should start provider call")
+            .expect("provider signal should remain open");
+
+        // Queue a steering follow-up while the first turn is blocked in the provider.
+        tx.send(ChannelMessage::new(
+            "m2",
+            "wx-user",
+            "wx-user",
+            "/steer follow-up after timeout",
+            "wechat",
+            2,
+        ))
+        .await
+        .unwrap();
+        drop(tx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), loop_handle)
+            .await
+            .expect("dispatch loop should finish after timeout and settlement")
+            .expect("dispatch loop task should not panic");
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "queued steering must be settled into a normal turn after provider timeout"
+        );
+        let prompts = seen_prompts.lock().unwrap().clone();
+        assert!(
+            prompts
+                .get(1)
+                .is_some_and(|prompt| prompt.contains("follow-up after timeout")),
+            "settled turn should deliver the follow-up prompt: {prompts:?}"
+        );
+        let sent = channel.sent_messages.lock().await;
+        assert!(
+            sent.iter().any(|text| text.contains("settled-reply")),
+            "settled follow-up should produce an outbound reply: {sent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_channel_timeout_drops_revoked_queued_steering() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let steering_checks = Arc::new(AtomicUsize::new(0));
+        let check_notify = Arc::new(tokio::sync::Notify::new());
+        let channel = Arc::new(SteeringWeChatMockChannel {
+            allowed: Arc::clone(&allowed),
+            sent_messages: tokio::sync::Mutex::new(Vec::new()),
+            steering_checks: Arc::clone(&steering_checks),
+            check_notify: Arc::clone(&check_notify),
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (first_started_tx, mut first_started_rx) = tokio::sync::mpsc::channel(1);
+        let seen_prompts = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(TimeoutThenReplyProvider {
+            calls: Arc::clone(&calls),
+            first_started: first_started_tx,
+            seen_prompts: Arc::clone(&seen_prompts),
+        });
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel.clone(),
+            provider,
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        {
+            let ctx_mut = Arc::get_mut(&mut ctx).expect("unique test runtime context");
+            ctx_mut.message_timeout_secs = 1;
+            ctx_mut.max_tool_iterations = 1;
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let loop_handle =
+            zeroclaw_spawn::spawn!(run_message_dispatch_loop(rx, AgentRouter::single(ctx), 2,));
+
+        tx.send(ChannelMessage::new(
+            "m1",
+            "wx-user",
+            "wx-user",
+            "first request",
+            "wechat",
+            1,
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), first_started_rx.recv())
+            .await
+            .expect("first turn should start provider call")
+            .expect("provider signal should remain open");
+
+        let baseline_checks = steering_checks.load(Ordering::Acquire);
+        tx.send(ChannelMessage::new(
+            "m2",
+            "wx-user",
+            "wx-user",
+            "/steer revoked before timeout",
+            "wechat",
+            2,
+        ))
+        .await
+        .unwrap();
+        // Wait until m2 has been evaluated by `try_steer_running_turn`
+        // (debounce bypass + register + try_steer_running_turn = 3 checks).
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while steering_checks.load(Ordering::Acquire) < baseline_checks + 3 {
+                check_notify.notified().await;
+            }
+        })
+        .await
+        .expect("m2 should reach steering admission before revocation");
+        tokio::task::yield_now().await;
+        allowed.store(false, Ordering::Release);
+        drop(tx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), loop_handle)
+            .await
+            .expect("dispatch loop should finish after timeout")
+            .expect("dispatch loop task should not panic");
+
+        let prompts = seen_prompts.lock().unwrap().clone();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "revoked queued steering must not be re-enqueued after timeout: {prompts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_channel_timeout_preserves_follow_up_order_when_steering_queue_overflows() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let channel = Arc::new(SteeringWeChatMockChannel {
+            allowed,
+            sent_messages: tokio::sync::Mutex::new(Vec::new()),
+            steering_checks: Arc::new(AtomicUsize::new(0)),
+            check_notify: Arc::new(tokio::sync::Notify::new()),
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (first_started_tx, mut first_started_rx) = tokio::sync::mpsc::channel(1);
+        let seen_prompts = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(TimeoutThenReplyProvider {
+            calls: Arc::clone(&calls),
+            first_started: first_started_tx,
+            seen_prompts: Arc::clone(&seen_prompts),
+        });
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel.clone(),
+            provider,
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        {
+            let ctx_mut = Arc::get_mut(&mut ctx).expect("unique test runtime context");
+            ctx_mut.message_timeout_secs = 1;
+            ctx_mut.max_tool_iterations = 1;
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let loop_handle =
+            zeroclaw_spawn::spawn!(run_message_dispatch_loop(rx, AgentRouter::single(ctx), 2,));
+
+        tx.send(ChannelMessage::new(
+            "m1",
+            "wx-user",
+            "wx-user",
+            "first request",
+            "wechat",
+            1,
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), first_started_rx.recv())
+            .await
+            .expect("first turn should start provider call")
+            .expect("provider signal should remain open");
+
+        // Four messages fill the steering queue; the fifth overflows to the
+        // normal lane. After timeout, all five must run in receive order.
+        for index in 2..=6 {
+            tx.send(ChannelMessage::new(
+                format!("m{index}"),
+                "wx-user",
+                "wx-user",
+                format!("/steer follow-up-{index}"),
+                "wechat",
+                index,
+            ))
+            .await
+            .unwrap();
+        }
+        drop(tx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), loop_handle)
+            .await
+            .expect("dispatch loop should finish after timeout and ordered settlement")
+            .expect("dispatch loop task should not panic");
+
+        let prompts = seen_prompts.lock().unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            6,
+            "expected 6 provider calls: {prompts:?}"
+        );
+        for (offset, expected) in (2..=6).enumerate() {
+            let expected_marker = format!("follow-up-{expected}");
+            assert!(
+                prompts
+                    .get(offset + 1)
+                    .is_some_and(|prompt| prompt.contains(&expected_marker)),
+                "expected {expected_marker} at settled position {}: {prompts:?}",
+                offset + 1
+            );
+        }
+    }
+
+    struct TwoBatchTimeoutProvider {
+        calls: Arc<AtomicUsize>,
+        first_started: tokio::sync::mpsc::Sender<()>,
+        release_first: Arc<tokio::sync::Notify>,
+        second_started: tokio::sync::mpsc::Sender<()>,
+        seen_prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for TwoBatchTimeoutProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "TwoBatchTimeoutProvider"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for TwoBatchTimeoutProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            if message.starts_with("Decide whether the assistant should send any visible reply") {
+                return Ok("REPLY".to_string());
+            }
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.seen_prompts.lock().unwrap().push(message.to_string());
+            if call == 1 {
+                let _ = self.first_started.send(()).await;
+                self.release_first.notified().await;
+                Ok("first-response".to_string())
+            } else if call == 2 {
+                let _ = self.second_started.send(()).await;
+                std::future::pending::<anyhow::Result<String>>().await
+            } else {
+                Ok("settled-reply".to_string())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_channel_timeout_preserves_follow_up_order_across_two_steering_overflow_batches()
+    {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let steering_checks = Arc::new(AtomicUsize::new(0));
+        let check_notify = Arc::new(tokio::sync::Notify::new());
+        let channel = Arc::new(SteeringWeChatMockChannel {
+            allowed,
+            sent_messages: tokio::sync::Mutex::new(Vec::new()),
+            steering_checks: Arc::clone(&steering_checks),
+            check_notify: Arc::clone(&check_notify),
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (first_started_tx, mut first_started_rx) = tokio::sync::mpsc::channel(1);
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let (second_started_tx, mut second_started_rx) = tokio::sync::mpsc::channel(1);
+        let seen_prompts = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(TwoBatchTimeoutProvider {
+            calls: Arc::clone(&calls),
+            first_started: first_started_tx,
+            release_first: Arc::clone(&release_first),
+            second_started: second_started_tx,
+            seen_prompts: Arc::clone(&seen_prompts),
+        });
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel.clone(),
+            provider,
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        {
+            let ctx_mut = Arc::get_mut(&mut ctx).expect("unique test runtime context");
+            ctx_mut.message_timeout_secs = 2;
+            ctx_mut.max_tool_iterations = 2;
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let loop_handle =
+            zeroclaw_spawn::spawn!(run_message_dispatch_loop(rx, AgentRouter::single(ctx), 2,));
+
+        tx.send(ChannelMessage::new(
+            "m0",
+            "wx-user",
+            "wx-user",
+            "first request",
+            "wechat",
+            0,
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), first_started_rx.recv())
+            .await
+            .expect("first turn should start first model call")
+            .expect("first_started signal should remain open");
+
+        // Batch 1: corrections 1..=4 fill the steering queue; 5 overflows to
+        // the normal lane.
+        let batch1_baseline = steering_checks.load(Ordering::Acquire);
+        for index in 1..=5 {
+            tx.send(ChannelMessage::new(
+                format!("m{index}"),
+                "wx-user",
+                "wx-user",
+                format!("/steer follow-up-{index}"),
+                "wechat",
+                index,
+            ))
+            .await
+            .unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while steering_checks.load(Ordering::Acquire) < batch1_baseline + 15 {
+                check_notify.notified().await;
+            }
+        })
+        .await
+        .expect("batch 1 follow-ups should reach steering admission");
+        tokio::task::yield_now().await;
+
+        // Complete call 1 so the tool loop drains 1..=4 and starts call 2.
+        release_first.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), second_started_rx.recv())
+            .await
+            .expect("tool loop should drain batch 1 and start second model call")
+            .expect("second_started signal should remain open");
+
+        // Batch 2: corrections 6..=9 refill the steering queue; 10 overflows to
+        // the normal lane behind 5. Then call 2 times out.
+        let batch2_baseline = steering_checks.load(Ordering::Acquire);
+        for index in 6..=10 {
+            tx.send(ChannelMessage::new(
+                format!("m{index}"),
+                "wx-user",
+                "wx-user",
+                format!("/steer follow-up-{index}"),
+                "wechat",
+                index,
+            ))
+            .await
+            .unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while steering_checks.load(Ordering::Acquire) < batch2_baseline + 15 {
+                check_notify.notified().await;
+            }
+        })
+        .await
+        .expect("batch 2 follow-ups should reach steering admission");
+        tokio::task::yield_now().await;
+        drop(tx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(15), loop_handle)
+            .await
+            .expect("dispatch loop should finish after two-batch overflow timeout")
+            .expect("dispatch loop task should not panic");
+
+        let prompts = seen_prompts.lock().unwrap().clone();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            8,
+            "expected 2 calls in initial turn + 6 settled turns (5..=10): {prompts:?}"
+        );
+        for (offset, expected) in (5..=10).enumerate() {
+            let expected_marker = format!("follow-up-{expected}");
+            assert!(
+                prompts
+                    .get(offset + 2)
+                    .is_some_and(|prompt| prompt.contains(&expected_marker)),
+                "expected {expected_marker} at settled position {}: {prompts:?}",
+                offset + 2
+            );
+            let occurrences = prompts
+                .iter()
+                .skip(2)
+                .filter(|prompt| prompt.contains(&expected_marker))
+                .count();
+            assert_eq!(
+                occurrences, 1,
+                "expected {expected_marker} to run exactly once after timeout: {prompts:?}"
+            );
+        }
+    }
+
+    struct TwoStalledTurnsBacklogProvider {
+        calls: Arc<AtomicUsize>,
+        first_started: tokio::sync::mpsc::Sender<()>,
+        second_started: tokio::sync::mpsc::Sender<()>,
+        seen_prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for TwoStalledTurnsBacklogProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "TwoStalledTurnsBacklogProvider"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for TwoStalledTurnsBacklogProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            if message.starts_with("Decide whether the assistant should send any visible reply") {
+                return Ok("REPLY".to_string());
+            }
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.seen_prompts.lock().unwrap().push(message.to_string());
+            if call == 1 {
+                let _ = self.first_started.send(()).await;
+                std::future::pending::<anyhow::Result<String>>().await
+            } else if call == 2 {
+                let _ = self.second_started.send(()).await;
+                std::future::pending::<anyhow::Result<String>>().await
+            } else {
+                Ok("ok".to_string())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn steering_settlement_counts_retained_turns_toward_lane_backlog_limit() {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let steering_checks = Arc::new(AtomicUsize::new(0));
+        let check_notify = Arc::new(tokio::sync::Notify::new());
+        let channel = Arc::new(SteeringWeChatMockChannel {
+            allowed,
+            sent_messages: tokio::sync::Mutex::new(Vec::new()),
+            steering_checks: Arc::clone(&steering_checks),
+            check_notify: Arc::clone(&check_notify),
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (first_started_tx, mut first_started_rx) = tokio::sync::mpsc::channel(1);
+        let (second_started_tx, mut second_started_rx) = tokio::sync::mpsc::channel(1);
+        let seen_prompts = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(TwoStalledTurnsBacklogProvider {
+            calls: Arc::clone(&calls),
+            first_started: first_started_tx,
+            second_started: second_started_tx,
+            seen_prompts: Arc::clone(&seen_prompts),
+        });
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel.clone(),
+            provider,
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        {
+            let ctx_mut = Arc::get_mut(&mut ctx).expect("unique test runtime context");
+            ctx_mut.message_timeout_secs = 2;
+            ctx_mut.max_tool_iterations = 1;
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let loop_handle =
+            zeroclaw_spawn::spawn!(run_message_dispatch_loop(rx, AgentRouter::single(ctx), 2,));
+
+        // Start turn 0 and wait until it is stalled in the provider call.
+        tx.send(ChannelMessage::new(
+            "m0",
+            "wx-user",
+            "wx-user",
+            "initial stalled turn",
+            "wechat",
+            0,
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), first_started_rx.recv())
+            .await
+            .expect("initial turn should start")
+            .expect("first_started signal should remain open");
+
+        // While turn 0 is stalled, send 40 corrections through the steering
+        // path. Because steering reserves from CONVERSATION_LANE_BACKLOG_LIMIT
+        // (32), at most 32 total turns (4 in steering + 28 queued) are admitted
+        // and the remaining 8 are refused.
+        let batch1_total = CONVERSATION_LANE_BACKLOG_LIMIT + 8;
+        for index in 1..=batch1_total {
+            tx.send(ChannelMessage::new(
+                format!("b1-{index}"),
+                "wx-user",
+                "wx-user",
+                format!("/steer [batch1-item-{index}]"),
+                "wechat",
+                index as u64,
+            ))
+            .await
+            .unwrap();
+        }
+
+        // Turn 0 times out and settles its 4 steering turns alongside the 28
+        // queued turns (32 total). Starting turn 1 (`batch1-item-1`) releases
+        // 1 backlog slot, leaving 31 waiting in `pending_queue`.
+        tokio::time::timeout(std::time::Duration::from_secs(6), second_started_rx.recv())
+            .await
+            .expect("second stalled turn should start after first timeout")
+            .expect("second_started signal should remain open");
+
+        // While turn 1 is stalled with its own steering queue open, send 4
+        // more corrections through the steering path. Only 1 slot is free
+        // (31 + 1 == 32), so `batch2-item-1` enters steering and 2..=4 are
+        // refused rather than expanding the lane past 32.
+        for index in 1..=4 {
+            tx.send(ChannelMessage::new(
+                format!("b2-{index}"),
+                "wx-user",
+                "wx-user",
+                format!("/steer [batch2-item-{index}]"),
+                "wechat",
+                (batch1_total + index) as u64,
+            ))
+            .await
+            .unwrap();
+        }
+        drop(tx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(15), loop_handle)
+            .await
+            .expect("dispatch loop should finish after two stalled turns")
+            .expect("dispatch loop task should not panic");
+
+        let prompts = seen_prompts.lock().unwrap().clone();
+        // Turn 0 + 32 accepted from batch 1 + 1 accepted from batch 2 = 34.
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            CONVERSATION_LANE_BACKLOG_LIMIT + 2,
+            "lane backlog must stay bounded across repeated timeouts: {prompts:?}"
+        );
+        for index in 1..=CONVERSATION_LANE_BACKLOG_LIMIT {
+            let marker = format!("[batch1-item-{index}]");
+            let count = prompts
+                .iter()
+                .filter(|prompt| prompt.contains(&marker))
+                .count();
+            assert_eq!(
+                count, 1,
+                "accepted correction {marker} must run exactly once: {prompts:?}"
+            );
+        }
+        for index in (CONVERSATION_LANE_BACKLOG_LIMIT + 1)..=batch1_total {
+            let marker = format!("[batch1-item-{index}]");
+            assert!(
+                prompts.iter().all(|prompt| !prompt.contains(&marker)),
+                "refused overflow {marker} must not run: {prompts:?}"
+            );
+        }
+        assert_eq!(
+            prompts
+                .iter()
+                .filter(|prompt| prompt.contains("[batch2-item-1]"))
+                .count(),
+            1,
+            "single accepted batch2 steering correction must run exactly once: {prompts:?}"
+        );
+        for index in 2..=4 {
+            let marker = format!("[batch2-item-{index}]");
+            assert!(
+                prompts.iter().all(|prompt| !prompt.contains(&marker)),
+                "refused second-turn steering {marker} must not expand lane beyond limit: {prompts:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn steering_settlement_preserves_lane_admission_order_over_ingress_task_id() {
+        struct RecordingOrderProvider {
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl ::zeroclaw_api::attribution::Attributable for RecordingOrderProvider {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Role::Provider(
+                    ::zeroclaw_api::attribution::ProviderKind::Model(
+                        ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+
+            fn alias(&self) -> &str {
+                "RecordingOrderProvider"
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ModelProvider for RecordingOrderProvider {
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                if message.starts_with("Decide whether the assistant should send any visible reply")
+                {
+                    return Ok("REPLY".to_string());
+                }
+                self.seen.lock().unwrap().push(message.to_string());
+                Ok("ok".to_string())
+            }
+        }
+
+        let allowed = Arc::new(AtomicBool::new(true));
+        let channel = Arc::new(SteeringWeChatMockChannel {
+            allowed,
+            sent_messages: tokio::sync::Mutex::new(Vec::new()),
+            steering_checks: Arc::new(AtomicUsize::new(0)),
+            check_notify: Arc::new(tokio::sync::Notify::new()),
+        });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(RecordingOrderProvider {
+            seen: Arc::clone(&seen),
+        });
+        let ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel.clone(),
+            provider,
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        let pending_budget = Arc::new(tokio::sync::Semaphore::new(10));
+        let execution_sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let cancel = CancellationToken::new();
+        let lanes = ConversationLaneRegistry::new(
+            Arc::clone(&execution_sem),
+            zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator::default(),
+            cancel.clone(),
+        );
+        let lane_key = "wechat_merged-lane";
+
+        let make_turn = |id: &str,
+                         task_id: u64,
+                         seq: Option<u64>,
+                         gate: Option<Arc<InFlightTaskCompletion>>,
+                         steering: Option<Arc<SteeringSession>>| {
+            let permit = Arc::clone(&pending_budget)
+                .try_acquire_owned()
+                .expect("pending budget permit");
+            let superseded = gate.map(|completion| InFlightSenderTaskState {
+                task_id: 0,
+                cancellation: CancellationToken::new(),
+                completion,
+                debounce_key: String::new(),
+                superseded_completions: Vec::new(),
+            });
+            Box::new(PendingTurn {
+                ctx: Arc::clone(&ctx),
+                agent_generation: 0,
+                msg: ChannelMessage::new(id, "wx-user", "wx-user", id, "wechat", task_id),
+                delivery_message_id: id.to_string(),
+                ingress_receipt: None,
+                inbound_content: id.to_string(),
+                dispatch_ownership: ModelPickerDispatchOwnership::hold(id),
+                registration: Some(TurnRegistration {
+                    scope_key: lane_key.to_string(),
+                    task_id,
+                    lane_admission_seq: seq,
+                    cancellation: CancellationToken::new(),
+                    steering,
+                    steering_scope_key: None,
+                    steering_routes: Arc::new(Mutex::new(HashMap::new())),
+                    completion: Arc::new(InFlightTaskCompletion::new()),
+                    superseded,
+                    in_flight: Arc::new(Mutex::new(HashMap::new())),
+                }),
+                pending_work: permit,
+                lane_backlog_permit: None,
+            })
+        };
+
+        let head_gate = Arc::new(InFlightTaskCompletion::new());
+        let session = SteeringSession::new();
+        let guard = session.start();
+        let steering_routes = Arc::new(Mutex::new(HashMap::from([(
+            lane_key.to_string(),
+            vec![InFlightSteeringState {
+                task_id: 1,
+                cancellation: CancellationToken::new(),
+                steering: Arc::clone(&session),
+            }],
+        )])));
+        let channel_dyn: Arc<dyn Channel> = channel;
+        // Steering turn has middle lane_admission_seq=2, task_id=50.
+        assert!(
+            try_steer_running_turn(
+                &steering_routes,
+                lane_key,
+                lane_key,
+                &channel_dyn,
+                make_turn("settled-second", 50, Some(2), None, None),
+                "settled-second",
+            )
+            .is_ok()
+        );
+        drop(guard);
+
+        let head_turn = make_turn(
+            "head",
+            1,
+            Some(0),
+            Some(Arc::clone(&head_gate)),
+            Some(Arc::clone(&session)),
+        );
+        assert!(matches!(
+            lanes.enqueue(lane_key, head_turn),
+            LaneAdmission::Enqueued
+        ));
+        // Queued turns have reversed ingress task_ids (100 then 10) compared
+        // to their post-hook lane_admission_seq (1 then 3).
+        assert!(matches!(
+            lanes.enqueue(
+                lane_key,
+                make_turn("queued-first", 100, Some(1), None, None)
+            ),
+            LaneAdmission::Enqueued
+        ));
+        assert!(matches!(
+            lanes.enqueue(lane_key, make_turn("queued-third", 10, Some(3), None, None)),
+            LaneAdmission::Enqueued
+        ));
+        // Prevent `head` from consuming `settled-second` so settlement merges
+        // it with `queued-first` and `queued-third` by `lane_admission_seq`.
+        let _unused_steering_rx = session.take_receiver();
+        head_gate.mark_done();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), lanes.wait_drained())
+            .await
+            .expect("lane should drain all merged turns");
+
+        let prompts = seen.lock().unwrap().clone();
+        assert_eq!(
+            prompts.len(),
+            4,
+            "expected head + 3 merged turns: {prompts:?}"
+        );
+        assert!(prompts[1].contains("queued-first"), "{prompts:?}");
+        assert!(prompts[2].contains("settled-second"), "{prompts:?}");
+        assert!(prompts[3].contains("queued-third"), "{prompts:?}");
     }
 
     // ── is_stop_command tests ─────────────────────────────────────────────

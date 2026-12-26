@@ -23967,6 +23967,12 @@ pub struct WeChatConfig {
     #[serde(default)]
     pub state_dir: Option<String>,
 
+    /// Allow plain-text follow-ups to join a running turn as steering input.
+    /// Default: `false`.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub steering: bool,
+
     /// Tools excluded from this channel's tool spec. When set, these tools
     /// are not exposed to the model when responding via this channel.
     #[tab(Behavior)]
