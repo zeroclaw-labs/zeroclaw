@@ -22,6 +22,7 @@ pub const MCP_MODEL_PROVIDER: &str = "mcp";
 
 /// Metadata keys carried on the profile (public values; never tokens).
 pub const META_CLIENT_ID: &str = "client_id";
+pub const META_GRANT_ID: &str = "grant_id";
 pub const META_ISSUER: &str = "issuer";
 pub const META_RESOURCE: &str = "resource";
 
@@ -31,6 +32,7 @@ pub struct McpAuthorization {
     pub client_id: String,
     pub issuer: Url,
     pub tokens: TokenSet,
+    pub grant_id: Option<String>,
 }
 
 /// Token material stays out of `Debug` (module contract): identity and
@@ -94,6 +96,7 @@ pub fn profile_name_for(canonical: &CanonicalResource) -> String {
 #[derive(Clone)]
 pub struct McpTokenStore {
     store: AuthProfilesStore,
+    writes_allowed: bool,
 }
 
 impl std::fmt::Debug for McpTokenStore {
@@ -113,7 +116,32 @@ impl McpTokenStore {
         }
         Ok(Self {
             store: AuthProfilesStore::new(state_dir, true),
+            writes_allowed: true,
         })
+    }
+
+    /// Open the store for read-only inspection (`status`) or removal (`signout`).
+    /// Reading or deleting a previously encrypted grant does not write plaintext
+    /// tokens, so this remains usable even when `secrets.encrypt = false`; any
+    /// attempt to persist new or rotated tokens through this handle still fails
+    /// closed. The inner store always keeps encrypted values sealed while this
+    /// administrative handle performs reads, and profile removal preserves all
+    /// unrelated rows on disk verbatim.
+    pub fn open_for_admin(state_dir: &Path, encrypt_secrets: bool) -> Self {
+        Self {
+            store: AuthProfilesStore::new(state_dir, true),
+            writes_allowed: encrypt_secrets,
+        }
+    }
+
+    pub(crate) fn ensure_writable(&self) -> Result<()> {
+        if !self.writes_allowed {
+            bail!(
+                "MCP OAuth requires encrypted secret storage: set `secrets.encrypt = true` \
+                 so OAuth tokens for MCP servers are never stored as plaintext"
+            );
+        }
+        Ok(())
     }
 
     async fn load_profile(&self, canonical: &CanonicalResource) -> Result<Option<AuthProfile>> {
@@ -162,10 +190,16 @@ impl McpTokenStore {
                 return Ok(None);
             }
         };
+        let grant_id = profile
+            .metadata
+            .get(META_GRANT_ID)
+            .filter(|id| !id.is_empty())
+            .cloned();
         Ok(Some(McpAuthorization {
             client_id,
             issuer,
             tokens,
+            grant_id,
         }))
     }
 
@@ -178,11 +212,31 @@ impl McpTokenStore {
         issuer: &Url,
         tokens: TokenSet,
     ) -> Result<()> {
+        self.save_authorization_with_id(canonical, client_id, issuer, tokens)
+            .await
+            .map(|_| ())
+    }
+
+    /// Persist a freshly completed authorization and return the stable id of
+    /// this sign-in. Token rotation keeps that id; a replacement sign-in gets a
+    /// new one, even when issuer and client id are unchanged.
+    pub(crate) async fn save_authorization_with_id(
+        &self,
+        canonical: &CanonicalResource,
+        client_id: &str,
+        issuer: &Url,
+        tokens: TokenSet,
+    ) -> Result<String> {
+        self.ensure_writable()?;
+        let grant_id = uuid::Uuid::new_v4().to_string();
         let mut profile =
             AuthProfile::new_oauth(MCP_MODEL_PROVIDER, &profile_name_for(canonical), tokens);
         profile
             .metadata
             .insert(META_CLIENT_ID.to_string(), client_id.to_string());
+        profile
+            .metadata
+            .insert(META_GRANT_ID.to_string(), grant_id.clone());
         profile
             .metadata
             .insert(META_ISSUER.to_string(), issuer.as_str().to_string());
@@ -206,34 +260,40 @@ impl McpTokenStore {
                     "cannot store the MCP OAuth grant for {}",
                     canonical.resource()
                 )
-            })
+            })?;
+        Ok(grant_id)
     }
 
     /// Rotate the stored tokens of `canonical`'s grant, but only while the
-    /// profile on disk still belongs to the party that minted them
-    /// (`minted_by_client_id` + `minted_by_issuer`). The documented operator
-    /// flow signs a resource in from ANOTHER process while this daemon runs:
-    /// if that sign-in replaced the authorization server (or the client)
-    /// during our token round-trip, writing our tokens into the replacement
-    /// profile would pair the replacement's `issuer` and `client_id` with
-    /// tokens it never minted, and the next restart would redeem them at the
-    /// wrong token endpoint. The check runs inside the store's own profile
-    /// lock, and a replacement sign-in is left untouched. A vanished profile
-    /// fails closed rather than leaving a half-populated write behind, and the
-    /// return value says whether the write landed.
+    /// profile on disk still belongs to the grant this exchange refreshed.
+    /// New grants carry a stable `grant_id`, which survives token rotation and
+    /// distinguishes a replacement sign-in even when issuer, client id, or the
+    /// access token happens to be unchanged. Legacy grants without an id use
+    /// `expected_access_token` as the fallback identity. The documented operator
+    /// flow allows `zeroclaw mcp signin` from ANOTHER process while this daemon
+    /// runs, including with the same configured `oauth_client_id` and issuer:
+    /// if that sign-in replaced the stored grant during our token round-trip,
+    /// writing our rotated tokens back would overwrite the newer account with
+    /// the old one. The check runs inside the store's own profile lock, and a
+    /// replacement sign-in's tokens are left untouched. A vanished profile fails closed
+    /// rather than leaving a half-populated write behind, and the return value
+    /// says whether the write landed.
     pub async fn save_refreshed_tokens(
         &self,
         canonical: &CanonicalResource,
         tokens: TokenSet,
         minted_by_client_id: &str,
         minted_by_issuer: &Url,
+        expected_grant_id: Option<&str>,
+        expected_access_token: &str,
     ) -> Result<bool> {
+        self.ensure_writable()?;
         let id = profile_id(MCP_MODEL_PROVIDER, &profile_name_for(canonical));
         let issuer = minted_by_issuer.as_str();
         let mut applied = false;
         self.store
             .update_profile(&id, |profile| {
-                let minted_by_us = profile
+                let same_party = profile
                     .metadata
                     .get(META_ISSUER)
                     .is_some_and(|stored| stored == issuer)
@@ -241,7 +301,24 @@ impl McpTokenStore {
                         .metadata
                         .get(META_CLIENT_ID)
                         .is_some_and(|stored| stored == minted_by_client_id);
-                if !minted_by_us {
+                if !same_party {
+                    return Ok(());
+                }
+                let stored_grant_id = profile
+                    .metadata
+                    .get(META_GRANT_ID)
+                    .filter(|id| !id.is_empty())
+                    .map(String::as_str);
+                let same_grant = match expected_grant_id {
+                    Some(expected) => stored_grant_id == Some(expected),
+                    // Legacy callers and pre-id live grants have no stronger
+                    // identity available than the carried access token.
+                    None => profile
+                        .token_set
+                        .as_ref()
+                        .is_some_and(|stored| stored.access_token == expected_access_token),
+                };
+                if !same_grant {
                     return Ok(());
                 }
                 // RFC 6749 §6 (the norm: an omitted `refresh_token` on refresh means
@@ -301,6 +378,21 @@ impl McpTokenStore {
                     canonical.resource()
                 )
             })
+    }
+    /// Remove `canonical`'s stored grant whoever holds it. This is the
+    /// operator-intent removal (`zeroclaw mcp signout`): unlike
+    /// [`Self::clear_if_access_matches`] it promises nothing about which
+    /// credential was disproved, it carries the request that this sign-in
+    /// should stop existing, so it removes the row unconditionally and
+    /// reports whether a grant was there to remove.
+    pub async fn remove_authorization(&self, canonical: &CanonicalResource) -> Result<bool> {
+        let id = profile_id(MCP_MODEL_PROVIDER, &profile_name_for(canonical));
+        self.store.remove_profile(&id).await.with_context(|| {
+            format!(
+                "cannot remove the MCP OAuth grant for {}",
+                canonical.resource()
+            )
+        })
     }
 }
 
@@ -414,6 +506,8 @@ mod tests {
                 rotated,
                 "client-abc",
                 &Url::parse("https://auth.example.com").expect("url"),
+                None,
+                "at-1",
             )
             .await
             .expect("rotate without new refresh token");
@@ -436,6 +530,8 @@ mod tests {
                 tokens("at-3"),
                 "client-abc",
                 &Url::parse("https://auth.example.com").expect("url"),
+                None,
+                "at-2",
             )
             .await
             .expect("rotate with new refresh token");
@@ -594,6 +690,8 @@ mod tests {
                 tokens("rotated"),
                 "cid",
                 &Url::parse("https://auth.example.com").expect("url"),
+                None,
+                "old",
             )
             .await
             .expect("rotate");
@@ -641,6 +739,8 @@ mod tests {
                 tokens("nowhere"),
                 "cid",
                 &Url::parse("https://auth.example.com").expect("url"),
+                None,
+                "rotated",
             )
             .await
             .expect_err("must fail closed");
@@ -668,7 +768,14 @@ mod tests {
             .expect("operator signs in at B");
 
         let applied = store
-            .save_refreshed_tokens(&canonical, tokens("at-a2"), "cid-a", &issuer_a)
+            .save_refreshed_tokens(
+                &canonical,
+                tokens("at-a2"),
+                "cid-a",
+                &issuer_a,
+                None,
+                "at-a",
+            )
             .await
             .expect("rotate A");
         assert!(
@@ -687,7 +794,14 @@ mod tests {
 
         // The replacement's own rotation still lands.
         let applied = store
-            .save_refreshed_tokens(&canonical, tokens("at-b2"), "cid-b", &issuer_b)
+            .save_refreshed_tokens(
+                &canonical,
+                tokens("at-b2"),
+                "cid-b",
+                &issuer_b,
+                None,
+                "at-b",
+            )
             .await
             .expect("rotate B");
         assert!(applied, "our own party's profile must still rotate");
@@ -698,6 +812,106 @@ mod tests {
             .expect("present");
         assert_eq!(loaded.tokens.access_token, "at-b2");
         assert_eq!(loaded.client_id, "cid-b");
+    }
+
+    #[tokio::test]
+    async fn a_rotation_never_rewrites_a_replacement_signin_with_the_same_client_and_issuer() {
+        // A concurrent `zeroclaw mcp signin` can replace the account while
+        // keeping the same configured oauth_client_id and issuer. The refresh
+        // must still be refused when its stable grant id is no longer on disk,
+        // rather than overwriting the newer sign-in.
+        let tmp = TempDir::new().expect("tmp");
+        let store = McpTokenStore::new(tmp.path(), true).expect("store");
+        let canonical = canonical("https://mcp.example.com/mcp");
+        let issuer = Url::parse("https://auth.example").expect("url");
+        let grant_a = store
+            .save_authorization_with_id(&canonical, "static-cid", &issuer, tokens("at-account-a"))
+            .await
+            .expect("seed account A");
+        let grant_b = store
+            .save_authorization_with_id(&canonical, "static-cid", &issuer, tokens("at-account-b"))
+            .await
+            .expect("operator signs in as account B");
+        assert_ne!(grant_a.as_str(), grant_b.as_str());
+
+        let applied = store
+            .save_refreshed_tokens(
+                &canonical,
+                tokens("at-account-a2"),
+                "static-cid",
+                &issuer,
+                Some(&grant_a),
+                "at-account-a",
+            )
+            .await
+            .expect("rotate account A");
+        assert!(
+            !applied,
+            "refreshing the displaced account must not overwrite the newer sign-in"
+        );
+        let loaded = store
+            .load_authorization(&canonical)
+            .await
+            .expect("load")
+            .expect("present");
+        assert_eq!(loaded.tokens.access_token, "at-account-b");
+
+        let applied = store
+            .save_refreshed_tokens(
+                &canonical,
+                tokens("at-account-b2"),
+                "static-cid",
+                &issuer,
+                Some(&grant_b),
+                "at-account-b",
+            )
+            .await
+            .expect("rotate account B");
+        assert!(
+            applied,
+            "rotating the current stored grant must still succeed"
+        );
+        let loaded = store
+            .load_authorization(&canonical)
+            .await
+            .expect("load")
+            .expect("present");
+        assert_eq!(loaded.tokens.access_token, "at-account-b2");
+    }
+
+    #[tokio::test]
+    async fn rotation_with_the_same_grant_id_can_repair_a_stale_disk_copy() {
+        // A failed disk write leaves the previous token set on disk while the
+        // live grant has already rotated. The stable grant id still identifies
+        // that same grant, so a later refresh can repair the stale copy instead
+        // of being mistaken for a replacement sign-in.
+        let tmp = TempDir::new().expect("tmp");
+        let store = McpTokenStore::new(tmp.path(), true).expect("store");
+        let canonical = canonical("https://mcp.example.com/mcp");
+        let issuer = Url::parse("https://auth.example").expect("url");
+        let grant_id = store
+            .save_authorization_with_id(&canonical, "cid", &issuer, tokens("at-old"))
+            .await
+            .expect("seed grant");
+
+        let applied = store
+            .save_refreshed_tokens(
+                &canonical,
+                tokens("at-new"),
+                "cid",
+                &issuer,
+                Some(&grant_id),
+                "at-new",
+            )
+            .await
+            .expect("repair stale grant");
+        assert!(applied, "the same grant id must authorize the repair");
+        let loaded = store
+            .load_authorization(&canonical)
+            .await
+            .expect("load")
+            .expect("present");
+        assert_eq!(loaded.tokens.access_token, "at-new");
     }
 
     #[tokio::test]
@@ -790,5 +1004,86 @@ mod tests {
                 .is_none(),
             "an unparseable issuer must not be treated as usable"
         );
+    }
+
+    #[tokio::test]
+    async fn admin_store_reads_and_removes_when_encryption_disabled_but_refuses_writes() {
+        let tmp = TempDir::new().expect("tmp");
+        let encrypted_profiles = AuthProfilesStore::new(tmp.path(), true);
+        encrypted_profiles
+            .upsert_profile(
+                AuthProfile::new_token(
+                    "openai",
+                    "default",
+                    "sk-unrelated-provider-secret".to_string(),
+                ),
+                true,
+            )
+            .await
+            .expect("seed encrypted provider profile");
+        let encrypted = McpTokenStore::new(tmp.path(), true).expect("encrypted store");
+        let first = canonical("https://mcp.example.com/mcp");
+        let other = canonical("https://other.example.com/mcp");
+        let issuer = Url::parse("https://auth.example.com").expect("issuer");
+        encrypted
+            .save_authorization(&first, "cid", &issuer, tokens("at-sealed"))
+            .await
+            .expect("seed encrypted grant");
+        encrypted
+            .save_authorization(&other, "cid-2", &issuer, tokens("at-other-sealed"))
+            .await
+            .expect("seed second encrypted grant");
+
+        let admin = McpTokenStore::open_for_admin(tmp.path(), false);
+        let loaded = admin
+            .load_authorization(&first)
+            .await
+            .expect("admin load succeeds with secrets.encrypt = false")
+            .expect("grant present");
+        assert_eq!(loaded.client_id, "cid");
+        assert_eq!(loaded.tokens.access_token, "at-sealed");
+
+        let err = admin
+            .save_authorization(&first, "cid", &issuer, tokens("at-plain"))
+            .await
+            .expect_err("admin store with encryption disabled must refuse new grants");
+        assert!(err.to_string().contains("secrets.encrypt = true"));
+
+        let rotated_err = admin
+            .save_refreshed_tokens(&first, tokens("at-rot"), "cid", &issuer, None, "at-sealed")
+            .await
+            .expect_err("admin store with encryption disabled must refuse token rotation");
+        assert!(rotated_err.to_string().contains("secrets.encrypt = true"));
+
+        assert!(
+            admin
+                .remove_authorization(&first)
+                .await
+                .expect("admin removal succeeds with secrets.encrypt = false")
+        );
+        assert!(
+            encrypted
+                .load_authorization(&first)
+                .await
+                .expect("reload")
+                .is_none()
+        );
+        let raw = tokio::fs::read_to_string(admin.store.path())
+            .await
+            .expect("read store file");
+        assert!(
+            !raw.contains("at-other-sealed"),
+            "surviving grant must stay encrypted when removing another with secrets.encrypt = false"
+        );
+        assert!(
+            !raw.contains("sk-unrelated-provider-secret"),
+            "unrelated provider tokens must stay encrypted when removing an MCP grant"
+        );
+        let surviving = admin
+            .load_authorization(&other)
+            .await
+            .expect("surviving grant remains readable")
+            .expect("surviving grant present");
+        assert_eq!(surviving.tokens.access_token, "at-other-sealed");
     }
 }
