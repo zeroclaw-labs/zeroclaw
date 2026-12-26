@@ -11584,6 +11584,11 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 let canvas_store_for_gateway = canvas_store_for_gateway.clone();
                 let canvas_store_for_channels = canvas_store_for_channels.clone();
                 let mut registry = daemon::DaemonRegistry::new();
+                // Until the supervisor publishes its channels the registry is
+                // empty, not absent. An ACP session opened meanwhile would
+                // otherwise build channel clients of its own.
+                #[cfg(feature = "agent-runtime")]
+                zeroclaw_channels::orchestrator::prepare_live_channel_registry(true);
                 #[cfg(feature = "agent-runtime")]
                 registry.register_channel_registry_clearer(std::sync::Arc::new(|| {
                     zeroclaw_channels::orchestrator::prepare_live_channel_registry(true);
