@@ -3464,6 +3464,159 @@ mod tests {
         assert_eq!(offset, None);
     }
 
+    /// Keeps the paused clock where it is while a tick talks to the local
+    /// server. Time then moves only through `advance`, until this is dropped.
+    fn hold_clock() -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        drop(tokio::task::spawn_blocking(move || held.recv()));
+        release
+    }
+
+    async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + DAEMON_DEADLOCK_GUARD;
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Runs one task to its end, then a tick with nothing to do, and turns
+    /// adaptive timing on during the wait that follows. The next tick must come
+    /// after the plain 10-minute interval: the quiet tick leaves no failure to
+    /// back off from (20 minutes) and no urgent task to hurry for (5 minutes).
+    /// `quiet_reply` is the phase-one answer of the quiet tick, or `None` for
+    /// one that finds no tasks.
+    async fn assert_quiet_tick_resets_adaptive_timing(
+        task: &str,
+        (status, reply): (axum::http::StatusCode, &'static str),
+        quiet_reply: Option<&'static str>,
+    ) {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        const TEN_MINUTES: Duration = Duration::from_millis(10 * 60 * 1000 + 1);
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut logs = zeroclaw_log::subscribe_or_install();
+
+        let answer = Arc::new(Mutex::new((status, reply)));
+        let requests: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (served, seen) = (Arc::clone(&answer), Arc::clone(&requests));
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |body: String| {
+                seen.lock().unwrap().push(body);
+                let (status, text) = *served.lock().unwrap();
+                let reply = Json(serde_json::json!({
+                    "id": "msg_heartbeat", "type": "message", "role": "assistant",
+                    "content": [{"type": "text", "text": text}],
+                    "model": "claude-opus-5-5", "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 1, "output_tokens": 1}
+                }));
+                std::future::ready((status, reply))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        add_heartbeat_agent(&mut config, addr, None);
+        config.heartbeat.agent = "ops".to_string();
+        config.heartbeat.two_phase = quiet_reply.is_some();
+        config.heartbeat.adaptive = false;
+        config.heartbeat.interval_minutes = 10;
+        config.heartbeat.min_interval_minutes = 5;
+        config.heartbeat.max_interval_minutes = 60;
+        let (_, workspace) = resolve_heartbeat_workspace_dir(&config).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let task_file = workspace.join("HEARTBEAT.md");
+        std::fs::write(&task_file, task).unwrap();
+
+        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let worker = run_heartbeat_worker(config.clone(), authority.execution_capability());
+        let worker = zeroclaw_spawn::spawn!(worker);
+        // Lets the worker start its first wait.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        let held = hold_clock();
+        tokio::time::advance(TEN_MINUTES).await;
+        wait_until("the task ran", || {
+            !crate::heartbeat::store::list_runs(&config.data_dir, 1)
+                .unwrap()
+                .is_empty()
+        })
+        .await;
+        let expected = if status.is_success() { "ok" } else { "error" };
+        let runs = crate::heartbeat::store::list_runs(&config.data_dir, 10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, expected);
+
+        let quiet_tick = tokio::time::Instant::now() + TEN_MINUTES;
+        if let Some(quiet_reply) = quiet_reply {
+            std::fs::write(&task_file, "- [low] nothing pressing").unwrap();
+            *answer.lock().unwrap() = (axum::http::StatusCode::OK, quiet_reply);
+            tokio::time::advance(TEN_MINUTES).await;
+            wait_until("phase one skipped", || {
+                std::iter::from_fn(|| logs.try_recv().ok())
+                    .any(|event| event["message"] == "heartbeat phase 1: skip (nothing to do)")
+            })
+            .await;
+            drop(held);
+        } else {
+            std::fs::remove_file(&task_file).unwrap();
+            drop(held);
+            tokio::time::sleep_until(quiet_tick + Duration::from_secs(1)).await;
+        }
+
+        config.heartbeat.adaptive = true;
+        authority.publish_for_test(config);
+        requests.lock().unwrap().clear();
+        std::fs::write(&task_file, "- check again").unwrap();
+        let _held = hold_clock();
+        let ticked = || !requests.lock().unwrap().is_empty();
+
+        tokio::time::advance(quiet_tick + TEN_MINUTES / 2 - tokio::time::Instant::now()).await;
+        let grace = std::time::Instant::now() + Duration::from_millis(250);
+        while !ticked() && std::time::Instant::now() < grace {
+            tokio::task::yield_now().await;
+        }
+        assert!(!ticked(), "ticked 5 minutes after the quiet tick");
+
+        tokio::time::advance(quiet_tick + TEN_MINUTES - tokio::time::Instant::now()).await;
+        wait_until("a tick 10 minutes after the quiet one", ticked).await;
+        worker.abort();
+        server.abort();
+    }
+
+    const FAILED: (axum::http::StatusCode, &str) = (axum::http::StatusCode::BAD_REQUEST, "no");
+    const RAN: (axum::http::StatusCode, &str) = (axum::http::StatusCode::OK, "run: 1");
+
+    #[tokio::test(start_paused = true)]
+    async fn live_heartbeat_empty_tick_clears_an_old_failure() {
+        assert_quiet_tick_resets_adaptive_timing("- check", FAILED, None).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_heartbeat_empty_tick_clears_an_old_priority() {
+        assert_quiet_tick_resets_adaptive_timing("- [high] check", RAN, None).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_heartbeat_phase_one_skip_clears_an_old_failure() {
+        assert_quiet_tick_resets_adaptive_timing("- check", FAILED, Some("skip")).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_heartbeat_phase_one_skip_clears_an_old_priority() {
+        assert_quiet_tick_resets_adaptive_timing("- [high] check", RAN, Some("skip")).await;
+    }
+
     /// The reload drain must report the connections that were still unwinding
     /// when its budget expired, not silently declare the generation retired.
     #[tokio::test(start_paused = true)]
@@ -3896,6 +4049,42 @@ mod tests {
         config
     }
 
+    /// An `ops` agent whose model provider is a local server at `addr`.
+    fn add_heartbeat_agent(
+        config: &mut Config,
+        addr: std::net::SocketAddr,
+        temperature: Option<f64>,
+    ) {
+        use zeroclaw_config::schema::{AliasedAgentConfig, RiskProfileConfig};
+
+        let provider = config
+            .providers
+            .models
+            .ensure("anthropic", "heartbeat")
+            .expect("anthropic provider slot");
+        provider.api_key = Some("sk-ant-fixture".to_string());
+        provider.model = Some("claude-opus-5-5".to_string());
+        provider.uri = Some(format!("http://{addr}"));
+        provider.temperature = temperature;
+        config.memory.backend = "none".to_string();
+        config.memory.auto_save = false;
+        config.risk_profiles.insert(
+            "heartbeat-profile".to_string(),
+            RiskProfileConfig {
+                level: crate::security::AutonomyLevel::Full,
+                ..RiskProfileConfig::default()
+            },
+        );
+        config.agents.insert(
+            "ops".to_string(),
+            AliasedAgentConfig {
+                model_provider: "anthropic.heartbeat".into(),
+                risk_profile: "heartbeat-profile".into(),
+                ..Default::default()
+            },
+        );
+    }
+
     fn add_agent_with_workspace(config: &mut Config, agent_alias: &str, workspace_dir: PathBuf) {
         let agent = zeroclaw_config::schema::AliasedAgentConfig {
             workspace: zeroclaw_config::multi_agent::AgentWorkspaceConfig {
@@ -4001,7 +4190,6 @@ mod tests {
         use crate::heartbeat::engine::{HeartbeatTask, TaskPriority, TaskStatus};
         use axum::{Json, Router, routing::post};
         use std::sync::{Arc, Mutex};
-        use zeroclaw_config::schema::{AliasedAgentConfig, RiskProfileConfig};
 
         let received: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
         let sink = Arc::clone(&received);
@@ -4034,32 +4222,7 @@ mod tests {
         for configured in [None, Some(0.25)] {
             let tmp = TempDir::new().unwrap();
             let mut config = test_config(&tmp);
-            let provider = config
-                .providers
-                .models
-                .ensure("anthropic", "heartbeat")
-                .expect("anthropic provider slot");
-            provider.api_key = Some("sk-ant-fixture".to_string());
-            provider.model = Some("claude-opus-5-5".to_string());
-            provider.uri = Some(format!("http://{addr}"));
-            provider.temperature = configured;
-            config.memory.backend = "none".to_string();
-            config.memory.auto_save = false;
-            config.risk_profiles.insert(
-                "heartbeat-profile".to_string(),
-                RiskProfileConfig {
-                    level: crate::security::AutonomyLevel::Full,
-                    ..RiskProfileConfig::default()
-                },
-            );
-            config.agents.insert(
-                "ops".to_string(),
-                AliasedAgentConfig {
-                    model_provider: "anthropic.heartbeat".into(),
-                    risk_profile: "heartbeat-profile".into(),
-                    ..Default::default()
-                },
-            );
+            add_heartbeat_agent(&mut config, addr, configured);
             let authority = crate::LiveConfigAuthority::new(config.clone());
             heartbeat_decision_turn(
                 &config,
