@@ -1,5 +1,5 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Gauge } from 'lucide-react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Gauge, RefreshCw } from 'lucide-react';
 import CodexUsage from '@/components/CodexUsage';
 import { Button } from '@/components/ui';
 import { getCostForConversation } from '@/lib/api';
@@ -85,20 +85,17 @@ function Stat({ label, value }: { label: string; value: string }) {
   );
 }
 
-/**
- * Local spend estimate from the gateway's cost ledger. Mounted only while the
- * popover is open, so opening it is what fetches.
- */
-function LocalUsage({ sessionId, liveUsage, showBudget }: {
-  sessionId: string;
-  liveUsage: LiveConversationUsage;
-  showBudget: boolean;
-}) {
-  const [state, setState] = useState<CostState>({ kind: 'loading' });
-  const [refresh, setRefresh] = useState(0);
+// A null session means the panel is closed or waiting for a confirmed route.
+function useLocalUsage(sessionId: string | null, modelInfoVersion: number) {
+  const [state, setState] = useState<CostState>({ kind: 'idle' });
+  const [revision, setRevision] = useState(0);
 
   // Before paint: old figures must not flicker under a new chat or model.
   useLayoutEffect(() => {
+    if (sessionId === null) {
+      setState({ kind: 'idle' });
+      return;
+    }
     const controller = new AbortController();
     setState({ kind: 'loading' });
     getCostForConversation(sessionId, controller.signal).then(
@@ -114,8 +111,16 @@ function LocalUsage({ sessionId, liveUsage, showBudget }: {
       unsubscribe();
       events.forEach((name) => window.removeEventListener(name, clear));
     };
-  }, [sessionId, refresh]);
+  }, [sessionId, modelInfoVersion, revision]);
 
+  return { state, refresh: () => setRevision((n) => n + 1) };
+}
+
+function LocalUsage({ state, liveUsage, showBudget }: {
+  state: CostState;
+  liveUsage: LiveConversationUsage;
+  showBudget: boolean;
+}) {
   const data = state.kind === 'ok' ? state.data : null;
   const rejected = data?.cost.rejected_records ?? 0;
   const bars = data ? costOverviewBars(data.cost, data.budget) : null;
@@ -127,19 +132,9 @@ function LocalUsage({ sessionId, liveUsage, showBudget }: {
 
   return (
     <div className="flex flex-col gap-2 border-t border-pc-border pt-2">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold text-pc-text">
-          {t('agent.route_usage_conversation')}
-        </h2>
-        <Button
-          size="sm"
-          variant="ghost"
-          disabled={state.kind === 'loading'}
-          onClick={() => setRefresh((n) => n + 1)}
-        >
-          {t('agent.route_usage_refresh')}
-        </Button>
-      </div>
+      <h2 className="text-sm font-semibold text-pc-text">
+        {t('agent.route_usage_conversation')}
+      </h2>
       <div role="status" aria-live="polite" className="flex flex-col gap-2">
         {state.kind === 'loading' && (
           <p className="text-pc-text-secondary">{t('agent.route_usage_loading')}</p>
@@ -244,6 +239,12 @@ export default function RouteUsage({
   const awaitingRoute = switching || !connected || !routeReady;
   const { lastServingCostUsd } = activeRoute;
   const showCodex = !awaitingRoute && codexUsageAvailable && !route.promptRouted;
+  const local = useLocalUsage(open && !awaitingRoute ? sessionId : null, modelInfoVersion);
+  const quota = useSyncExternalStore(
+    (listener) => checker.subscribe(listener),
+    () => checker.state,
+  );
+  const refreshing = local.state.kind === 'loading' || quota.kind === 'loading';
   const title = t(awaitingRoute
     ? 'agent.route_usage'
     : route.mode === 'metered'
@@ -324,15 +325,32 @@ export default function RouteUsage({
           aria-label={title}
           className="absolute start-0 @xl/chat-header:start-auto @xl/chat-header:end-0 mt-1.5 z-50 w-80 max-w-[100cqw] max-h-[min(68dvh,33rem)] overflow-y-auto rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated p-3 text-xs shadow-[var(--pc-shadow-md)] flex flex-col gap-2"
         >
-          <p className="[overflow-wrap:anywhere] text-pc-text">
-            {t('agent.route_usage_primary')
-              .replace('{route}', () => route.primaryLabel || t('agent.route_usage_unknown'))}
-            {route.promptRouted && (
-              <span className="ms-1.5 inline-block rounded border border-pc-border px-1 text-pc-text-secondary">
-                {t('agent.route_usage_prompt_routed')}
-              </span>
-            )}
-          </p>
+          <div className="flex items-center justify-between gap-2">
+            <p className="min-w-0 [overflow-wrap:anywhere] text-pc-text">
+              {t('agent.route_usage_primary')
+                .replace('{route}', () => route.primaryLabel || t('agent.route_usage_unknown'))}
+              {route.promptRouted && (
+                <span className="ms-1.5 inline-block rounded border border-pc-border px-1 text-pc-text-secondary">
+                  {t('agent.route_usage_prompt_routed')}
+                </span>
+              )}
+            </p>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="shrink-0 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
+              title={showCodex && !busy ? t('agent.route_usage_refresh_both') : t('common.refresh')}
+              disabled={awaitingRoute || refreshing}
+              aria-busy={refreshing}
+              onClick={() => {
+                local.refresh();
+                checkQuota();
+              }}
+            >
+              <RefreshCw aria-hidden="true" className={`h-4 w-4 ${refreshing ? 'motion-safe:animate-spin' : ''}`} />
+              <span className="sr-only">{t('common.refresh')}</span>
+            </Button>
+          </div>
           {(route.isFallback || route.promptRouted) && route.servingLabel && (
             <p className={`[overflow-wrap:anywhere] rounded border border-pc-border px-2 py-1 ${route.isFallback ? 'text-status-warning' : 'text-pc-text-secondary'}`}>
               {t('agent.route_usage_served_by').replace('{route}', () => route.servingLabel ?? '')}
@@ -343,13 +361,12 @@ export default function RouteUsage({
               {t('agent.route_usage_fallback_cost').replace('{amount}', () => formatUsd(lastServingCostUsd))}
             </p>
           )}
-          {showCodex && <CodexUsage checker={checker} busy={busy} onRefresh={checkQuota} />}
+          {showCodex && <CodexUsage state={quota} busy={busy} />}
           {awaitingRoute ? (
             <p role="status" className="text-pc-text-secondary">{t('agent.route_usage_loading')}</p>
           ) : (
             <LocalUsage
-              key={modelInfoVersion}
-              sessionId={sessionId}
+              state={local.state}
               liveUsage={liveUsage}
               showBudget={route.mode !== 'codex'}
             />
