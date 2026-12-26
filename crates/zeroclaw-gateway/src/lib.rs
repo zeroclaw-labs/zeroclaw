@@ -7717,6 +7717,7 @@ path = "{trigger_path}"
                 zeroclaw_config::schema::UserConfig {
                     principal_id: None,
                     uid: Some(4242),
+                    password_hash: None,
                     permission_profiles: vec!["reader".into()],
                 },
             );

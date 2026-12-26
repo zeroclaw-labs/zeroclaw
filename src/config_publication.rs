@@ -2,7 +2,7 @@
 //! daemon.
 //!
 //! The daemon compiles the policy it enforces from the `[users]`,
-//! `[permission_profiles]` and `[oidc]` sections and
+//! `[permission_profiles]`, `[oidc]`, and `[security.password_auth]` sections and
 //! `security.trust_daemon_uid` (`zeroclaw_runtime::rpc::auth::auth_inputs`).
 //! An edit that only rewrites config.toml leaves a running daemon enforcing
 //! the previous policy while the CLI reports success.
@@ -51,7 +51,7 @@
 
 use std::cell::OnceCell;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -71,7 +71,8 @@ const RECONNECT_WINDOW: Duration = Duration::from_secs(3);
 const RECONNECT_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Whether the dotted property `path` writes one of the [`auth_inputs`]: the
-/// `oidc`, `users` or `permission_profiles` section or anything under it, or
+/// `oidc`, `users`, `permission_profiles`, or `security.password_auth` section,
+/// anything under those sections, or
 /// `security.trust_daemon_uid`.
 ///
 /// A surface that edits configuration outside the daemon uses this where
@@ -82,6 +83,8 @@ fn is_auth_input_path(path: &str) -> bool {
     let section = path.split_once('.').map_or(path, |(section, _)| section);
     matches!(section, "oidc" | "users" | "permission_profiles")
         || path == "security.trust_daemon_uid"
+        || path == "security.password_auth"
+        || path.starts_with("security.password_auth.")
 }
 
 /// The authorization inputs as they stood before a command staged its edit,
@@ -143,8 +146,8 @@ impl AuthSnapshot {
 /// without reapplying this CLI process's environment. Non-auth salvage keeps
 /// the same semantics as normal loading; malformed auth sections must not
 /// masquerade as a valid policy made from their substituted defaults.
-fn validate_persisted_auth(document: Option<&str>) -> anyhow::Result<()> {
-    let config = if let Some(document) = document {
+fn validate_persisted_auth(document: Option<&str>, install_root: &Path) -> anyhow::Result<()> {
+    let mut config = if let Some(document) = document {
         let loaded = zeroclaw_config::migration::migrate_to_current_salvaged(document);
         if loaded.dropped_security.iter().any(|section| {
             is_auth_input_path(section)
@@ -162,20 +165,27 @@ fn validate_persisted_auth(document: Option<&str>) -> anyhow::Result<()> {
         // absence is not an already-invalid policy eligible for repair.
         Config::default()
     };
+    // The writer has already encrypted the roster. Hydrate just those
+    // credentials so an auth edit does not resolve unrelated secrets.
+    let store = zeroclaw_config::secrets::SecretStore::new(install_root, config.secrets.encrypt);
+    for user in config.users.values_mut() {
+        user.decrypt_secrets(&store)?;
+    }
     validate_accepted_auth_config(&config)
 }
 
 fn refuse_breaking_persisted(
+    install_root: &Path,
     before: Option<&str>,
     candidate: &str,
     suggest_patch: bool,
 ) -> anyhow::Result<()> {
     // Preserve the lockout-repair path, judged from the saved baseline,
     // which may differ from the CLI's env-overridden configuration.
-    if validate_persisted_auth(before).is_err() {
+    if validate_persisted_auth(before, install_root).is_err() {
         return Ok(());
     }
-    validate_persisted_auth(Some(candidate)).map_err(|error| {
+    validate_persisted_auth(Some(candidate), install_root).map_err(|error| {
         CommitFailure::PolicyWouldNotCompile {
             error: error.to_string(),
             suggest_patch,
@@ -280,9 +290,10 @@ impl Publication {
         match self {
             Self::Applied => Ok(()),
             Self::Pending { .. } => {
+                let install_root = config.install_root_dir();
                 Box::pin(
                     config.save_dirty_with_validation(annotations, |before, candidate| {
-                        refuse_breaking_persisted(before, candidate, suggest_patch)
+                        refuse_breaking_persisted(&install_root, before, candidate, suggest_patch)
                     }),
                 )
                 .await
@@ -976,7 +987,10 @@ mod tests {
         assert!(!is_auth_input_path("gateway.host"));
 
         type Mutation = fn(&mut Config);
-        let mutations: [(&str, Mutation); 4] = [
+        let mutations: [(&str, Mutation); 5] = [
+            ("security.password_auth.enabled", |config| {
+                config.security.password_auth.enabled = !config.security.password_auth.enabled;
+            }),
             ("security.trust_daemon_uid", |config| {
                 config.security.trust_daemon_uid = !config.security.trust_daemon_uid;
             }),
@@ -986,6 +1000,7 @@ mod tests {
                     UserConfig {
                         principal_id: None,
                         uid: Some(4242),
+                        password_hash: None,
                         permission_profiles: vec!["operator".into()],
                     },
                 );
@@ -1028,6 +1043,8 @@ mod tests {
             "permission_profiles",
             "permission_profiles.admin.admin",
             "security.trust_daemon_uid",
+            "security.password_auth",
+            "security.password_auth.enabled",
         ] {
             assert!(is_auth_input_path(path), "{path} is an authorization input");
         }
@@ -1036,6 +1053,7 @@ mod tests {
             "gateway.host",
             "security",
             "security.trust_daemon_uid_extra",
+            "security.password_auth_extra",
             "security.sandbox.enabled",
             "usersx.me.uid",
             "oidc_providers.corp",
@@ -1096,6 +1114,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4242),
+                password_hash: None,
                 permission_profiles: vec!["operator".into()],
             },
         );
@@ -1296,6 +1315,7 @@ mod tests {
             UserConfig {
                 principal_id: None,
                 uid: Some(4242),
+                password_hash: None,
                 permission_profiles: Vec::new(),
             },
         );
@@ -1315,6 +1335,7 @@ mod tests {
                 UserConfig {
                     principal_id: None,
                     uid: Some(uid),
+                    password_hash: None,
                     permission_profiles: vec!["operator".into()],
                 },
             );
@@ -1391,33 +1412,72 @@ mod tests {
 
     #[test]
     fn persisted_policy_validation_does_not_accept_salvaged_auth_defaults() {
+        let dir = tempfile::tempdir().unwrap();
         let valid = format!(
             "schema_version = {}\n",
             zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
         );
         let malformed = format!("{valid}\n[users.bob]\nuid = \"not-a-uid\"\n");
-        assert!(validate_persisted_auth(Some(&malformed)).is_err());
-        let failure = refuse_breaking_persisted(Some(&valid), &malformed, true)
+        assert!(validate_persisted_auth(Some(&malformed), dir.path()).is_err());
+        let failure = refuse_breaking_persisted(dir.path(), Some(&valid), &malformed, true)
             .expect_err("a dropped auth section is not a valid empty policy");
         assert!(matches!(
             failure.downcast_ref::<CommitFailure>(),
             Some(CommitFailure::PolicyWouldNotCompile { .. })
         ));
-        refuse_breaking_persisted(Some(&malformed), &valid, true)
+        refuse_breaking_persisted(dir.path(), Some(&malformed), &valid, true)
             .expect("a malformed persisted policy remains repairable");
     }
 
     #[test]
     fn unrelated_salvage_does_not_disable_persisted_policy_validation() {
+        let dir = tempfile::tempdir().unwrap();
         let before = format!(
             "schema_version = {}\n[gateway]\nport = \"not-a-port\"\n",
             zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
         );
-        validate_persisted_auth(Some(&before)).expect("non-auth salvage preserves a valid policy");
+        validate_persisted_auth(Some(&before), dir.path())
+            .expect("non-auth salvage preserves a valid policy");
         let after = format!("{before}\n[users.bob]\nuid = 4242\n");
-        let failure = refuse_breaking_persisted(Some(&before), &after, false)
+        let failure = refuse_breaking_persisted(dir.path(), Some(&before), &after, false)
             .expect_err("non-auth salvage must not let a profileless user through");
         assert_would_not_compile(&failure, false);
+    }
+
+    #[tokio::test]
+    async fn pending_local_save_checks_encrypted_passwords() {
+        const HASH: &str = "$scrypt$ln=15,r=8,p=3$BwcHBwcHBwcHBwcHBwcHBw$\
+                            CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk";
+        let (_dir, config) = scratch_config();
+        let mut staged = with_roster(&config);
+        Box::pin(staged.save()).await.unwrap();
+        let publication = Publication::Pending {
+            reason: PendingReason::Unreachable,
+            detail: String::new(),
+        };
+        staged
+            .set_prop_persistent("users.bob.password_hash", HASH)
+            .unwrap();
+        publication
+            .save_local(&mut staged, false, &[])
+            .await
+            .expect("a valid first password can be saved while the daemon is unreachable");
+        let saved = std::fs::read_to_string(&staged.config_path).unwrap();
+        assert!(saved.contains("enc2:"));
+        assert!(!saved.contains(HASH));
+
+        // The encrypted baseline still compiles, so the lockout repair
+        // exception must not let a malformed replacement through.
+        staged
+            .set_prop_persistent("users.bob.password_hash", "invalid-hash")
+            .unwrap();
+        let failure = publication
+            .save_local(&mut staged, false, &[])
+            .await
+            .expect_err("the decrypted password hash must satisfy the policy");
+        assert_would_not_compile(&failure, false);
+        assert!(!failure.to_string().contains("invalid-hash"));
+        assert_eq!(std::fs::read_to_string(&staged.config_path).unwrap(), saved);
     }
 
     #[tokio::test]
@@ -1442,8 +1502,11 @@ mod tests {
             .save_local(&mut valid, true, &[])
             .await
             .expect("valid file creation");
-        validate_persisted_auth(Some(&std::fs::read_to_string(&config.config_path).unwrap()))
-            .expect("new file compiles");
+        validate_persisted_auth(
+            Some(&std::fs::read_to_string(&config.config_path).unwrap()),
+            &config.install_root_dir(),
+        )
+        .expect("new file compiles");
     }
 
     #[test]
