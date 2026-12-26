@@ -31,6 +31,7 @@
 //! connect applies the same bounded backoff+retry so a transient blip during the
 //! SIP ring never kills the call.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::pin::Pin;
@@ -79,6 +80,11 @@ const CALLER_GONE_DRAIN: Duration = Duration::from_secs(2);
 /// (milliseconds, and the diag already warns at 40 ms) and far below forever.
 const WRITE_BUDGET: Duration = Duration::from_secs(5);
 
+/// Bound each connection attempt (including a proxy CONNECT) and the wait
+/// for the provider to acknowledge setup. Neither can rely on socket traffic.
+const CONNECT_BUDGET: Duration = Duration::from_secs(30);
+const SETUP_BUDGET: Duration = Duration::from_secs(15);
+
 /// A produced-on-demand transport factory: each call establishes a *fresh*
 /// connection (a new [`WsTransport`] in production; a scripted double in
 /// tests). Used by the reconnect loop; the initial connection is established
@@ -112,7 +118,7 @@ pub struct ClientConfig {
 /// never surfaced.
 #[derive(Clone, Debug)]
 pub enum Event {
-    /// A connection is open and `setup` has been sent. `is_reconnect` is
+    /// The server acknowledged `setup` with `setupComplete`. `is_reconnect` is
     /// `false` for the very first open, `true` for every transparent resume —
     /// the caller's cue to drain stale uplink / send a resume cue. `resumed`
     /// says whether that reopen re-sent `setup` carrying a stored resumption
@@ -444,8 +450,8 @@ pub struct Session {
 
 impl Session {
     /// Connect (first open) with bounded backoff+retry, then spawn the driver
-    /// task. The first [`Session::recv_event`] yields
-    /// `SessionOpened { is_reconnect: false, resumed: false }`.
+    /// task. Commands stay queued until the provider acknowledges setup.
+    /// A rejected setup can yield `SessionClosed` without a preceding open.
     ///
     /// The *initial* connect is retried with the same backoff as reconnects, so
     /// a transient network blip (e.g. during the SIP ring) does not kill the
@@ -456,7 +462,7 @@ impl Session {
         let model = cfg.model;
         // The reconnect factory re-establishes a fresh WS each time, cloning the
         // auth/proxy config (the endpoint + key are fixed for the session).
-        let reconnect: Reconnector<WsTransport> = {
+        let mut reconnect: Reconnector<WsTransport> = {
             let api_key = cfg.api_key.clone();
             let proxy = cfg.proxy.clone();
             Box::new(move || {
@@ -476,11 +482,11 @@ impl Session {
 
         // Initial connect with the same bounded backoff+retry as reconnects.
         let transport = loop {
-            match WsTransport::connect(model, &cfg.api_key, cfg.proxy.as_ref()).await {
+            match connect_attempt(&mut reconnect).await {
                 Ok(t) => break t,
                 Err(e) => {
                     if note_failure(&mut rstate, &cfg, &mut handle) {
-                        return Err(SessionError::from(e));
+                        return Err(e);
                     }
                     tokio::time::sleep(backoff.next_delay()).await;
                 }
@@ -628,56 +634,45 @@ async fn driver_task<T: Transport>(
     mut cmd_rx: mpsc::Receiver<Command>,
     events: mpsc::Sender<Event>,
 ) {
-    let mut progressed = false;
-
-    // First open (is_reconnect: false, resumed: false).
-    if send_setup(&mut transport, &cfg, &handle).await.is_err() {
-        match reconnect_loop(
-            &mut reconnect,
-            &mut backoff,
-            &mut rstate,
-            &cfg,
-            &mut handle,
-            false,
-            EndKind::Resumable,
-            &mut cmd_rx,
-            &events,
-        )
-        .await
-        {
-            Ok(t) => {
-                transport = t;
-                progressed = false;
-            }
-            Err(()) => {
-                let _ = events
-                    .send(Event::SessionClosed {
-                        reason: synth_reason("setup failed"),
-                    })
-                    .await;
-                discard_queued(&mut cmd_rx);
-                return;
-            }
-        }
-    } else if events
-        .send(Event::SessionOpened {
-            is_reconnect: false,
-            resumed: false,
-        })
-        .await
-        .is_err()
-    {
-        // Caller gone before it read the open; anything it queued first still
-        // goes out.
-        drain_queued_controls(&mut transport, &mut cmd_rx).await;
-        return;
-    }
-
-    'outer: loop {
-        // --- LIVE phase: pump commands out, server frames in. ---
+    let mut is_reconnect = false;
+    loop {
+        let mut opening = Some(Event::SessionOpened {
+            is_reconnect,
+            resumed: is_reconnect && handle.is_some(),
+        });
+        let setup = tokio::select! {
+            _ = events.closed() => return,
+            result = send_setup(&mut transport, &cfg, &handle) => result,
+        };
+        let setup_timeout = tokio::time::sleep(SETUP_BUDGET);
+        tokio::pin!(setup_timeout);
+        // Hold at most one parsed frame. While the receiver is full, keep
+        // taking commands so a caller enqueuing a tool reply can resume reads.
+        let mut pending = VecDeque::new();
+        let mut goaway = false;
         let (end, reason) = loop {
+            if setup.is_err() {
+                break (EndKind::Resumable, synth_reason("setup failed"));
+            }
+            if goaway && pending.is_empty() {
+                break (EndKind::Resumable, synth_reason("goAway"));
+            }
             tokio::select! {
-                cmd = cmd_rx.recv() => match cmd {
+                _ = events.closed() => {
+                    if opening.is_none() {
+                        drain_queued_controls(&mut transport, &mut cmd_rx).await;
+                    }
+                    return;
+                }
+                _ = &mut setup_timeout, if opening.is_some() => {
+                    break (EndKind::Resumable, synth_reason("setup timed out"));
+                }
+                Ok(slot) = events.reserve(), if !pending.is_empty() => {
+                    if let Some(event) = pending.pop_front() {
+                        slot.send(event);
+                    }
+                }
+                cmd = cmd_rx.recv(), if opening.is_none() => match cmd {
                     Some(c) => {
                         if write_cmd(&mut transport, c).await.is_err() {
                             break (EndKind::Resumable, synth_reason("send error"));
@@ -685,7 +680,7 @@ async fn driver_task<T: Transport>(
                     }
                     None => return, // all command senders dropped -> caller gone
                 },
-                msg = transport.recv() => match msg {
+                msg = transport.recv(), if pending.is_empty() => match msg {
                     Some(Ok(bytes)) => {
                         // DIAG (gated on KUTSU_GEMINI_DIAG=1): compact summary of
                         // every inbound server message, to see what Gemini does
@@ -711,27 +706,12 @@ async fn driver_task<T: Transport>(
                         }
                         // Malformed frames are skipped (never fatal).
                         if let Ok(evs) = wire::parse_server_message(&bytes) {
-                            let mut goaway = false;
                             for se in evs {
-                                match absorb(se, &mut handle, &mut progressed) {
-                                    Absorbed::Emit(ev) => {
-                                        if events.send(ev).await.is_err() {
-                                            // Caller gone: its queued controls
-                                            // still go out before the task ends.
-                                            drain_queued_controls(
-                                                &mut transport,
-                                                &mut cmd_rx,
-                                            )
-                                            .await;
-                                            return;
-                                        }
-                                    }
+                                match absorb(se, &mut handle, &mut opening) {
+                                    Absorbed::Emit(ev) => pending.push_back(ev),
                                     Absorbed::GoAway => goaway = true,
                                     Absorbed::Ignore => {}
                                 }
-                            }
-                            if goaway {
-                                break (EndKind::Resumable, synth_reason("goAway"));
                             }
                         }
                     }
@@ -748,37 +728,28 @@ async fn driver_task<T: Transport>(
         // instead of storming it forever. This is the WS-1007 class (a malformed
         // setup schema). Only fatal before any progress — a permanent-coded drop
         // on a session that already reached setupComplete stays retryable.
-        if !progressed && is_permanent_close(reason.code) {
-            let _ = events.send(Event::SessionClosed { reason }).await;
-            discard_queued(&mut cmd_rx);
-            return;
+        drop(transport);
+        let ready = opening.is_none();
+        if ready || !is_permanent_close(reason.code) {
+            let next = tokio::select! {
+                _ = events.closed() => return,
+                result = reconnect_loop(
+                    &mut reconnect, &mut backoff, &mut rstate, &cfg,
+                    &mut handle, ready, end, &mut cmd_rx,
+                ) => result,
+            };
+            if let Ok(next) = next {
+                transport = next;
+                is_reconnect |= ready;
+                continue;
+            }
         }
 
-        // --- RECONNECT phase (transparent). ---
-        match reconnect_loop(
-            &mut reconnect,
-            &mut backoff,
-            &mut rstate,
-            &cfg,
-            &mut handle,
-            progressed,
-            end,
-            &mut cmd_rx,
-            &events,
-        )
-        .await
-        {
-            Ok(t) => {
-                transport = t;
-                progressed = false;
-                continue 'outer;
-            }
-            Err(()) => {
-                let _ = events.send(Event::SessionClosed { reason }).await;
-                discard_queued(&mut cmd_rx);
-                return;
-            }
-        }
+        // Release any blocked command senders before waiting for the caller
+        // to make room for the terminal event.
+        discard_queued(&mut cmd_rx);
+        let _ = events.send(Event::SessionClosed { reason }).await;
+        return;
     }
 }
 
@@ -790,14 +761,12 @@ enum Absorbed {
 }
 
 /// Map one parsed server event onto internal state or a surfaced [`Event`].
-/// The resumption handle is stored (never surfaced); `setupComplete` is internal
-/// progress; `goAway` schedules a transparent reconnect.
-fn absorb(se: ServerEvent, handle: &mut Option<String>, progressed: &mut bool) -> Absorbed {
+/// Only the first setup acknowledgement on this transport opens the session.
+fn absorb(se: ServerEvent, handle: &mut Option<String>, opening: &mut Option<Event>) -> Absorbed {
     match se {
-        ServerEvent::SetupComplete => {
-            *progressed = true;
-            Absorbed::Ignore
-        }
+        ServerEvent::SetupComplete => opening.take().map_or(Absorbed::Ignore, Absorbed::Emit),
+        ServerEvent::GoAway => Absorbed::GoAway,
+        _ if opening.is_some() => Absorbed::Ignore,
         ServerEvent::OutputAudio(pcm) => Absorbed::Emit(Event::OutputAudio(pcm)),
         ServerEvent::Transcript { role, text, final_ } => {
             Absorbed::Emit(Event::Transcript { role, text, final_ })
@@ -823,10 +792,8 @@ fn absorb(se: ServerEvent, handle: &mut Option<String>, progressed: &mut bool) -
             } else if let Some(h) = new_handle {
                 *handle = Some(h);
             }
-            *progressed = true;
             Absorbed::Ignore
         }
-        ServerEvent::GoAway => Absorbed::GoAway,
     }
 }
 
@@ -838,9 +805,9 @@ async fn send_setup<T: Transport>(
 ) -> Result<(), TransportError> {
     let mut setup = cfg.setup.clone();
     setup.resume_handle = handle.clone();
-    transport
-        .send_text(wire::build_setup(&setup).to_string())
+    write_frame(transport, wire::build_setup(&setup).to_string())
         .await
+        .unwrap_or_else(|| Err(write_budget_expired()))
 }
 
 /// One frame, under [`WRITE_BUDGET`]. `None` means the budget expired with the
@@ -950,11 +917,16 @@ fn note_failure(
     matches!(cfg.max_reconnect_attempts, Some(max) if rstate.fails() >= max)
 }
 
+async fn connect_attempt<T>(reconnect: &mut Reconnector<T>) -> Result<T, SessionError> {
+    tokio::time::timeout(CONNECT_BUDGET, reconnect())
+        .await
+        .map_err(|_| TransportError::Connect("connection attempt timed out".into()))?
+}
+
 /// Reconnect for a just-ended attempt: apply the bookkeeping, then back off and
 /// (re)connect — retrying with escalating backoff and stale-handle drop — until
-/// a fresh transport is open + `setup` re-sent (emitting
-/// `SessionOpened { is_reconnect: true, resumed }`), or the attempt budget is
-/// exhausted (terminal → `Err`).
+/// a fresh transport is open or the attempt budget is exhausted. The driver
+/// performs the same setup handshake on every transport.
 ///
 /// Crucially, throughout the backoff it **drains and discards** inbound commands
 /// (`drain_backoff`): audio queued during the outage is stale, and draining it
@@ -979,7 +951,6 @@ async fn reconnect_loop<T: Transport>(
     progressed: bool,
     end: EndKind,
     cmd_rx: &mut mpsc::Receiver<Command>,
-    events: &mpsc::Sender<Event>,
 ) -> Result<T, ()> {
     // Bookkeeping for the attempt that just ended: Resumable is always a
     // failure; RemoteClose is success iff progress was made.
@@ -997,23 +968,8 @@ async fn reconnect_loop<T: Transport>(
             return Err(()); // caller gone
         }
 
-        if let Ok(mut t) = reconnect().await {
-            if send_setup(&mut t, cfg, handle).await.is_ok() {
-                // A reopen "resumed" iff it re-sent setup carrying a stored handle.
-                let resumed = handle.is_some();
-                if events
-                    .send(Event::SessionOpened {
-                        is_reconnect: true,
-                        resumed,
-                    })
-                    .await
-                    .is_ok()
-                {
-                    return Ok(t);
-                }
-                return Err(()); // caller gone
-            }
-            // setup send failed on the fresh transport: treat as a failed attempt.
+        if let Ok(t) = connect_attempt(reconnect).await {
+            return Ok(t);
         }
         if note_failure(rstate, cfg, handle) {
             return Err(());
@@ -1271,7 +1227,8 @@ mod tests {
 
     #[tokio::test]
     async fn first_open_emits_session_opened_and_sends_setup() {
-        let fake = FakeTransport::new(true);
+        let mut fake = FakeTransport::new(true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
         let sent = fake.sent.clone();
         let mut s = Session::connect_with_transport(cfg(), fake, no_reconnect())
             .await
@@ -1287,6 +1244,93 @@ mod tests {
         ));
         // setup was captured on the fake as the first outgoing frame.
         assert!(sent.lock().unwrap()[0].contains("\"setup\""));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_setup_never_opens_or_writes_queued_commands() {
+        let mut fake = FakeTransport::new(true);
+        fake.push_data(br#"{"sessionResumptionUpdate":{"newHandle":"H1"}}"#.to_vec());
+        let sent = fake.sent.clone();
+        let mut c = cfg();
+        c.max_reconnect_attempts = Some(1);
+        let mut session = Session::connect_with_transport(c, fake, no_reconnect())
+            .await
+            .unwrap();
+        let receipt = session.send_client_text("greeting").await.unwrap();
+        session.send_audio(&[1, 2]).await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(SETUP_BUDGET * 2, session.recv_event()).await,
+            Ok(Some(Event::SessionClosed { .. }))
+        ));
+        assert_eq!(receipt.outcome().await.unwrap(), ControlOutcome::Discarded);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hanging_reconnect_ends_on_hangup_even_with_a_text_sender() {
+        let mut first = FakeTransport::new(false);
+        first.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        first.push_close(1011, "restart");
+        let (entered, mut attempts) = mpsc::channel(1);
+        let reconnect: Reconnector<FakeTransport> = Box::new(move || {
+            let entered = entered.clone();
+            Box::pin(async move {
+                entered.send(()).await.unwrap();
+                std::future::pending().await
+            })
+        });
+        let session = Session::connect_with_transport(cfg(), first, reconnect)
+            .await
+            .unwrap();
+        let sender = session.text_sender();
+        assert_eq!(attempts.recv().await, Some(()));
+        // The first attempt times out on its own. The next must be cancelled
+        // by hangup even though the command channel still has a sender.
+        assert_eq!(
+            tokio::time::timeout(CONNECT_BUDGET * 2, attempts.recv()).await,
+            Ok(Some(()))
+        );
+        drop(session);
+        tokio::time::timeout(Duration::from_secs(1), sender.cmd_tx.closed())
+            .await
+            .expect("hung reconnect kept the driver alive");
+        assert_eq!(attempts.recv().await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_event_queue_keeps_draining_tool_replies() {
+        let mut fake = FakeTransport::new(true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        for _ in 0..EVENT_CAPACITY {
+            fake.push_data(br#"{"serverContent":{"turnComplete":true}}"#.to_vec());
+        }
+        let mut session = Session::connect_with_transport(cfg(), fake, no_reconnect())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while session.events.len() < EVENT_CAPACITY {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let mut receipts = Vec::new();
+            for _ in 0..=CMD_CAPACITY {
+                receipts.push(session.send_tool_response("ack").await.unwrap());
+            }
+            for receipt in receipts {
+                assert_eq!(receipt.outcome().await.unwrap(), ControlOutcome::Written);
+            }
+            assert!(matches!(
+                session.recv_event().await,
+                Some(Event::SessionOpened { .. })
+            ));
+            for _ in 0..EVENT_CAPACITY {
+                assert!(matches!(
+                    session.recv_event().await,
+                    Some(Event::TurnComplete)
+                ));
+            }
+        })
+        .await
+        .expect("the two bounded queues deadlocked or lost an event");
     }
 
     #[tokio::test]
@@ -1341,7 +1385,8 @@ mod tests {
         first.push_data(br#"{"sessionResumptionUpdate":{"newHandle":"H1"}}"#.to_vec());
         first.push_close(1011, "server restart");
 
-        let second = FakeTransport::new(true);
+        let mut second = FakeTransport::new(true);
+        second.push_data(br#"{"setupComplete":{}}"#.to_vec());
         let second_sent = second.sent.clone();
 
         let mut s = Session::connect_with_transport(cfg(), first, once(second))
@@ -1386,7 +1431,8 @@ mod tests {
         first.push_data(br#"{"sessionResumptionUpdate":{"resumable":false}}"#.to_vec());
         first.push_close(1011, "server restart");
 
-        let second = FakeTransport::new(true);
+        let mut second = FakeTransport::new(true);
+        second.push_data(br#"{"setupComplete":{}}"#.to_vec());
         let second_sent = second.sent.clone();
 
         let mut s = Session::connect_with_transport(cfg(), first, once(second))
@@ -1431,7 +1477,8 @@ mod tests {
         first.push_data(br#"{"setupComplete":{}}"#.to_vec());
         first.push_close(1011, "server restart");
 
-        let second = FakeTransport::new(true);
+        let mut second = FakeTransport::new(true);
+        second.push_data(br#"{"setupComplete":{}}"#.to_vec());
         let second_sent = second.sent.clone();
 
         let mut s = Session::connect_with_transport(cfg(), first, once(second))
@@ -1490,7 +1537,8 @@ mod tests {
         // The other two thirds of the outcome contract. A transport that
         // always accepts the frame cannot establish the failure half, which is
         // why `FakeTransport::failing_writes` exists.
-        let ok = FakeTransport::new(true);
+        let mut ok = FakeTransport::new(true);
+        ok.push_data(br#"{"setupComplete":{}}"#.to_vec());
         let s = Session::connect_with_transport(cfg(), ok, no_reconnect())
             .await
             .unwrap();
@@ -1799,7 +1847,8 @@ mod tests {
 
     #[tokio::test]
     async fn send_audio_is_byte_identical_to_kutsu() {
-        let fake = FakeTransport::new(true);
+        let mut fake = FakeTransport::new(true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
         let sent = fake.sent.clone();
         let mut s = Session::connect_with_transport(cfg(), fake, no_reconnect())
             .await
@@ -1858,13 +1907,6 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(matches!(
-            s.recv_event().await,
-            Some(Event::SessionOpened {
-                is_reconnect: false,
-                resumed: false
-            })
-        ));
         match s.recv_event().await {
             Some(Event::SessionClosed { reason }) => assert_eq!(reason.code, 1007),
             other => panic!("expected terminal SessionClosed(1007), got {other:?}"),
@@ -1884,7 +1926,9 @@ mod tests {
 
         let mut c = cfg();
         c.max_reconnect_attempts = Some(1);
-        let mut s = Session::connect_with_transport(c, initial, accept_then_close(1))
+        let mut second = FakeTransport::new(true);
+        second.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        let mut s = Session::connect_with_transport(c, initial, once(second))
             .await
             .unwrap();
 
@@ -1918,28 +1962,7 @@ mod tests {
 
         let start = tokio::time::Instant::now();
 
-        assert!(matches!(
-            s.recv_event().await,
-            Some(Event::SessionOpened {
-                is_reconnect: false,
-                resumed: false
-            })
-        ));
-        // Each reopen is a no-progress accept-then-close with no stored handle.
-        assert!(matches!(
-            s.recv_event().await,
-            Some(Event::SessionOpened {
-                is_reconnect: true,
-                resumed: false
-            })
-        ));
-        assert!(matches!(
-            s.recv_event().await,
-            Some(Event::SessionOpened {
-                is_reconnect: true,
-                resumed: false
-            })
-        ));
+        // None of the three transports acknowledged setup.
         match s.recv_event().await {
             Some(Event::SessionClosed { reason }) => assert_eq!(reason.code, 1013),
             other => panic!("expected SessionClosed after the bound, got {other:?}"),
@@ -1965,7 +1988,8 @@ mod tests {
         let mut first = FakeTransport::new(false);
         first.push_data(br#"{"setupComplete":{}}"#.to_vec());
         first.push_close(1011, "server restart");
-        let second = FakeTransport::new(true); // stays open after reopen
+        let mut second = FakeTransport::new(true); // stays open after reopen
+        second.push_data(br#"{"setupComplete":{}}"#.to_vec());
         let mut s = Session::connect_with_transport(cfg(), first, once(second))
             .await
             .unwrap();

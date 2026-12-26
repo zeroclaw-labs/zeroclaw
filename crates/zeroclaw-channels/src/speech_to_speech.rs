@@ -1021,7 +1021,8 @@ mod tests {
         // before the transport moves into `connect_with_transport` and
         // inspect it directly, the same way `zeroclaw_gemini_live::session`'s own
         // tests do (see `send_audio_is_byte_identical_to_kutsu`).
-        let fake = FakeTransport::new(true);
+        let mut fake = FakeTransport::new(true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
         let sent = fake.sent.clone();
         let session = Session::connect_with_transport(client_config(&cfg()), fake, no_reconnect())
             .await
@@ -1141,7 +1142,8 @@ mod tests {
         let mut first = FakeTransport::new(false);
         first.push_data(br#"{"setupComplete":{}}"#.to_vec());
         first.push_close(1011, "server restart");
-        let second = FakeTransport::new(true);
+        let mut second = FakeTransport::new(true);
+        second.push_data(br#"{"setupComplete":{}}"#.to_vec());
         let second_sent = second.sent.clone();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1372,7 +1374,8 @@ mod tests {
         // Queue acceptance used to pass for delivery. With a transport that
         // accepts setup and then refuses every write, the reply never reaches
         // the model, and `send()` has to say so rather than return Ok.
-        let fake = FakeTransport::failing_writes_after(1, true);
+        let mut fake = FakeTransport::failing_writes_after(1, true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
         let sent = fake.sent.clone();
         let session = Session::connect_with_transport(client_config(&cfg()), fake, no_reconnect())
             .await
@@ -1478,7 +1481,8 @@ mod tests {
         // Two calls run one after another on the same alias. A reply that was
         // written for the first must not be delivered to whoever is on the
         // line now, and the two calls must not share a conversation history.
-        let first = FakeTransport::new(true);
+        let mut first = FakeTransport::new(true);
+        first.push_data(br#"{"setupComplete":{}}"#.to_vec());
         let first_session =
             Session::connect_with_transport(client_config(&cfg()), first, no_reconnect())
                 .await
@@ -1489,7 +1493,8 @@ mod tests {
         let first_target = ch.reply_target_for(&first_id);
         let first_history = ch.history_key_for_sender();
 
-        let second = FakeTransport::new(true);
+        let mut second = FakeTransport::new(true);
+        second.push_data(br#"{"setupComplete":{}}"#.to_vec());
         let second_sent = second.sent.clone();
         let second_session =
             Session::connect_with_transport(client_config(&cfg()), second, no_reconnect())
