@@ -188,6 +188,94 @@ async function dictateThenPause(context: test.TestContext, pane: ParentNode, wor
   }
 }
 
+async function mountFiles(context: test.TestContext, files: Record<string, object>) {
+  const original = globalThis.fetch;
+  const root = `${prefix}/api/agents/ops/workspace`;
+  const reads: string[] = [];
+  context.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), dom.location.href);
+    if (url.pathname === `${root}/list`) {
+      return Response.json({ path: '', entries: Object.keys(files).map(name => ({ kind: 'file', name })) });
+    }
+    if (url.pathname === `${root}/read`) {
+      const path = url.searchParams.get('path')!;
+      reads.push(path);
+      return Response.json({ path, ...await files[path] });
+    }
+    if (url.pathname === `${root}/path` && init?.method === 'DELETE') {
+      const { path } = JSON.parse(String(init.body));
+      delete files[path];
+      return Response.json({ removed: path });
+    }
+    if (url.pathname === `${root}/move` && init?.method === 'POST') {
+      const { from, to } = JSON.parse(String(init.body));
+      files[to] = files[from]!;
+      delete files[from];
+      return Response.json({ from, to });
+    }
+    return original(input, init);
+  });
+  const page = await mountChatRoute('/agent/ops/workspace');
+  const select = async (name: string) => {
+    const entry = Array.from(document.querySelectorAll<HTMLButtonElement>('main li button'))
+      .find(button => button.textContent?.trim() === name);
+    assert.ok(entry);
+    await act(async () => { entry.click(); });
+    await settle();
+  };
+  const mutate = async (name: string, renameTo?: string) => {
+    const row = Array.from(document.querySelectorAll('main li')).find(li => li.querySelector('span')?.textContent === name);
+    const label = renameTo ? t('workspace.rename_move_title') : t('common.delete');
+    const action = row?.querySelector<HTMLButtonElement>(`button[title="${label}"]`);
+    assert.ok(action);
+    await act(async () => { action.click(); });
+    if (renameTo) {
+      const input = document.querySelector<HTMLInputElement>('[role="dialog"] input');
+      assert.ok(input);
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, renameTo);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    }
+    const buttons = document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button');
+    const confirm = buttons[buttons.length - 1];
+    assert.ok(confirm);
+    await act(async () => { confirm.click(); });
+    await settle();
+  };
+  return { page, reads, select, mutate };
+}
+
+test('Files ignores late reads, refuses invalid payloads and clears a deleted selection', async context => {
+  const text = { is_text: true, encoding: 'utf8', content: 'note', size: 4 };
+  let finish!: (value: object) => void;
+  const files = {
+    'late.txt': new Promise<object>(resolve => { finish = resolve; }),
+    'valid.txt': text,
+    'invalid.txt': { ...text, content: { data: 'not a string' } },
+    'mismatch.txt': { ...text, path: 'unrelated.txt' },
+  };
+  const { page, select, mutate } = await mountFiles(context, files);
+  try {
+    await select('late.txt');
+    await select('valid.txt');
+    await act(async () => { finish({ ...text, content: 'late' }); });
+    await settle();
+    assert.equal(document.querySelector('main pre')?.textContent, 'note');
+    for (const name of ['invalid.txt', 'mismatch.txt']) {
+      await select(name);
+      assert.equal(document.querySelector('main [role="alert"]')?.textContent, t('workspace.invalid_file'));
+      assert.equal(document.querySelector('main pre, main a[download]'), null);
+    }
+    await select('valid.txt');
+    await mutate('valid.txt', 'renamed.txt');
+    assert.equal(document.querySelector('main pre')?.textContent, 'note');
+    assert.ok(document.querySelector('main')?.textContent?.includes('renamed.txt'));
+    await mutate('renamed.txt');
+    assert.equal(document.querySelector('main pre, main a[download], main [role="alert"]'), null);
+  } finally { await page.unmount(); }
+});
+
 async function pressEnter(field: HTMLTextAreaElement) {
   await act(async () => {
     field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
@@ -672,6 +760,58 @@ test('a gateway without stored conversations keeps the socket and prepends q to 
     assert.equal(chat.box().value, 'hello\nEarlier draft');
     assert.deepEqual(socket.sent, []);
   } finally { await chat.unmount(); }
+});
+
+test('Files links only the selected bytes and revokes each download on replacement or leave', async context => {
+  const pdf = '%PDF-1.4\nstartxref\n20\n%%EOF';
+  const files: Record<string, object> = {
+    'report.pdf': { is_text: true, encoding: 'utf8', content: pdf, size: pdf.length },
+    'page.html': { is_text: true, encoding: 'utf8', content: '<b>text</b>', size: 11 },
+    'binary.pdf': { is_text: false, encoding: 'base64', content: btoa(pdf), size: pdf.length },
+    'wrong.pdf': { is_text: true, encoding: 'utf8', content: pdf, size: 1 },
+  };
+  const revoked = context.mock.method(URL, 'revokeObjectURL');
+  const { page, reads, select, mutate } = await mountFiles(context, files);
+  const save = () => document.querySelector<HTMLAnchorElement>('main a[download]');
+  const open = () => document.querySelector<HTMLAnchorElement>('main a[target="_blank"]');
+  try {
+    await select('report.pdf');
+    const link = open();
+    assert.ok(link);
+    assert.match(link.href, /^blob:/);
+    assert.equal(link.rel, 'noopener noreferrer');
+    assert.equal(save()?.href, link.href);
+    assert.equal(save()?.download, 'report.pdf');
+    await select('page.html');
+    assert.ok(revoked.mock.calls.some(call => call.arguments[0] === link.href));
+    assert.equal(open(), null);
+    assert.equal(save()?.download, 'page.html');
+    assert.equal(document.querySelector('main pre')?.textContent, '<b>text</b>');
+    await select('wrong.pdf');
+    assert.equal(open(), null);
+    assert.equal(save(), null);
+    assert.equal(document.querySelector('main pre'), null);
+    assert.equal(document.querySelector('main [role="alert"]')?.textContent, t('workspace.invalid_file'));
+    await select('binary.pdf');
+    const binary = open()?.href;
+    assert.ok(binary);
+    await mutate('binary.pdf', 'binary.dat');
+    assert.equal(open(), null);
+    assert.equal(save()?.download, 'binary.dat');
+    assert.ok(revoked.mock.calls.some(call => call.arguments[0] === binary));
+    const opaque = save()?.href;
+    await mutate('binary.dat');
+    assert.equal(save(), null);
+    assert.ok(revoked.mock.calls.some(call => call.arguments[0] === opaque));
+    await select('report.pdf');
+    const last = save()?.href;
+    assert.ok(last);
+    await page.go('/agent/docs/workspace');
+    assert.ok(revoked.mock.calls.some(call => call.arguments[0] === last));
+    assert.equal(save(), null);
+    assert.deepEqual(reads, ['report.pdf', 'page.html', 'wrong.pdf', 'binary.pdf', 'report.pdf']);
+    assert.deepEqual(page.writes, []);
+  } finally { await page.unmount(); }
 });
 
 test('a scoped per-socket conversation survives a fresh link with q', async () => {
