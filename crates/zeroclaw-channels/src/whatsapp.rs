@@ -868,6 +868,15 @@ impl WhatsAppChannel {
 
         Ok(())
     }
+
+    /// Send `content` as one or more text messages, each within the Cloud
+    /// API's `text.body` limit.
+    async fn post_text(&self, to: &str, content: &str) -> anyhow::Result<()> {
+        for body in text_message_bodies(to, content) {
+            self.post_message(body).await?;
+        }
+        Ok(())
+    }
 }
 
 /// The marker kinds the Cloud API backend extracts from outgoing text.
@@ -895,6 +904,39 @@ fn text_message_body(to: &str, content: &str) -> serde_json::Value {
             "body": content
         }
     })
+}
+
+/// Maximum length of a Cloud API text message body, in characters.
+const WHATSAPP_TEXT_MAX_CHARS: usize = 4096;
+
+/// Text message bodies for `content`, split so that none exceeds the
+/// Cloud API's `text.body` limit.
+fn text_message_bodies(to: &str, content: &str) -> Vec<serde_json::Value> {
+    split_text_body(content)
+        .into_iter()
+        .map(|chunk| text_message_body(to, chunk))
+        .collect()
+}
+
+/// Split `content` into pieces of at most `WHATSAPP_TEXT_MAX_CHARS`
+/// characters, preferring to break after the last newline that fits.
+fn split_text_body(content: &str) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut rest = content;
+    while let Some((limit, _)) = rest.char_indices().nth(WHATSAPP_TEXT_MAX_CHARS) {
+        let window = rest.get(..limit).unwrap_or(rest);
+        let cut = match window.rfind('\n') {
+            Some(i) if i > 0 => i + 1,
+            _ => limit,
+        };
+        let Some((head, tail)) = rest.split_at_checked(cut) else {
+            break;
+        };
+        chunks.push(head);
+        rest = tail;
+    }
+    chunks.push(rest);
+    chunks
 }
 
 fn location_message_body(to: &str, loc: &crate::util::WhatsAppLocation) -> serde_json::Value {
@@ -950,13 +992,11 @@ impl Channel for WhatsAppChannel {
 
         if location_markers.is_empty() {
             // No pins: send the content untouched (extraction trims the text).
-            return self
-                .post_message(text_message_body(to, &message.content))
-                .await;
+            return self.post_text(to, &message.content).await;
         }
 
         if !text.is_empty() {
-            self.post_message(text_message_body(to, &text)).await?;
+            self.post_text(to, &text).await?;
         }
 
         let mut failed_markers = 0usize;
@@ -1536,6 +1576,47 @@ mod tests {
         });
 
         assert!(ch.parse_webhook_payload(&payload).is_empty());
+    }
+
+    #[test]
+    fn long_text_is_split_into_bodies_within_the_cloud_api_limit() {
+        // 3150 + 2000 characters: over the 4096-character `text.body` limit.
+        let first = "one line of a long reply\n".repeat(126);
+        let second = "x".repeat(2000);
+        let content = format!("{first}{second}");
+        assert!(content.chars().count() > WHATSAPP_TEXT_MAX_CHARS);
+
+        let bodies = text_message_bodies("15551234567", &content);
+        let sent: Vec<&str> = bodies
+            .iter()
+            .map(|b| b["text"]["body"].as_str().unwrap())
+            .collect();
+        let lengths: Vec<usize> = sent.iter().map(|c| c.chars().count()).collect();
+        assert_eq!(
+            sent.len(),
+            2,
+            "expected two messages, got lengths {lengths:?}"
+        );
+        for chunk in &sent {
+            assert!(
+                chunk.chars().count() <= WHATSAPP_TEXT_MAX_CHARS,
+                "body is {} characters",
+                chunk.chars().count()
+            );
+        }
+        assert_eq!(sent[0], first);
+        assert_eq!(sent.concat(), content);
+        assert!(bodies.iter().all(|b| b["to"] == "15551234567"));
+    }
+
+    #[test]
+    fn split_text_body_keeps_short_text_and_char_boundaries() {
+        assert_eq!(split_text_body("hello"), vec!["hello"]);
+        let long = "é".repeat(WHATSAPP_TEXT_MAX_CHARS + 1);
+        let chunks = split_text_body(&long);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].chars().count(), WHATSAPP_TEXT_MAX_CHARS);
+        assert_eq!(chunks.concat(), long);
     }
 
     #[test]
