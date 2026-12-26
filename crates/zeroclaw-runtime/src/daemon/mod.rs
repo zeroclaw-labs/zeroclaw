@@ -729,6 +729,9 @@ pub async fn run_with_authority(
     crate::install_default_ports();
 
     let config = live_config_authority.snapshot_config();
+    // A missing authoritative store is a generation startup error, not a
+    // retryable gateway failure. Do this before spawning any supervisors.
+    let required_memory = zeroclaw_memory::open_required_service_memory(&config).await?;
     let initial_backoff = config.reliability.channel_initial_backoff_secs.max(1);
     let max_backoff = config
         .reliability
@@ -1095,26 +1098,29 @@ pub async fn run_with_authority(
 
         // Wire the memory subsystem so `memory/list` and `memory/search`
         // work over RPC transports (same pattern as the gateway).
-        let rpc_memory: Option<std::sync::Arc<dyn zeroclaw_api::memory_traits::Memory>> = if config
-            .agents
-            .is_empty()
-        {
-            None
-        } else {
-            match zeroclaw_memory::create_memory_from_config(&config, None) {
-                Ok(mem) => Some(std::sync::Arc::from(mem)),
-                Err(e) => {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+        let rpc_memory: Option<std::sync::Arc<dyn zeroclaw_api::memory_traits::Memory>> =
+            if let Some(memory) = required_memory {
+                Some(std::sync::Arc::from(memory))
+            } else if config.agents.is_empty() {
+                None
+            } else {
+                match zeroclaw_memory::create_memory_from_config(&config, None) {
+                    Ok(mem) => Some(std::sync::Arc::from(mem)),
+                    Err(e) => {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
                             .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                             .with_attrs(::serde_json::json!({"error": format!("{e}")})),
-                        "RPC memory subsystem unavailable"
-                    );
-                    None
+                            "RPC memory subsystem unavailable"
+                        );
+                        None
+                    }
                 }
-            }
-        };
+            };
 
         // Open the ACP session DB at boot so the file exists from the
         // moment the daemon is up, not when (if ever) `zeroclaw acp`

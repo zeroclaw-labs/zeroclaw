@@ -2574,6 +2574,7 @@ async fn run_quickstart_cli(
                     | MemoryChoice::Postgres
                     | MemoryChoice::Mariadb
                     | MemoryChoice::Qdrant
+                    | MemoryChoice::Turso
                     | MemoryChoice::None => (),
                 };
                 let labels: Vec<String> = kinds

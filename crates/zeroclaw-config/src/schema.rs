@@ -14828,6 +14828,20 @@ impl HasPropKind for SearchMode {
     const PROP_KIND: PropKind = PropKind::Enum;
 }
 
+/// Journal mode for the installation's embedded Turso memory store.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum TursoJournalMode {
+    /// Allow concurrent write transactions (the preview default).
+    #[default]
+    Mvcc,
+    /// Serialize writers using the write-ahead log.
+    Wal,
+}
+
 /// Memory backend configuration (`[memory]` section).
 ///
 /// Controls conversation memory storage, embeddings, hybrid search, response
@@ -14847,6 +14861,9 @@ pub struct MemoryConfig {
     /// fall back to another backend.
     #[serde(default = "default_memory_backend")]
     pub backend: String,
+    /// Journal mode for native Turso only: `mvcc` (default) or `wal`. Choose when creating the store; a mismatch on reopen is rejected, not migrated.
+    #[serde(default)]
+    pub turso_journal_mode: TursoJournalMode,
     /// Auto-save each conversation turn into memory: what *you* tell ZeroClaw is kept as conversation history, and after each turn a model call summarises your message and the agent's reply into a daily note and may record durable facts. Messages under 20 characters are skipped. Turn off if you want memory to only hold things you explicitly record via the memory tool.
     #[serde(default = "default_auto_save")]
     pub auto_save: bool,
@@ -15712,6 +15729,7 @@ impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             backend: "sqlite".into(),
+            turso_journal_mode: TursoJournalMode::default(),
             auto_save: true,
             hygiene_enabled: default_hygiene_enabled(),
             consolidation_extract_facts: false,
@@ -29489,6 +29507,10 @@ impl Config {
                 );
             }
         }
+        let store_kind = self
+            .memory
+            .checked_backend_kind(cfg!(feature = "memory-turso"))?;
+        agent_backend.check_install_store(alias, &store_kind)?;
         self.validate_agent_typed_memory_backend(alias, agent)?;
         Self::validate_agent_precheck_timeout(alias, agent)?;
         Ok(())
@@ -30144,6 +30166,7 @@ impl Config {
                 "channels.max_in_flight_messages must be at most 128"
             );
         }
+        let backend_kind = self.checked_memory_backend(cfg!(feature = "memory-turso"))?;
         // Typed-memory producers are a SQLite-only slice: the enabled write
         // path stores through `store_with_options_and_agent`, and only the
         // SQLite backend persists the full typed StoreOptions surface. Any
@@ -30156,17 +30179,6 @@ impl Config {
             } else {
                 "memory.consolidation_extract_facts"
             };
-            // Mirror the runtime's backend classification
-            // (`backend_kind_from_dotted`): trim, take the prefix before the
-            // first dot, compare case-insensitively.
-            let backend_kind = self
-                .memory
-                .backend
-                .trim()
-                .split('.')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
             if backend_kind != "sqlite" {
                 validation_bail!(
                     InvalidFormat,
@@ -40406,6 +40418,22 @@ enabled = true
             error.contains("agents.alpha.precheck.timeout_secs"),
             "{error}"
         );
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    async fn validate_agent_checks_only_selected_turso_store_agreement() {
+        let mut config = staged_agent_repair_config();
+        let worker = config.agents.get_mut("worker").unwrap();
+        worker.model_provider = "openai.primary".into();
+        worker.risk_profile = "standard".into();
+        let mut sibling = worker.clone();
+        sibling.memory.backend = crate::multi_agent::MemoryBackendKind::Turso;
+        config.agents.insert("alpha".into(), sibling);
+
+        config.validate_agent("worker").unwrap();
+        let error = config.validate_agent("alpha").unwrap_err().to_string();
+        assert!(error.contains("agents.alpha.memory.backend"), "{error}");
         assert!(config.validate().is_err());
     }
 
