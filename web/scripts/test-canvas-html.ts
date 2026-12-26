@@ -187,18 +187,19 @@ async function runIframeInChromium(
     stderr += String(chunk);
   });
 
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const observed = await Promise.race([
+    return await Promise.race([
       resultPromise,
-      new Promise<never>((_, reject) =>
-        setTimeout(
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
           () => reject(new Error(`Chromium did not report Canvas iframe result within 20s. stderr=${stderr}`)),
           20000,
-        ),
-      ),
+        );
+      }),
     ]);
-    return observed;
   } finally {
+    clearTimeout(timer);
     child.kill("SIGKILL");
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
