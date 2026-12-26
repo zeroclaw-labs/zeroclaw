@@ -108,6 +108,10 @@ struct PendingWake {
     /// The headless SOP step this wake's caller ran under, restored around the
     /// turn it queues so the target cannot escape that step's tool scope.
     step_scope: Option<crate::ports::sop::ActiveStepScopeHandle>,
+    /// Durable task of the caller that queued this wake. Captured on that
+    /// caller's task: a coalesced follow-up is registered later by the worker,
+    /// which still holds the first caller's inherited identity.
+    parent_id: Option<String>,
 }
 
 /// Whether an `(instance, agent)` pair is currently held by a plugin wake.
@@ -487,6 +491,7 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
             // Stamped when the wake is actually accepted onto a running slot.
             target_generation: None,
             step_scope: step_scope.clone(),
+            parent_id: zeroclaw_spawn::current_durable_task_id(),
         }));
 
         // Claim the slot and reserve each turn's budget under one lock. The
@@ -644,6 +649,7 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
             &canonical,
             caller_alias,
             next_depth,
+            zeroclaw_spawn::current_durable_task_id(),
         )
         .await
         {
@@ -732,6 +738,7 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
                                 TurnOrigin::AgentDirect,
                                 plan.admission.clone(),
                                 internal_principal,
+                                None,
                             ))
                         }
                         None => Box::pin(
@@ -744,14 +751,18 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
                                 TurnOrigin::AgentDirect,
                                 plan.admission.clone(),
                                 internal_principal,
+                                None,
                             ),
                         ),
                     };
-                let result = crate::ports::sop::with_inherited_step_scope(
-                    plan.step_scope.clone(),
-                    zeroclaw_spawn::scope_plugin_wake_depth(
-                        plan.depth,
-                        run_wake_turn_with_panic_recovery(cost_ctx.clone(), turn_usage, turn),
+                let result = zeroclaw_spawn::scope_durable_task_id(
+                    Some(plan.task.id.clone()),
+                    crate::ports::sop::with_inherited_step_scope(
+                        plan.step_scope.clone(),
+                        zeroclaw_spawn::scope_plugin_wake_depth(
+                            plan.depth,
+                            run_wake_turn_with_panic_recovery(cost_ctx.clone(), turn_usage, turn),
+                        ),
                     ),
                 )
                 .await;
@@ -869,6 +880,7 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
                         &spawn_canonical,
                         next.caller_alias.as_deref(),
                         next_depth,
+                        next.parent_id.clone(),
                     )
                     .await
                     {
@@ -976,6 +988,7 @@ async fn admit_wake_task(
     agent_alias: &str,
     caller_alias: Option<&str>,
     depth: u32,
+    parent_id: Option<String>,
 ) -> Result<WakeTask> {
     let registry = registry.ok_or_else(|| {
         anyhow::Error::msg("plugin wake dispatch requires an available durable task store")
@@ -995,7 +1008,7 @@ async fn admit_wake_task(
             owner_boot_id: task.owner_boot_id.clone(),
             heartbeat_at: None,
             depth,
-            parent_id: None,
+            parent_id,
             // The originating route is the plugin, not a channel: a wake has no
             // reply target a human could answer.
             originator_route: Some(format!("plugin:{package}")),
@@ -1830,6 +1843,7 @@ mod tests {
             "recipient",
             Some("sender-1"),
             1,
+            None,
         )
         .await
         .expect("registration should succeed");
@@ -1913,10 +1927,14 @@ mod tests {
             .lock()
             .insert(pair(), WakeSlotState::Running { pending: None });
         for caller in ["sender-1", "sender-2"] {
+            let parent = format!("{caller}-task");
             assert_eq!(
-                backend
-                    .wake(&scope(), Some(caller), "recipient", caller)
-                    .await,
+                zeroclaw_spawn::scope_durable_task_id(Some(parent), async {
+                    backend
+                        .wake(&scope(), Some(caller), "recipient", caller)
+                        .await
+                })
+                .await,
                 Ok(())
             );
         }
@@ -1931,6 +1949,11 @@ mod tests {
         assert_eq!(pending.prompt, "sender-2");
         assert_eq!(pending.caller_alias.as_deref(), Some("sender-2"));
         assert_eq!(pending.depth, 0, "a coalesced wake keeps its own hop depth");
+        assert_eq!(
+            pending.parent_id.as_deref(),
+            Some("sender-2-task"),
+            "a coalesced wake keeps the latest caller's durable parent"
+        );
         assert!(
             pending.capabilities.is_none(),
             "an unbound registry inherits no capabilities"
