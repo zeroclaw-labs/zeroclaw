@@ -1,12 +1,13 @@
 """Export a clean distribution from Git HEAD. Never write into a live checkout."""
 import io
 import json
+import os
 import re
 from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tarfile
+import tempfile
 import tomllib
 
 import cairosvg
@@ -157,13 +158,25 @@ def distribution(out, brand):
         "    build:\n      context: ..\n      target: release\n")
 
 
-def export(out):
+def checkout_snapshot(repo, out):
+    """Materialize HEAD without reading or updating the user's staging area."""
+    out = out.absolute()
     out.mkdir(parents=True, exist_ok=False)
-    with subprocess.Popen(["git", "archive", "HEAD"], cwd=ROOT, stdout=subprocess.PIPE) as git:
-        with tarfile.open(fileobj=git.stdout, mode="r|") as archive:
-            archive.extractall(out, filter="data")
-    if git.returncode:
-        raise RuntimeError("git archive failed")
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp).resolve() / "index"))
+        subprocess.run(["git", "read-tree", "HEAD"], cwd=repo, env=env, check=True)
+        subprocess.run(["git", "checkout-index", "--all", f"--prefix={out}/"],
+                       cwd=repo, env=env, check=True)
+    # Reject external links before the branding steps open any exported file.
+    root = out.resolve()
+    for path in out.rglob("*"):
+        if path.is_symlink() and (path.readlink().is_absolute() or
+                                  not path.resolve().is_relative_to(root)):
+            raise ValueError(f"Unsafe export link: {path.relative_to(out)}")
+
+
+def export(out):
+    checkout_snapshot(ROOT, out)
     brand = tomllib.loads((out / "branding/brand.toml").read_text())
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*", brand["name"]):
         raise ValueError("Invalid product command name")
@@ -178,4 +191,4 @@ def export(out):
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit("Usage: python branding/prepare.py NEW_DIRECTORY")
-    export(Path(sys.argv[1]).resolve())
+    export(Path(sys.argv[1]))

@@ -7,7 +7,38 @@ import tomllib
 
 from PIL import Image
 
-from prepare import export, ROOT
+from prepare import checkout_snapshot, export, ROOT
+
+
+def check_snapshot(tmp):
+    repo = tmp / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-c", "user.name=Test",
+                                        "-c", "user.email=test@example.invalid", *args], cwd=repo)
+
+    git("init", "-q")
+    file = repo / "source"
+    file.write_text("committed")
+    (repo / "internal").symlink_to("source")
+    git("add", "source", "internal")
+    git("commit", "-qm", "test: create snapshot")
+    file.write_text("staged")
+    git("add", "source")
+    file.write_text("unstaged")
+    checkout_snapshot(repo, tmp / "snapshot")
+    assert (tmp / "snapshot/internal").read_text() == "committed"
+    assert git("show", ":source") == b"staged" and file.read_text() == "unstaged"
+    (repo / "external").symlink_to("../source")
+    git("add", "external")
+    git("commit", "-qm", "test: add external link")
+    try:
+        checkout_snapshot(repo, tmp / "unsafe")
+    except ValueError as error:
+        assert "Unsafe export link" in str(error)
+    else:
+        raise AssertionError("Export accepted an external symlink")
 
 
 def check(out):
@@ -49,4 +80,5 @@ def check(out):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
+        check_snapshot(Path(tmp))
         check(Path(tmp) / "export")

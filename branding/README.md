@@ -83,6 +83,23 @@ The check exports a fresh snapshot and verifies branding, original technical
 identifiers, CLI forwarding and update handling. It fails on missing expected
 presentation markers. Review new surfaces manually after upstream updates.
 
+## Solo fork checks
+
+Git populates a fresh directory from HEAD using a temporary index. The exporter
+rejects absolute links and links pointing outside the export before branding.
+The snapshot test also checks that staged and unstaged edits remain separate.
+
+In this fork, the upstream Quality Gate, Docker Image PR Check and Advisory
+Windows Tests are disabled in GitHub Actions because they use Blacksmith
+runners. PR Path Labeler, PR Risk Report and PR Size Labeler are also disabled.
+The fork keeps GitHub's restrictions on privileged pull request triggers.
+Branding, PR title validation and Semgrep remain enabled. Run the relevant
+Rust and container tests locally before shipping changes.
+
+These switches are repository settings. They do not follow a clone or a new
+fork. To restore a workflow, first review runner availability and permissions,
+then enable it in Actions. Check these settings after upstream workflow renames.
+
 ## Release boundaries
 
 The GitHub Actions workflow **0x1337Claw distribution** checks pull requests.
