@@ -10,6 +10,7 @@ const AUTO_DELIVERY_DEFAULT_CHANNELS: &[&str] = &[
     "dingtalk",
     "lark",
     "feishu",
+    "nostr",
 ];
 
 /// Tools that take an optional `channel` arg and otherwise pick
@@ -211,6 +212,32 @@ mod tests {
                 "mode": "announce",
                 "channel": "telegram.work",
                 "to": "chat-42",
+            })
+        );
+    }
+
+    #[test]
+    fn nostr_delivery_defaults_to_the_sender_of_the_turn() {
+        let sender = "a".repeat(64);
+        let mut args = serde_json::json!({
+            "job_type": "agent",
+            "prompt": "check the inbox",
+        });
+
+        maybe_inject_channel_delivery_defaults(
+            "cron_add",
+            &mut args,
+            "nostr",
+            Some("home"),
+            Some(&sender),
+        );
+
+        assert_eq!(
+            args["delivery"],
+            serde_json::json!({
+                "mode": "announce",
+                "channel": "nostr.home",
+                "to": sender,
             })
         );
     }
