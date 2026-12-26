@@ -19,6 +19,13 @@ A channel adapter (e.g. `discord.rs`, `telegram.rs`, `email_channel.rs`) receive
 
 If the channel is not paired or the user isn't allowed, the event is dropped before the runtime sees it.
 
+Shared channel dispatch then stamps provenance from adapter metadata and
+the runtime admits that envelope before the model sees the text. Nested
+work started from that turn keeps the parent provenance, including
+background and parallel delegates that leave the caller task. Channel dispatch
+does not yet produce mid-turn steering injections; see
+[Channel runtime lifecycle](./channel-runtime-lifecycle.md).
+
 ## Agent loop
 
 ```mermaid

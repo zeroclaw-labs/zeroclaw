@@ -13,8 +13,9 @@ pub enum SourceClass {
     Internal,
 }
 
-/// The transport an inbound turn arrived on. Real per-transport stamping is
-/// phase 2; phase 1 stamps [`Transport::Internal`] everywhere.
+/// The transport an inbound turn arrived on. Channel dispatch stamps
+/// [`Transport::Channel`]; unmigrated entry constructors still use
+/// [`Transport::Internal`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Transport {
@@ -159,9 +160,9 @@ impl IngressContext {
         Self::phase1(TurnOrigin::Interactive)
     }
 
-    /// Envelope for a turn the channel orchestrator dispatches for a channel
-    /// peer. Keeps the placeholder source/transport/trust; the real
-    /// channel transport identity is not stamped at the edge yet.
+    /// Placeholder envelope for a channel-origin turn. Shared channel
+    /// dispatch overwrites source, transport, sender, message id, and trust
+    /// from adapter metadata; this constructor alone is not that stamp.
     #[must_use]
     pub fn channel() -> Self {
         Self::phase1(TurnOrigin::Channel)
@@ -188,9 +189,51 @@ impl IngressContext {
     /// Envelope for a nested sub-turn inside a parent turn (delegate
     /// subagent, safety net, skills review). Sub-turns never receive
     /// origin-gated behavior such as context injection.
+    ///
+    /// This constructor is the unscoped placeholder: internal source and
+    /// trusted classification. Nested work that runs under a parent turn
+    /// must use [`Self::derived_or_sub_turn`] so it cannot become trusted
+    /// solely because it is internally dispatched.
     #[must_use]
     pub fn sub_turn() -> Self {
         Self::phase1(TurnOrigin::SubTurn)
+    }
+
+    /// Nested derived envelope: keep the parent's source, sender, transport,
+    /// message id, trust, principal, and thread, and mark the child as a
+    /// sub-turn. Trust is inherited, never upgraded.
+    #[must_use]
+    pub fn derived_from(parent: &Self) -> Self {
+        Self {
+            origin: TurnOrigin::SubTurn,
+            ..parent.clone()
+        }
+    }
+
+    /// Derive from the scoped parent turn when one is present; otherwise keep
+    /// the unscoped [`Self::sub_turn`] placeholder.
+    #[must_use]
+    pub fn derived_or_sub_turn() -> Self {
+        crate::current_turn_ingress()
+            .as_ref()
+            .map(Self::derived_from)
+            .unwrap_or_else(Self::sub_turn)
+    }
+
+    /// Envelope for an entry that threads origin and an optional internal
+    /// principal. A [`TurnOrigin::SubTurn`] entry inherits the scoped parent
+    /// provenance instead of the trusted placeholder.
+    #[must_use]
+    pub fn ingress_for_turn(origin: TurnOrigin, principal: Option<InternalPrincipal>) -> Self {
+        if origin == TurnOrigin::SubTurn {
+            let mut ctx = Self::derived_or_sub_turn();
+            if ctx.internal_principal.is_none() {
+                ctx.internal_principal = principal;
+            }
+            ctx
+        } else {
+            Self::from_parts(origin, principal)
+        }
     }
 
     /// Envelope for a turn whose origin is threaded in from the entry
@@ -419,6 +462,67 @@ mod tests {
         let ctx: IngressContext = serde_json::from_value(legacy).unwrap();
         assert_eq!(ctx.origin, TurnOrigin::Cron);
         assert!(ctx.internal_principal.is_none());
+    }
+
+    #[test]
+    fn derived_from_preserves_untrusted_channel_provenance() {
+        let parent = IngressContext {
+            message_id: Some("telegram_1_33".into()),
+            source_class: SourceClass::External,
+            sender: Some("555".into()),
+            transport: Transport::Channel {
+                kind: "telegram".into(),
+                alias: "support".into(),
+            },
+            trust: TrustClass::Untrusted,
+            origin: TurnOrigin::Channel,
+            internal_principal: None,
+            thread_ts: Some("thread-1".into()),
+        };
+        let child = IngressContext::derived_from(&parent);
+        assert_eq!(child.origin, TurnOrigin::SubTurn);
+        assert_eq!(child.source_class, SourceClass::External);
+        assert_eq!(child.trust, TrustClass::Untrusted);
+        assert_eq!(child.message_id, parent.message_id);
+        assert_eq!(child.sender, parent.sender);
+        assert_eq!(child.transport, parent.transport);
+        assert_eq!(child.thread_ts, parent.thread_ts);
+        assert_ne!(child.trust, TrustClass::Trusted);
+    }
+
+    #[test]
+    fn derived_or_sub_turn_without_parent_keeps_placeholder() {
+        assert_eq!(
+            IngressContext::derived_or_sub_turn(),
+            IngressContext::sub_turn()
+        );
+    }
+
+    #[tokio::test]
+    async fn derived_or_sub_turn_inherits_scoped_parent() {
+        let parent = IngressContext {
+            message_id: Some("msg-9".into()),
+            source_class: SourceClass::External,
+            sender: Some("actor-a".into()),
+            transport: Transport::Channel {
+                kind: "telegram".into(),
+                alias: "ops".into(),
+            },
+            trust: TrustClass::Untrusted,
+            origin: TurnOrigin::Channel,
+            internal_principal: None,
+            thread_ts: None,
+        };
+        let child = crate::TOOL_LOOP_INGRESS
+            .scope(Some(parent.clone()), async {
+                IngressContext::derived_or_sub_turn()
+            })
+            .await;
+        assert_eq!(child, IngressContext::derived_from(&parent));
+        assert_eq!(
+            IngressContext::ingress_for_turn(TurnOrigin::Interactive, None),
+            IngressContext::interactive()
+        );
     }
 
     #[test]

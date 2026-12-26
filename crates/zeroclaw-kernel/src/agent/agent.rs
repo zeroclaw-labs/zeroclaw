@@ -19482,6 +19482,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn streamed_steering_admission_keeps_per_injection_channel_context() {
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let memory_cfg = zeroclaw_config::schema::MemoryConfig {
+            backend: "none".into(),
+            ..zeroclaw_config::schema::MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> = Arc::from(
+            zeroclaw_memory::create_memory(&memory_cfg, std::path::Path::new("/tmp"), None)
+                .expect("memory creation should succeed with valid config"),
+        );
+        let observer = Arc::new(CapturingObserver::default());
+        let model_provider = Box::new(StreamingSteeringModelProvider {
+            seen_messages: Arc::new(Mutex::new(Vec::new())),
+            call_count: AtomicUsize::new(0),
+            fail_on_call: None,
+            fail_chat_on_call: None,
+            fail_after_delta_on_call: None,
+            delay_chat_on_call: None,
+        });
+        let mut agent = Agent::builder()
+            .model_provider(model_provider)
+            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                vec![Box::new(MockTool)],
+            ))
+            .memory(mem)
+            .observer(observer)
+            .tool_dispatcher(Box::new(NativeToolDispatcher))
+            .workspace_dir(std::path::PathBuf::from("/tmp"))
+            .auto_save(true)
+            .build()
+            .expect("agent builder should succeed with valid config");
+
+        let first_context = zeroclaw_api::ingress::IngressContext {
+            message_id: Some("ch-1".into()),
+            source_class: zeroclaw_api::ingress::SourceClass::External,
+            sender: Some("actor-a".into()),
+            transport: zeroclaw_api::ingress::Transport::Channel {
+                kind: "telegram".into(),
+                alias: "ops".into(),
+            },
+            trust: zeroclaw_api::ingress::TrustClass::Untrusted,
+            origin: zeroclaw_api::ingress::TurnOrigin::Channel,
+            internal_principal: None,
+            thread_ts: None,
+        };
+        let second_context = zeroclaw_api::ingress::IngressContext {
+            message_id: Some("ch-2".into()),
+            source_class: zeroclaw_api::ingress::SourceClass::External,
+            sender: Some("actor-b".into()),
+            transport: zeroclaw_api::ingress::Transport::Channel {
+                kind: "telegram".into(),
+                alias: "support".into(),
+            },
+            trust: zeroclaw_api::ingress::TrustClass::Untrusted,
+            origin: zeroclaw_api::ingress::TurnOrigin::Channel,
+            internal_principal: None,
+            thread_ts: Some("thread-2".into()),
+        };
+        let (steering_tx, mut steering_rx) = tokio::sync::mpsc::channel(4);
+        steering_tx
+            .send(crate::agent::SteeringInput::new("from-a").with_ingress(first_context.clone()))
+            .await
+            .expect("first steering message should enqueue");
+        steering_tx
+            .send(crate::agent::SteeringInput::new("from-b").with_ingress(second_context.clone()))
+            .await
+            .expect("second steering message should enqueue");
+
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<TurnEvent>(64);
+        crate::security::ingress::with_test_policy_probe(
+            observations.clone(),
+            None,
+            agent.turn_streamed_with_steering_state(
+                "original",
+                event_tx,
+                None,
+                Some(&mut steering_rx),
+            ),
+        )
+        .await
+        .expect("steered turn should succeed");
+
+        let observations = observations.lock().clone();
+        assert_eq!(
+            observations
+                .iter()
+                .map(|observation| observation.text.as_str())
+                .collect::<Vec<_>>(),
+            ["from-a", "from-b", "original"],
+            "the wrapper admits each channel injection, then the loop admits the original user"
+        );
+        assert_eq!(observations[0].ingress, Some(first_context));
+        assert_eq!(observations[1].ingress, Some(second_context));
+        assert_eq!(
+            observations[2].ingress,
+            Some(zeroclaw_api::ingress::IngressContext::agent_direct())
+        );
+    }
+
+    #[tokio::test]
     async fn streamed_steering_drop_only_after_round_does_not_replay_model() {
         let observations = Arc::new(Mutex::new(Vec::new()));
         let seen_messages = Arc::new(Mutex::new(Vec::new()));
