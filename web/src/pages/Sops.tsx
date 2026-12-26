@@ -4,6 +4,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { Badge, Card, PageHeader, HelpTip } from '@/components/ui';
 import SopCanvas from './SopCanvas';
 import { planSopSave, sopErrorText } from './sopSavePlan';
+import { blankStep } from './sopSteps.logic';
 import MarkdownEditor from '@/components/MarkdownEditor';
 import ToolPicker from '@/components/ToolPicker';
 import { PlannedCallsEditor } from '@/components/SopCalls';
@@ -51,17 +52,6 @@ import {
   type ConditionOpSpec,
   type ConditionField,
 } from '@/lib/sops';
-
-function blankStep(number: number): SopStep {
-  return {
-    number,
-    title: '',
-    body: '',
-    kind: 'execute',
-    requires_confirmation: false,
-    suggested_tools: [],
-  };
-}
 
 const DRAFT_STORAGE_KEY = 'zeroclaw_sop_draft';
 const DRAFT_EDITING_NAME_KEY = 'zeroclaw_sop_editing_name';
@@ -150,7 +140,7 @@ function blankSop(name: string): Sop {
     priority: 'normal',
     execution_mode: 'supervised',
     triggers: [{ type: 'manual' }],
-    steps: [blankStep(1)],
+    steps: [blankStep([])],
     cooldown_secs: 0,
     max_concurrent: 1,
     admission_policy: 'parallel',
@@ -2191,7 +2181,7 @@ export function SopEditor() {
             };
           }),
         onAddStep: () =>
-          mutateDraft((d) => ({ ...d, steps: [...d.steps, blankStep(d.steps.length + 1)] })),
+          mutateDraft((d) => ({ ...d, steps: [...d.steps, blankStep(d.steps)] })),
         onRemoveStep: (i: number) =>
           mutateDraft((d) => ({ ...d, steps: d.steps.filter((_, j) => j !== i) })),
         onMoveStep: (i: number, dir: -1 | 1) =>
