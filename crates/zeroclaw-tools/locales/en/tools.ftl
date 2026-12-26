@@ -185,6 +185,7 @@ tool-http-request = Make HTTP requests to external APIs. Supports GET, POST, PUT
 tool-image-info = Read image file metadata (format, dimensions, size) and optionally return base64-encoded data.
 
 tool-jira = Interact with Jira: read tickets, search with JQL, add comments, list projects and per-issue transitions, transition an issue through its workflow, and create new issues.
+tool-jira-error-create-ticket-labels = create_ticket 'labels' must be an array of strings
 
 tool-knowledge = Manage a knowledge graph of architecture decisions, solution patterns, lessons learned, experts, and relationship links.
 tool-knowledge-desc-filters = Filter by node type, source project and all listed tags. Text search returns the 20 highest-ranked matches across the filtered nodes.

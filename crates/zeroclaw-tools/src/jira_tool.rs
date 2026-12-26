@@ -1271,9 +1271,9 @@ impl Tool for JiraTool {
                             return Ok(ToolResult {
                                 success: false,
                                 output: ToolOutput::default(),
-                                error: Some(
-                                    "create_ticket 'labels' must be an array of strings".into(),
-                                ),
+                                error: Some(crate::i18n::get_required_tool_string(
+                                    "tool-jira-error-create-ticket-labels",
+                                )),
                             });
                         }
                     },
