@@ -595,6 +595,7 @@ fn a_trim_after_a_reset_writes_nothing() {
         &admitted.history,
         false,
         admitted.seen,
+        &mut AdmittedRow::NotStored
     ));
 
     let stored: Vec<String> = backend.load(&key).into_iter().map(|m| m.content).collect();

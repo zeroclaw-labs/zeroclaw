@@ -4768,6 +4768,7 @@ struct AdmittedSenderTurn {
 }
 
 /// What became of the row a turn wrote for its inbound message.
+#[derive(Clone, Copy)]
 enum AdmittedRow {
     /// There is no store, or the append failed.
     NotStored,
@@ -5348,6 +5349,7 @@ fn resync_sender_history_after_trim(
     known_prefix: &[ChatMessage],
     crumb_present_before_loop: bool,
     seen: Seen,
+    row: &mut AdmittedRow,
 ) -> bool {
     let persist_lock = acquire_persist_lock(ctx, sender_key);
     let _lock = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -5389,6 +5391,9 @@ fn resync_sender_history_after_trim(
                 .write_conversation_view(sender_key, &cursor, &published_turns, breadcrumb_present)
                 .map(|outcome| match outcome {
                     ViewWrite::Written { cursor, kept } => {
+                        // The view ends at this turn's inbound message, so the
+                        // new cursor is what names that row from now on.
+                        *row = AdmittedRow::Stored(Some(cursor));
                         persist_lock.set_seen(Seen::At(cursor));
                         advance_seen(ctx, sender_key, kept.len());
                         published_turns.extend(kept);
@@ -5543,6 +5548,7 @@ fn resync_history_after_trim_or_evict_cache(
     outgoing_user_turn_raw_content: Option<&str>,
     outgoing_user_turn_composed_content: Option<&str>,
     seen: Seen,
+    row: &mut AdmittedRow,
 ) -> bool {
     let last_user_idx = history
         .iter()
@@ -5612,6 +5618,7 @@ fn resync_history_after_trim_or_evict_cache(
         known_prefix,
         crumb_present_before_loop,
         seen,
+        row,
     );
     if !reconciled {
         // The resync could not confirm that the cache matches whatever
@@ -5692,6 +5699,16 @@ fn canonical_channel_tool_messages(messages: &[ChatMessage]) -> Vec<ChatMessage>
         .collect()
 }
 
+fn warn_rollback_declined(sender_key: &str) {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+            .with_attrs(::serde_json::json!({"sender_key": sender_key})),
+        "Stored row of the failed turn can no longer be identified; keeping it"
+    );
+}
+
 fn rollback_orphan_user_turn(
     ctx: &ChannelRuntimeContext,
     sender_key: &str,
@@ -5721,7 +5738,10 @@ fn rollback_orphan_user_turn(
         let row = match admitted {
             AdmittedRow::NotStored => None,
             AdmittedRow::Stored(Some(row)) => Some(row),
-            AdmittedRow::Stored(None) => return false,
+            AdmittedRow::Stored(None) => {
+                warn_rollback_declined(sender_key);
+                return false;
+            }
         };
         if let Some(row) = row {
             let was_current = matches!(persist_lock.seen(), Seen::At(cursor)
@@ -5737,7 +5757,10 @@ fn rollback_orphan_user_turn(
                         _ => Seen::Lost,
                     });
                 }
-                Ok(RowRemoval::Unidentified) => return false,
+                Ok(RowRemoval::Unidentified) => {
+                    warn_rollback_declined(sender_key);
+                    return false;
+                }
                 Err(e) => {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -11705,7 +11728,7 @@ async fn process_channel_message_body(
         return;
     };
     let turn_seen = admitted_turn.seen;
-    let turn_row = admitted_turn.row;
+    let mut turn_row = admitted_turn.row;
     let known_prefix = admitted_turn.history;
     // A cold cache is not a new conversation: admission restores a persisted
     // transcript, which then holds more than this turn.
@@ -12998,6 +13021,7 @@ async fn process_channel_message_body(
         outgoing_user_turn_raw_content.as_deref(),
         outgoing_user_turn_composed_content.as_deref(),
         turn_seen,
+        &mut turn_row,
     );
 
     let turn_usage = cost_tracking_context
@@ -22099,7 +22123,8 @@ fn channel_trim_resync_survives_restart() {
             true,
             &known_prefix,
             false,
-            Seen::Untracked
+            Seen::Untracked,
+            &mut AdmittedRow::NotStored
         ),
         "resync must report success when the durable write succeeds"
     );
@@ -22252,7 +22277,8 @@ fn channel_trim_resync_does_not_record_breadcrumb_when_transcript_write_fails() 
             true,
             &known_prefix,
             false,
-            Seen::Untracked
+            Seen::Untracked,
+            &mut AdmittedRow::NotStored
         ),
         "resync must report failure when the durable transcript write fails"
     );
@@ -22383,7 +22409,8 @@ fn channel_trim_resync_does_not_guess_breadcrumb_when_provenance_read_fails() {
             true,
             &known_prefix,
             false,
-            Seen::Untracked
+            Seen::Untracked,
+            &mut AdmittedRow::NotStored
         ),
         "resync must report failure when the durable transcript write fails"
     );
@@ -22507,6 +22534,7 @@ fn caller_evicts_cache_and_does_not_guess_flag_when_trim_resync_fails() {
         None,
         None,
         Seen::Untracked,
+        &mut AdmittedRow::NotStored,
     );
 
     assert!(
@@ -22681,7 +22709,8 @@ fn stale_no_trim_completion_does_not_overwrite_a_newer_trims_flag() {
             true,
             &known_prefix_b,
             false,
-            Seen::Untracked
+            Seen::Untracked,
+            &mut AdmittedRow::NotStored
         ),
         "worker B's trim resync must succeed"
     );
@@ -22706,6 +22735,7 @@ fn stale_no_trim_completion_does_not_overwrite_a_newer_trims_flag() {
         None,
         None,
         Seen::Untracked,
+        &mut AdmittedRow::NotStored,
     );
     assert!(
         !resync_failed,
@@ -22883,7 +22913,8 @@ fn channel_trim_resync_preserves_a_concurrent_workers_later_turn() {
             true,
             &known_prefix,
             false,
-            Seen::Untracked
+            Seen::Untracked,
+            &mut AdmittedRow::NotStored
         ),
         "resync must report success when the durable write succeeds"
     );
@@ -22996,7 +23027,8 @@ fn bound_exchange_survives_a_concurrent_channel_turns_trim_resync() {
         true,
         &known_prefix,
         false,
-        Seen::Untracked
+        Seen::Untracked,
+        &mut AdmittedRow::NotStored
     ));
 
     let expected = [breadcrumb, retained_turn, job_prompt, job_reply];
@@ -24378,7 +24410,8 @@ fn channel_trim_resync_preserves_a_concurrent_workers_later_turn_across_eviction
             false,
             &known_prefix,
             false,
-            Seen::Untracked
+            Seen::Untracked,
+            &mut AdmittedRow::NotStored
         ),
         "resync must report success when the durable write succeeds"
     );
@@ -30236,6 +30269,32 @@ api_key = "anthropic-key"
             assert!(!rollback_orphan_user_turn(ctx, key, "pending", row));
 
             assert_eq!(contents(store, key), ["pending", "between", "pending"]);
+        });
+    }
+
+    #[test]
+    fn rollback_removes_its_own_row_after_its_turn_trimmed_the_transcript() {
+        let earlier = [
+            ChatMessage::user("old"),
+            ChatMessage::assistant("old reply"),
+        ];
+        with_admitted_turn(&earlier, |ctx, store, key, row| {
+            let seen = acquire_persist_lock(ctx, key).seen();
+            store.append(key, &ChatMessage::user("between")).unwrap();
+            store.append(key, &ChatMessage::user("pending")).unwrap();
+            let mut row = *row;
+            let trimmed = [ChatMessage::user("pending")];
+            assert!(resync_sender_history_after_trim(
+                ctx, key, &trimmed, false, &trimmed, false, seen, &mut row,
+            ));
+            ctx.conversation_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(key.to_string(), trimmed.to_vec());
+
+            assert!(rollback_orphan_user_turn(ctx, key, "pending", &row));
+
+            assert_eq!(contents(store, key), ["between", "pending"]);
         });
     }
 
@@ -71147,7 +71206,8 @@ Done."#;
             true,
             &[],
             false,
-            Seen::Untracked
+            Seen::Untracked,
+            &mut AdmittedRow::NotStored
         ));
         let durable = backend.load("native-retention");
         assert!(
@@ -71197,7 +71257,8 @@ Done."#;
             true,
             &known,
             false,
-            Seen::Untracked
+            Seen::Untracked,
+            &mut AdmittedRow::NotStored
         ));
         let durable = backend.load(key);
         assert!(
@@ -71243,7 +71304,8 @@ Done."#;
             true,
             &durable,
             true,
-            Seen::Untracked
+            Seen::Untracked,
+            &mut AdmittedRow::NotStored
         ));
         assert_eq!(message_pairs(&backend.load(key)), message_pairs(&durable));
     }
@@ -71306,7 +71368,8 @@ Done."#;
             &known,
             Some("raw current input"),
             Some(composed_input),
-            Seen::Untracked
+            Seen::Untracked,
+            &mut AdmittedRow::NotStored
         ));
         let durable = backend.load(key);
         assert!(
