@@ -22841,7 +22841,12 @@ pub struct FilesystemConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub enabled: bool,
-    /// Root paths to watch. At least one is required.
+    /// Absolute root paths to watch. At least one is required. A relative
+    /// path is refused unless `allow_broad_roots` is set, because the watcher
+    /// resolves it against the daemon's working directory, which depends on
+    /// how the daemon was started. On Windows an absolute path starts with a
+    /// drive root such as `C:\` or a share such as `\\server\share`, so
+    /// `\inbox` and `C:inbox` are relative too.
     #[tab(Connection)]
     #[serde(default)]
     pub paths: Vec<String>,
@@ -22891,19 +22896,26 @@ pub struct FilesystemConfig {
     #[serde(default = "default_filesystem_max_content_bytes")]
     pub max_content_bytes: Option<usize>,
     /// Watch broad system roots (`/`, `/home`, `/etc`, `/var`, `/proc`,
-    /// `/sys`, `/dev`, `/tmp`) despite the deny-broad-roots default. On macOS
-    /// this also covers `/Users` and each folder in it (its home directories
-    /// and `Shared`), `/Volumes` and each mounted volume in it, `/private`,
-    /// and `/private/etc`, `/private/tmp`, and `/private/var`. On Windows this
-    /// also covers every drive, volume, and network share root, any device
-    /// path that names something else, and, beneath a drive root, `Windows`,
-    /// `Windows\Temp`, `Users`, each profile in `Users`, `Program Files`,
-    /// `Program Files (x86)`, and `ProgramData`. A path is refused when it
-    /// names one of these as written, resolves to one on disk, or cannot be
-    /// resolved. A home directory elsewhere, such as root's `/var/root` on
-    /// macOS, is not recognized. The pseudo-filesystems `/proc` and `/sys`
-    /// would surface kernel object paths in SOP payloads and flood the
-    /// watcher with events. Off unless explicitly enabled.
+    /// `/sys`, `/dev`, `/tmp`) despite the deny-broad-roots default. On Linux
+    /// and the other Unix systems except macOS this also covers `/root`, each
+    /// home directory in `/home`, `/var/home` and each home directory in it,
+    /// `/var/roothome`, `/mnt`, `/var/mnt`, `/media`, `/run`, `/run/media`, and
+    /// each user's folder in `/run/media`. On macOS this also covers `/Users`
+    /// and each folder in it (its home directories and `Shared`), `/Volumes`
+    /// and each mounted volume in it, `/private`, and `/private/etc`,
+    /// `/private/tmp`, and `/private/var`. On Windows this also covers every
+    /// drive, volume, and network share root, any device path that names
+    /// something else, and, beneath a drive root, `Windows`, `Windows\Temp`,
+    /// `Users`, each profile in `Users`, `Program Files`, `Program Files (x86)`,
+    /// and `ProgramData`. A path is refused when it names one of these as
+    /// written, resolves to one on disk, or cannot be resolved. A home
+    /// directory elsewhere, such as a service account's home under `/var/lib`
+    /// or root's `/var/root` on macOS, is not recognized. The
+    /// pseudo-filesystems `/proc` and `/sys` would
+    /// surface kernel object paths in SOP payloads and flood the watcher with
+    /// events. It also admits relative paths, which are refused otherwise
+    /// because they resolve against the daemon's working directory, so the
+    /// check cannot tell what they name. Off unless explicitly enabled.
     #[tab(Advanced)]
     #[serde(default)]
     pub allow_broad_roots: bool,
@@ -22933,8 +22945,35 @@ impl Default for FilesystemConfig {
     }
 }
 
+/// Unix broad roots. Every platform, Windows and macOS included, refuses a
+/// path that names one exactly, ignoring trailing `/`. The Linux and macOS
+/// matchers also read them the way those systems resolve a path, so `//etc`
+/// matches there.
 const FILESYSTEM_BROAD_ROOTS: [&str; 8] = [
     "/", "/home", "/etc", "/var", "/proc", "/sys", "/dev", "/tmp",
+];
+
+/// Broad roots on Linux and the other Unix systems except macOS, refused
+/// along with the Unix roots and compared case-sensitively. `*` matches any
+/// one name, so `/home/*` covers every home directory; `/root` is the
+/// superuser's. `/mnt`, `/media`, and `/run/media` hold mounted filesystems,
+/// `/run/media/*` covers each user's folder of mounts, and `/run` holds
+/// `/run/media`. Ostree-based systems such as Fedora Silverblue keep homes in
+/// `/var/home`, the superuser's in `/var/roothome`, and mounts in `/var/mnt`,
+/// where `/home`, `/root`, and `/mnt` link. Each parent of a broad root is
+/// one too.
+const FILESYSTEM_LINUX_BROAD_ROOTS: [&str; 11] = [
+    "/home/*",
+    "/root",
+    "/mnt",
+    "/media",
+    "/run",
+    "/run/media",
+    "/run/media/*",
+    "/var/home",
+    "/var/home/*",
+    "/var/roothome",
+    "/var/mnt",
 ];
 
 /// macOS broad roots, refused along with the Unix roots and compared
@@ -22967,16 +23006,38 @@ const FILESYSTEM_WINDOWS_BROAD_ROOTS: [&str; 8] = [
     "ProgramData",
 ];
 
-/// Whether the filesystem listener refuses to watch `path` unless
-/// `allow_broad_roots` is set. The Unix roots are checked on every platform
-/// exactly as they always were; macOS and Windows refuse their own roots as
-/// well.
+/// Whether `path` names a broad root, which the filesystem listener refuses
+/// to watch unless `allow_broad_roots` is set. The Unix roots are checked on
+/// every platform exactly as they always were; Linux and the other Unix
+/// systems, macOS, and Windows refuse their own roots as well.
 fn is_filesystem_broad_root(path: &str) -> bool {
     let trimmed = path.trim_end_matches('/');
     let normalized = if trimmed.is_empty() { "/" } else { trimmed };
     FILESYSTEM_BROAD_ROOTS.contains(&normalized)
+        || (cfg!(all(unix, not(target_os = "macos"))) && is_linux_filesystem_broad_root(path))
         || (cfg!(target_os = "macos") && is_macos_filesystem_broad_root(path))
         || (cfg!(windows) && is_windows_filesystem_broad_root(path))
+}
+
+/// Whether `path` names a Unix or Linux broad root, read the way Linux
+/// resolves it: repeated and trailing `/` are ignored, so `//etc` and
+/// `/home//tester` match, and names compare case-sensitively. Only an
+/// absolute path can match. The match is lexical, like the Unix check: `.`
+/// and `..` segments and links are not resolved. It is plain string logic, so
+/// tests on every platform cover it.
+fn is_linux_filesystem_broad_root(path: &str) -> bool {
+    if !path.starts_with('/') {
+        return false;
+    }
+    let names: Vec<&str> = unix_path_names(path).collect();
+    FILESYSTEM_BROAD_ROOTS
+        .iter()
+        .chain(&FILESYSTEM_LINUX_BROAD_ROOTS)
+        .any(|root| {
+            broad_root_names_match(unix_path_names(root), &names, |root_name, name| {
+                root_name == name
+            })
+        })
 }
 
 /// Whether `path` names a Unix or macOS broad root, read the way a default
@@ -22989,15 +23050,17 @@ fn is_macos_filesystem_broad_root(path: &str) -> bool {
     if !path.starts_with('/') {
         return false;
     }
-    let names: Vec<&str> = macos_path_names(path).collect();
+    let names: Vec<&str> = unix_path_names(path).collect();
     FILESYSTEM_BROAD_ROOTS
         .iter()
         .chain(&FILESYSTEM_MACOS_BROAD_ROOTS)
-        .any(|root| broad_root_names_match(macos_path_names(root), &names))
+        .any(|root| {
+            broad_root_names_match(unix_path_names(root), &names, str::eq_ignore_ascii_case)
+        })
 }
 
-/// The non-empty names of a slash-separated macOS path.
-fn macos_path_names(path: &str) -> impl Iterator<Item = &str> {
+/// The non-empty names of a slash-separated Unix path.
+fn unix_path_names(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').filter(|name| !name.is_empty())
 }
 
@@ -23070,9 +23133,9 @@ fn is_windows_share_root<'a>(names: impl Iterator<Item = &'a str>, normalize: bo
 /// [`FILESYSTEM_WINDOWS_BROAD_ROOTS`].
 fn matches_windows_broad_root<'a>(names: impl Iterator<Item = &'a str>, normalize: bool) -> bool {
     let names = windows_names_below_root(names, normalize);
-    FILESYSTEM_WINDOWS_BROAD_ROOTS
-        .iter()
-        .any(|root| broad_root_names_match(windows_path_names(root), &names))
+    FILESYSTEM_WINDOWS_BROAD_ROOTS.iter().any(|root| {
+        broad_root_names_match(windows_path_names(root), &names, str::eq_ignore_ascii_case)
+    })
 }
 
 /// `names` below a root as Windows resolves them when `normalize` is set: `.`
@@ -23104,15 +23167,19 @@ fn windows_path_names(path: &str) -> impl Iterator<Item = &str> {
     path.split('\\').filter(|name| !name.is_empty())
 }
 
-/// Whether `names` match a broad root's `root_names` one for one, ignoring
-/// ASCII case, where a `*` root name matches any one name.
-fn broad_root_names_match<'a>(root_names: impl Iterator<Item = &'a str>, names: &[&str]) -> bool {
+/// Whether `names` match a broad root's `root_names` one for one, where a `*`
+/// root name matches any one name and `same_name` compares the others.
+fn broad_root_names_match<'a>(
+    root_names: impl Iterator<Item = &'a str>,
+    names: &[&str],
+    same_name: impl Fn(&str, &str) -> bool,
+) -> bool {
     let root_names: Vec<&str> = root_names.collect();
     root_names.len() == names.len()
         && root_names
             .iter()
             .zip(names)
-            .all(|(root_name, name)| *root_name == "*" || root_name.eq_ignore_ascii_case(name))
+            .all(|(root_name, name)| *root_name == "*" || same_name(root_name, name))
 }
 
 /// WSL DrvFs mounts look like `/mnt/c`. Watching one is as broad as watching a
@@ -23204,6 +23271,15 @@ impl FilesystemConfig {
             if !self.allow_broad_roots && filesystem_path_is_drvfs_mnt_letter(path) {
                 anyhow::bail!(
                     "path '{path}' is a WSL drive mount; set allow_broad_roots = true to watch it"
+                );
+            }
+            // The watcher resolves a relative path against the daemon's
+            // working directory, which differs with how the daemon was
+            // started, so the check above cannot tell what it names.
+            if !self.allow_broad_roots && !Path::new(path).is_absolute() {
+                anyhow::bail!(
+                    "path '{path}' is relative and resolves against the daemon's working \
+                     directory; use an absolute path, or set allow_broad_roots = true to watch it"
                 );
             }
         }
@@ -38270,6 +38346,80 @@ service_scopes = ["api://zeroclaw/.default"]
         }
     }
 
+    /// Paths that are relative on every platform. The watcher resolves each
+    /// one against the daemon's working directory, so each needs
+    /// `allow_broad_roots`. No broad-root matcher refuses them, so `validate`
+    /// reports each one as relative.
+    const RELATIVE_PATHS: &[&str] = &[
+        "inbox",
+        "./inbox",
+        "../inbox",
+        // The working directory itself and its parent: the home directory
+        // and `/home` under the systemd user service, `/` under OpenRC.
+        ".",
+        "./",
+        "..",
+        // Broad roots when the working directory is `/`, as it is under
+        // OpenRC or a launchd agent without a `WorkingDirectory`.
+        "root",
+        "etc",
+        "home/tester",
+        "Users",
+        "Users/tester",
+        // `~` is not expanded, so this names a folder called `~`.
+        "~/Inbox",
+        // On Windows these start at the current drive's root or at drive
+        // `C:`'s current folder; elsewhere they are ordinary names.
+        r"\inbox",
+        "C:inbox",
+    ];
+
+    /// A path below the broad roots that is absolute on the platform
+    /// running the tests.
+    const SCOPED_ABSOLUTE_PATH: &str = if cfg!(windows) {
+        r"C:\srv\inbox"
+    } else {
+        "/srv/inbox"
+    };
+
+    #[test]
+    async fn filesystem_validate_rejects_relative_paths_by_default() {
+        for path in RELATIVE_PATHS.iter().copied() {
+            let mut cfg = FilesystemConfig {
+                enabled: true,
+                paths: vec![path.into()],
+                ..FilesystemConfig::default()
+            };
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("is relative"),
+                "path {path} must be rejected by default"
+            );
+            cfg.allow_broad_roots = true;
+            assert!(
+                cfg.validate().is_ok(),
+                "path {path} must be allowed with allow_broad_roots"
+            );
+        }
+        // Each path is checked, not only the first.
+        let cfg = FilesystemConfig {
+            enabled: true,
+            paths: vec![SCOPED_ABSOLUTE_PATH.into(), "inbox".into()],
+            ..FilesystemConfig::default()
+        };
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("'inbox' is relative"));
+        // The empty path names the working directory too. The broad-root
+        // check reads it as `/` and rejects it first, as before.
+        let cfg = FilesystemConfig {
+            enabled: true,
+            paths: vec![String::new()],
+            ..FilesystemConfig::default()
+        };
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("broad system root"));
+    }
+
     /// Spellings of Windows broad roots. Each one needs `allow_broad_roots`
     /// on Windows.
     const WINDOWS_BROAD_ROOT_SPELLINGS: &[&str] = &[
@@ -38340,14 +38490,12 @@ service_scopes = ["api://zeroclaw/.default"]
         r"C:\Windows\Temp\inbox",
         r"C:\Users\Public\..\tester\Inbox.",
         r"D:\inbox",
-        r"\inbox",
         r"\\?\C:\Users\tester\Inbox",
         r"\\server\share\inbox",
         r"\\?\UNC\server\share\inbox",
         // `\\?\` turns Windows path normalization off, so this names a folder
         // called `Windows.` rather than `C:\Windows`.
         r"\\?\C:\Windows.",
-        "inbox",
     ];
 
     #[test]
@@ -38360,7 +38508,7 @@ service_scopes = ["api://zeroclaw/.default"]
                 "{root} must be a Windows broad root"
             );
         }
-        for path in WINDOWS_SCOPED_PATHS.iter().copied() {
+        for path in WINDOWS_SCOPED_PATHS.iter().chain(RELATIVE_PATHS).copied() {
             assert!(
                 !is_windows_filesystem_broad_root(path),
                 "{path} must not be a Windows broad root"
@@ -38370,28 +38518,44 @@ service_scopes = ["api://zeroclaw/.default"]
 
     #[cfg(not(windows))]
     #[test]
-    async fn filesystem_validate_off_windows_accepts_windows_spellings() {
-        // Off Windows a backslash is an ordinary file name character, so these
-        // are ordinary paths, accepted as before.
+    async fn filesystem_validate_off_windows_reads_windows_spellings_as_unix_paths() {
+        // Off Windows a backslash is an ordinary file name character and a
+        // drive letter an ordinary name, so these spellings are not broad
+        // roots. Only a leading `/` makes a path absolute, so they are
+        // relative paths, while `//server/share` is an absolute one.
         for path in [
             r"C:\",
             "C:/",
             r"C:\Windows",
             r"\\?\C:\",
             r"\\server\share",
-            "//server/share",
             r"\etc",
         ] {
-            let cfg = FilesystemConfig {
+            let mut cfg = FilesystemConfig {
                 enabled: true,
                 paths: vec![path.into()],
                 ..FilesystemConfig::default()
             };
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("is relative"),
+                "path {path} must be rejected as relative off Windows"
+            );
+            cfg.allow_broad_roots = true;
             assert!(
                 cfg.validate().is_ok(),
-                "path {path} must stay accepted off Windows"
+                "path {path} must be allowed with allow_broad_roots"
             );
         }
+        let cfg = FilesystemConfig {
+            enabled: true,
+            paths: vec!["//server/share".into()],
+            ..FilesystemConfig::default()
+        };
+        assert!(
+            cfg.validate().is_ok(),
+            "//server/share must stay accepted off Windows"
+        );
     }
 
     #[cfg(windows)]
@@ -38455,7 +38619,7 @@ service_scopes = ["api://zeroclaw/.default"]
         "/Private//Tmp",
         "/TMP",
         "/Etc/",
-        "//var",
+        "//Var",
     ];
 
     /// macOS paths scoped below the broad roots. None of them needs
@@ -38466,9 +38630,6 @@ service_scopes = ["api://zeroclaw/.default"]
         "/Volumes/Backup/inbox",
         "/private/tmp/inbox",
         "/private/var/folders",
-        "Users",
-        "Users/tester",
-        "inbox",
     ];
 
     #[test]
@@ -38481,7 +38642,7 @@ service_scopes = ["api://zeroclaw/.default"]
                 "{root} must be a macOS broad root"
             );
         }
-        for path in MACOS_SCOPED_PATHS.iter().copied() {
+        for path in MACOS_SCOPED_PATHS.iter().chain(RELATIVE_PATHS).copied() {
             assert!(
                 !is_macos_filesystem_broad_root(path),
                 "{path} must not be a macOS broad root"
@@ -38492,8 +38653,9 @@ service_scopes = ["api://zeroclaw/.default"]
     #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     async fn filesystem_validate_off_macos_and_windows_accepts_macos_spellings() {
-        // Elsewhere these are ordinary paths, and the Unix roots match only
-        // exactly, so every macOS spelling stays accepted as before.
+        // Elsewhere the macOS roots are ordinary paths, and Linux and the
+        // other Unix systems compare names exactly, so every macOS spelling,
+        // the Unix roots in other cases included, stays accepted as before.
         for path in MACOS_BROAD_ROOT_SPELLINGS.iter().copied() {
             let cfg = FilesystemConfig {
                 enabled: true,
@@ -38556,6 +38718,177 @@ service_scopes = ["api://zeroclaw/.default"]
     #[test]
     async fn filesystem_validate_accepts_scoped_macos_paths() {
         for path in MACOS_SCOPED_PATHS.iter().copied() {
+            let cfg = FilesystemConfig {
+                enabled: true,
+                paths: vec![path.into()],
+                ..FilesystemConfig::default()
+            };
+            assert!(cfg.validate().is_ok(), "path {path} must be accepted");
+        }
+    }
+
+    /// Spellings of the Linux broad roots that the exact Unix check accepts.
+    /// Each one needs `allow_broad_roots` on Linux and the other Unix systems
+    /// except macOS.
+    const LINUX_BROAD_ROOT_SPELLINGS: &[&str] = &[
+        // Every home directory, and the superuser's.
+        "/home/tester",
+        "/home/tester/",
+        "/root",
+        "/root/",
+        // The parents of mounted filesystems, each user's folder of mounts in
+        // `/run/media`, and `/run`, which holds `/run/media`.
+        "/mnt",
+        "/media/",
+        "/run",
+        "/run/media",
+        "/run/media/tester",
+        // Where ostree-based systems keep them: `/home` links to `/var/home`,
+        // `/root` to `/var/roothome`, and `/mnt` to `/var/mnt`.
+        "/var/home",
+        "/var/home/tester",
+        "/var/roothome",
+        "/var/mnt",
+        // Repeated separators, which Linux resolves to the same directories,
+        // the Unix roots included.
+        "/home//tester",
+        "//home/tester",
+        "/run//media",
+        "//etc",
+        "//var",
+        "///tmp/",
+    ];
+
+    /// Linux paths the broad-root check accepts. None of them needs
+    /// `allow_broad_roots`.
+    const LINUX_SCOPED_PATHS: &[&str] = &[
+        // Folders below the broad roots.
+        "/home/tester/Inbox",
+        "/root/inbox",
+        "/var/home/tester/Inbox",
+        "/var/roothome/inbox",
+        // Mounted filesystems below the mount parents: a path cannot tell a
+        // whole disk mounted there from a folder mounted for the listener.
+        // `/media/<name>` is each user's folder of mounts on Debian and
+        // Ubuntu, but elsewhere often a single mounted filesystem.
+        "/mnt/inbox",
+        "/var/mnt/inbox",
+        "/media/tester",
+        "/run/media/tester/USB",
+        // Other cases, which Linux treats as other directories.
+        "/HOME/tester",
+        "/Root",
+        "/MNT",
+    ];
+
+    #[test]
+    async fn filesystem_linux_broad_root_matcher_classifies_spellings() {
+        // `validate` consults this matcher only on Linux and the other Unix
+        // systems except macOS; checking it directly keeps the Linux rules
+        // covered on every platform.
+        for root in LINUX_BROAD_ROOT_SPELLINGS.iter().copied() {
+            assert!(
+                is_linux_filesystem_broad_root(root),
+                "{root} must be a Linux broad root"
+            );
+        }
+        for path in LINUX_SCOPED_PATHS.iter().chain(RELATIVE_PATHS).copied() {
+            assert!(
+                !is_linux_filesystem_broad_root(path),
+                "{path} must not be a Linux broad root"
+            );
+        }
+    }
+
+    #[test]
+    async fn filesystem_linux_broad_roots_include_their_parents() {
+        // A recursive watch covers everything below its root, so every
+        // parent of a Linux broad root must be refused as well.
+        for root in FILESYSTEM_LINUX_BROAD_ROOTS {
+            let root = root.replace('*', "tester");
+            for parent in std::path::Path::new(&root).ancestors().skip(1) {
+                let parent = parent.to_str().expect("broad root is UTF-8");
+                assert!(
+                    is_linux_filesystem_broad_root(parent),
+                    "{parent}, which holds {root}, must be a Linux broad root"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    async fn filesystem_validate_off_linux_accepts_linux_roots() {
+        // macOS keeps homes and mounted volumes elsewhere, so the Linux roots
+        // are ordinary paths there, accepted as before.
+        for root in FILESYSTEM_LINUX_BROAD_ROOTS {
+            let path = root.replace('*', "tester");
+            let cfg = FilesystemConfig {
+                enabled: true,
+                paths: vec![path.clone()],
+                ..FilesystemConfig::default()
+            };
+            assert!(
+                cfg.validate().is_ok(),
+                "path {path} must stay accepted on macOS"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    async fn filesystem_validate_rejects_driveless_paths_on_windows() {
+        // On Windows a path without a drive or share starts at the root of
+        // the daemon's current drive, so the Linux roots and other Unix
+        // spellings are relative paths there rather than broad roots.
+        let linux_roots = FILESYSTEM_LINUX_BROAD_ROOTS
+            .iter()
+            .map(|root| root.replace('*', "tester"));
+        for path in std::iter::once("/srv/inbox".to_string()).chain(linux_roots) {
+            let mut cfg = FilesystemConfig {
+                enabled: true,
+                paths: vec![path.clone()],
+                ..FilesystemConfig::default()
+            };
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("is relative"),
+                "path {path} must be rejected as relative on Windows"
+            );
+            cfg.allow_broad_roots = true;
+            assert!(
+                cfg.validate().is_ok(),
+                "path {path} must be allowed with allow_broad_roots"
+            );
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    async fn filesystem_validate_rejects_linux_broad_roots_by_default() {
+        for root in LINUX_BROAD_ROOT_SPELLINGS.iter().copied() {
+            let mut cfg = FilesystemConfig {
+                enabled: true,
+                paths: vec![root.into()],
+                ..FilesystemConfig::default()
+            };
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("broad system root"),
+                "root {root} must be rejected by default"
+            );
+            cfg.allow_broad_roots = true;
+            assert!(
+                cfg.validate().is_ok(),
+                "root {root} must be allowed with allow_broad_roots"
+            );
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    async fn filesystem_validate_accepts_scoped_linux_paths() {
+        for path in LINUX_SCOPED_PATHS.iter().copied() {
             let cfg = FilesystemConfig {
                 enabled: true,
                 paths: vec![path.into()],
@@ -38639,7 +38972,7 @@ service_scopes = ["api://zeroclaw/.default"]
     async fn filesystem_validate_rejects_unknown_event() {
         let cfg = FilesystemConfig {
             enabled: true,
-            paths: vec!["/srv/inbox".into()],
+            paths: vec![SCOPED_ABSOLUTE_PATH.into()],
             events: vec!["created".into(), "exploded".into()],
             ..FilesystemConfig::default()
         };
@@ -38651,7 +38984,7 @@ service_scopes = ["api://zeroclaw/.default"]
     async fn filesystem_validate_accepts_scoped_path() {
         let cfg = FilesystemConfig {
             enabled: true,
-            paths: vec!["/srv/inbox".into()],
+            paths: vec![SCOPED_ABSOLUTE_PATH.into()],
             ..FilesystemConfig::default()
         };
         assert!(cfg.validate().is_ok());
@@ -38695,7 +39028,13 @@ service_scopes = ["api://zeroclaw/.default"]
             ],
             ..FilesystemConfig::default()
         };
-        assert!(named.validate().is_ok());
+        if cfg!(windows) {
+            // A named mount is not a drive root, but still lacks a drive or share.
+            let err = named.validate().unwrap_err();
+            assert!(err.to_string().contains("is relative"));
+        } else {
+            assert!(named.validate().is_ok());
+        }
 
         let escape = FilesystemConfig {
             enabled: true,
