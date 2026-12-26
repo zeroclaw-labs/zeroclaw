@@ -188,7 +188,7 @@ Set the mode through ZeroCode Config or another supported config editor, or use:
 zeroclaw config set channels.model_fallback_notice redacted
 ```
 
-The orchestrator reads the current live config when it delivers the reply, so a published mode change can affect a turn already in progress. Saving a file alone does not update a running daemon's live config. Use the existing config publication and reload paths described in [Config lifecycle](../architecture/config-lifecycle.md#saved-vs-applied); standalone CLI writes take effect on the next load or reload.
+The orchestrator reads the current live config when it delivers the reply, so a published mode change can affect a turn already in progress. With the supervised daemon running, the command above [publishes the change](../architecture/config-lifecycle.md#changing-running-settings-from-the-cli) and needs no reload. Editing the file or running `zeroclaw config patch` does not update a running daemon's live config: those changes take effect on the next load or reload, as described in [Config lifecycle](../architecture/config-lifecycle.md#saved-vs-applied).
 
 These notices are added only to outbound delivery. Stored assistant history keeps the model's response without the notice, so later turns do not receive this delivery metadata as conversation content. Attribution must identify a successful fallback to a different model before a notice is added; same-family, same-model profile changes remain indistinguishable in the current attribution record.
 

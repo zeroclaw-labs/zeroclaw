@@ -498,6 +498,25 @@ fn channel_generation_projection(config: &zeroclaw_config::schema::Config) -> se
     })
 }
 
+/// Whether delivery settings that are read when used are all that differs.
+///
+/// The whole config is compared, not only its channels: anything else in the
+/// edit may change what the listeners were built from, and must keep the reload
+/// that any channel edit gets. Values are compared because dirty paths can be
+/// incomplete after a full replacement.
+fn only_live_delivery_changed(
+    old: &zeroclaw_config::schema::Config,
+    new: &zeroclaw_config::schema::Config,
+) -> bool {
+    zeroclaw_config::schema::Config::semantic_changed_paths(old, new).is_ok_and(|paths| {
+        !paths.is_empty()
+            && paths.iter().all(|path| {
+                let path: Vec<&str> = path.iter().map(String::as_str).collect();
+                old.channels.is_live_delivery_path(&path)
+            })
+    })
+}
+
 fn schedule_channel_generation_reload(
     pending_reload: Arc<std::sync::atomic::AtomicBool>,
     controls: zeroclaw_runtime::daemon::GatewayReloadControls,
@@ -739,6 +758,7 @@ async fn persist_and_swap_prepared(
     let channel_generation_changed = {
         let current = commit.current_config();
         channel_generation_projection(&current) != channel_generation_projection(&new_config)
+            && !only_live_delivery_changed(&current, &new_config)
     };
     let prepared_channel_generation = if channel_generation_changed {
         match reload_controls {
@@ -4592,6 +4612,188 @@ mod tests {
             channel_generation_projection(&new),
             "peer authorization is captured by the running channel generation"
         );
+    }
+
+    #[test]
+    fn gateway_live_delivery_excludes_every_other_change() {
+        use zeroclaw_config::schema::Config;
+
+        // A dotted alias is one map key, not two path segments.
+        let mut old = Config::default();
+        old.channels
+            .telegram
+            .insert("prod.alerts".into(), Default::default());
+        let mut delivery = old.clone();
+        delivery
+            .channels
+            .telegram
+            .get_mut("prod.alerts")
+            .unwrap()
+            .multi_message_delay_ms += 1;
+        assert!(only_live_delivery_changed(&old, &delivery));
+        // A difference the comparison cannot see is not a delivery edit.
+        assert!(!only_live_delivery_changed(&old, &old));
+
+        type Edit = fn(&mut Config);
+        let cases: [(&str, Edit); 5] = [
+            ("removed alias", |config| {
+                config.channels.telegram.remove("prod.alerts");
+            }),
+            ("new alias", |config| {
+                config
+                    .channels
+                    .telegram
+                    .insert("new".into(), Default::default());
+            }),
+            ("bot token", |config| {
+                let alias = config.channels.telegram.get_mut("prod.alerts").unwrap();
+                alias.bot_token = "fixture-only".into();
+            }),
+            ("rich messages", |config| {
+                let alias = config.channels.telegram.get_mut("prod.alerts").unwrap();
+                alias.rich_messages = !alias.rich_messages;
+            }),
+            ("memory relevance floor", |config| {
+                config.memory.min_relevance_score += 0.1;
+            }),
+        ];
+        for (name, change) in cases {
+            let mut mixed = delivery.clone();
+            change(&mut mixed);
+            assert!(!only_live_delivery_changed(&old, &mixed), "{name}");
+        }
+    }
+
+    /// State with one Telegram and one Slack alias, plus the count of retired
+    /// channel generations and the receiver for the reload each retirement
+    /// schedules.
+    async fn live_delivery_state(
+        tmp: &tempfile::TempDir,
+    ) -> (
+        AppState,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::sync::watch::Receiver<bool>,
+    ) {
+        let mut config = temp_config(tmp);
+        for (section, alias) in [("channels.telegram", "alerts"), ("channels.slack", "team")] {
+            config.create_map_key(section, alias).unwrap();
+        }
+        config.save().await.unwrap();
+        let mut state = test_state(config);
+        let clears = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let clear_count = Arc::clone(&clears);
+        let reload = install_channel_generation_controls(
+            &mut state,
+            Arc::new(move || {
+                clear_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+        (state, clears, reload)
+    }
+
+    #[tokio::test]
+    async fn gateway_live_delivery_edits_keep_the_listeners() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, clears, mut reload) = live_delivery_state(&tmp).await;
+        // Running listeners hold this handle from before the edits.
+        let live = state.config.clone();
+        let before = state.config_authority.published_revision();
+        let (status, response) = response_json(
+            handle_prop_put(
+                State(state.clone()),
+                None,
+                Json(PropPutBody {
+                    path: "channels.telegram.alerts.multi_message_delay_ms".into(),
+                    value: serde_json::json!(25),
+                    comment: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_ne!(state.config_authority.published_revision(), before);
+        assert_eq!(
+            live.read().channels.telegram["alerts"].multi_message_delay_ms,
+            25
+        );
+
+        let (status, response) = response_json(
+            handle_patch(
+                State(state.clone()),
+                None,
+                HeaderMap::new(),
+                Json(serde_json::json!([
+                    {"op":"replace","path":"/channels/model_fallback_notice","value":"redacted"},
+                    {"op":"replace","path":"/channels/provider_fallback_footer","value":"separate"},
+                    {"op":"replace","path":"/channels/telegram/alerts/multi_message_delay_ms","value":40},
+                    {"op":"add","path":"/channels/telegram/alerts/unauthorized_message","value":"Contact support"},
+                    {"op":"add","path":"/channels/slack/team/thread_context_max_messages","value":3}
+                ])),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        {
+            let published = live.read();
+            let telegram = &published.channels.telegram["alerts"];
+            assert_eq!(telegram.multi_message_delay_ms, 40);
+            assert_eq!(
+                telegram.unauthorized_message.as_deref(),
+                Some("Contact support")
+            );
+            assert_eq!(
+                published.channels.slack["team"].thread_context_max_messages,
+                Some(3)
+            );
+        }
+        // A retirement signals its reload 200 ms after the write returns.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(600), reload.changed())
+                .await
+                .is_err(),
+            "a delivery edit scheduled a reload"
+        );
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// The exemption covers a whole edit, never part of one. The second case
+    /// carries a setting outside `channels` that is copied when the listeners
+    /// are built, so only new listeners use the edited value.
+    #[tokio::test]
+    async fn gateway_live_delivery_patch_with_any_other_change_retires_the_listeners() {
+        for other in [
+            serde_json::json!({"op":"replace","path":"/channels/cli","value":false}),
+            serde_json::json!({"op":"replace","path":"/memory/min_relevance_score","value":0.6}),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (state, clears, mut reload) = live_delivery_state(&tmp).await;
+            let (status, response) = response_json(
+                handle_patch(
+                    State(state),
+                    None,
+                    HeaderMap::new(),
+                    Json(serde_json::json!([
+                        {"op":"replace","path":"/channels/model_fallback_notice","value":"redacted"},
+                        other
+                    ])),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            assert_eq!(
+                clears.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{other}"
+            );
+            tokio::time::timeout(Duration::from_secs(5), reload.changed())
+                .await
+                .expect("a retirement must schedule a reload")
+                .unwrap();
+            assert!(*reload.borrow());
+        }
     }
 
     #[tokio::test]

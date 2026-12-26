@@ -18951,6 +18951,39 @@ pub struct ChannelsConfig {
 }
 
 impl ChannelsConfig {
+    /// Whether a dotted property is a delivery setting that every running
+    /// consumer reads when it uses it, so a change reaches the next delivery
+    /// without a new channel generation.
+    ///
+    /// Ask the config from before the edit: creating an alias changes which
+    /// listeners exist, even if its first property is a delivery setting. A
+    /// `true` answer does not say that a listener is running or has seen a
+    /// revision.
+    pub fn is_live_delivery_prop(&self, prop: &str) -> bool {
+        self.is_live_delivery_path(&prop.split('.').collect::<Vec<_>>())
+    }
+
+    /// [`Self::is_live_delivery_prop`] for a path already split into its
+    /// components, where an alias that contains dots is still one component.
+    pub fn is_live_delivery_path(&self, path: &[&str]) -> bool {
+        match *path {
+            ["channels", field] => {
+                matches!(field, "model_fallback_notice" | "provider_fallback_footer")
+            }
+            // Not `rich_messages`: SOP approval notices and open dashboard
+            // chats send through adapters built from a copy of the config, so
+            // they would keep the old format until the next reload.
+            ["channels", "telegram", alias, field] => {
+                matches!(field, "multi_message_delay_ms" | "unauthorized_message")
+                    && self.telegram.contains_key(alias)
+            }
+            ["channels", "slack", alias, field] => {
+                field == "thread_context_max_messages" && self.slack.contains_key(alias)
+            }
+            _ => false,
+        }
+    }
+
     /// Returns metadata and configuration status for every known channel type.
     ///
     /// Always returns the full set of channel types regardless of compile-time

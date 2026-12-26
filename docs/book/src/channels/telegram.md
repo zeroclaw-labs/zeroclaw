@@ -351,7 +351,7 @@ Ask our support team to release access for {identity}.
 
 `{identity}` expands to the sender's Telegram user ID, or the username when no ID is available; `{bind_command}` expands to the bind command for this alias. Unset or blank keeps the built-in notice. The notice is always sent as a text message: a URL, a file path, or an attachment marker in it reaches the sender as written, never as a document or a voice note.
 
-The notice reads the daemon's published configuration when it is sent. Changes published through its shared config authority reach the next notice. Edits made only to disk, including `config.toml` edits and `zeroclaw config set`, need a daemon reload or process restart; see [Restart and persistence behavior](#restart-and-persistence-behavior).
+The notice reads the daemon's published configuration when it is sent. Changes published through its shared config authority reach the next notice, including `zeroclaw config set` while the supervised daemon is running. Edits made only to disk, such as `config.toml` edits, need a daemon reload or process restart; see [Restart and persistence behavior](#restart-and-persistence-behavior).
 
 ## 4. Start the channel and inspect it
 
@@ -447,7 +447,8 @@ running channel would read. For a valid alias it creates or updates
 | Successful `/bind <code>` in Telegram | Immediately; the channel updates the shared in-process config and saves it. |
 | `zeroclaw channel bind-telegram ...` with a detected running systemd, OpenRC, or launchd service | The CLI saves the config and restarts the managed service automatically. |
 | `bind-telegram` while `zeroclaw daemon` or `zeroclaw channel start` is running in another terminal | After you stop and restart that foreground process. The CLI process changed the file, not the other process's in-memory config. |
-| Direct `config.toml` edit or standalone `zeroclaw config set` change | After a daemon reload or process restart. Saving alone does not rebuild long-running listeners. |
+| `zeroclaw config set` for `unauthorized_message` or `multi_message_delay_ms` while the supervised daemon is running | On the next notice or paced message. The listener keeps running. |
+| Direct `config.toml` edit or any other standalone `zeroclaw config set` change | After a daemon reload or process restart. Saving alone does not rebuild long-running listeners. |
 | `trusted_groups` or `trusted_dm_users` changed through the running config authority | On the next message; the channel resolves the grants from live config. |
 | Restart with no matching peers | A new one-time pairing code is generated. |
 | Restart after a peer was saved | The peer remains authorized and startup pairing is not activated. |
