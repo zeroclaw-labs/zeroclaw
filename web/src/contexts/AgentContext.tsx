@@ -176,6 +176,7 @@ export interface AgentContextValue {
   availableModels: string[];
   switchModel: (model: string) => Promise<void>;
   checkCodexUsage: () => Promise<unknown>;
+  codexUsageAvailable: boolean;
   /** An explicit model refresh can change credentials even at the same alias. */
   modelInfoVersion: number;
   modelLoading: boolean;
@@ -437,6 +438,7 @@ export function AgentProvider({
   const [streamingThinking, setStreamingThinking] = useState('');
   const [currentModel, setCurrentModel] = useState<string | null>(null);
   const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [codexUsageAvailable, setCodexUsageAvailable] = useState(false);
   const [modelLoading, setModelLoading] = useState(false);
   const [modelInfoVersion, setModelInfoVersion] = useState(0);
   const [sessionListVersion, setSessionListVersion] = useState(0);
@@ -906,6 +908,7 @@ export function AgentProvider({
           break;
         }
         sessionStartsRef.current += 1;
+        setCodexUsageAvailable(msg.codex_usage_available === true);
         // The server holds nothing for this socket's conversation, yet the
         // transcript shows messages: the server started it over (it was
         // closed to make room for another, or a restart ended it). Those
@@ -935,6 +938,13 @@ export function AgentProvider({
       }
 
       case 'connected':
+        break;
+
+      case 'codex_usage_status':
+        // A config change moved this idle chat's route onto or off Codex.
+        if (!perSocket && typeof msg.codex_usage_available === 'boolean') {
+          setCodexUsageAvailable(msg.codex_usage_available);
+        }
         break;
 
       case 'thinking': {
@@ -1024,6 +1034,9 @@ export function AgentProvider({
         if (msg.type === 'done') {
           setContextLimits(contextLimitsFromDoneFrame(msg));
           setContextInput((current) => contextInputFromDoneFrame(current, msg));
+          if (!perSocket && typeof msg.codex_usage_available === 'boolean') {
+            setCodexUsageAvailable(msg.codex_usage_available);
+          }
         }
         setStreamingContent('');
         setStreamingThinking('');
@@ -1213,6 +1226,9 @@ export function AgentProvider({
         // any) is no longer valid because its request_id belongs to the old
         // turn. Clear so the banner does not linger across the abort.
         foldTurnStream({ type: 'aborted' });
+        if (!perSocket && typeof msg.codex_usage_available === 'boolean') {
+          setCodexUsageAvailable(msg.codex_usage_available);
+        }
         setStreamingContent('');
         setStreamingThinking('');
         setTyping(false);
@@ -1221,6 +1237,10 @@ export function AgentProvider({
       }
 
       case 'error': {
+        // Only a failed turn's frame carries the flag.
+        if (!perSocket && typeof msg.codex_usage_available === 'boolean') {
+          setCodexUsageAvailable(msg.codex_usage_available);
+        }
         // The limit line says it, and its Retry sends the waiting message; a
         // chat bubble would say it twice.
         if (perSocket && msg.code === 'CONVERSATION_LIMIT') break;
@@ -1261,6 +1281,9 @@ export function AgentProvider({
   // Wire up a WebSocketClient instance with version-guarded callbacks.
   const attachSocketCallbacks = useCallback((ws: SessionSocket) => {
     const version = ++wsVersionRef.current;
+    // Clear route capability for every socket creation or direct replacement
+    // (switchModel / clearAllMessages) before the new session_start arrives.
+    setCodexUsageAvailable(false);
 
     ws.onOpen = () => {
       if (version !== wsVersionRef.current) return;
@@ -1310,6 +1333,7 @@ export function AgentProvider({
       }
       if (version !== wsVersionRef.current) return;
       setConnected(false);
+      setCodexUsageAvailable(false);
 
       // Closed in the middle of a turn (the session ended, the gateway
       // reloaded, the network dropped). The turn can still finish on the
@@ -1447,6 +1471,7 @@ export function AgentProvider({
   // and re-runs on a session switch so the gateway seeds a fresh Agent from the
   // selected session's persisted history.
   useEffect(() => {
+    setCodexUsageAvailable(false);
     // One conversation per socket: none opens until a message starts one.
     if (perSocket && scopedSessionId === null) return;
     const ws = sessionRuntime.createSocket({
@@ -2064,6 +2089,7 @@ export function AgentProvider({
     availableModels,
     switchModel,
     checkCodexUsage,
+    codexUsageAvailable,
     modelInfoVersion,
     modelLoading,
     refreshModels: () => setModelInfoVersion((v) => v + 1),

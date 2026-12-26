@@ -240,6 +240,54 @@ pub struct ProceduralMessage {
     pub name: Option<String>,
 }
 
+/// Search strategy for memory recall.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMode {
+    /// Pure keyword search (FTS5 BM25)
+    Bm25,
+    /// Pure vector/semantic search
+    Embedding,
+    /// Weighted combination of keyword + vector (default)
+    #[default]
+    Hybrid,
+}
+
+/// Parameters for one recall. Wrappers can narrow the scope without
+/// discarding the caller's search strategy or time bounds.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RecallOptions<'a> {
+    pub session_id: Option<&'a str>,
+    pub since: Option<&'a str>,
+    pub until: Option<&'a str>,
+    /// Absent means the backend's configured strategy.
+    pub search_mode: Option<SearchMode>,
+    /// When present, use the same restrictions as [`Memory::recall_for_agents`].
+    pub allowed_agent_ids: Option<&'a [&'a str]>,
+}
+
+impl<'a> RecallOptions<'a> {
+    pub fn new(
+        session_id: Option<&'a str>,
+        since: Option<&'a str>,
+        until: Option<&'a str>,
+    ) -> Self {
+        Self {
+            session_id,
+            since,
+            until,
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn for_agents(mut self, ids: &'a [&'a str]) -> Self {
+        self.allowed_agent_ids = Some(ids);
+        self
+    }
+}
+
 /// Options for storing memory metadata without growing write-method arity.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StoreOptions {
@@ -343,6 +391,31 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
         since: Option<&str>,
         until: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>>;
+
+    /// Recall with a per-query strategy on backends that support it.
+    /// Fixed-strategy backends and private planes keep their native recall
+    /// path. Always dispatch an agent restriction to the scoped operation.
+    async fn recall_with_options(
+        &self,
+        query: &str,
+        limit: usize,
+        options: RecallOptions<'_>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let RecallOptions {
+            session_id,
+            since,
+            until,
+            allowed_agent_ids,
+            ..
+        } = options;
+        match allowed_agent_ids {
+            Some(ids) => {
+                self.recall_for_agents(ids, query, limit, session_id, since, until)
+                    .await
+            }
+            None => self.recall(query, limit, session_id, since, until).await,
+        }
+    }
 
     /// Get a specific memory by key.
     ///

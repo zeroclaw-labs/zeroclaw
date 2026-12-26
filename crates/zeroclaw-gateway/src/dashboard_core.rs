@@ -8750,6 +8750,194 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn acp_codex_usage_availability_is_reported_to_operators_only() {
+        use zeroclaw_config::schema::{ModelProviderConfig, OpenAIModelProviderConfig};
+
+        fn flag(result: &Value) -> Option<bool> {
+            result["_meta"]["zeroclaw"]["codexUsageAvailable"].as_bool()
+        }
+        async fn open(addr: SocketAddr, cookie: &str, resume: Option<&str>) -> ChatSocket {
+            let mut socket = open_scoped_acp(addr, cookie, Some("support"), resume)
+                .await
+                .unwrap();
+            call_acp(&mut socket, 1, "initialize", json!({"protocolVersion": 1})).await;
+            socket
+        }
+        let new_session = json!({"agentAlias": "support", "interactionSurface": "webchat"});
+
+        let fixture = Fixture::new().await;
+        let addr = serve(fixture.router()).await;
+
+        let (alice, _) = fixture.sign_in("alice").await;
+        let mut scoped = open(addr, &alice, None).await;
+        let created = call_acp(&mut scoped, 2, "session/new", json!({})).await;
+        let sid = created["result"]["sessionId"].as_str().unwrap();
+        let done = call_acp(
+            &mut scoped,
+            3,
+            "session/prompt",
+            json!({"sessionId": sid, "prompt": "scoped turn"}),
+        )
+        .await;
+        assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+        for frame in [&created, &done] {
+            assert!(
+                frame["result"]["_meta"]["zeroclaw"]
+                    .get("codexUsageAvailable")
+                    .is_none(),
+                "{frame}"
+            );
+        }
+        let mut scoped_resumed = open(addr, &alice, Some(sid)).await;
+        let resumed = call_acp(
+            &mut scoped_resumed,
+            2,
+            "session/resume",
+            json!({"sessionId": sid}),
+        )
+        .await;
+        assert!(
+            resumed["result"]["_meta"]["zeroclaw"]
+                .get("codexUsageAvailable")
+                .is_none(),
+            "{resumed}"
+        );
+
+        let (root, _) = fixture.sign_in("root").await;
+        let mut admin = open(addr, &root, None).await;
+        let created = call_acp(&mut admin, 2, "session/new", new_session.clone()).await;
+        assert_eq!(flag(&created["result"]), Some(false), "{created}");
+        let admin_sid = created["result"]["sessionId"].as_str().unwrap();
+        let done = call_acp(
+            &mut admin,
+            3,
+            "session/prompt",
+            json!({"sessionId": admin_sid, "prompt": "operator turn"}),
+        )
+        .await;
+        assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+        assert_eq!(flag(&done["result"]), Some(false), "{done}");
+
+        // The completion a reconnected socket replays carries it too.
+        let mut replacement = open(addr, &root, Some(admin_sid)).await;
+        let params = json!({"sessionId": admin_sid});
+        let resumed = call_acp(&mut replacement, 2, "session/resume", params.clone()).await;
+        assert_eq!(flag(&resumed["result"]), Some(false), "{resumed}");
+        call_acp(&mut replacement, 3, "_zeroclaw/session/reattach", params).await;
+        let replayed = receive_acp_method(&mut replacement, "_zeroclaw/turn_complete").await;
+        assert_eq!(
+            flag(&replayed["params"]["result"]),
+            Some(false),
+            "{replayed}"
+        );
+
+        fixture.state.publish_test_config(|config| {
+            config.providers.models.openai.insert(
+                "codex".into(),
+                OpenAIModelProviderConfig {
+                    base: ModelProviderConfig {
+                        model: Some("codex-test".into()),
+                        requires_openai_auth: true,
+                        ..Default::default()
+                    },
+                },
+            );
+            config.agents.get_mut("support").unwrap().model_provider = "openai.codex".into();
+        });
+        // After config moves the route onto Codex, reattaching to the earlier
+        // turn must re-stamp the replay from the receiving socket's fresh route
+        // rather than replaying the stale `false`.
+        let mut replayed_after_switch = open(addr, &root, Some(admin_sid)).await;
+        let params = json!({"sessionId": admin_sid});
+        let resumed = call_acp(
+            &mut replayed_after_switch,
+            2,
+            "session/resume",
+            params.clone(),
+        )
+        .await;
+        assert_eq!(flag(&resumed["result"]), Some(true), "{resumed}");
+        call_acp(
+            &mut replayed_after_switch,
+            3,
+            "_zeroclaw/session/reattach",
+            params,
+        )
+        .await;
+        let replayed =
+            receive_acp_method(&mut replayed_after_switch, "_zeroclaw/turn_complete").await;
+        assert_eq!(
+            flag(&replayed["params"]["result"]),
+            Some(true),
+            "{replayed}"
+        );
+
+        let mut native = open(addr, &root, None).await;
+        let created = call_acp(&mut native, 2, "session/new", new_session).await;
+        assert_eq!(flag(&created["result"]), Some(true), "{created}");
+        let sid = created["result"]["sessionId"].as_str().unwrap();
+        let mut restored = open(addr, &root, Some(sid)).await;
+        let resumed = call_acp(
+            &mut restored,
+            2,
+            "session/resume",
+            json!({"sessionId": sid}),
+        )
+        .await;
+        assert_eq!(flag(&resumed["result"]), Some(true), "{resumed}");
+
+        // There is no stored Codex sign-in, so a turn on this route fails. The
+        // error reports the route too, to operators only.
+        let mut failing = open(addr, &root, None).await;
+        let params = json!({"agentAlias": "support", "interactionSurface": "webchat"});
+        let created = call_acp(&mut failing, 2, "session/new", params).await;
+        let failed_sid = created["result"]["sessionId"].as_str().unwrap();
+        let failed = call_acp(
+            &mut failing,
+            3,
+            "session/prompt",
+            json!({"sessionId": failed_sid, "prompt": "failing turn"}),
+        )
+        .await;
+        assert!(failed["error"]["code"].is_i64(), "{failed}");
+        assert!(failed["error"]["message"].is_string(), "{failed}");
+        assert_eq!(flag(&failed["error"]["data"]), Some(true), "{failed}");
+
+        let mut scoped = open(addr, &alice, None).await;
+        let created = call_acp(&mut scoped, 2, "session/new", json!({})).await;
+        let scoped_sid = created["result"]["sessionId"].as_str().unwrap();
+        let scoped_failed = call_acp(
+            &mut scoped,
+            3,
+            "session/prompt",
+            json!({"sessionId": scoped_sid, "prompt": "scoped failing turn"}),
+        )
+        .await;
+        assert!(scoped_failed["error"].is_object(), "{scoped_failed}");
+        assert!(
+            scoped_failed["error"].get("data").is_none(),
+            "{scoped_failed}"
+        );
+
+        // A replayed failure is re-stamped from the receiving socket's route.
+        for (provider, available) in [("openai.codex", true), ("openai.test-provider", false)] {
+            fixture.state.publish_test_config(|config| {
+                config.agents.get_mut("support").unwrap().model_provider = provider.into();
+            });
+            let mut replacement = open(addr, &root, Some(failed_sid)).await;
+            let params = json!({"sessionId": failed_sid});
+            call_acp(&mut replacement, 2, "session/resume", params.clone()).await;
+            call_acp(&mut replacement, 3, "_zeroclaw/session/reattach", params).await;
+            let replayed = receive_acp_method(&mut replacement, "_zeroclaw/turn_complete").await;
+            assert_eq!(
+                flag(&replayed["params"]["error"]["data"]),
+                Some(available),
+                "{replayed}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn acp_codex_usage_enforces_operator_auth_live_route_and_revocation() {
         let fixture = Fixture::new().await;
         let lookup = Arc::new(ParkedAcpUsageLookup::default());

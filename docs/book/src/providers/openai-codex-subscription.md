@@ -101,7 +101,18 @@ local CLI resolves it with 1Password’s `op read`.
 
 ### In the web dashboard
 
-Operators can open **Codex usage** beside the chat model picker. **Check Codex
+Operators see **Codex usage** beside the chat model picker only when the chat
+route is a fixed, native Codex OAuth route. It is hidden on non-Codex routes,
+custom endpoints, and agents whose route depends on the prompt. It is also not
+shown to non-operators, on open gateways, or on dashboards that open one
+conversation per socket.
+
+The button updates when the chat connects and when a turn finishes, fails, or is
+stopped. Before the first message, the gateway also picks up configuration
+changes to the agent's route within a few seconds. After that, it follows the
+route installed for the chat.
+
+**Check Codex
 usage** makes one read-only check on the current chat socket; nothing is polled
 or stored. The panel shows the chat route, percentage used and local reset time
 for each window, and when the check ran. Missing windows and failed checks are

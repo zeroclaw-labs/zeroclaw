@@ -262,6 +262,7 @@ export interface WsMessage {
     | "history_trimmed"
     | "safeguard_fallback"
     | "session_title"
+    | "codex_usage_status"
     | "aborted";
   content?: string;
   full_response?: string;
@@ -324,6 +325,8 @@ export interface WsMessage {
   /** Display-only retained-context estimate after a real trim; never measured usage. */
   context_input_tokens?: number;
   context_input_tokens_source?: string;
+  /** Whether this operator socket's active chat route supports Codex usage checks. */
+  codex_usage_available?: boolean;
 }
 
 export type ApprovalDecision = "approve" | "deny" | "always" | `choice:${string}`;
