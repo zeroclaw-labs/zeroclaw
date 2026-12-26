@@ -25,6 +25,7 @@ pub mod api_upload;
 pub mod api_webauthn;
 #[cfg(any(
     feature = "channel-linq",
+    feature = "channel-sendblue",
     feature = "channel-nextcloud",
     feature = "channel-whatsapp-cloud"
 ))]
@@ -42,6 +43,7 @@ mod oidc_refresh_handoff;
 pub mod openapi;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_webhook;
+mod port_handoff;
 pub mod principal_gate;
 mod relay_ingress;
 pub mod security_headers;
@@ -54,6 +56,7 @@ pub mod tls;
 pub mod version;
 #[cfg(any(
     feature = "channel-linq",
+    feature = "channel-sendblue",
     feature = "channel-nextcloud",
     feature = "channel-whatsapp-cloud"
 ))]
@@ -66,12 +69,14 @@ use anyhow::{Context, Result};
 #[cfg(any(
     feature = "channel-email",
     feature = "channel-linq",
+    feature = "channel-sendblue",
     feature = "channel-nextcloud",
     feature = "channel-whatsapp-cloud"
 ))]
 use axum::body::Bytes;
 #[cfg(any(
     feature = "channel-linq",
+    feature = "channel-sendblue",
     feature = "channel-nextcloud",
     feature = "channel-whatsapp-cloud"
 ))]
@@ -130,6 +135,7 @@ use tower_http::timeout::TimeoutLayer;
 use uuid::Uuid;
 #[cfg(any(
     feature = "channel-linq",
+    feature = "channel-sendblue",
     feature = "channel-nextcloud",
     feature = "channel-whatsapp-cloud"
 ))]
@@ -142,6 +148,8 @@ use zeroclaw_channels::gmail_push::GmailPushChannel;
 use zeroclaw_channels::linq::LinqChannel;
 #[cfg(feature = "channel-nextcloud")]
 use zeroclaw_channels::nextcloud_talk::NextcloudTalkChannel;
+#[cfg(feature = "channel-sendblue")]
+use zeroclaw_channels::sendblue::SendblueChannel;
 #[cfg(feature = "channel-whatsapp-cloud")]
 use zeroclaw_channels::whatsapp::WhatsAppChannel;
 use zeroclaw_config::policy::SecurityPolicy;
@@ -154,8 +162,8 @@ use zeroclaw_runtime::cost::CostTracker;
 use zeroclaw_runtime::i18n;
 use zeroclaw_runtime::platform;
 use zeroclaw_runtime::security::pairing::{
-    GATEWAY_ADMIN_TOKEN_HEADER, PairingCodePolicy, PairingGuard, PairingLimits, constant_time_eq,
-    gateway_admin_token_path, is_public_bind,
+    GATEWAY_ADMIN_TOKEN_HEADER, PairedTokenSubject, PairingCodePolicy, PairingGuard, PairingLimits,
+    constant_time_eq, gateway_admin_token_path, is_public_bind,
 };
 use zeroclaw_runtime::tools;
 use zeroclaw_runtime::tools::CanvasStore;
@@ -202,6 +210,11 @@ fn linq_memory_key(msg: &zeroclaw_api::channel::ChannelMessage) -> String {
     format!("linq_{}_{}", msg.sender, msg.id)
 }
 
+#[cfg(feature = "channel-sendblue")]
+fn sendblue_memory_key(msg: &zeroclaw_api::channel::ChannelMessage) -> String {
+    format!("sendblue_{}_{}", msg.sender, msg.id)
+}
+
 #[cfg(feature = "channel-nextcloud")]
 fn nextcloud_talk_memory_key(msg: &zeroclaw_api::channel::ChannelMessage) -> String {
     format!("nextcloud_talk_{}_{}", msg.sender, msg.id)
@@ -209,6 +222,7 @@ fn nextcloud_talk_memory_key(msg: &zeroclaw_api::channel::ChannelMessage) -> Str
 
 #[cfg(any(
     feature = "channel-linq",
+    feature = "channel-sendblue",
     feature = "channel-nextcloud",
     feature = "channel-whatsapp-cloud"
 ))]
@@ -222,6 +236,11 @@ fn sender_session_id(channel: &str, msg: &zeroclaw_api::channel::ChannelMessage)
 #[cfg(feature = "channel-linq")]
 fn linq_channel_ref(alias: &str) -> String {
     format!("linq.{alias}")
+}
+
+#[cfg(feature = "channel-sendblue")]
+fn sendblue_channel_ref(alias: &str) -> String {
+    format!("sendblue.{alias}")
 }
 
 fn webhook_session_id(headers: &HeaderMap) -> Option<String> {
@@ -755,6 +774,13 @@ pub struct AppState {
     /// Linq webhook signing secrets per alias
     #[cfg(feature = "channel-linq")]
     pub linq_signing_secrets: HashMap<String, Arc<str>>,
+    /// Sendblue channel instances keyed by config alias.
+    #[cfg(feature = "channel-sendblue")]
+    pub sendblue: HashMap<String, Arc<SendblueChannel>>,
+    /// Sendblue webhook shared secrets per alias: the HMAC key for signed
+    /// deliveries, and the expected `sb-signing-secret` echo otherwise.
+    #[cfg(feature = "channel-sendblue")]
+    pub sendblue_signing_secrets: HashMap<String, Arc<str>>,
     /// Nextcloud Talk channel instances keyed by config alias.
     #[cfg(feature = "channel-nextcloud")]
     pub nextcloud_talk: HashMap<String, Arc<NextcloudTalkChannel>>,
@@ -797,7 +823,7 @@ pub struct AppState {
     pub path_prefix: String,
     /// Filesystem path to `web/dist/` for serving the dashboard (None = API-only)
     pub web_dist_dir: Option<std::path::PathBuf>,
-    /// Session backend for persisting gateway WS chat sessions
+    /// Session backend for legacy WebChat and non-WebChat conversations.
     pub session_backend: Option<Arc<dyn SessionBackend>>,
     /// Per-session actor queue for serializing concurrent turns
     pub session_queue: Arc<session_queue::SessionActorQueue>,
@@ -852,6 +878,7 @@ impl AppState {
 
 /// Daemon-owned services whose lifecycle matches one supervised gateway run.
 pub struct GatewaySupervision {
+    port_pinned: bool,
     session_coordination: Option<GatewaySessionCoordination>,
     readiness: Option<zeroclaw_runtime::daemon::GatewayReadinessReporter>,
     plugin_webhooks: Arc<zeroclaw_api::webhook::PluginWebhookRegistry>,
@@ -875,6 +902,7 @@ impl GatewaySupervision {
         sop_driver_handles: Option<zeroclaw_runtime::sop::SopDriverHandles>,
     ) -> Self {
         Self {
+            port_pinned: true,
             readiness,
             plugin_webhooks,
             authority,
@@ -882,6 +910,13 @@ impl GatewaySupervision {
             dashboard_ingress: None,
             session_coordination: None,
         }
+    }
+
+    /// An explicit daemon CLI port is authoritative until restart.
+    #[must_use]
+    pub fn with_pinned_port(mut self, pinned: bool) -> Self {
+        self.port_pinned = pinned;
+        self
     }
 
     /// Carry the daemon generation's session coordination into the gateway.
@@ -1045,7 +1080,7 @@ tokio::task_local! {
     static LISTENER_RELEASED: std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>>;
 }
 
-fn release_listener(listener: tokio::net::TcpListener) {
+fn release_listener(listener: port_handoff::ServingPort) {
     drop(listener);
     #[cfg(test)]
     let _ = LISTENER_RELEASED.try_with(|released| {
@@ -1491,7 +1526,7 @@ fn oidc_enrollment_routes(
 pub async fn run_gateway_with_plugin_webhooks(
     host: &str,
     port: u16,
-    config: Config,
+    mut config: Config,
     external_event_bus: Option<zeroclaw_runtime::observability::EventBus>,
     reload_controls: Option<zeroclaw_runtime::daemon::GatewayReloadControls>,
     tui_registry: Option<Arc<zeroclaw_runtime::rpc::tui_identity::TuiRegistry>>,
@@ -1508,6 +1543,7 @@ pub async fn run_gateway_with_plugin_webhooks(
     zeroclaw_runtime::install_default_ports();
     let scheme = banner_scheme(config.gateway.tls.as_ref());
     let GatewaySupervision {
+        port_pinned,
         session_coordination,
         readiness,
         plugin_webhooks,
@@ -1558,6 +1594,8 @@ pub async fn run_gateway_with_plugin_webhooks(
     }
     // Supervised HTTP and RPC readers share the daemon's published config.
     let config_state = shared_config.unwrap_or_else(|| authority.live_handle());
+    // Only a daemon starts its gateway again, and only a fixed port can move.
+    let port_pinned = port_pinned || reload_controls.is_none() || port == 0;
 
     let addr: SocketAddr = match zeroclaw_infra::parse_gateway_bind_socket_addr(host, port) {
         Ok(a) => a,
@@ -1578,6 +1616,12 @@ pub async fn run_gateway_with_plugin_webhooks(
             zeroclaw_infra::fallback_gateway_bind_socket_addr(port)
         }
     };
+    let addr =
+        port_handoff::start_addr(&config, addr, port_pinned, &authority.live_handle().read());
+    if addr.port() != port {
+        // Keeps this listener eligible for a live move later.
+        config.gateway.port = addr.port();
+    }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let actual_addr = listener.local_addr()?;
     let actual_port = actual_addr.port();
@@ -1593,12 +1637,8 @@ pub async fn run_gateway_with_plugin_webhooks(
     // limits are read from `[gateway.pairing_dashboard]` in live config on
     // every use, in the daemon's guard as in this one.
     let pairing = Arc::new(shared_pairing.unwrap_or_else(|| {
-        PairingGuard::new(
-            config.gateway.require_pairing,
-            &config.gateway.paired_tokens,
-            config.gateway.pairing_code,
-        )
-        .with_live_limits(PairingLimits::live(config_state.clone()))
+        PairingGuard::from_gateway_config(&config.gateway)
+            .with_live_limits(PairingLimits::live(config_state.clone()))
     }));
 
     // ── TLS / mTLS setup ───────────────────────────────────────────
@@ -1628,10 +1668,10 @@ pub async fn run_gateway_with_plugin_webhooks(
     // dashboard seed and the per-agent `/api/tools` listings connect every
     // granted MCP server once. Health checks must not queue unanswered in
     // the listen backlog meanwhile, or a liveness probe restarts the process
-    // during an MCP server outage. Serve `/health` (same body) until the
+    // during an MCP server outage. Serve `/health` until the
     // router is ready and hold every other request for it; see
     // `startup_health`. The pairing guard and the TLS acceptor are built
-    // above so the responder serves the same body over the same transport.
+    // above so the responder reports the same pairing state over the same transport.
     let startup_health = {
         let pairing = Arc::clone(&pairing);
         let prefix = config
@@ -1761,7 +1801,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         config.memory.clone(),
         config.data_dir.clone(),
     ));
-    let canvas_store = canvas_store.unwrap_or_default();
+    let canvas_store = canvas_store.unwrap_or_else(|| CanvasStore::for_data_dir(&config.data_dir));
     let agent_alias_opt = default_agent_alias(&config);
 
     let (composio_key, composio_entity_id) = if config.composio.enabled {
@@ -1821,6 +1861,7 @@ pub async fn run_gateway_with_plugin_webhooks(
             ) {
                 Ok(all_tools_result) => {
                     let assembled = scoped::ScopedToolRegistry::assemble(scoped::ScopedAssembly {
+                        interactive: false,
                         config: &config,
                         agent_alias,
                         security: &security,
@@ -1991,6 +2032,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         // enumerated for their specs, never invoked, so the returned channel
         // handles, deferred section, and activation handle are unused.
         let assembled = scoped::ScopedToolRegistry::assemble(scoped::ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: &alias,
             security: &security,
@@ -2120,6 +2162,53 @@ pub async fn run_gateway_with_plugin_webhooks(
         .iter()
         .filter_map(|(alias, lq)| {
             let secret = lq
+                .signing_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)?;
+            Some((alias.clone(), Arc::from(secret)))
+        })
+        .collect();
+
+    // Sendblue channel instances (multi-tenant: one per alias)
+    #[cfg(feature = "channel-sendblue")]
+    let sendblue_channels: HashMap<String, Arc<SendblueChannel>> = config
+        .channels
+        .sendblue
+        .iter()
+        .filter(|(_, sb)| sb.enabled)
+        .map(|(alias, sb)| {
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                let cfg_arc = config_state.clone();
+                let alias = alias.clone();
+                Arc::new(move || cfg_arc.read().channel_external_peers("sendblue", &alias))
+            };
+            (
+                alias.clone(),
+                // Webhook-only: the orchestrator owns the polling listener.
+                Arc::new(
+                    SendblueChannel::new(
+                        sb.api_key_id.clone(),
+                        sb.api_secret_key.clone(),
+                        sb.from_number.clone(),
+                        alias.clone(),
+                        peer_resolver,
+                    )
+                    .with_read_receipts(sb.read_receipts),
+                ),
+            )
+        })
+        .collect();
+
+    // Sendblue shared webhook secrets per alias.
+    #[cfg(feature = "channel-sendblue")]
+    let sendblue_signing_secrets: HashMap<String, Arc<str>> = config
+        .channels
+        .sendblue
+        .iter()
+        .filter_map(|(alias, sb)| {
+            let secret = sb
                 .signing_secret
                 .as_deref()
                 .map(str::trim)
@@ -2263,6 +2352,29 @@ pub async fn run_gateway_with_plugin_webhooks(
                 None
             }
         }
+    } else {
+        None
+    };
+
+    let cutover_store = if config.gateway.acp_webchat_cutover {
+        let legacy = session_backend.as_deref().ok_or_else(|| {
+            anyhow::Error::msg("ACP WebChat cutover requires an available legacy session backend")
+        })?;
+        // Chat routes start after the import. With the previous gateway
+        // stopped, no legacy chat writes can race the copy.
+        let store = Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(
+            &config.data_dir,
+        )?);
+        store.import_legacy_gateway_sessions(legacy, |persisted| {
+            let alias =
+                zeroclaw_channels::orchestrator::acp_server::AcpServer::resolve_restore_agent_alias(
+                    &config,
+                    persisted.unwrap_or(""),
+                );
+            let workspace = config.agent_workspace_dir(&alias);
+            (alias, workspace)
+        })?;
+        Some(store)
     } else {
         None
     };
@@ -2474,7 +2586,7 @@ pub async fn run_gateway_with_plugin_webhooks(
             "gateway admin token could not be written; pairing-code admin routes will refuse all callers"
         );
     }
-    if let Some(code) = pairing.pairing_code() {
+    if let Some((code, subject)) = pairing.pending_pairing_code() {
         // The box is sized from the code, not from a literal: since the policy became config-driven,
         // the code length is operator-configurable (6..=128 chars).
         let rule = "─".repeat(code.chars().count() + 4);
@@ -2484,6 +2596,18 @@ pub async fn run_gateway_with_plugin_webhooks(
         println!("     │  {code}  │");
         println!("     └{rule}┘");
         println!("     Send: POST {pfx}/pair with header X-Pairing-Code: {code}");
+        // A code minted for a roster user outlives a supervised gateway
+        // restart on the daemon's guard; say whose it is.
+        if subject != PairedTokenSubject::SharedOperator {
+            let principal = paired_principal_id(&subject);
+            println!(
+                "   {}",
+                i18n::get_required_cli_string_with_args(
+                    "cli-pairing-bound-user",
+                    &[("principal", principal.as_str())]
+                )
+            );
+        }
     } else if pairing.require_pairing() {
         for line in already_paired_pairing_notice(host, actual_port, pfx, &admin_token_path) {
             println!("{line}");
@@ -2503,6 +2627,11 @@ pub async fn run_gateway_with_plugin_webhooks(
     #[cfg(feature = "channel-linq")]
     if !linq_channels.is_empty() {
         println!("  POST {pfx}/linq[/<alias>]      — Linq message webhook (iMessage/RCS/SMS)");
+    }
+    #[cfg(feature = "channel-sendblue")]
+    if !sendblue_channels.is_empty() {
+        // i18n-exempt: route inventory, printed as a literal like every other webhook path in this banner
+        println!("  POST {pfx}/sendblue[/<alias>]  - Sendblue message webhook (iMessage/SMS)");
     }
     #[cfg(feature = "channel-nextcloud")]
     if !nextcloud_talk_channel.is_empty() {
@@ -2587,7 +2716,8 @@ pub async fn run_gateway_with_plugin_webhooks(
         // Reconcile the registry against the canonical paired-token set so that
         // tokens paired via the legacy `/pair` route (and any other historical
         // orphans) become visible and revocable in the management UI. The token
-        // set itself stays owned by `PairingGuard`/`gateway.paired_tokens`.
+        // set itself stays owned by `PairingGuard` and its persisted form,
+        // `gateway.paired_tokens` plus `gateway.paired_token_users`.
         match registry.reconcile_from_token_hashes(&pairing.tokens()) {
             Ok(0) => {}
             Ok(n) => ::zeroclaw_log::record!(
@@ -2645,6 +2775,10 @@ pub async fn run_gateway_with_plugin_webhooks(
         linq: linq_channels,
         #[cfg(feature = "channel-linq")]
         linq_signing_secrets,
+        #[cfg(feature = "channel-sendblue")]
+        sendblue: sendblue_channels,
+        #[cfg(feature = "channel-sendblue")]
+        sendblue_signing_secrets,
         #[cfg(feature = "channel-nextcloud")]
         nextcloud_talk: nextcloud_talk_channel,
         #[cfg(feature = "channel-nextcloud")]
@@ -2939,13 +3073,13 @@ pub async fn run_gateway_with_plugin_webhooks(
         .route("/api/health", get(api::handle_api_health))
         .route("/api/tuis", get(api::handle_api_tuis))
         .route("/api/sessions", get(dashboard_core::sessions_list))
-        .route("/api/sessions/running", get(api::handle_api_sessions_running))
+        .route("/api/sessions/running", get(dashboard_core::sessions_running))
         .route(
             "/api/sessions/{id}/messages",
-            get(dashboard_core::session_messages).post(api::handle_api_session_message_post),
+            get(dashboard_core::session_messages).post(dashboard_core::session_message_post),
         )
         .route("/api/sessions/{id}", delete(dashboard_core::session_delete).put(dashboard_core::session_rename))
-        .route("/api/sessions/{id}/state", get(api::handle_api_session_state))
+        .route("/api/sessions/{id}/state", get(dashboard_core::session_state))
         .route("/api/sessions/{id}/abort", post(dashboard_core::session_abort))
         .route("/api/agents/available", get(dashboard_core::agents_available))
         // ── Pairing + Device management API ──
@@ -3023,15 +3157,19 @@ pub async fn run_gateway_with_plugin_webhooks(
     // The read-only package catalog remains discoverable in every gateway
     // build; WASM-specific sources degrade explicitly when support is absent.
     let inner = inner.route("/api/plugins", get(api_plugins::list_plugins));
+    let inner = if config.gateway.acp_webchat_cutover {
+        inner.route("/ws/chat", get(|| async { StatusCode::GONE }))
+    } else {
+        inner.route("/ws/chat", get(ws::handle_ws_chat))
+    };
 
+    let acp_turns = Arc::new(acp::AcpTurnHub::new(Arc::clone(&state.session_queue)));
     let inner = inner
         // ── SSE event stream ──
         .route("/api/events", get(sse::handle_sse_events))
         .route("/api/events/history", get(sse::handle_events_history))
         // ── ACP client bridge ──
-        .route("/acp", get(acp::handle_ws_acp))
-        // ── WebSocket agent chat ──
-        .route("/ws/chat", get(ws::handle_ws_chat))
+        .route("/acp", get(acp::handle_ws_acp).layer(axum::Extension(Arc::clone(&acp_turns))))
         // ── WebSocket SOP runs feed ──
         .route("/ws/sops/runs", get(ws_sop_runs::handle_ws_sop_runs))
         // ── WebSocket canvas updates ──
@@ -3048,6 +3186,15 @@ pub async fn run_gateway_with_plugin_webhooks(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(gateway_request_timeout_secs(&config.gateway)),
         ));
+
+    let inner = if let Some(store) = cutover_store {
+        inner.layer(axum::Extension(dashboard_core::CutoverWebChat {
+            store,
+            turns: acp_turns,
+        }))
+    } else {
+        inner
+    };
 
     // The dashboard image upload lives on its own sub-router so it can opt out
     // of the 64 KB gateway-wide RequestBodyLimitLayer, which is sized for JSON
@@ -3140,9 +3287,18 @@ pub async fn run_gateway_with_plugin_webhooks(
     // Hand the listener from the startup health responder to the accept
     // loop below, with the connections it held for the real router.
     let (listener, deferred) = startup_health.into_listener()?;
+    let listener = port_handoff::GatewayListener::new(
+        listener,
+        actual_addr,
+        &config,
+        port_pinned,
+        shutdown_rx.clone(),
+    );
+    authority.register_gateway_port(&listener)?;
+    let listener = port_handoff::ServingPort(listener);
     let mut deferred = Some(deferred);
 
-    if let Some(readiness) = readiness {
+    if let Some(readiness) = &readiness {
         readiness.report_ready(actual_addr);
     }
 
@@ -3171,7 +3327,7 @@ pub async fn run_gateway_with_plugin_webhooks(
     };
     loop {
         tokio::select! {
-            conn = startup_health::accept_next(&listener, &mut deferred) => {
+            conn = startup_health::accept_next(listener.0.accept(readiness.as_ref()), &mut deferred) => {
                 let (tcp_stream, remote_addr) = match conn {
                     Ok(pair) => pair,
                     Err(e) => match accept_error_action(&e, tls_acceptor.is_some()) {
@@ -3467,12 +3623,16 @@ fn public_health_snapshot() -> serde_json::Value {
 }
 
 /// GET /health — always public (no secrets leaked)
-async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
-    Json(public_health_body(&state.pairing))
+async fn handle_health(
+    State(state): State<AppState>,
+    cutover: dashboard_core::Cutover,
+) -> impl IntoResponse {
+    let mut body = public_health_body(&state.pairing);
+    body["chat_transport"] = if cutover.is_some() { "acp" } else { "legacy" }.into();
+    Json(body)
 }
 
-/// The public `/health` body, shared by [`handle_health`] and the startup
-/// health responder that answers before the router is ready.
+/// The public `/health` fields available during startup and after the router is ready.
 fn public_health_body(pairing: &PairingGuard) -> serde_json::Value {
     serde_json::json!({
         "status": "ok",
@@ -3572,11 +3732,16 @@ async fn handle_pair(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    match state.pairing.try_pair(code, &rate_key).await {
-        Ok(Some(token)) => {
+    match state.pairing.reserve_pair(code, &rate_key).await {
+        Ok(Some(reservation)) => {
+            // The subject comes from the code the operator minted; the
+            // client redeeming it cannot choose or drop it.
+            let principal_id = paired_principal_id(reservation.subject());
+            let token = reservation.commit();
             ::zeroclaw_log::record!(
                 INFO,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({ "principal_id": principal_id })),
                 "new client paired successfully"
             );
             let token_hash = PairingGuard::token_hash(&token);
@@ -3632,6 +3797,7 @@ async fn handle_pair(
                 "paired": true,
                 "persisted": true,
                 "token": token,
+                "principal_id": principal_id,
                 "message": "Save this token — use it as Authorization: Bearer <token>"
             });
             (StatusCode::OK, Json(body))
@@ -3686,10 +3852,15 @@ pub(crate) async fn persist_pairing_tokens_under(
     state: &AppState,
     commit: ConfigWriteGuard,
 ) -> Result<ConfigWriteGuard> {
-    let paired_tokens = state.pairing.tokens();
+    let persisted = state.pairing.persisted_tokens();
     let mut updated_cfg = commit.current_config();
-    updated_cfg.gateway.paired_tokens = paired_tokens;
+    updated_cfg.gateway.paired_tokens = persisted.paired_tokens;
+    updated_cfg.gateway.paired_token_users = persisted.paired_token_users;
+    // Both fields, in one save, every time: roster-bound tokens live only in
+    // `paired_token_users`, so skipping it would leave a new bound token
+    // unsaved, or a revoked one still on disk to come back at restart.
     updated_cfg.mark_dirty("gateway.paired_tokens");
+    updated_cfg.mark_dirty("gateway.paired_token_users");
     // Checked revision before the irreversible save.
     let revision = commit
         .next_revision()
@@ -3832,7 +4003,11 @@ async fn lock_gateway_chat_dispatch_capture_for_test() -> tokio::sync::MutexGuar
 
 #[cfg(all(
     test,
-    any(feature = "channel-linq", feature = "channel-whatsapp-cloud")
+    any(
+        feature = "channel-linq",
+        feature = "channel-sendblue",
+        feature = "channel-whatsapp-cloud"
+    )
 ))]
 fn clear_gateway_chat_dispatch_captures_for_test() {
     GATEWAY_CHAT_DISPATCH_CAPTURES
@@ -4037,6 +4212,10 @@ fn optional_channel_routes() -> Router<AppState> {
     let router = router
         .route("/linq", post(handle_linq_webhook))
         .route("/linq/{alias}", post(handle_linq_webhook_alias));
+    #[cfg(feature = "channel-sendblue")]
+    let router = router
+        .route("/sendblue", post(handle_sendblue_webhook))
+        .route("/sendblue/{alias}", post(handle_sendblue_webhook_alias));
     #[cfg(feature = "channel-nextcloud")]
     let router = router
         .route("/nextcloud-talk", post(handle_nextcloud_talk_webhook))
@@ -4172,10 +4351,9 @@ fn authorize_webhook_request(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         let token = auth.strip_prefix("Bearer ").unwrap_or("");
-        let authenticated = match state
-            .auth_limiter
-            .check_paired_bearer(&rate_key, || state.pairing.token_is_paired(token))
-        {
+        let authenticated = match state.auth_limiter.check_paired_bearer(&rate_key, || {
+            state.pairing.subject_for_token(token) == Some(PairedTokenSubject::SharedOperator)
+        }) {
             Ok(authenticated) => authenticated,
             Err(e) => {
                 ::zeroclaw_log::record!(
@@ -5503,6 +5681,213 @@ async fn process_linq_webhook(
     .await
 }
 
+/// POST /sendblue — incoming message webhook (bare path, deprecated fallback).
+#[cfg(feature = "channel-sendblue")]
+async fn handle_sendblue_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_sendblue_webhook_impl(state, None, headers, body).await
+}
+
+/// POST /sendblue/{alias} — incoming message webhook for a specific instance.
+#[cfg(feature = "channel-sendblue")]
+async fn handle_sendblue_webhook_alias(
+    State(state): State<AppState>,
+    Path(alias): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_sendblue_webhook_impl(state, Some(alias), headers, body).await
+}
+
+#[cfg(feature = "channel-sendblue")]
+async fn handle_sendblue_webhook_impl(
+    state: AppState,
+    alias: Option<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let resolved = api_webhook::resolve(&state.sendblue, alias.as_deref());
+    let Some((alias_key, sendblue)) = resolved.entry() else {
+        return api_webhook::not_found("sendblue");
+    };
+    // Sendblue webhooks are account wide, so with more than one line the bare
+    // path cannot know which alias a delivery belongs to, and guessing the
+    // first one would acknowledge other lines' messages without answering.
+    if resolved.is_fallback() && state.sendblue.len() > 1 {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"channel": "sendblue"})),
+            "Sendblue webhook refused on the bare path: several aliases are configured, register /sendblue/<alias> for each"
+        );
+        return api_webhook::not_found("sendblue");
+    }
+    let signing_secret = state.sendblue_signing_secrets.get(alias_key).cloned();
+    let resp = process_sendblue_webhook(
+        &state,
+        alias_key,
+        sendblue,
+        signing_secret.as_deref(),
+        headers,
+        body,
+    )
+    .await;
+    api_webhook::tag_deprecation(resp.into_response(), resolved, "sendblue")
+}
+
+/// Verify, parse, and dispatch a Sendblue webhook payload for one resolved
+/// instance. `signing_secret` is that instance's shared secret, checked as an
+/// HMAC signature over the raw body when the delivery carries one, otherwise
+/// as the `sb-signing-secret` echo.
+///
+/// Every accepted message is either admitted to a queue or a background task
+/// before the response, with no await between claiming its handle and that
+/// admission, so the gateway request deadline cannot strand a claimed message.
+#[cfg(feature = "channel-sendblue")]
+async fn process_sendblue_webhook(
+    state: &AppState,
+    alias: &str,
+    sendblue: &Arc<SendblueChannel>,
+    signing_secret: Option<&str>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let verified = match webhook_ingress::authenticate(
+        &webhook_ingress::SENDBLUE_WEBHOOK,
+        alias,
+        signing_secret,
+        &headers,
+        body,
+        |secret, headers, body| {
+            zeroclaw_channels::sendblue::verify_sendblue_secret(secret, headers, body)
+        },
+    ) {
+        Ok(verified) => verified,
+        Err(refusal) => return refusal.into_response(&webhook_ingress::SENDBLUE_WEBHOOK),
+    };
+
+    let verified = match verified.parse_messages(|body| {
+        let payload = serde_json::from_slice::<serde_json::Value>(body).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "Invalid JSON payload"})),
+            )
+        })?;
+        // Sendblue re-delivers anything it did not get a 2xx for, so the
+        // same message can arrive more than once.
+        Ok::<_, (StatusCode, Json<serde_json::Value>)>(
+            sendblue.claim_unseen(sendblue.parse_webhook_payload(&payload)),
+        )
+    }) {
+        Ok(verified) => verified,
+        Err(response) => return response,
+    };
+
+    if verified.is_empty() {
+        // Acknowledge status/delivery events before ownership resolution.
+        return (StatusCode::OK, Json(serde_json::json!({"status": "ok"})));
+    }
+
+    // Background tasks, so the sender sees the message landed while the agent
+    // is still working. No-op unless the instance enables read receipts.
+    sendblue.spawn_read_receipts(verified.messages());
+
+    // Prefer the channel server: it owns per-sender history, session
+    // persistence, and interrupt-on-new-message. Only when no listener is
+    // registered (gateway-only mode) does the shared webhook helper below
+    // handle the message.
+    let verified = match webhook_ingress::try_forward_to_channel_server(verified) {
+        Ok(forwarded) => {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({"status": "ok", "forwarded": forwarded})),
+            );
+        }
+        Err(webhook_ingress::ForwardFailure::QueueFull(unsent)) => {
+            let handles: Vec<String> = unsent.into_iter().map(|msg| msg.id).collect();
+            sendblue.release(&handles);
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Defer)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "channel": "sendblue",
+                        "alias": alias,
+                        "deferred": handles.len(),
+                    })),
+                "Sendblue webhook deferred: channel queue is full, asking Sendblue to retry"
+            );
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": "channel queue full; retry later"})),
+            );
+        }
+        Err(webhook_ingress::ForwardFailure::NoListener(verified)) => verified,
+    };
+
+    let channel_ref = sendblue_channel_ref(alias);
+    let (agent_override, has_channel_bindings) = {
+        let config = state.config.read();
+        // Only the channel server applies per-alias tool restrictions.
+        // Release the delivery so a retry can reach it when it is back.
+        if config
+            .channels
+            .excluded_tools_for("sendblue", Some(alias))
+            .is_none_or(|tools| !tools.is_empty())
+        {
+            let handles: Vec<_> = verified
+                .messages()
+                .iter()
+                .map(|msg| msg.id.clone())
+                .collect();
+            sendblue.release(&handles);
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": "channel listener unavailable; retry later"})),
+            );
+        }
+        (
+            config.agent_for_channel(&channel_ref).map(str::to_owned),
+            config
+                .agents
+                .values()
+                .any(|agent| !agent.channels.is_empty()),
+        )
+    };
+    if agent_override.is_none() && has_channel_bindings {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"channel": "sendblue", "alias": alias})),
+            "Sendblue webhook ignored because no enabled agent owns the channel alias"
+        );
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({"status": "ignored", "reason": "no_agent_for_channel"})),
+        );
+    }
+
+    let channel: Arc<dyn Channel> = sendblue.clone();
+    webhook_ingress::dispatch_verified_webhook(
+        state,
+        verified,
+        webhook_ingress::WebhookDispatchContext {
+            channel,
+            memory_key: sendblue_memory_key,
+            agent_override,
+            mode: webhook_ingress::WebhookDispatchMode::FastAck,
+            #[cfg(test)]
+            suppress_reply_send: true,
+        },
+    )
+    .await
+}
+
 /// POST /nextcloud-talk — incoming message webhook (bare path, deprecated).
 #[cfg(feature = "channel-nextcloud")]
 async fn handle_nextcloud_talk_webhook(
@@ -6044,13 +6429,16 @@ async fn handle_admin_paircode(
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_localhost(&peer)?;
     require_gateway_admin_token(&state, &headers)?;
-    let code = state.pairing.pairing_code();
+    let pending = state.pairing.pending_pairing_code();
 
-    let body = if let Some(c) = code {
+    let body = if let Some((c, subject)) = pending {
+        // Name who the code pairs as, so a code bound to one roster user is
+        // not handed to someone else by mistake.
         serde_json::json!({
             "success": true,
             "pairing_required": state.pairing.require_pairing(),
             "pairing_code": c,
+            "principal_id": paired_principal_id(&subject),
             "message": "Use this one-time code to pair"
         })
     } else {
@@ -6080,6 +6468,90 @@ pub(crate) fn live_pairing_code_policy(state: &AppState) -> PairingCodePolicy {
     state.config.read().gateway.pairing_code
 }
 
+/// The canonical principal id a token paired under `subject` authenticates
+/// as (`shared-operator` or `user:<id>`), derived exactly as the native auth
+/// provider derives it, for pairing responses and logs.
+pub(crate) fn paired_principal_id(subject: &PairedTokenSubject) -> String {
+    zeroclaw_runtime::security::auth_provider::native::identity_for_subject(subject.clone())
+        .subject
+        .principal_id()
+        .as_str()
+        .to_owned()
+}
+
+/// Why a device rotation revoked the old token but issued no replacement
+/// code. A replacement carries the revoked token's own subject. Where that
+/// cannot be honoured, an unbound code would hand the device's roster user
+/// the shared operator's authority, so none is issued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReplacementWithheld {
+    /// The device's token was no longer paired, so its binding is unknown.
+    TokenNotPaired,
+    /// The token was bound to a roster principal the roster no longer has.
+    RosterEntryRemoved { principal_id: String },
+}
+
+impl ReplacementWithheld {
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::TokenNotPaired => "The user its token was bound to, if any, is unknown, so \
+                no replacement code was issued. Mint one with `zeroclaw gateway get-paircode \
+                --new`, adding `--user <name>` for a roster user."
+                .to_string(),
+            Self::RosterEntryRemoved { principal_id } => format!(
+                "It was bound to {}, which no longer has a [users] entry, so no replacement \
+                 code was issued.",
+                paired_principal_id(&PairedTokenSubject::RosterUser {
+                    principal_id: principal_id.clone(),
+                })
+            ),
+        }
+    }
+}
+
+/// The gateway-host command that mints a code pairing as `subject`, for
+/// replies that cannot issue one themselves. A roster subject is named by its
+/// current `[users]` entry, or a placeholder when the roster has none.
+pub(crate) fn mint_command_for(
+    users: &HashMap<String, zeroclaw_config::schema::UserConfig>,
+    subject: &PairedTokenSubject,
+) -> String {
+    match subject.roster_principal_id() {
+        None => "zeroclaw gateway get-paircode --new".to_string(),
+        Some(principal_id) => {
+            let name = users
+                .iter()
+                .find(|(name, user)| user.effective_principal_id(name) == principal_id)
+                .map_or("<name>", |(name, _)| name.as_str());
+            format!("zeroclaw gateway get-paircode --new --user {name}")
+        }
+    }
+}
+
+/// The subject a device rotation's replacement code carries: the revoked
+/// token's own, so rotating a roster user's device never widens it.
+/// `revoked` is what the revocation removed, `None` when the token was
+/// already gone.
+pub(crate) fn rotation_replacement_subject(
+    users: &HashMap<String, zeroclaw_config::schema::UserConfig>,
+    revoked: Option<PairedTokenSubject>,
+) -> Result<PairedTokenSubject, ReplacementWithheld> {
+    match revoked {
+        None => Err(ReplacementWithheld::TokenNotPaired),
+        Some(PairedTokenSubject::SharedOperator) => Ok(PairedTokenSubject::SharedOperator),
+        Some(PairedTokenSubject::RosterUser { principal_id }) => {
+            if users
+                .iter()
+                .any(|(name, user)| user.effective_principal_id(name) == principal_id)
+            {
+                Ok(PairedTokenSubject::RosterUser { principal_id })
+            } else {
+                Err(ReplacementWithheld::RosterEntryRemoved { principal_id })
+            }
+        }
+    }
+}
+
 /// The admin rotate response when its config commit is refused before
 /// anything changed: the daemon generation is closing.
 fn admin_revocation_not_admitted(
@@ -6098,6 +6570,26 @@ fn admin_revocation_not_admitted(
 pub struct AdminPaircodeQuery {
     #[serde(default)]
     pub rotate: Option<String>,
+    /// Bind the new code to this `[users.<name>]` entry: the device that
+    /// redeems it authenticates as that roster user, not the shared operator.
+    #[serde(default)]
+    pub user: Option<String>,
+}
+
+/// A refused admin pairing-code request that changed nothing.
+fn admin_paircode_refusal(
+    status: StatusCode,
+    message: String,
+) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        status,
+        Json(serde_json::json!({
+            "success": false,
+            "pairing_required": true,
+            "pairing_code": null,
+            "message": message,
+        })),
+    )
 }
 
 async fn handle_admin_paircode_new(
@@ -6125,7 +6617,43 @@ async fn handle_admin_paircode_new(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let revocation_message = match rotate {
+    // Resolve the requested binding before anything is revoked or minted, so
+    // a request that names no valid user changes nothing. A present but
+    // blank `user` is refused rather than read as "no user": the operator
+    // asked for a bound code and must not silently get an unbound one.
+    let user = params.user.as_deref().map(str::trim);
+    if user.is_some() && rotate.is_some() {
+        return Ok(admin_paircode_refusal(
+            StatusCode::BAD_REQUEST,
+            "`user` mints a new code for a roster user and cannot be combined with `rotate`."
+                .to_string(),
+        ));
+    }
+    let requested_subject = match user {
+        None => PairedTokenSubject::SharedOperator,
+        Some("") => {
+            return Ok(admin_paircode_refusal(
+                StatusCode::BAD_REQUEST,
+                "`user` must name a [users.<name>] entry.".to_string(),
+            ));
+        }
+        Some(name) => {
+            let subject = PairedTokenSubject::for_roster_entry(&state.config.read().users, name);
+            match subject {
+                Some(subject) => subject,
+                None => {
+                    return Ok(admin_paircode_refusal(
+                        StatusCode::NOT_FOUND,
+                        format!(
+                            "No [users.{name}] entry is configured; no pairing code was minted."
+                        ),
+                    ));
+                }
+            }
+        }
+    };
+
+    let (revocation_message, subject) = match rotate {
         Some("all") => {
             // Every live token and every device row go in one step under
             // the lock, so a dropped request leaves neither half behind.
@@ -6168,9 +6696,13 @@ async fn handle_admin_paircode_new(
                     .with_attrs(::serde_json::json!({"revoked": revoked})),
                 "all paired tokens revoked via admin endpoint"
             );
-            Some(format!(
-                "Revoked all {revoked} paired token(s) and cleared the device registry."
-            ))
+            // The operator's own reset: the replacement is unbound, as before.
+            (
+                Some(format!(
+                    "Revoked all {revoked} paired token(s) and cleared the device registry."
+                )),
+                PairedTokenSubject::SharedOperator,
+            )
         }
         Some(device_id) => {
             let Some(registry) = state.device_registry.as_ref() else {
@@ -6193,9 +6725,9 @@ async fn handle_admin_paircode_new(
                 &config_write_guard,
                 || require_gateway_admin_token(&state, &headers),
             )?;
-            match revoked {
-                Ok(true) => {}
-                Ok(false) => {
+            let revoked = match revoked {
+                Ok(Some(revoked)) => revoked.subject,
+                Ok(None) => {
                     let body = serde_json::json!({
                         "success": false,
                         "pairing_required": true,
@@ -6213,7 +6745,7 @@ async fn handle_admin_paircode_new(
                     });
                     return Ok((StatusCode::INTERNAL_SERVER_ERROR, Json(body)));
                 }
-            }
+            };
             if let Err(e) = persist_pairing_tokens_under(&state, config_write_guard).await {
                 let body = serde_json::json!({
                     "success": false,
@@ -6228,38 +6760,70 @@ async fn handle_admin_paircode_new(
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                 "single device token revoked via admin endpoint"
             );
-            Some(format!(
-                "Revoked the bearer token for device '{device_id}'."
-            ))
+            let revoked_message = if revoked.is_some() {
+                format!("Revoked the bearer token for device '{device_id}'.")
+            } else {
+                format!(
+                    "Removed device '{device_id}' from the registry; its bearer token was \
+                     already revoked."
+                )
+            };
+            // The replacement pairs as the revoked token did, or not at all.
+            let replacement = rotation_replacement_subject(&state.config.read().users, revoked);
+            match replacement {
+                Ok(subject) => (Some(revoked_message), subject),
+                Err(withheld) => {
+                    let body = serde_json::json!({
+                        "success": true,
+                        "pairing_required": true,
+                        "pairing_code": null,
+                        "message": format!("{revoked_message} {}", withheld.message()),
+                    });
+                    return Ok((StatusCode::OK, Json(body)));
+                }
+            }
         }
-        None => None,
+        None => (None, requested_subject),
     };
 
+    let principal_id = paired_principal_id(&subject);
+    let bound = subject != PairedTokenSubject::SharedOperator;
     let code = state
         .pairing
-        .generate_new_pairing_code(live_pairing_code_policy(&state))
+        .generate_new_pairing_code_as(live_pairing_code_policy(&state), subject)
         .expect("require_pairing checked above");
     if rotate.is_none() {
         ::zeroclaw_log::record!(
             INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({ "principal_id": principal_id })),
             "new pairing code generated via admin endpoint"
         );
     }
 
-    let message = match revocation_message {
-        Some(revoked) => {
-            format!("{revoked} Use this one-time code to re-pair.")
-        }
-        None => "New pairing code generated — use this one-time code to pair".to_string(),
+    let message = match (revocation_message, bound) {
+        (Some(revoked), false) => format!("{revoked} Use this one-time code to re-pair."),
+        (Some(revoked), true) => format!(
+            "{revoked} Use this one-time code to re-pair; the device again authenticates as \
+             {principal_id}."
+        ),
+        (None, false) => "New pairing code generated — use this one-time code to pair".to_string(),
+        (None, true) => format!(
+            "New pairing code generated for {principal_id} — the device that redeems it \
+             authenticates as that roster user"
+        ),
     };
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "success": true,
         "pairing_required": true,
         "pairing_code": code,
+        "principal_id": principal_id,
         "message": message,
     });
+    if let Some(name) = user {
+        body["user"] = serde_json::Value::String(name.to_string());
+    }
     Ok((StatusCode::OK, Json(body)))
 }
 
@@ -6682,7 +7246,7 @@ mod tests {
         zeroclaw_runtime::health::mark_component_error(&component, sensitive_error);
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let response = handle_health(State(admin_paircode_state(&tmp, false, false)))
+        let response = handle_health(State(admin_paircode_state(&tmp, false, false)), None)
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::OK);
@@ -6831,6 +7395,10 @@ mod tests {
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -7030,7 +7598,7 @@ path = "{trigger_path}"
         path: &'static str,
         state: AppState,
     ) -> axum::response::Response {
-        static_files::handle_spa_fallback(State(state), Uri::from_static(path)).await
+        static_files::handle_spa_fallback(State(state), None, Uri::from_static(path)).await
     }
 
     async fn static_route_response(
@@ -7243,6 +7811,7 @@ path = "{trigger_path}"
                 admin_headers(&state),
                 Query(AdminPaircodeQuery {
                     rotate: Some("all".into()),
+                    user: None,
                 }),
             )
             .await,
@@ -7299,6 +7868,7 @@ path = "{trigger_path}"
                     admin_headers(&state),
                     Query(AdminPaircodeQuery {
                         rotate: Some(target.into()),
+                        user: None,
                     }),
                 )
             };
@@ -7344,6 +7914,7 @@ path = "{trigger_path}"
                 admin_headers(&state),
                 Query(AdminPaircodeQuery {
                     rotate: Some("dev-a".into()),
+                    user: None,
                 }),
             )
             .await,
@@ -7381,6 +7952,7 @@ path = "{trigger_path}"
                 admin_headers(&state),
                 Query(AdminPaircodeQuery {
                     rotate: Some("ghost".into()),
+                    user: None,
                 }),
             )
             .await,
@@ -7406,6 +7978,7 @@ path = "{trigger_path}"
                 admin_headers(&state),
                 Query(AdminPaircodeQuery {
                     rotate: Some("all".into()),
+                    user: None,
                 }),
             )
             .await,
@@ -7438,6 +8011,696 @@ path = "{trigger_path}"
             StatusCode::FORBIDDEN,
             "minting a pairing code must be rejected for non-loopback peers"
         );
+    }
+
+    // ── Roster-bound pairing tokens ─────────────────────────
+
+    /// `admin_paircode_state` with a `[users.alice]` roster entry holding a
+    /// Sessions:Read profile. The config file already exists on disk, as it
+    /// does for a running gateway, so every pairing persist takes the
+    /// incremental save path that only writes the fields it marks dirty.
+    fn roster_paircode_state(tmp: &tempfile::TempDir) -> AppState {
+        let state = admin_paircode_state(tmp, true, true);
+        std::fs::write(
+            tmp.path().join("config.toml"),
+            format!(
+                "schema_version = {}\n",
+                zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+            ),
+        )
+        .expect("seed config file");
+        state.publish_test_config(|config| {
+            config.permission_profiles.insert(
+                "reader".into(),
+                zeroclaw_config::schema::PermissionProfileConfig {
+                    grants: HashMap::from([(
+                        zeroclaw_api::grants::Resource::Sessions,
+                        vec![zeroclaw_api::grants::Verb::Read],
+                    )]),
+                    ..zeroclaw_config::schema::PermissionProfileConfig::default()
+                },
+            );
+            config.users.insert(
+                "alice".into(),
+                zeroclaw_config::schema::UserConfig {
+                    principal_id: None,
+                    uid: Some(4242),
+                    password_hash: None,
+                    permission_profiles: vec!["reader".into()],
+                },
+            );
+        });
+        state
+    }
+
+    fn alice() -> PairedTokenSubject {
+        PairedTokenSubject::RosterUser {
+            principal_id: "alice".into(),
+        }
+    }
+
+    fn user_query(name: &str) -> AdminPaircodeQuery {
+        AdminPaircodeQuery {
+            user: Some(name.into()),
+            ..AdminPaircodeQuery::default()
+        }
+    }
+
+    async fn mint_with(
+        state: &AppState,
+        query: AdminPaircodeQuery,
+    ) -> (StatusCode, serde_json::Value) {
+        admin_paircode_response_json(
+            handle_admin_paircode_new(
+                State(state.clone()),
+                test_connect_info(),
+                admin_headers(state),
+                Query(query),
+            )
+            .await,
+        )
+        .await
+    }
+
+    fn config_on_disk(tmp: &tempfile::TempDir) -> Config {
+        toml::from_str(&std::fs::read_to_string(tmp.path().join("config.toml")).unwrap())
+            .expect("persisted config parses")
+    }
+
+    /// Mint a code bound to `alice`, pair it, register the device the way
+    /// `pair_device` does, and persist the pairing state. Returns the
+    /// plaintext token.
+    async fn pair_bound_device(state: &AppState, device_id: &str) -> String {
+        let code = state
+            .pairing
+            .generate_new_pairing_code_as(live_pairing_code_policy(state), alice())
+            .expect("pairing enabled");
+        let token = state
+            .pairing
+            .try_pair(&code, device_id)
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .device_registry
+            .as_ref()
+            .unwrap()
+            .register(
+                PairingGuard::token_hash(&token),
+                api_pairing::DeviceInfo {
+                    id: device_id.to_string(),
+                    name: None,
+                    device_type: None,
+                    paired_at: chrono::Utc::now(),
+                    last_seen: chrono::Utc::now(),
+                    ip_address: None,
+                    capabilities: None,
+                },
+            )
+            .expect("test device registry insert");
+        Box::pin(persist_pairing_tokens(state))
+            .await
+            .expect("persist the bound pairing");
+        token
+    }
+
+    fn bearer(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn admin_paircode_new_binds_the_code_to_a_roster_user() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = roster_paircode_state(&tmp);
+
+        let (status, json) = mint_with(&state, user_query("alice")).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["user"], "alice");
+        assert_eq!(json["principal_id"], "user:alice");
+        let code = json["pairing_code"]
+            .as_str()
+            .expect("code issued")
+            .to_string();
+        assert_eq!(state.pairing.pending_pairing_code(), Some((code, alice())));
+
+        let (status, shown) = admin_paircode_response_json(
+            handle_admin_paircode(
+                State(state.clone()),
+                test_connect_info(),
+                admin_headers(&state),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            shown["principal_id"], "user:alice",
+            "showing a pending code names who it pairs as"
+        );
+    }
+
+    /// The `user` binding arrives through axum's query parsing exactly as the
+    /// CLI sends it (`POST /admin/paircode/new?user=<name>`), not only
+    /// through a hand-built `AdminPaircodeQuery`.
+    #[tokio::test]
+    async fn admin_paircode_route_binds_the_user_named_in_the_query() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = roster_paircode_state(&tmp);
+        let app = Router::new()
+            .route("/admin/paircode/new", post(handle_admin_paircode_new))
+            .with_state(state.clone())
+            .layer(axum::extract::connect_info::MockConnectInfo(
+                SocketAddr::from(([127, 0, 0, 1], 40_000)),
+            ));
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/admin/paircode/new?user=alice")
+            .body(Body::empty())
+            .unwrap();
+        request.headers_mut().extend(admin_headers(&state));
+
+        let (status, json) = json_of(app.oneshot(request).await.unwrap().into_response()).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["user"], "alice");
+        assert_eq!(json["principal_id"], "user:alice");
+        assert_eq!(
+            state
+                .pairing
+                .pending_pairing_code()
+                .map(|(_, subject)| subject),
+            Some(alice())
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_paircode_new_rejects_an_unknown_user_and_mints_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = roster_paircode_state(&tmp);
+        let before = state.pairing.pending_pairing_code();
+        assert!(before.is_some(), "a fresh guard holds its startup code");
+
+        let (status, json) = mint_with(&state, user_query("mallory")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json["success"], false);
+        assert!(json["pairing_code"].is_null());
+        assert_eq!(
+            state.pairing.pending_pairing_code(),
+            before,
+            "an unknown user must leave the pending code untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_paircode_new_refuses_user_with_rotate_or_blank_user() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = roster_paircode_state(&tmp);
+        let token = pair_device(&state, "dev-a").await;
+
+        let (status, _) = mint_with(
+            &state,
+            AdminPaircodeQuery {
+                rotate: Some("all".into()),
+                user: Some("alice".into()),
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            state.pairing.is_authenticated(&token),
+            "a refused request must revoke nothing"
+        );
+
+        let (status, _) = mint_with(&state, user_query("  ")).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "a blank user must not silently mint an unbound code"
+        );
+    }
+
+    #[tokio::test]
+    async fn pairing_a_bound_code_persists_token_and_binding_together() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = roster_paircode_state(&tmp);
+        let (_, minted) = mint_with(&state, user_query("alice")).await;
+        let code = minted["pairing_code"].as_str().unwrap().to_string();
+
+        let (status, json) = pair_with(&state, &code).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["principal_id"], "user:alice");
+        let token = json["token"].as_str().expect("token issued").to_string();
+        let hash = PairingGuard::token_hash(&token);
+
+        {
+            let config = state.config.read();
+            assert_eq!(
+                config
+                    .gateway
+                    .paired_token_users
+                    .get(&hash)
+                    .map(String::as_str),
+                Some("alice")
+            );
+            assert!(
+                !config.gateway.paired_tokens.contains(&hash),
+                "a bound token is never also stored as a shared-operator token"
+            );
+        }
+        let on_disk = config_on_disk(&tmp);
+        assert_eq!(
+            on_disk
+                .gateway
+                .paired_token_users
+                .get(&hash)
+                .map(String::as_str),
+            Some("alice"),
+            "the binding is on disk after the same save that persisted the token"
+        );
+
+        // A restart rebuilds the guard from what was saved.
+        let restarted = PairingGuard::from_gateway_config(&on_disk.gateway);
+        assert_eq!(restarted.subject_for_token(&token), Some(alice()));
+
+        assert!(
+            !state.pairing.is_authenticated(&token),
+            "operator-authority routes refuse the bound token"
+        );
+        for response in [
+            api_pairing::list_devices(State(state.clone()), bearer(&token))
+                .await
+                .into_response(),
+            api_pairing::initiate_pairing(State(state.clone()), bearer(&token))
+                .await
+                .into_response(),
+        ] {
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "a bound token must not list devices or mint codes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn device_list_reports_who_each_device_pairs_as() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = roster_paircode_state(&tmp);
+        pair_bound_device(&state, "alice-phone").await;
+        let code = state
+            .pairing
+            .generate_new_pairing_code_as(
+                live_pairing_code_policy(&state),
+                PairedTokenSubject::SharedOperator,
+            )
+            .expect("pairing enabled");
+        let operator = state
+            .pairing
+            .try_pair(&code, "laptop")
+            .await
+            .unwrap()
+            .unwrap();
+        let registry = state.device_registry.as_ref().unwrap();
+        for (token_hash, id) in [
+            (PairingGuard::token_hash(&operator), "laptop"),
+            // A row whose token was revoked outside the registry.
+            (PairingGuard::token_hash("zc_no_longer_paired"), "stale"),
+        ] {
+            registry
+                .register(
+                    token_hash,
+                    api_pairing::DeviceInfo {
+                        id: id.to_string(),
+                        name: None,
+                        device_type: None,
+                        paired_at: chrono::Utc::now(),
+                        last_seen: chrono::Utc::now(),
+                        ip_address: None,
+                        capabilities: None,
+                    },
+                )
+                .expect("test device registry insert");
+        }
+
+        let response = api_pairing::list_devices(State(state.clone()), bearer(&operator))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let principal_of = |id: &str| {
+            json["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|device| device["id"] == id)
+                .unwrap_or_else(|| panic!("device {id} is listed: {json}"))["principal_id"]
+                .clone()
+        };
+        assert_eq!(principal_of("alice-phone"), "user:alice");
+        assert_eq!(
+            principal_of("laptop"),
+            zeroclaw_api::principal::PrincipalId::SHARED_OPERATOR
+        );
+        assert_eq!(
+            principal_of("stale"),
+            serde_json::Value::Null,
+            "a device whose token is no longer paired authenticates as nobody"
+        );
+    }
+
+    #[tokio::test]
+    async fn enhanced_pairing_reports_and_persists_the_binding() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = roster_paircode_state(&tmp);
+        let (_, minted) = mint_with(&state, user_query("alice")).await;
+        let code = minted["pairing_code"].as_str().unwrap().to_string();
+
+        let (status, json) = json_of(
+            api_pairing::submit_pairing_enhanced(
+                State(state.clone()),
+                test_connect_info(),
+                HeaderMap::new(),
+                Json(serde_json::json!({ "code": code, "device_name": "phone" })),
+            )
+            .await
+            .into_response(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["principal_id"], "user:alice");
+        let hash = PairingGuard::token_hash(json["token"].as_str().unwrap());
+        assert_eq!(
+            state
+                .config
+                .read()
+                .gateway
+                .paired_token_users
+                .get(&hash)
+                .map(String::as_str),
+            Some("alice")
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_persist_rolls_back_a_bound_token_and_its_binding() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = roster_paircode_state(&tmp);
+        let (_, minted) = mint_with(&state, user_query("alice")).await;
+        let code = minted["pairing_code"].as_str().unwrap().to_string();
+        let blocker = tmp.path().join("bound-pair-blocker");
+        std::fs::write(&blocker, b"").expect("seed blocker file");
+        state.publish_test_config(|config| config.config_path = blocker.join("config.toml"));
+
+        let (status, json) = pair_with(&state, &code).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{json}");
+        assert!(json.get("token").is_none());
+        assert!(
+            state.pairing.tokens().is_empty(),
+            "the bound token must be rolled back"
+        );
+        assert_eq!(
+            state.pairing.persisted_tokens(),
+            zeroclaw_config::pairing::PersistedPairedTokens::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn rotating_a_bound_device_mints_a_code_for_the_same_user() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = roster_paircode_state(&tmp);
+        let old = pair_bound_device(&state, "phone").await;
+        assert_eq!(
+            config_on_disk(&tmp).gateway.paired_token_users.len(),
+            1,
+            "precondition: the binding is on disk"
+        );
+
+        let (status, json) = mint_with(
+            &state,
+            AdminPaircodeQuery {
+                rotate: Some("phone".into()),
+                ..AdminPaircodeQuery::default()
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["principal_id"], "user:alice");
+        let code = json["pairing_code"].as_str().expect("replacement issued");
+        assert_eq!(
+            state.pairing.pending_pairing_code(),
+            Some((code.to_string(), alice())),
+            "the replacement must pair as the rotated device did"
+        );
+        assert!(!state.pairing.token_is_paired(&old));
+        assert!(
+            state.config.read().gateway.paired_token_users.is_empty(),
+            "the old binding is gone from the persisted state"
+        );
+        assert!(
+            config_on_disk(&tmp).gateway.paired_token_users.is_empty(),
+            "the revocation is durable: a restart must not bring the old token back"
+        );
+    }
+
+    /// A device row whose token is already gone (a stale registry row) says
+    /// nothing about who the device paired as, so rotation revokes the row
+    /// and issues no code rather than guess an unbound one.
+    #[tokio::test]
+    async fn rotating_a_device_whose_token_is_gone_issues_no_code() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = roster_paircode_state(&tmp);
+        let old = pair_bound_device(&state, "phone").await;
+        assert!(state.pairing.revoke_token(&old));
+
+        let (status, json) = mint_with(
+            &state,
+            AdminPaircodeQuery {
+                rotate: Some("phone".into()),
+                ..AdminPaircodeQuery::default()
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(json["pairing_code"].is_null(), "{json}");
+        assert_eq!(state.pairing.pending_pairing_code(), None);
+        let message = json["message"].as_str().unwrap();
+        assert!(
+            message.contains("already revoked") && !message.contains("Revoked the bearer token"),
+            "the reply must not claim a revocation that did not happen: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rotating_a_device_of_a_removed_user_issues_no_code() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = roster_paircode_state(&tmp);
+        let old = pair_bound_device(&state, "phone").await;
+        state.publish_test_config(|config| config.users.clear());
+
+        let (status, json) = mint_with(
+            &state,
+            AdminPaircodeQuery {
+                rotate: Some("phone".into()),
+                ..AdminPaircodeQuery::default()
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(
+            json["pairing_code"].is_null(),
+            "no unbound replacement may be handed out: {json}"
+        );
+        assert!(!state.pairing.token_is_paired(&old), "the revoke stands");
+        assert_eq!(state.pairing.pending_pairing_code(), None);
+    }
+
+    #[tokio::test]
+    async fn roster_device_rotation_waits_for_writer_and_survives_restart() {
+        for dashboard in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let state = roster_paircode_state(&tmp);
+            let operator = pair_device(&state, "laptop").await;
+            let old = pair_bound_device(&state, "phone").await;
+            let old_hash = PairingGuard::token_hash(&old);
+            let router = Router::new()
+                .route("/admin/paircode/new", post(handle_admin_paircode_new))
+                .route(
+                    "/api/devices/{id}/token/rotate",
+                    post(api_pairing::rotate_token),
+                )
+                .with_state(state.clone());
+            let path = if dashboard {
+                "/api/devices/phone/token/rotate"
+            } else {
+                "/admin/paircode/new?rotate=phone"
+            };
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            *request.headers_mut() = if dashboard {
+                bearer(&operator)
+            } else {
+                admin_headers(&state)
+            };
+            request.extensions_mut().insert(test_connect_info());
+
+            let writer = state.begin_config_commit().await.unwrap();
+            let mut response = Box::pin(router.oneshot(request));
+            assert!(futures_util::poll!(&mut response).is_pending());
+            assert_eq!(state.pairing.subject_for_token(&old), Some(alice()));
+            assert!(
+                state
+                    .device_registry
+                    .as_ref()
+                    .unwrap()
+                    .list()
+                    .unwrap()
+                    .iter()
+                    .any(|device| device.id == "phone")
+            );
+            assert_eq!(
+                config_on_disk(&tmp)
+                    .gateway
+                    .paired_token_users
+                    .get(&old_hash),
+                Some(&"alice".to_string())
+            );
+            drop(writer);
+
+            let (status, body) = json_of(response.await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            assert_eq!(body["principal_id"], "user:alice", "{path}: {body}");
+            let code = body["pairing_code"].as_str().unwrap();
+            let (status, paired) = pair_with(&state, code).await;
+            assert_eq!(status, StatusCode::OK, "{paired}");
+            let token = paired["token"].as_str().unwrap();
+            let mut saved = config_on_disk(&tmp);
+            // Match load_or_init: shared-operator hashes are secret fields,
+            // while roster-bound hashes are stored in the separate plain map.
+            let secrets =
+                zeroclaw_config::secrets::SecretStore::new(tmp.path(), saved.secrets.encrypt);
+            saved.decrypt_secrets(&secrets).unwrap();
+            let restarted = PairingGuard::from_gateway_config(&saved.gateway);
+            assert_eq!(restarted.subject_for_token(token), Some(alice()));
+            assert!(!restarted.is_authenticated(token));
+            assert!(!restarted.token_is_paired(&old));
+            assert!(restarted.is_authenticated(&operator));
+            assert!(
+                !saved
+                    .gateway
+                    .paired_tokens
+                    .contains(&PairingGuard::token_hash(token))
+            );
+            assert!(!saved.gateway.paired_token_users.contains_key(&old_hash));
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_rotation_keeps_the_binding_too() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = roster_paircode_state(&tmp);
+        let operator = pair_device(&state, "laptop").await;
+        let old = pair_bound_device(&state, "phone").await;
+
+        let (status, json) = json_of(
+            api_pairing::rotate_token(
+                State(state.clone()),
+                None,
+                bearer(&operator),
+                axum::extract::Path("phone".to_string()),
+            )
+            .await
+            .into_response(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["principal_id"], "user:alice");
+        let code = json["pairing_code"].as_str().expect("replacement issued");
+        assert_eq!(
+            state.pairing.pending_pairing_code(),
+            Some((code.to_string(), alice()))
+        );
+        assert!(!state.pairing.token_is_paired(&old));
+    }
+
+    /// When a code is already pending, dashboard rotation may point the
+    /// operator at it only if it pairs as the rotated device did. An unbound
+    /// pending code would re-pair a roster user's device as the operator.
+    #[tokio::test]
+    async fn dashboard_rotation_never_steers_a_device_to_a_differently_bound_pending_code() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = roster_paircode_state(&tmp);
+        let operator = pair_device(&state, "laptop").await;
+        let old = pair_bound_device(&state, "phone").await;
+        let unbound = state
+            .pairing
+            .generate_new_pairing_code(live_pairing_code_policy(&state))
+            .expect("pairing enabled");
+
+        let (status, json) = json_of(
+            api_pairing::rotate_token(
+                State(state.clone()),
+                None,
+                bearer(&operator),
+                axum::extract::Path("phone".to_string()),
+            )
+            .await
+            .into_response(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(json["pairing_code"].is_null());
+        assert_eq!(json["principal_id"], "user:alice");
+        assert_eq!(json["pending_principal_id"], "shared-operator");
+        let message = json["message"].as_str().unwrap();
+        assert!(
+            !message.contains("use it"),
+            "an unbound pending code must not be offered for a bound device: {message}"
+        );
+        assert!(
+            message.contains("zeroclaw gateway get-paircode --new --user alice"),
+            "the reply names the remedy that works, since calling again finds no device: {message}"
+        );
+        assert_eq!(
+            state.pairing.pending_pairing_code(),
+            Some((unbound, PairedTokenSubject::SharedOperator)),
+            "the pending code is left as it was"
+        );
+        assert!(!state.pairing.token_is_paired(&old), "the revoke stands");
+
+        // A pending code that pairs as the same user is fine to reuse.
+        let second = pair_bound_device(&state, "tablet").await;
+        let bound_pending = state
+            .pairing
+            .generate_new_pairing_code_as(live_pairing_code_policy(&state), alice())
+            .expect("pairing enabled");
+        let (_, json) = json_of(
+            api_pairing::rotate_token(
+                State(state.clone()),
+                None,
+                bearer(&operator),
+                axum::extract::Path("tablet".to_string()),
+            )
+            .await
+            .into_response(),
+        )
+        .await;
+        assert!(
+            json["message"].as_str().unwrap().contains("use it"),
+            "{json}"
+        );
+        assert_eq!(
+            state.pairing.pending_pairing_code(),
+            Some((bound_pending, alice()))
+        );
+        assert!(!state.pairing.token_is_paired(&second));
     }
 
     /// Headers carrying this test gateway's admin secret, minted the way a
@@ -8142,6 +9405,7 @@ path = "{trigger_path}"
         let body = health_body(&get("/health").await);
         assert_eq!(body["status"], "ok");
         assert_eq!(body["require_pairing"], false);
+        assert!(body.get("chat_transport").is_none());
         assert_eq!(
             body["runtime"]["components"][component]["status"], "starting",
             "{body}"
@@ -8189,6 +9453,7 @@ path = "{trigger_path}"
         assert!(tools.starts_with("HTTP/1.1 200"), "{tools}");
         let body = health_body(&get("/health").await);
         assert_eq!(body["status"], "ok");
+        assert_eq!(body["chat_transport"], "legacy");
         assert_eq!(
             body["runtime"]["components"][component]["status"], "starting",
             "{body}"
@@ -10210,6 +11475,10 @@ path = "{trigger_path}"
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -10298,6 +11567,10 @@ path = "{trigger_path}"
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -11049,6 +12322,10 @@ path = "{trigger_path}"
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -11716,6 +12993,13 @@ data: [DONE]\n\n";
         assert!(stats.cost_usd > 0.0);
     }
 
+    /// Set `[cost.enforcement] mode` on the tracker the gateway turn reads.
+    fn set_cost_enforcement_mode(tracker: &CostTracker, mode: &str) {
+        let mut cost = tracker.config();
+        cost.enforcement.mode = mode.to_string();
+        tracker.update_config(cost);
+    }
+
     #[tokio::test]
     async fn webhook_sse_production_agent_tools_admit_against_the_gateway_lifecycle() {
         // The streamed constructor must hand its tools the gateway's lifecycle
@@ -11913,6 +13197,41 @@ data: [DONE]\n\n";
             !text.contains("event: done"),
             "budget rejection must not emit done: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn webhook_sse_production_warn_mode_past_the_budget_reaches_provider() {
+        let fixture = spawn_chat_completion_fixture(PRODUCTION_FIXTURE_STREAM).await;
+        let tmp = tempfile::tempdir().expect("production gateway temp dir");
+        let (state, tracker) = production_sse_state(&tmp, &fixture.base_url(), 0.01, false);
+        set_cost_enforcement_mode(&tracker, "warn");
+        tracker
+            .record_usage_with_agent(
+                zeroclaw_config::cost::types::TokenUsage::new(
+                    "fixture-model",
+                    1_000_000,
+                    0,
+                    0,
+                    2.0,
+                    4.0,
+                    0.0,
+                ),
+                Some("web"),
+            )
+            .expect("seed exhausted budget record");
+
+        let text = collect_production_sse(&state, "warned stream", "production-warn").await;
+
+        assert_eq!(
+            fixture.requests.load(Ordering::SeqCst),
+            1,
+            "warn mode must let the turn reach the provider: {text}"
+        );
+        assert!(
+            !text.contains("Budget exceeded"),
+            "warn mode must not refuse: {text}"
+        );
+        assert!(text.contains("event: done"), "the turn must finish: {text}");
     }
 
     #[tokio::test]
@@ -13548,6 +14867,10 @@ data: [DONE]\n\n";
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -14382,6 +15705,20 @@ data: [DONE]\n\n";
     }
 
     #[tokio::test]
+    async fn webhook_requires_shared_operator_when_pairing_is_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = roster_paircode_state(&tmp);
+        let bound = pair_bound_device(&state, "reader-device").await;
+        let operator = pair_device(&state, "operator-device").await;
+        let peer = test_connect_info().0;
+
+        let denied = authorize_webhook_request(&state, peer, &bearer(&bound)).unwrap_err();
+        assert_eq!(denied.0, StatusCode::UNAUTHORIZED);
+        let accepted = authorize_webhook_request(&state, peer, &bearer(&operator)).unwrap();
+        assert!(accepted.pairing_verified);
+    }
+
+    #[tokio::test]
     async fn shared_overflow_preserves_verified_webhook_access() {
         let tmp = tempfile::tempdir().unwrap();
         let mut state = admin_paircode_state(&tmp, false, false);
@@ -14503,6 +15840,10 @@ data: [DONE]\n\n";
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -14627,6 +15968,10 @@ data: [DONE]\n\n";
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -14730,6 +16075,10 @@ data: [DONE]\n\n";
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -14940,6 +16289,10 @@ data: [DONE]\n\n";
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -15030,6 +16383,10 @@ data: [DONE]\n\n";
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -15125,6 +16482,10 @@ data: [DONE]\n\n";
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -15225,6 +16586,10 @@ data: [DONE]\n\n";
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -15321,6 +16686,10 @@ data: [DONE]\n\n";
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             nextcloud_talk: HashMap::from([(alias.to_string(), channel)]),
             nextcloud_talk_webhook_secret: HashMap::from([(alias.to_string(), Arc::from(secret))]),
             #[cfg(feature = "channel-email")]
@@ -15423,6 +16792,10 @@ data: [DONE]\n\n";
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             nextcloud_talk: HashMap::from([(alias.to_string(), channel)]),
             nextcloud_talk_webhook_secret: HashMap::new(),
             #[cfg(feature = "channel-email")]
@@ -15566,6 +16939,10 @@ data: [DONE]\n\n";
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             nextcloud_talk: HashMap::from([("default".to_string(), channel)]),
             // A resolved secret, not an empty map. Inbound verification is now
             // mandatory and fail-closed, so an unsigned request is rejected with
@@ -16609,6 +17986,10 @@ backend = "markdown"
             linq,
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets,
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -16696,6 +18077,10 @@ backend = "markdown"
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -17436,6 +18821,634 @@ backend = "markdown"
         );
     }
 
+    // ── Sendblue webhook ───────────────────────────────────────────
+
+    /// Helper: build a minimal Sendblue webhook payload. Sendblue posts the
+    /// message object itself rather than a typed event envelope.
+    #[cfg(feature = "channel-sendblue")]
+    fn sendblue_webhook_body(sender: &str, text: &str) -> String {
+        serde_json::json!({
+            "message_handle": "msg-123",
+            "from_number": sender,
+            "to_number": "+15550000000",
+            "sendblue_number": "+15550000000",
+            "content": text,
+            "is_outbound": false,
+            "status": "RECEIVED",
+            "date_sent": "2026-09-10T18:00:00.000Z",
+        })
+        .to_string()
+    }
+
+    /// Helper: build an `AppState` with one Sendblue channel registered under
+    /// the given alias, with an allow-any peer resolver and an optional shared
+    /// secret.
+    #[cfg(feature = "channel-sendblue")]
+    fn sendblue_test_state(alias: &str, signing_secret: Option<&str>) -> AppState {
+        sendblue_test_state_with_config(alias, signing_secret, Config::default())
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    fn sendblue_test_state_with_config(
+        alias: &str,
+        signing_secret: Option<&str>,
+        config: Config,
+    ) -> AppState {
+        sendblue_test_state_with_lines(
+            &[(alias, "+15550000000")],
+            signing_secret,
+            config,
+            Arc::new(MockModelProvider::default()),
+        )
+    }
+
+    /// Helper: one Sendblue channel per `(alias, line)`, all sharing
+    /// `signing_secret`, the way aliases on one Sendblue account share the
+    /// account-wide webhook traffic.
+    #[cfg(feature = "channel-sendblue")]
+    fn sendblue_test_state_with_lines(
+        lines: &[(&str, &str)],
+        signing_secret: Option<&str>,
+        config: Config,
+        model_provider: Arc<dyn ModelProvider>,
+    ) -> AppState {
+        let memory: Arc<dyn Memory> = Arc::new(MockMemory);
+
+        let mut sendblue = HashMap::new();
+        let mut sendblue_signing_secrets: HashMap<String, Arc<str>> = HashMap::new();
+        for (alias, line) in lines {
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
+                Arc::new(|| vec!["*".to_string()]);
+            let channel = Arc::new(SendblueChannel::new(
+                "test-key-id".into(),
+                "test-secret-key".into(),
+                (*line).to_string(),
+                *alias,
+                peer_resolver,
+            ));
+            sendblue.insert((*alias).to_string(), channel);
+            if let Some(secret) = signing_secret {
+                sendblue_signing_secrets.insert((*alias).to_string(), Arc::from(secret));
+            }
+        }
+
+        let state_authority = zeroclaw_runtime::LiveConfigAuthority::new(config);
+        AppState {
+            config: state_authority.live_handle(),
+            config_authority: state_authority.clone(),
+            agent_lifecycle: state_authority.agent_lifecycle(),
+            model_provider,
+            model: "test-model".into(),
+            temperature: None,
+            mem: memory,
+            memory_strategy: Arc::new(DefaultMemoryStrategy::with_config(
+                Arc::new(MockMemory),
+                zeroclaw_config::schema::MemoryConfig::default(),
+                std::path::PathBuf::new(),
+            )),
+            auto_save: false,
+            pairing: Arc::new(PairingGuard::new(false, &[], PairingCodePolicy::default())),
+            trust_forwarded_headers: false,
+            rate_limiter: Arc::new(GatewayRateLimiter::new(100, 100, 100)),
+            auth_limiter: Arc::new(auth_rate_limit::AuthRateLimiter::new()),
+            idempotency_store: Arc::new(IdempotencyStore::new(Duration::from_secs(300), 1000)),
+            #[cfg(feature = "channel-whatsapp-cloud")]
+            whatsapp: HashMap::new(),
+            #[cfg(feature = "channel-whatsapp-cloud")]
+            whatsapp_app_secret: HashMap::new(),
+            #[cfg(feature = "channel-linq")]
+            linq: HashMap::new(),
+            #[cfg(feature = "channel-linq")]
+            linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue,
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets,
+            #[cfg(feature = "channel-nextcloud")]
+            nextcloud_talk: HashMap::new(),
+            #[cfg(feature = "channel-nextcloud")]
+            nextcloud_talk_webhook_secret: HashMap::new(),
+            #[cfg(feature = "channel-email")]
+            gmail_push: None,
+            observer: Arc::new(zeroclaw_runtime::observability::NoopObserver),
+            tools_registry: Arc::new(Vec::new()),
+            tools_registry_by_agent: Arc::new(std::collections::HashMap::new()),
+            cost_tracker: None,
+            event_tx: tokio::sync::broadcast::channel(16).0,
+            event_buffer: Arc::new(sse::EventBuffer::new(16)),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            reload_tx: None,
+            node_registry: Arc::new(nodes::NodeRegistry::new(16)),
+            mdns_peer_registry: nodes::mdns::MdnsPeerRegistry::default(),
+            path_prefix: String::new(),
+            web_dist_dir: None,
+            session_backend: None,
+            session_queue: std::sync::Arc::new(crate::session_queue::SessionActorQueue::new(
+                8, 30, 600,
+            )),
+            device_registry: None,
+            canvas_store: CanvasStore::new(),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(GatewayCancellationRegistry::default())),
+            pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            tui_registry: None,
+            sop_engine: None,
+            sop_audit: None,
+            sop_driver_handles: None,
+            #[cfg(feature = "webauthn")]
+            webauthn: None,
+        }
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    fn sendblue_secret_headers(secret: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("sb-signing-secret", secret.parse().unwrap());
+        headers
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[tokio::test]
+    async fn sendblue_webhook_returns_not_found_for_unknown_alias() {
+        let state = sendblue_test_state("production", Some("shared"));
+
+        let response = Box::pin(handle_sendblue_webhook_alias(
+            State(state),
+            Path("staging".to_string()),
+            sendblue_secret_headers("shared"),
+            Bytes::from(sendblue_webhook_body("+15551234567", "hello")),
+        ))
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[tokio::test]
+    async fn sendblue_webhook_rejects_when_no_shared_secret_is_configured() {
+        // Both the signature and the echo need the secret, so an unset one
+        // leaves nothing to authenticate with. Fail closed.
+        let state = sendblue_test_state("main", None);
+
+        let response = Box::pin(handle_sendblue_webhook_alias(
+            State(state),
+            Path("main".to_string()),
+            sendblue_secret_headers("anything"),
+            Bytes::from(sendblue_webhook_body("+15551234567", "hello")),
+        ))
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[tokio::test]
+    async fn sendblue_webhook_rejects_a_wrong_shared_secret() {
+        let state = sendblue_test_state("main", Some("correct-secret"));
+
+        let response = Box::pin(handle_sendblue_webhook_alias(
+            State(state),
+            Path("main".to_string()),
+            sendblue_secret_headers("wrong-secret"),
+            Bytes::from(sendblue_webhook_body("+15551234567", "hello")),
+        ))
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[tokio::test]
+    async fn sendblue_webhook_rejects_a_missing_secret_header() {
+        let state = sendblue_test_state("main", Some("correct-secret"));
+
+        let response = Box::pin(handle_sendblue_webhook_alias(
+            State(state),
+            Path("main".to_string()),
+            HeaderMap::new(),
+            Bytes::from(sendblue_webhook_body("+15551234567", "hello")),
+        ))
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[tokio::test]
+    async fn sendblue_webhook_accepts_a_valid_shared_secret() {
+        let state = sendblue_test_state("main", Some("correct-secret"));
+
+        let response = Box::pin(handle_sendblue_webhook_alias(
+            State(state),
+            Path("main".to_string()),
+            sendblue_secret_headers("correct-secret"),
+            Bytes::from(sendblue_webhook_body("+15551234567", "hello")),
+        ))
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[tokio::test]
+    async fn sendblue_webhook_acknowledges_an_outbound_receipt_without_dispatch() {
+        // Sendblue posts delivery receipts for the bot's own sends on the same
+        // webhook; they must be acknowledged, not answered.
+        let state = sendblue_test_state("main", Some("correct-secret"));
+
+        let mut payload: serde_json::Value =
+            serde_json::from_str(&sendblue_webhook_body("+15551234567", "hello")).unwrap();
+        payload["is_outbound"] = serde_json::json!(true);
+
+        let response = Box::pin(handle_sendblue_webhook_alias(
+            State(state),
+            Path("main".to_string()),
+            sendblue_secret_headers("correct-secret"),
+            Bytes::from(payload.to_string()),
+        ))
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[tokio::test]
+    async fn sendblue_webhook_accepts_an_hmac_signed_delivery() {
+        // Proves the ingress layer hands the verifier the raw, unparsed body:
+        // the signature is computed over those exact bytes, so any re-encoding
+        // between receipt and verification would break it.
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        let state = sendblue_test_state("main", Some("correct-secret"));
+        let body = sendblue_webhook_body("+15551234567", "hello");
+        let timestamp = chrono::Utc::now().timestamp();
+
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"correct-secret").unwrap();
+        mac.update(timestamp.to_string().as_bytes());
+        mac.update(b".");
+        mac.update(body.as_bytes());
+        let signature = format!(
+            "t={timestamp},v1={}",
+            hex::encode(mac.finalize().into_bytes())
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-sendblue-signature", signature.parse().unwrap());
+
+        let response = Box::pin(handle_sendblue_webhook_alias(
+            State(state),
+            Path("main".to_string()),
+            headers,
+            Bytes::from(body),
+        ))
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[tokio::test]
+    async fn sendblue_webhook_rejects_a_signature_over_a_different_body() {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        let state = sendblue_test_state("main", Some("correct-secret"));
+        let timestamp = chrono::Utc::now().timestamp();
+
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"correct-secret").unwrap();
+        mac.update(timestamp.to_string().as_bytes());
+        mac.update(b".");
+        mac.update(sendblue_webhook_body("+15551234567", "hello").as_bytes());
+        let signature = format!(
+            "t={timestamp},v1={}",
+            hex::encode(mac.finalize().into_bytes())
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-sendblue-signature", signature.parse().unwrap());
+
+        let response = Box::pin(handle_sendblue_webhook_alias(
+            State(state),
+            Path("main".to_string()),
+            headers,
+            Bytes::from(sendblue_webhook_body("+15551234567", "tampered")),
+        ))
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[tokio::test]
+    async fn sendblue_restricted_webhook_defers_without_listener() {
+        let alias = "restricted-no-listener";
+        let mut config = Config::default();
+        config.channels.sendblue.insert(
+            alias.to_owned(),
+            serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "excluded_tools": ["shell"],
+            }))
+            .unwrap(),
+        );
+        let state = sendblue_test_state_with_config(alias, Some("correct-secret"), config);
+        let body = sendblue_webhook_body("+15551234567", "hello");
+
+        // A retry must not be acknowledged as an already handled duplicate.
+        for _ in 0..2 {
+            let response = Box::pin(handle_sendblue_webhook_alias(
+                State(state.clone()),
+                Path(alias.to_owned()),
+                sendblue_secret_headers("correct-secret"),
+                Bytes::from(body.clone()),
+            ))
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[tokio::test]
+    async fn sendblue_webhook_does_not_dispatch_a_redelivery_twice() {
+        // Sendblue re-delivers anything it did not get a 2xx for.
+        let state = sendblue_test_state("main", Some("correct-secret"));
+        let body = sendblue_webhook_body("+15551234567", "hello");
+
+        for _ in 0..2 {
+            let response = Box::pin(handle_sendblue_webhook_alias(
+                State(state.clone()),
+                Path("main".to_string()),
+                sendblue_secret_headers("correct-secret"),
+                Bytes::from(body.clone()),
+            ))
+            .await
+            .into_response();
+
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "a retry must still be acknowledged so Sendblue stops retrying"
+            );
+        }
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[tokio::test]
+    async fn sendblue_webhook_rejects_an_invalid_json_body() {
+        let state = sendblue_test_state("main", Some("correct-secret"));
+
+        let response = Box::pin(handle_sendblue_webhook_alias(
+            State(state),
+            Path("main".to_string()),
+            sendblue_secret_headers("correct-secret"),
+            Bytes::from_static(b"not json"),
+        ))
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[derive(Default)]
+    struct SlowModelProvider {
+        calls: AtomicUsize,
+        completed: AtomicUsize,
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[async_trait]
+    impl ModelProvider for SlowModelProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            self.completed.fetch_add(1, Ordering::SeqCst);
+            Ok("ok".into())
+        }
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    impl ::zeroclaw_api::attribution::Attributable for SlowModelProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "SlowModelProvider"
+        }
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[tokio::test]
+    async fn sendblue_webhook_turn_outlives_the_request_deadline_and_replies_once() {
+        // A turn slower than the request deadline must neither be cancelled
+        // with the request nor be re-run when Sendblue retries the delivery.
+        let provider = Arc::new(SlowModelProvider::default());
+        let state = sendblue_test_state_with_lines(
+            &[("deadline", "+15550000000")],
+            Some("correct-secret"),
+            Config::default(),
+            provider.clone(),
+        );
+        let mut payload: serde_json::Value =
+            serde_json::from_str(&sendblue_webhook_body("+15551234567", "slow turn")).unwrap();
+        payload["message_handle"] = serde_json::json!("deadline-handle");
+        let body = payload.to_string();
+        let post = || {
+            Box::pin(handle_sendblue_webhook_alias(
+                State(state.clone()),
+                Path("deadline".to_string()),
+                sendblue_secret_headers("correct-secret"),
+                Bytes::from(body.clone()),
+            ))
+        };
+
+        let first = tokio::time::timeout(Duration::from_millis(200), post())
+            .await
+            .expect("the delivery is acknowledged well inside the request deadline")
+            .into_response();
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let retry = post().await.into_response();
+        assert_eq!(retry.status(), StatusCode::OK);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while provider.completed.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the accepted turn runs to completion after the response");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            provider.calls.load(Ordering::SeqCst),
+            1,
+            "the retry of an admitted message must not start a second turn"
+        );
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[tokio::test]
+    async fn sendblue_webhook_defers_when_the_channel_queue_is_full_then_admits_the_retry() {
+        let alias = "queue-full";
+        let state = sendblue_test_state_with_lines(
+            &[(alias, "+15550000000")],
+            Some("correct-secret"),
+            Config::default(),
+            Arc::new(MockModelProvider::default()),
+        );
+        let listener_channel = Arc::new(SendblueChannel::new(
+            "test-key-id".into(),
+            "test-secret-key".into(),
+            "+15550000000".into(),
+            alias,
+            Arc::new(|| vec!["*".to_string()]),
+        ));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let filler_tx = tx.clone();
+        let listener = zeroclaw_spawn::spawn!(async move { listener_channel.listen(tx).await });
+
+        let mut filler: serde_json::Value =
+            serde_json::from_str(&sendblue_webhook_body("+15551234567", "filler")).unwrap();
+        filler["message_handle"] = serde_json::json!("filler-handle");
+        let filler = state.sendblue[alias]
+            .parse_webhook_payload(&filler)
+            .remove(0);
+        filler_tx.send(filler).await.unwrap();
+
+        let mut payload: serde_json::Value =
+            serde_json::from_str(&sendblue_webhook_body("+15551234567", "queued")).unwrap();
+        payload["message_handle"] = serde_json::json!("queued-handle");
+        let body = payload.to_string();
+        let post = || {
+            Box::pin(handle_sendblue_webhook_alias(
+                State(state.clone()),
+                Path(alias.to_string()),
+                sendblue_secret_headers("correct-secret"),
+                Bytes::from(body.clone()),
+            ))
+        };
+
+        let mut deferred = post().await.into_response();
+        for _ in 0..100 {
+            if deferred.status() == StatusCode::SERVICE_UNAVAILABLE {
+                break;
+            }
+            // The listener may not have registered its forwarder yet, in which
+            // case the gateway dispatches the message itself.
+            assert_eq!(deferred.status(), StatusCode::OK);
+            state.sendblue[alias].release(&["queued-handle".to_string()]);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            deferred = post().await.into_response();
+        }
+        assert_eq!(
+            deferred.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a full queue asks Sendblue to retry instead of waiting out the deadline"
+        );
+
+        assert_eq!(rx.recv().await.unwrap().content, "filler");
+        let admitted = post().await.into_response();
+        assert_eq!(
+            admitted.status(),
+            StatusCode::OK,
+            "the deferred handle was released, so the retry is admitted"
+        );
+        assert_eq!(rx.recv().await.unwrap().content, "queued");
+
+        listener.abort();
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[tokio::test]
+    async fn sendblue_webhook_does_not_dispatch_another_lines_message() {
+        let _capture_guard = lock_gateway_chat_dispatch_capture_for_test().await;
+        clear_gateway_chat_dispatch_captures_for_test();
+
+        // Sendblue webhooks are account wide, so alias B's route also receives
+        // line A's traffic.
+        let state = sendblue_test_state_with_lines(
+            &[("line-a", "+15550000000"), ("line-b", "+15550002222")],
+            Some("correct-secret"),
+            Config::default(),
+            Arc::new(MockModelProvider::default()),
+        );
+        let message = "addressed to line a only";
+
+        let response = Box::pin(handle_sendblue_webhook_alias(
+            State(state),
+            Path("line-b".to_string()),
+            sendblue_secret_headers("correct-secret"),
+            Bytes::from(sendblue_webhook_body("+15551234567", message)),
+        ))
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            gateway_chat_dispatch_captures_for_test()
+                .iter()
+                .all(|capture| capture.message != message),
+            "alias B must not answer a message to line A"
+        );
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[tokio::test]
+    async fn sendblue_bare_webhook_path_is_refused_with_several_aliases() {
+        let state = sendblue_test_state_with_lines(
+            &[("line-a", "+15550000000"), ("line-b", "+15550002222")],
+            Some("correct-secret"),
+            Config::default(),
+            Arc::new(MockModelProvider::default()),
+        );
+
+        let response = Box::pin(handle_sendblue_webhook(
+            State(state),
+            sendblue_secret_headers("correct-secret"),
+            Bytes::from(sendblue_webhook_body("+15551234567", "hello")),
+        ))
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[cfg(feature = "channel-sendblue")]
+    #[tokio::test]
+    async fn sendblue_bare_webhook_path_still_serves_a_single_alias() {
+        let state = sendblue_test_state("main", Some("correct-secret"));
+
+        let response = Box::pin(handle_sendblue_webhook(
+            State(state),
+            sendblue_secret_headers("correct-secret"),
+            Bytes::from(sendblue_webhook_body("+15551234567", "hello")),
+        ))
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
     // ── Per-alias webhook routing───────────────────────────────────
 
     /// Baseline `AppState` with no channels configured, for the per-alias
@@ -17472,6 +19485,10 @@ backend = "markdown"
             linq: HashMap::new(),
             #[cfg(feature = "channel-linq")]
             linq_signing_secrets: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue: HashMap::new(),
+            #[cfg(feature = "channel-sendblue")]
+            sendblue_signing_secrets: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
             nextcloud_talk: HashMap::new(),
             #[cfg(feature = "channel-nextcloud")]
@@ -18023,6 +20040,365 @@ mod accept_error_tests {
         assert!(!is_recoverable_accept_error(&Error::from(
             ErrorKind::InvalidInput
         )));
+    }
+
+    /// One start attempt of a daemon's gateway: the task, its shutdown and
+    /// reload signals, and the addresses it reports.
+    fn start_supervised(
+        config: zeroclaw_config::schema::Config,
+        authority: zeroclaw_runtime::LiveConfigAuthority,
+    ) -> (
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+        tokio::sync::watch::Sender<bool>,
+        tokio::sync::watch::Receiver<bool>,
+        tokio::sync::mpsc::UnboundedReceiver<std::net::SocketAddr>,
+    ) {
+        use zeroclaw_runtime::daemon::{GatewayReadinessReporter, GatewayReloadControls};
+
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let (reload, reloaded) = tokio::sync::watch::channel(false);
+        let controls = GatewayReloadControls::standalone(shutdown.clone(), reload);
+        let (ready_tx, ready_rx) = tokio::sync::mpsc::unbounded_channel();
+        let readiness = GatewayReadinessReporter::new(move |addr| {
+            let _ = ready_tx.send(addr);
+        });
+        let supervision = crate::GatewaySupervision::new(
+            Some(readiness),
+            std::sync::Arc::new(zeroclaw_api::webhook::PluginWebhookRegistry::new()),
+            authority,
+            None,
+        );
+        assert!(supervision.port_pinned);
+        let server = zeroclaw_spawn::spawn!(async move {
+            crate::run_gateway_with_plugin_webhooks(
+                "127.0.0.1",
+                config.gateway.port,
+                config,
+                None,
+                Some(controls),
+                None,
+                None,
+                None,
+                None,
+                None,
+                supervision.with_pinned_port(false),
+            )
+            .await
+        });
+        (server, shutdown, reloaded, ready_rx)
+    }
+
+    #[tokio::test]
+    async fn gateway_port_handoff_keeps_the_live_gateway_on_bind_failure() {
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+
+        let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let original = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old = original.local_addr().unwrap();
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = occupied.local_addr().unwrap();
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        config.gateway.host = old.ip().to_string();
+        config.gateway.port = old.port();
+        config.gateway.require_pairing = false;
+        #[cfg(feature = "a2a")]
+        {
+            config.a2a.server.enabled = true;
+        }
+        let authority = zeroclaw_runtime::LiveConfigAuthority::new_owned(config.clone()).unwrap();
+        let live = authority.live_handle();
+        let before = live.revision();
+        let queue_only = authority.clone();
+        drop(original);
+        let (server, shutdown, reloaded, mut ready_rx) = start_supervised(config, authority);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(15), ready_rx.recv())
+                .await
+                .unwrap(),
+            Some(old)
+        );
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let edit = || {
+            client
+                .put(format!("http://{old}/api/config/prop"))
+                .json(&serde_json::json!({"path": "gateway.port", "value": destination.port()}))
+                .send()
+        };
+        assert!(
+            client
+                .get(format!("http://{old}/health"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        let blocked = edit().await.unwrap();
+        assert!(
+            !blocked.status().is_success(),
+            "occupied port must fail before persistence"
+        );
+        // HTTP clients read the same words as RPC clients.
+        let refusal: serde_json::Value = blocked.json().await.unwrap();
+        assert_eq!(
+            refusal["message"],
+            zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+                "gateway-port-unavailable",
+                &[("port", &destination.port().to_string())],
+            )
+        );
+        assert_eq!(before, live.revision());
+        assert!(!tmp.path().join("config.toml").exists());
+        assert!(
+            client
+                .get(format!("http://{old}/health"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        // One keep-alive connection serves requests before, across and after
+        // both moves. The first response proves it left the listen backlog.
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        async fn read_head(held: &mut tokio::io::BufReader<tokio::net::TcpStream>) -> String {
+            let mut head = String::new();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !head.ends_with("\r\n\r\n") {
+                    assert!(held.read_line(&mut head).await.unwrap() > 0);
+                }
+            })
+            .await
+            .unwrap();
+            head
+        }
+        let mut held =
+            tokio::io::BufReader::new(tokio::net::TcpStream::connect(old).await.unwrap());
+        held.get_mut()
+            .write_all(b"HEAD /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(read_head(&mut held).await.starts_with("HTTP/1.1 200"));
+        held.get_mut()
+            .write_all(b"HEAD /health HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .unwrap();
+        drop(occupied);
+        let moved = edit().await.unwrap();
+        assert!(
+            moved.status().is_success(),
+            "{}",
+            moved.text().await.unwrap()
+        );
+        assert_eq!(live.read().gateway.port, destination.port());
+        assert!(before.same_epoch(&live.revision()));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), ready_rx.recv())
+                .await
+                .unwrap(),
+            Some(destination)
+        );
+        let status: serde_json::Value = client
+            .get(format!("http://{destination}/api/config/reload-status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["pending_reload"], false);
+        assert!(
+            status["application"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(
+                    |record| record["path"] == serde_json::json!(["gateway", "port"])
+                        && record["revision"] == status["application"]["published_revision"]
+                        && record["target"]["kind"] == "daemon"
+                        && record["outcome"] == "applied_live"
+                )
+        );
+        assert!(tokio::net::TcpStream::connect(old).await.is_err());
+        held.get_mut().write_all(b"\r\n").await.unwrap();
+        assert!(read_head(&mut held).await.starts_with("HTTP/1.1 200"));
+        let current: serde_json::Value = client
+            .get(format!("http://{destination}/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(current["gateway_port"], destination.port());
+        #[cfg(feature = "a2a")]
+        {
+            let url = format!("http://{destination}/.well-known/agents-card.json");
+            let card = client.get(&url).send().await.unwrap().text().await.unwrap();
+            assert!(card.contains(&url), "{card}");
+        }
+        let response = client
+            .get(format!("http://{destination}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let back = client
+            .put(format!("http://{destination}/api/config/prop"))
+            .json(&serde_json::json!({"path": "gateway.port", "value": old.port()}))
+            .send()
+            .await
+            .unwrap();
+        assert!(back.status().is_success(), "{}", back.text().await.unwrap());
+        assert!(tokio::net::TcpStream::connect(old).await.is_ok());
+        assert!(tokio::net::TcpStream::connect(destination).await.is_err());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), ready_rx.recv())
+                .await
+                .unwrap(),
+            Some(old)
+        );
+        held.get_mut()
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response_text = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            held.read_to_string(&mut response_text),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(response_text.starts_with("HTTP/1.1 200"));
+        assert!(!*reloaded.borrow());
+        // Simulate a prior publication with no socket activation. Reverting
+        // it over HTTP must reuse the socket, not bind over its own address.
+        {
+            let commit = queue_only.begin_config_commit().await.unwrap();
+            let mut queued = commit.current_config();
+            queued.gateway.port = 0;
+            commit
+                .publish(commit.next_revision().unwrap(), queued)
+                .unwrap();
+        }
+        assert_eq!(live.read().gateway.port, 0);
+        assert_eq!(queue_only.bound_gateway_port(), Some(old.port()));
+        let revert = client
+            .put(format!("http://{old}/api/config/prop"))
+            .json(&serde_json::json!({"path": "gateway.port", "value": old.port()}))
+            .send()
+            .await
+            .unwrap();
+        assert!(revert.status().is_success());
+        assert_eq!(live.read().gateway.port, old.port());
+        let check: serde_json::Value = client
+            .get(format!("http://{old}/api/config/reload-status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            check["application"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(
+                    |record| record["path"] == serde_json::json!(["gateway", "port"])
+                        && record["outcome"] == "applied_live"
+                        && record["revision"] == check["application"]["published_revision"]
+                )
+        );
+        assert!(!*reloaded.borrow());
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(TcpListener::bind(destination).await.is_ok());
+        assert!(TcpListener::bind(old).await.is_ok());
+    }
+
+    /// A gateway whose port was taken has no listener to move. A port saved
+    /// meanwhile reaches its next start attempt, but not over one that the
+    /// environment sets.
+    #[tokio::test]
+    async fn gateway_port_handoff_reaches_the_next_start_attempt() {
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+
+        let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
+        for set_by_env in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let saved = free.local_addr().unwrap();
+            let mut config = zeroclaw_config::schema::Config {
+                data_dir: tmp.path().join("workspace"),
+                config_path: tmp.path().join("config.toml"),
+                ..zeroclaw_config::schema::Config::default()
+            };
+            std::fs::create_dir_all(&config.data_dir).unwrap();
+            config.gateway.host = "127.0.0.1".into();
+            config.gateway.port = taken.local_addr().unwrap().port();
+            if set_by_env {
+                config.env_overridden_paths.insert("gateway.port".into());
+            }
+            let authority =
+                zeroclaw_runtime::LiveConfigAuthority::new_owned(config.clone()).unwrap();
+            let commit = authority.begin_config_commit().await.unwrap();
+            let mut edited = commit.current_config();
+            edited.gateway.port = saved.port();
+            commit
+                .publish(commit.next_revision().unwrap(), edited)
+                .unwrap();
+            drop(commit);
+
+            drop(free);
+            let (server, shutdown, _reloaded, mut ready) =
+                start_supervised(config, authority.clone());
+            // `None` once the attempt ended without an address.
+            let served = tokio::time::timeout(Duration::from_secs(15), ready.recv())
+                .await
+                .unwrap();
+            assert_eq!(served, (!set_by_env).then_some(saved));
+            assert_eq!(
+                authority.bound_gateway_port(),
+                served.map(|addr| addr.port())
+            );
+            if served.is_some() {
+                // It can move again: this edit is refused, not left for the
+                // reload, because the first port is still taken.
+                let commit = authority.begin_config_commit().await.unwrap();
+                let mut back = commit.current_config();
+                back.gateway.port = taken.local_addr().unwrap().port();
+                assert!(commit.prepare_gateway_port(&back).is_err());
+            }
+            shutdown.send_replace(true);
+            let exit = tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                exit.err()
+                    .and_then(|e| e.downcast_ref::<std::io::Error>().map(std::io::Error::kind)),
+                set_by_env.then_some(std::io::ErrorKind::AddrInUse)
+            );
+        }
     }
 
     /// The gateway points the pricing refresher at the live config handle its

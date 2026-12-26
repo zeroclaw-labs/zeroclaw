@@ -1353,6 +1353,11 @@ async fn agent_turn_with_sop_reassembly(
                 tools_registry,
                 observer,
                 silent,
+                // This wrapper serves channel/daemon turns only; the entry's
+                // declared posture never reaches here, so it stays explicit
+                // false rather than an accidental `!silent` (see
+                // `ResolvedIo::live_sop_interactive`).
+                live_sop_interactive: false,
                 approval,
                 multimodal_config,
                 config,
@@ -1374,6 +1379,10 @@ async fn agent_turn_with_sop_reassembly(
                 context_limits,
                 context_limits_resolver: None,
                 knobs: &LoopKnobs {
+                    tool_status_mode: config.map_or(
+                        zeroclaw_config::schema::ToolStatusMode::default(),
+                        |config| config.channels.tool_status_mode,
+                    ),
                     provider_attempt_allowlist,
                     ..LoopKnobs::default()
                 },
@@ -1958,6 +1967,11 @@ async fn run_inner(
         execution_admission.as_ref(),
         &overrides,
     )?;
+    let tool_status_mode = execution_capability
+        .as_ref()
+        .map_or(config.channels.tool_status_mode, |capability| {
+            capability.config_handle().read().channels.tool_status_mode
+        });
     let capabilities = match source {
         AgentCapabilitySource::Supplied(capabilities) => capabilities,
         AgentCapabilitySource::FromConfig(build) => build(&config),
@@ -2169,6 +2183,11 @@ async fn run_inner(
                 runtime: runtime.clone(),
                 caller_allowed: allowed_tools.as_deref(),
                 connect_mcp: true,
+                // Foreground operator entry: `agent::run` receives the
+                // entry-declared interactive posture (the CLI passes true;
+                // daemon, cron and channel callers pass false through the
+                // same parameter).
+                interactive,
                 connect_peripherals: true,
                 // A memory-free run drops the persistent memory tools so the model
                 // cannot read or write memory even though the registry is otherwise
@@ -2806,6 +2825,7 @@ async fn run_inner(
                                         tools_registry: &tools_registry,
                                         observer: observer.as_ref(),
                                         silent: !interactive,
+                                        live_sop_interactive: interactive,
                                         approval: approval_manager.as_ref(),
                                         multimodal_config: &config.multimodal,
                                         config: Some(&config),
@@ -2827,6 +2847,7 @@ async fn run_inner(
                                         context_limits,
                                         context_limits_resolver: None,
                                         knobs: &LoopKnobs {
+                                            tool_status_mode,
                                             provider_attempt_allowlist:
                                                 active_effort_provider_refs.clone(),
                                             ..LoopKnobs::default()
@@ -2859,6 +2880,7 @@ async fn run_inner(
                                     cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                         &config.memory,
                                         config.effective_memory_recall_limit(agent_alias),
+                                        &config.security.nat64_prefixes,
                                     ),
                                 }),
                                 ingress: IngressContext::from_parts(
@@ -3325,7 +3347,7 @@ async fn run_inner(
                     use std::io::Write;
                     while let Some(event) = delta_rx.recv().await {
                         match event {
-                            StreamDelta::Lifecycle(_) => {}
+                            StreamDelta::Lifecycle(_) | StreamDelta::NarrationBoundary => {}
                             StreamDelta::Status(text) => {
                                 if is_tty {
                                     let _ = write!(std::io::stderr(), "\x1b[2m{text}\x1b[0m");
@@ -3348,7 +3370,9 @@ async fn run_inner(
                             StreamDelta::Reasoning(_) => {}
                             tool_event @ (StreamDelta::ToolStart { .. }
                             | StreamDelta::ToolComplete { .. }) => {
-                                if let Some(text) = tool_event.legacy_status() {
+                                if let Some(text) =
+                                    tool_event.legacy_status_for_mode(tool_status_mode)
+                                {
                                     if is_tty {
                                         let _ = write!(std::io::stderr(), "\x1b[2m{text}\x1b[0m");
                                     } else {
@@ -3415,6 +3439,11 @@ async fn run_inner(
                                             tools_registry: &tools_registry,
                                             observer: observer.as_ref(),
                                             silent: true,
+                                            // One-shot turn: carries the
+                                            // same entry-declared posture as
+                                            // the session branch (false for
+                                            // unattended run() callers).
+                                            live_sop_interactive: interactive,
                                             approval: approval_manager.as_ref(),
                                             multimodal_config: &config.multimodal,
                                             config: Some(&config),
@@ -3442,6 +3471,7 @@ async fn run_inner(
                                             context_limits,
                                             context_limits_resolver: None,
                                             knobs: &LoopKnobs {
+                                                tool_status_mode,
                                                 provider_attempt_allowlist:
                                                     active_effort_provider_refs.clone(),
                                                 summary_compaction:
@@ -3482,6 +3512,7 @@ async fn run_inner(
                                         cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                             &config.memory,
                                             config.effective_memory_recall_limit(agent_alias),
+                                            &config.security.nat64_prefixes,
                                         ),
                                     }),
                                     ingress: IngressContext::from_parts(
@@ -4290,6 +4321,9 @@ async fn process_message_inner(
                 runtime: runtime.clone(),
                 caller_allowed: None,
                 connect_mcp: true,
+                // Channel ingress: unattended by definition, even when the
+                // daemon runs in a foreground terminal.
+                interactive: false,
                 connect_peripherals: true,
                 exclude_memory: false,
                 acp_delivery: false,
@@ -4761,6 +4795,7 @@ async fn process_message_inner(
                     cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                         &config.memory,
                         config.effective_memory_recall_limit(agent_alias),
+                        &config.security.nat64_prefixes,
                     ),
                 }),
                 Some(agent_alias),
@@ -5668,6 +5703,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &observer,
@@ -5715,6 +5751,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &observer,
@@ -5768,6 +5805,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &observer,
@@ -5804,6 +5842,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &observer,
@@ -5864,6 +5903,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &observer,
@@ -6869,6 +6909,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -7167,6 +7208,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -7601,6 +7643,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -7688,6 +7731,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -7804,6 +7848,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -7976,6 +8021,7 @@ mod tests {
                 sop_reassembly: None,
                 capability_binding: None,
                 exec: ResolvedAgentExecution {
+                    live_sop_interactive: false,
                     model_access: ResolvedModelAccess {
                         model_provider: &model_provider,
                         provider_name: "mock-provider",
@@ -8076,6 +8122,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -8175,6 +8222,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -8259,6 +8307,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -8346,6 +8395,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -8434,6 +8484,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "scripted",
@@ -8509,6 +8560,7 @@ mod tests {
                 sop_reassembly: None,
                 capability_binding: None,
                 exec: ResolvedAgentExecution {
+                    live_sop_interactive: false,
                     model_access: ResolvedModelAccess {
                         model_provider: &model_provider,
                         provider_name: "scripted",
@@ -8708,6 +8760,7 @@ mod tests {
                 sop_reassembly: None,
                 capability_binding: None,
                 exec: ResolvedAgentExecution {
+                    live_sop_interactive: false,
                     model_access: ResolvedModelAccess {
                         model_provider: &model_provider,
                         provider_name: "scripted",
@@ -8843,6 +8896,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -8930,6 +8984,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "scripted",
@@ -9016,6 +9071,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -9187,6 +9243,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -9358,6 +9415,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -9581,6 +9639,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -9722,6 +9781,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -9904,6 +9964,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -10022,6 +10083,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -10124,6 +10186,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -10218,6 +10281,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -10320,6 +10384,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -10425,6 +10490,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -10536,6 +10602,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -10639,6 +10706,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -10826,6 +10894,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -10972,6 +11041,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -11088,6 +11158,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -11190,6 +11261,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -11296,6 +11368,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -11404,6 +11477,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -11530,6 +11604,7 @@ mod tests {
                         sop_reassembly: None,
                         capability_binding: None,
                         exec: ResolvedAgentExecution {
+                            live_sop_interactive: false,
                             model_access: ResolvedModelAccess {
                                 model_provider: &model_provider,
                                 provider_name: "mock-provider",
@@ -11630,6 +11705,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -11737,6 +11813,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -11801,10 +11878,10 @@ mod tests {
             "malformed alias payload should not execute as a tool call"
         );
         assert!(
-            history
-                .iter()
-                .any(|msg| msg.role == "user" && msg.content.contains("[Tool call parse error]")),
-            "history should include internal parser feedback for the model"
+            history.iter().any(|msg| msg.role == "user"
+                && msg.content.contains("[Tool call not executed]")
+                && msg.content.contains("`count_tool` did not run")),
+            "history should tell the model which call was withheld and that it did not run"
         );
         let mut feedback_events = 0;
         while let Ok(event) = log_rx.try_recv() {
@@ -11820,6 +11897,134 @@ mod tests {
             "DEBUG branch must be observed, not filtered out"
         );
         zeroclaw_log::clear_broadcast_hook();
+    }
+
+    #[tokio::test]
+    async fn run_tool_call_loop_tells_the_model_a_prose_leaked_call_did_not_run() {
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let provider = ScriptedModelProvider::from_text_responses(vec![
+            // A weak model narrates the call instead of issuing it, then
+            // assumes it happened. Nothing may run, and the feedback must say so.
+            "I'll save the agreement now.\n\
+             {\"tool_calls\":[{\"name\":\"file_write\",\"arguments\":{\"path\":\"agreement.md\",\"content\":\"draft\"}}]}\n\
+             The file is ready for download.",
+            "Recovered answer.",
+        ]);
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let tools_registry =
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+                CountingTool::new("file_write", Arc::clone(&invocations)),
+            )]);
+        let mut history = vec![
+            ChatMessage::system("test-system"),
+            ChatMessage::user("draft the consultancy agreement"),
+        ];
+        let observer = NoopObserver;
+
+        let result = run_tool_call_loop(ToolLoop {
+            parent_agent_alias: None,
+            served_route_sink: None,
+            sop_reassembly: None,
+            capability_binding: None,
+            exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
+                model_access: ResolvedModelAccess {
+                    model_provider: &provider,
+                    provider_name: "mock-provider",
+                    model: "mock-model",
+                    dispatch_model: "mock-model",
+                    temperature: Some(0.0),
+                },
+                tools_registry: &tools_registry,
+                observer: &observer,
+                silent: true,
+                approval: None,
+                multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                config: None,
+                max_tool_iterations: 4,
+                hooks: None,
+                excluded_tools: &[],
+                dedup_exempt_tools: &[],
+                activated_tools: None,
+                model_switch_callback: None,
+                pacing: &zeroclaw_config::schema::PacingConfig::default(),
+                strict_tool_parsing: false,
+                parallel_tools: false,
+                max_tool_result_chars: 0,
+                keep_tool_context_turns: 2,
+                context_limits: test_context_limits(0),
+                context_limits_resolver: None,
+                receipt_generator: None,
+                knobs: &LoopKnobs::default(),
+                security: None,
+            },
+            history: &mut history,
+            // Test transcripts start fresh: no prior trim, no crumb.
+            history_has_trim_breadcrumb: &mut false,
+            injected_memory_preamble: &mut None,
+            channel_name: "matrix",
+            channel_reply_target: None,
+            cancellation_token: None,
+            on_delta: None,
+            shared_budget: None,
+            channel: None,
+            collected_receipts: None,
+            event_tx: None,
+            steering: None,
+            new_messages_out: None,
+            image_cache: None,
+            // Phase 1: stamp Internal/Trusted until per-transport
+            // stamping lands.
+            memory: None,
+            ingress: IngressContext::sub_turn(),
+            agent_alias: None,
+            turn_id: &turn_id,
+        })
+        .await
+        .expect("malformed tool protocol should retry and recover");
+
+        assert_eq!(result, "Recovered answer.");
+        assert_eq!(
+            invocations.load(Ordering::SeqCst),
+            0,
+            "the withheld call must not run"
+        );
+        let feedback = history
+            .iter()
+            .filter(|msg| msg.role == "user" && msg.content.contains("[Tool call not executed]"))
+            .map(|msg| msg.content.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            feedback.len(),
+            1,
+            "exactly one feedback message: {history:?}"
+        );
+        assert!(
+            feedback[0].contains("a call to `file_write`"),
+            "{}",
+            feedback[0]
+        );
+        assert!(
+            feedback[0].contains("`file_write` did not run"),
+            "{}",
+            feedback[0]
+        );
+        assert!(
+            feedback[0].contains("issue the call again in the supported tool-call format"),
+            "the wording must also hold for models that issue calls as text: {}",
+            feedback[0]
+        );
+        assert!(
+            feedback[0].contains("Do not tell the user the action was done"),
+            "{}",
+            feedback[0]
+        );
+        assert!(
+            !history
+                .iter()
+                .any(|msg| msg.role == "assistant" && msg.content.contains("file_write")),
+            "the withheld reply must not enter history: {history:?}"
+        );
     }
 
     #[tokio::test]
@@ -11845,6 +12050,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -11909,7 +12115,8 @@ mod tests {
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "business JSON must not trigger internal parser feedback"
         );
     }
@@ -11936,6 +12143,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12000,7 +12208,8 @@ mod tests {
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "business JSON must not trigger internal parser feedback"
         );
     }
@@ -12033,6 +12242,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12159,6 +12369,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12289,6 +12500,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12407,6 +12619,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12474,7 +12687,8 @@ mod tests {
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "toolcalls reference JSON must not trigger internal parser feedback"
         );
     }
@@ -12487,7 +12701,9 @@ mod tests {
             chat_calls: Arc::clone(&chat_calls),
         };
         let tools_registry =
-            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+                EmptySuccessTool,
+            )]);
         let mut history = vec![
             ChatMessage::system("test-system"),
             ChatMessage::user("stream an answer"),
@@ -12503,6 +12719,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -12575,6 +12792,13 @@ mod tests {
             other => panic!("expected visible Chunk event, got {other:?}"),
         }
 
+        // The provider has no native tool interface. Its prompt-based
+        // tools still require verification before the user continues.
+        let projected = super::project_cli_terminal_completion_error(error, &Default::default());
+        assert_eq!(
+            projected.to_string(),
+            crate::i18n::get_required_cli_string("turn-interrupted-verify-work")
+        );
         assert_eq!(history.len(), 3);
         assert_eq!(history[2].role, "assistant");
         assert_eq!(history[2].content, expected_content);
@@ -12603,6 +12827,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12662,7 +12887,8 @@ mod tests {
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "toolcalls reference JSON must not trigger internal parser feedback"
         );
     }
@@ -12686,6 +12912,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12745,7 +12972,8 @@ mod tests {
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "plain schema JSON must not trigger internal parser feedback"
         );
     }
@@ -12770,6 +12998,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12829,7 +13058,8 @@ mod tests {
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "business tool_calls JSON must not trigger internal parser feedback"
         );
     }
@@ -12854,6 +13084,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12913,7 +13144,8 @@ mod tests {
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "reference function_call JSON must not trigger internal parser feedback"
         );
     }
@@ -12940,6 +13172,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12999,7 +13232,8 @@ This is an example, not an invocation."#;
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "tool_call tag examples must not trigger internal parser feedback"
         );
     }
@@ -13030,6 +13264,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13102,7 +13337,8 @@ This is an example, not an invocation."#;
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "tool-call examples must not trigger internal parser feedback"
         );
     }
@@ -13132,6 +13368,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13218,6 +13455,7 @@ Done."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13307,6 +13545,7 @@ Done."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13394,6 +13633,7 @@ Done."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13482,6 +13722,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13549,7 +13790,8 @@ This is an example, not an invocation."#;
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "tool_call fenced examples must not trigger internal parser feedback"
         );
     }
@@ -13627,6 +13869,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13694,7 +13937,8 @@ This is an example, not an invocation."#;
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "split tool_call fenced examples must not trigger internal parser feedback"
         );
     }
@@ -13723,6 +13967,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13790,7 +14035,8 @@ This is an example, not an invocation."#;
         assert!(
             history
                 .iter()
-                .all(|msg| !msg.content.contains("[Tool call parse error]")),
+                .all(|msg| !msg.content.contains("[Tool call parse error]")
+                    && !msg.content.contains("[Tool call not executed]")),
             "JSON-fenced tool protocol examples must not trigger internal parser feedback"
         );
     }
@@ -13822,6 +14068,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13893,44 +14140,16 @@ This is an example, not an invocation."#;
         );
     }
 
-    #[tokio::test]
-    async fn run_tool_call_loop_sanitizes_native_tool_call_text_before_display_and_history() {
+    async fn run_native_count_tool_turn(
+        model_provider: ScriptedModelProvider,
+        knobs: LoopKnobs,
+    ) -> (String, Vec<DraftEvent>, Vec<ChatMessage>, Arc<AtomicUsize>) {
         let turn_id = uuid::Uuid::new_v4().to_string();
-        let model_provider = ScriptedModelProvider {
-            responses: Arc::new(Mutex::new(VecDeque::from(vec![
-                ChatResponse {
-                    text: Some(
-                        "<think>private chain of thought</think>Task started. Waiting 30 seconds before checking status."
-                            .into(),
-                    ),
-                    tool_calls: vec![ToolCall {
-                        id: "call_wait".into(),
-                        name: "count_tool".into(),
-                        arguments: r#"{"value":"A"}"#.into(),
-                        extra_content: None,
-                    }],
-                    usage: None,
-                    reasoning_content: Some("provider reasoning".into()),
-                },
-                ChatResponse {
-                    text: Some("Final answer".into()),
-                    tool_calls: Vec::new(),
-                    usage: None,
-                    reasoning_content: None,
-                },
-            ]))),
-            capabilities: ProviderCapabilities {
-                native_tool_calling: true,
-                ..ProviderCapabilities::default()
-            },
-        };
-
         let invocations = Arc::new(AtomicUsize::new(0));
         let tools_registry =
             crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
                 CountingTool::new("count_tool", Arc::clone(&invocations)),
             )]);
-
         let mut history = vec![
             ChatMessage::system("test-system"),
             ChatMessage::user("run tool calls"),
@@ -13944,6 +14163,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -13971,7 +14191,7 @@ This is an example, not an invocation."#;
                 context_limits: test_context_limits(0),
                 context_limits_resolver: None,
                 receipt_generator: None,
-                knobs: &LoopKnobs::default(),
+                knobs: &knobs,
                 security: None,
             },
             history: &mut history,
@@ -14003,6 +14223,41 @@ This is an example, not an invocation."#;
         while let Some(delta) = rx.recv().await {
             deltas.push(delta);
         }
+        (result, deltas, history, invocations)
+    }
+
+    #[tokio::test]
+    async fn run_tool_call_loop_sanitizes_native_tool_call_text_before_display_and_history() {
+        let model_provider = ScriptedModelProvider {
+            responses: Arc::new(Mutex::new(VecDeque::from(vec![
+                ChatResponse {
+                    text: Some(
+                        "<think>private chain of thought</think>Task started. Waiting 30 seconds before checking status."
+                            .into(),
+                    ),
+                    tool_calls: vec![ToolCall {
+                        id: "call_wait".into(),
+                        name: "count_tool".into(),
+                        arguments: r#"{"value":"A"}"#.into(),
+                        extra_content: None,
+                    }],
+                    usage: None,
+                    reasoning_content: Some("provider reasoning".into()),
+                },
+                ChatResponse {
+                    text: Some("Final answer".into()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                },
+            ]))),
+            capabilities: ProviderCapabilities {
+                native_tool_calling: true,
+                ..ProviderCapabilities::default()
+            },
+        };
+        let (result, deltas, history, invocations) =
+            run_native_count_tool_turn(model_provider, LoopKnobs::default()).await;
 
         assert!(
             deltas
@@ -14013,8 +14268,15 @@ This is an example, not an invocation."#;
         assert!(
             deltas
                 .iter()
-                .any(|delta| matches!(delta, StreamDelta::Status(t) if t.starts_with("\u{1f4ac} Got 1 tool call(s)"))),
-            "tool-call progress line should still be relayed"
+                .any(|delta| matches!(delta, StreamDelta::Status(t) if t.starts_with("\u{1f914} Thinking"))),
+            "tool-round progress line should be relayed as a thinking status"
+        );
+        assert!(
+            deltas.iter().all(|delta| match delta {
+                StreamDelta::Status(t) | StreamDelta::Text(t) => !t.contains("tool call(s)"),
+                _ => true,
+            }),
+            "tool-call counts must not be exposed to channels by default: {deltas:?}"
         );
         assert_eq!(
             result, "Final answer",
@@ -14032,7 +14294,7 @@ This is an example, not an invocation."#;
                 StreamDelta::ToolStart { .. }
                 | StreamDelta::ToolComplete { .. }
                 | StreamDelta::Lifecycle(_) => true,
-                StreamDelta::FlushBarrier(_) => true,
+                StreamDelta::NarrationBoundary | StreamDelta::FlushBarrier(_) => true,
             }),
             "draft deltas must not expose inline think tags: {deltas:?}"
         );
@@ -14060,6 +14322,136 @@ This is an example, not an invocation."#;
     }
 
     #[tokio::test]
+    async fn run_tool_call_loop_tool_round_status_respects_configured_mode() {
+        use zeroclaw_config::schema::{StreamReasoningMode, ToolStatusMode};
+
+        for mode in [
+            ToolStatusMode::Thinking,
+            ToolStatusMode::Detailed,
+            ToolStatusMode::Off,
+        ] {
+            let model_provider = ScriptedModelProvider::from_native_tool_calls(
+                vec![("call_1", "count_tool", r#"{"value":"A"}"#)],
+                "Final answer",
+            );
+            let knobs = LoopKnobs {
+                draft_reasoning: StreamReasoningMode::Off,
+                tool_status_mode: mode,
+                ..LoopKnobs::default()
+            };
+            let (result, deltas, _, _) = run_native_count_tool_turn(model_provider, knobs).await;
+            assert_eq!(
+                deltas
+                    .iter()
+                    .filter(|delta| matches!(delta, StreamDelta::NarrationBoundary))
+                    .count(),
+                1,
+                "every tool round must emit one narration boundary independent of status mode"
+            );
+            let statuses: Vec<String> = deltas
+                .into_iter()
+                .filter_map(|delta| match delta {
+                    StreamDelta::Status(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(result, "Final answer");
+
+            match mode {
+                ToolStatusMode::Thinking => {
+                    assert_eq!(
+                        statuses,
+                        vec!["\u{1f914} Thinking...\n".to_string()],
+                        "thinking mode emits only the liveness line for the tool round"
+                    );
+                }
+                ToolStatusMode::Detailed => {
+                    assert_eq!(
+                        statuses.len(),
+                        1,
+                        "detailed mode emits one tool-round status"
+                    );
+                    assert!(
+                        statuses[0].starts_with("\u{1f4ac} Got 1 tool call(s) ("),
+                        "detailed mode keeps the legacy tool-round summary: {:?}",
+                        statuses
+                    );
+                }
+                ToolStatusMode::Off => {
+                    assert!(
+                        statuses.is_empty(),
+                        "off mode must not emit the tool-round status: {:?}",
+                        statuses
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_tool_call_loop_off_mode_preserves_narration_boundary_before_tool_start() {
+        use zeroclaw_config::schema::{StreamReasoningMode, ToolStatusMode};
+
+        let model_provider = ScriptedModelProvider {
+            responses: Arc::new(Mutex::new(VecDeque::from(vec![
+                ChatResponse {
+                    text: Some("Searching the docs...".into()),
+                    tool_calls: vec![ToolCall {
+                        id: "call_1".into(),
+                        name: "count_tool".into(),
+                        arguments: r#"{"value":"A"}"#.into(),
+                        extra_content: None,
+                    }],
+                    usage: None,
+                    reasoning_content: None,
+                },
+                ChatResponse {
+                    text: Some("Final answer".into()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                },
+            ]))),
+            capabilities: ProviderCapabilities {
+                native_tool_calling: true,
+                ..ProviderCapabilities::default()
+            },
+        };
+        let knobs = LoopKnobs {
+            draft_reasoning: StreamReasoningMode::Off,
+            tool_status_mode: ToolStatusMode::Off,
+            ..LoopKnobs::default()
+        };
+        let (result, deltas, _, _) = run_native_count_tool_turn(model_provider, knobs).await;
+
+        assert_eq!(result, "Final answer");
+        assert!(
+            !deltas
+                .iter()
+                .any(|delta| matches!(delta, StreamDelta::Status(_))),
+            "off mode must not emit tool-round status text: {deltas:?}"
+        );
+        let narration = deltas
+            .iter()
+            .position(|delta| {
+                matches!(delta, StreamDelta::Text(text) if text.contains("Searching the docs..."))
+            })
+            .expect("pre-tool narration should be relayed");
+        let boundary = deltas
+            .iter()
+            .position(|delta| matches!(delta, StreamDelta::NarrationBoundary))
+            .expect("narration boundary should be emitted even when status is off");
+        let tool_start = deltas
+            .iter()
+            .position(|delta| matches!(delta, StreamDelta::ToolStart { .. }))
+            .expect("tool start should be emitted");
+        assert!(
+            narration < boundary && boundary < tool_start,
+            "narration ({narration}) must precede its boundary ({boundary}) and tool start ({tool_start}): {deltas:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn run_tool_call_loop_consumes_provider_stream_for_final_response() {
         let turn_id = uuid::Uuid::new_v4().to_string();
         let model_provider =
@@ -14079,6 +14471,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -14139,6 +14532,7 @@ This is an example, not an invocation."#;
             match delta {
                 StreamDelta::Status(_)
                 | StreamDelta::Lifecycle(_)
+                | StreamDelta::NarrationBoundary
                 | StreamDelta::FlushBarrier(_) => {}
                 StreamDelta::Text(text) => {
                     visible_deltas.push_str(&text);
@@ -14184,6 +14578,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -14244,6 +14639,7 @@ This is an example, not an invocation."#;
             match delta {
                 StreamDelta::Status(_)
                 | StreamDelta::Lifecycle(_)
+                | StreamDelta::NarrationBoundary
                 | StreamDelta::FlushBarrier(_) => {}
                 StreamDelta::Text(text) => {
                     visible_deltas.push_str(&text);
@@ -14300,6 +14696,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -14427,6 +14824,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14516,6 +14914,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14555,6 +14954,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14598,6 +14998,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14641,6 +15042,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14727,6 +15129,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14811,6 +15214,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14898,6 +15302,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14989,6 +15394,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -15074,6 +15480,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -15162,6 +15569,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -15222,6 +15630,7 @@ This is an example, not an invocation."#;
                     sop_reassembly: None,
                     capability_binding: None,
                     exec: ResolvedAgentExecution {
+                        live_sop_interactive: false,
                         model_access: ResolvedModelAccess {
                             model_provider: &model_provider,
                             provider_name: "mock-provider",
@@ -15283,6 +15692,7 @@ This is an example, not an invocation."#;
             match delta {
                 StreamDelta::Status(_)
                 | StreamDelta::Lifecycle(_)
+                | StreamDelta::NarrationBoundary
                 | StreamDelta::FlushBarrier(_) => {}
                 StreamDelta::Text(text) => {
                     visible_deltas.push_str(&text);
@@ -15345,6 +15755,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -15458,6 +15869,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -15571,6 +15983,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -15671,6 +16084,7 @@ This is an example, not an invocation."#;
             &model_provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -15742,6 +16156,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &router,
                     provider_name: "router",
@@ -15802,6 +16217,7 @@ This is an example, not an invocation."#;
             match delta {
                 StreamDelta::Status(_)
                 | StreamDelta::Lifecycle(_)
+                | StreamDelta::NarrationBoundary
                 | StreamDelta::FlushBarrier(_) => {}
                 StreamDelta::Text(text) => {
                     visible_deltas.push_str(&text);
@@ -17625,6 +18041,7 @@ This is an example, not an invocation."#;
             &model_provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "deepseek-v4-pro",
             Some(0.2),
             None,
@@ -17721,6 +18138,7 @@ This is an example, not an invocation."#;
             &model_provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "deepseek-v4-flash",
             Some(0.2),
             None,
@@ -18298,6 +18716,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -18367,7 +18786,7 @@ This is an example, not an invocation."#;
                 StreamDelta::ToolStart { .. } | StreamDelta::ToolComplete { .. } => {
                     d.legacy_status().unwrap_or_default()
                 }
-                StreamDelta::Lifecycle(_) => String::new(),
+                StreamDelta::Lifecycle(_) | StreamDelta::NarrationBoundary => String::new(),
                 StreamDelta::FlushBarrier(_) => String::new(),
             })
             .collect();
@@ -18493,6 +18912,7 @@ This is an example, not an invocation."#;
                     sop_reassembly: None,
                     capability_binding: None,
                     exec: ResolvedAgentExecution {
+                        live_sop_interactive: false,
                         model_access: ResolvedModelAccess {
                             model_provider: &model_provider,
                             provider_name: "mock-provider",
@@ -18625,6 +19045,7 @@ This is an example, not an invocation."#;
                     capability_binding: None,
                     served_route_sink: None,
                     exec: ResolvedAgentExecution {
+                        live_sop_interactive: false,
                         model_access: ResolvedModelAccess {
                             model_provider: &provider,
                             provider_name: "reliable-test",
@@ -18847,6 +19268,7 @@ This is an example, not an invocation."#;
                     sop_reassembly: None,
                     capability_binding: None,
                     exec: ResolvedAgentExecution {
+                        live_sop_interactive: false,
                         model_access: ResolvedModelAccess {
                             model_provider: &provider,
                             provider_name: "reliable-test",
@@ -18982,6 +19404,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "scripted",
@@ -19088,6 +19511,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "recording-provider",
@@ -19164,8 +19588,16 @@ This is an example, not an invocation."#;
         );
     }
 
-    #[tokio::test]
-    async fn budget_rejection_emits_no_waiting_on_model_lifecycle() {
+    /// Run one turn whose cost scope is already past a $0.001 daily limit,
+    /// with `[cost.enforcement] mode` set to `mode`, or left at its default
+    /// when `None`. Returns the turn's result and the lifecycle events it
+    /// streamed.
+    async fn run_turn_past_the_daily_limit(
+        mode: Option<&str>,
+    ) -> (
+        anyhow::Result<String>,
+        Vec<zeroclaw_api::channel::ProgressEvent>,
+    ) {
         use super::{
             TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoop, ToolLoopCostTrackingContext,
             run_tool_call_loop,
@@ -19174,18 +19606,20 @@ This is an example, not an invocation."#;
         use crate::cost::CostTracker;
         use crate::observability::noop::NoopObserver;
         use std::collections::HashMap;
-        use zeroclaw_api::channel::ProgressEvent;
 
         let turn_id = uuid::Uuid::new_v4().to_string();
         let model_provider =
-            ScriptedModelProvider::from_text_responses(vec!["should not reach this"]);
+            ScriptedModelProvider::from_text_responses(vec!["the provider answered"]);
         let observer = NoopObserver;
         let workspace = tempfile::TempDir::new().unwrap();
-        let cost_config = zeroclaw_config::schema::CostConfig {
+        let mut cost_config = zeroclaw_config::schema::CostConfig {
             enabled: true,
             daily_limit_usd: 0.001, // very low limit
             ..zeroclaw_config::schema::CostConfig::default()
         };
+        if let Some(mode) = mode {
+            cost_config.enforcement.mode = mode.to_string();
+        }
         let tracker = Arc::new(CostTracker::new(cost_config.clone(), workspace.path()).unwrap());
         // Record a usage that already exceeds the limit
         tracker
@@ -19207,9 +19641,9 @@ This is an example, not an invocation."#;
         pricing.insert("mock-provider".to_string(), model_pricing);
         let ctx = ToolLoopCostTrackingContext::new(Arc::clone(&tracker), Arc::new(pricing));
         let mut history = vec![ChatMessage::system("test"), ChatMessage::user("hello")];
-        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel(16);
+        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel(64);
 
-        let err = TOOL_LOOP_COST_TRACKING_CONTEXT
+        let result = TOOL_LOOP_COST_TRACKING_CONTEXT
             .scope(
                 Some(ctx),
                 run_tool_call_loop(ToolLoop {
@@ -19218,6 +19652,7 @@ This is an example, not an invocation."#;
                     sop_reassembly: None,
                     capability_binding: None,
                     exec: ResolvedAgentExecution {
+                        live_sop_interactive: false,
                         model_access: ResolvedModelAccess {
                             model_provider: &model_provider,
                             provider_name: "mock-provider",
@@ -19272,22 +19707,45 @@ This is an example, not an invocation."#;
                     turn_id: &turn_id,
                 }),
             )
-            .await
-            .expect_err("should fail with budget exceeded");
+            .await;
 
-        assert!(
-            err.to_string().contains("Budget exceeded"),
-            "error should mention budget: {err}"
-        );
         let mut lifecycle = Vec::new();
         while let Ok(delta) = delta_rx.try_recv() {
             if let StreamDelta::Lifecycle(event) = delta {
                 lifecycle.push(event);
             }
         }
+        (result, lifecycle)
+    }
+
+    #[tokio::test]
+    async fn budget_rejection_emits_no_waiting_on_model_lifecycle() {
+        use zeroclaw_api::channel::ProgressEvent;
+
+        let (result, lifecycle) = run_turn_past_the_daily_limit(None).await;
+        let err = result.expect_err("should fail with budget exceeded");
+        assert!(
+            err.to_string().contains("Budget exceeded"),
+            "error should mention budget: {err}"
+        );
         assert!(
             !lifecycle.contains(&ProgressEvent::WaitingOnModel),
             "a budget-rejected turn never calls the provider, so it must not announce a model wait: {lifecycle:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn warn_mode_turn_past_the_daily_limit_still_reaches_the_provider() {
+        use zeroclaw_api::channel::ProgressEvent;
+
+        let (result, lifecycle) = run_turn_past_the_daily_limit(Some("warn")).await;
+        assert_eq!(
+            result.expect("warn must let the turn run"),
+            "the provider answered"
+        );
+        assert!(
+            lifecycle.contains(&ProgressEvent::WaitingOnModel),
+            "the turn called the provider: {lifecycle:?}"
         );
     }
 
@@ -19322,6 +19780,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -19424,6 +19883,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "anthropic.personal",
@@ -21006,6 +21466,7 @@ This is an example, not an invocation."#;
 
         let assembled = crate::tools::scoped::ScopedToolRegistry::assemble(
             crate::tools::scoped::ScopedAssembly {
+                interactive: false,
                 config: &config,
                 agent_alias: "test",
                 security: &policy,
@@ -21263,6 +21724,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -21366,6 +21828,7 @@ This is an example, not an invocation."#;
                     sop_reassembly: None,
                     capability_binding: None,
                     exec: ResolvedAgentExecution {
+                        live_sop_interactive: false,
                         model_access: ResolvedModelAccess {
                             model_provider: &model_provider,
                             provider_name: "mock-provider",
@@ -21646,6 +22109,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -21859,6 +22323,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -21968,6 +22433,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -22299,6 +22765,7 @@ This is an example, not an invocation."#;
                 sop_reassembly: None,
                 capability_binding: None,
                 exec: ResolvedAgentExecution {
+                    live_sop_interactive: false,
                     model_access: ResolvedModelAccess {
                         model_provider: &provider,
                         provider_name: "budget-provider",
@@ -22746,6 +23213,7 @@ This is an example, not an invocation."#;
                 sop_reassembly: None,
                 capability_binding: None,
                 exec: ResolvedAgentExecution {
+                    live_sop_interactive: false,
                     model_access: ResolvedModelAccess {
                         model_provider: &provider,
                         provider_name: "mock-provider",
@@ -22872,6 +23340,7 @@ This is an example, not an invocation."#;
                 sop_reassembly: None,
                 capability_binding: None,
                 exec: ResolvedAgentExecution {
+                    live_sop_interactive: false,
                     model_access: ResolvedModelAccess {
                         model_provider: if streaming {
                             &stream_provider
@@ -23154,6 +23623,7 @@ This is an example, not an invocation."#;
                 sop_reassembly: None,
                 capability_binding: None,
                 exec: ResolvedAgentExecution {
+                    live_sop_interactive: false,
                     model_access: ResolvedModelAccess {
                         model_provider: &provider,
                         provider_name: "mock-provider",

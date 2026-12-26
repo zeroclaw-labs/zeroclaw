@@ -131,8 +131,9 @@ thinking_passthrough = true
   snapshot dates, `-latest`) resolve to the same shape as the bare name.
   When the runtime requests a display mode, the snake_case `display` key
   rides on both shapes
-  (`omitted`, `updates`, `summarized`); with no display requested the key
-  is omitted entirely.
+  (`omitted`, `updates`, `summarized`, `titles`); with no display requested
+  the key is omitted entirely. The passthrough adds no `anthropic-beta`
+  header, so the gateway must send the one the display mode needs.
 - **Escape hatch**: for shapes this feature does not cover, `provider_extra`
   still merges arbitrary top-level JSON into every request body, including a
   static `thinking` object, at your own risk, with no response handling.
@@ -521,7 +522,14 @@ level has a native token budget (`high` or `max`). Accepted values:
   response path. Readable thinking progress is surfaced live while the
   model works; the signed reasoning payload is retained separately for
   history replay and never shown.
-- `summarized`: same streaming behavior, requesting summarized thinking.
+- `summarized`: same streaming behavior, requesting summarized thinking. On
+  Claude Opus 5.6 and Sonnet 5.6 each summary arrives only after the reasoning
+  in its block has ended.
+- `titles`: short status lines that say what Claude is working on, streamed
+  while it thinks, in place of the summary. The request carries the
+  `thinking-display-titles-2026-12-01` beta instead. A block can have no title,
+  and requests that do not stream behave like `omitted`. See
+  [Thinking titles](https://platform.claude.com/docs/en/build-with-claude/thinking/titles).
 
 ```toml
 [runtime_profiles.deep.thinking]
@@ -534,8 +542,8 @@ Set `runtime_profile = "deep"` in an existing agent entry to use this
 example. If the agent already selects a runtime profile, put the
 thinking settings in that profile instead.
 
-The setting requires an Anthropic account enrolled in the
-`thinking-display-updates` beta; without enrollment the API rejects the
+`omitted`, `updates`, and `summarized` require an Anthropic account enrolled in
+the `thinking-display-updates` beta; without enrollment the API rejects the
 request. Set `display = "off"` (or remove the field) to return to the
 previous wire behavior.
 
