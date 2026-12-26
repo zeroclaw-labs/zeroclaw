@@ -731,7 +731,7 @@ fn memory_kind_keys() -> Vec<String> {
             // to compile until the contributor decides whether the new backend
             // belongs in the quickstart picker.
             match k {
-                M::Sqlite | M::Markdown | M::Postgres | M::Qdrant | M::None => (),
+                M::Sqlite | M::Markdown | M::Postgres | M::Mariadb | M::Qdrant | M::None => (),
             }
             serde_json::to_value(k)
                 .ok()
@@ -2564,6 +2564,20 @@ mod tests {
     use zeroclaw_config::schema::Config;
 
     #[test]
+    fn memory_kind_keys_exclude_mariadb() {
+        let kinds = memory_kind_keys();
+        let expected: Vec<String> = ["sqlite", "markdown", "postgres", "qdrant", "none"]
+            .iter()
+            .map(|kind| (*kind).to_string())
+            .collect();
+        assert_eq!(kinds, expected);
+        assert!(
+            !kinds.iter().any(|kind| kind == "mariadb"),
+            "MariaDB must stay out of fresh onboarding: {kinds:?}"
+        );
+    }
+
+    #[test]
     fn channel_type_options_cover_every_schema_channel() {
         let cfg = Config::default();
         let picker = build_channel_type_options(&cfg.channels);
@@ -2781,6 +2795,23 @@ mod tests {
         assert!(errors.is_empty(), "apply_memory errors: {errors:?}");
         assert_eq!(applied.as_deref(), Some("postgres.default"));
         assert_eq!(cfg.memory.backend, "postgres.default");
+    }
+
+    #[test]
+    fn existing_mariadb_memory_storage_ref_is_accepted() {
+        let mut cfg = Config::default();
+        cfg.storage.mariadb.insert(
+            "default".into(),
+            zeroclaw_config::schema::MariadbStorageConfig::default(),
+        );
+        let choice = SelectorChoice::Existing("mariadb.default".to_string());
+        let mut errors = Vec::new();
+
+        let applied = apply_memory(&mut cfg, &choice, &mut errors, None);
+
+        assert!(errors.is_empty(), "apply_memory errors: {errors:?}");
+        assert_eq!(applied.as_deref(), Some("mariadb.default"));
+        assert_eq!(cfg.memory.backend, "mariadb.default");
     }
 
     #[test]
