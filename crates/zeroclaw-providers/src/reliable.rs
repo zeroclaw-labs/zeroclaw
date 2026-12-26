@@ -1130,6 +1130,63 @@ struct ProviderErrorDiagnostic {
     phase: &'static str,
     hint: &'static str,
     endpoint: Option<String>,
+    stream_idle_timeout_secs: Option<u64>,
+}
+
+impl ProviderErrorDiagnostic {
+    fn classified(
+        kind: &'static str,
+        phase: &'static str,
+        hint: &'static str,
+        endpoint: Option<String>,
+    ) -> Self {
+        Self {
+            kind,
+            phase,
+            hint,
+            endpoint,
+            stream_idle_timeout_secs: None,
+        }
+    }
+}
+
+/// Parse the idle bound named by streaming clients:
+/// `no data from provider for {N}s (stream idle timeout...)`.
+fn stream_idle_timeout_secs(error_detail: &str) -> Option<u64> {
+    const PREFIX: &str = "no data from provider for ";
+    let lower = error_detail.to_ascii_lowercase();
+    let start = lower.find(PREFIX)? + PREFIX.len();
+    let rest = error_detail.get(start..)?;
+    let digit_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_len == 0 {
+        return None;
+    }
+    let secs = rest.get(..digit_len)?.parse().ok()?;
+    rest.get(digit_len..)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|suffix| suffix.starts_with("s (stream idle timeout"))
+        .then_some(secs)
+}
+
+fn stream_idle_timeout_diagnostic(
+    error_detail: &str,
+    endpoint: Option<String>,
+) -> Option<ProviderErrorDiagnostic> {
+    let secs = stream_idle_timeout_secs(error_detail);
+    if secs.is_none()
+        && !error_detail
+            .to_ascii_lowercase()
+            .contains("stream idle timeout")
+    {
+        return None;
+    }
+    Some(ProviderErrorDiagnostic {
+        kind: "stream_idle_timeout",
+        phase: "stream",
+        hint: "provider stream sent no data before the idle timeout; raise timeout_secs or switch provider",
+        endpoint,
+        stream_idle_timeout_secs: secs,
+    })
 }
 
 /// A terminal Reliable failure that can be rendered safely at a user-facing
@@ -1145,6 +1202,7 @@ pub enum ReliableProviderTerminalFailureKind {
     ClientRequest,
     Connection,
     Timeout,
+    StreamIdleTimeout,
     Other,
 }
 
@@ -1160,6 +1218,7 @@ impl ReliableProviderTerminalFailureKind {
             "client_error" => Self::ClientRequest,
             "connect" | "connect_timeout" | "dns" => Self::Connection,
             "timeout" => Self::Timeout,
+            "stream_idle_timeout" => Self::StreamIdleTimeout,
             _ => Self::Other,
         }
     }
@@ -1177,6 +1236,7 @@ pub struct ReliableProviderTerminalFailure {
     endpoint: Option<String>,
     diagnostic: String,
     terminal_cause: Option<anyhow::Error>,
+    stream_idle_timeout_secs: Option<u64>,
 }
 
 impl ReliableProviderTerminalFailure {
@@ -1191,6 +1251,7 @@ impl ReliableProviderTerminalFailure {
             endpoint,
             diagnostic,
             terminal_cause: None,
+            stream_idle_timeout_secs: None,
         }
     }
 
@@ -1205,6 +1266,7 @@ impl ReliableProviderTerminalFailure {
                 diagnostic.kind, diagnostic.phase, diagnostic.hint
             ),
         )
+        .with_stream_idle_timeout_secs(diagnostic.stream_idle_timeout_secs)
     }
 
     fn with_cause(
@@ -1221,6 +1283,7 @@ impl ReliableProviderTerminalFailure {
             endpoint: diagnostic.endpoint,
             diagnostic: failure_aggregate,
             terminal_cause: Some(terminal_cause),
+            stream_idle_timeout_secs: diagnostic.stream_idle_timeout_secs,
         }
     }
 
@@ -1239,6 +1302,17 @@ impl ReliableProviderTerminalFailure {
     pub fn with_terminal_cause(mut self, cause: anyhow::Error) -> Self {
         self.terminal_cause = Some(cause);
         self
+    }
+
+    /// Attach the idle bound named by a stream idle timeout, when known.
+    pub fn with_stream_idle_timeout_secs(mut self, secs: Option<u64>) -> Self {
+        self.stream_idle_timeout_secs = secs;
+        self
+    }
+
+    /// Idle bound in seconds when this failure is a stream idle timeout.
+    pub fn stream_idle_timeout_secs(&self) -> Option<u64> {
+        self.stream_idle_timeout_secs
     }
 
     /// The underlying terminal cause if one was attached.
@@ -1385,12 +1459,7 @@ fn http_status_diagnostic(code: u16, endpoint: Option<String>) -> ProviderErrorD
     } else {
         ("http_error", "inspect provider response or switch provider")
     };
-    ProviderErrorDiagnostic {
-        kind,
-        phase: "http_response",
-        hint,
-        endpoint,
-    }
+    ProviderErrorDiagnostic::classified(kind, "http_response", hint, endpoint)
 }
 
 fn http_status_is_authoritative(code: u16) -> bool {
@@ -1448,82 +1517,88 @@ fn provider_error_diagnostic(err: &anyhow::Error) -> ProviderErrorDiagnostic {
     }
 
     if is_context_window_exceeded(err) {
-        return ProviderErrorDiagnostic {
-            kind: "context_window",
-            phase: "request_validation",
-            hint: "reduce context or use a larger-context model",
+        return ProviderErrorDiagnostic::classified(
+            "context_window",
+            "request_validation",
+            "reduce context or use a larger-context model",
             endpoint,
-        };
+        );
     }
 
     if is_missing_credential_error(err) {
-        return ProviderErrorDiagnostic {
-            kind: "credentials_missing",
-            phase: "configuration",
-            hint: "configure provider credentials",
+        return ProviderErrorDiagnostic::classified(
+            "credentials_missing",
+            "configuration",
+            "configure provider credentials",
             endpoint,
-        };
+        );
     }
 
     if is_auth_error(err) {
-        return ProviderErrorDiagnostic {
-            kind: "auth",
-            phase: "http_response",
-            hint: "check provider credentials",
+        return ProviderErrorDiagnostic::classified(
+            "auth",
+            "http_response",
+            "check provider credentials",
             endpoint,
-        };
+        );
     }
 
     if is_rate_limited(err) {
-        return ProviderErrorDiagnostic {
-            kind: "rate_limited",
-            phase: "http_response",
-            hint: "wait, change key/quota, or switch provider",
+        return ProviderErrorDiagnostic::classified(
+            "rate_limited",
+            "http_response",
+            "wait, change key/quota, or switch provider",
             endpoint,
-        };
+        );
     }
 
     if is_overloaded(err) {
         // Overload (529 / `overloaded_error`) is a server-side shed:
         // classify and present it exactly like any other 5xx.
-        return ProviderErrorDiagnostic {
-            kind: "provider_server",
-            phase: "http_response",
-            hint: "provider returned a server error; retry or switch provider",
+        return ProviderErrorDiagnostic::classified(
+            "provider_server",
+            "http_response",
+            "provider returned a server error; retry or switch provider",
             endpoint,
-        };
+        );
     }
 
     if let Some(status) = http_status {
         return http_status_diagnostic(status, endpoint);
     }
 
+    // Idle-timeout text also contains "timed out" from the wrapped reqwest
+    // chain, so classify it before generic request-timeout matching.
+    if let Some(diagnostic) = stream_idle_timeout_diagnostic(&error_detail, endpoint.clone()) {
+        return diagnostic;
+    }
+
     if let Some(reqwest_err) = err.downcast_ref::<reqwest::Error>() {
         if reqwest_err.is_timeout() && reqwest_err.is_connect() {
-            return ProviderErrorDiagnostic {
-                kind: "connect_timeout",
-                phase: "tls_or_connect",
-                hint: "connection reached the host but timed out during connect/TLS; check VPN, firewall, routing, or switch provider",
+            return ProviderErrorDiagnostic::classified(
+                "connect_timeout",
+                "tls_or_connect",
+                "connection reached the host but timed out during connect/TLS; check VPN, firewall, routing, or switch provider",
                 endpoint,
-            };
+            );
         }
 
         if reqwest_err.is_timeout() {
-            return ProviderErrorDiagnostic {
-                kind: "timeout",
-                phase: "request",
-                hint: "provider request timed out; retry or switch provider",
+            return ProviderErrorDiagnostic::classified(
+                "timeout",
+                "request",
+                "provider request timed out; retry or switch provider",
                 endpoint,
-            };
+            );
         }
 
         if reqwest_err.is_connect() {
-            return ProviderErrorDiagnostic {
-                kind: "connect",
-                phase: "connect",
-                hint: "could not open provider connection; check network, VPN, or firewall",
+            return ProviderErrorDiagnostic::classified(
+                "connect",
+                "connect",
+                "could not open provider connection; check network, VPN, or firewall",
                 endpoint,
-            };
+            );
         }
     }
 
@@ -1531,56 +1606,56 @@ fn provider_error_diagnostic(err: &anyhow::Error) -> ProviderErrorDiagnostic {
         || lower.contains("ssl connection timeout")
         || (lower.contains("tls") && lower.contains("timeout"))
     {
-        return ProviderErrorDiagnostic {
-            kind: "connect_timeout",
-            phase: "tls_or_connect",
-            hint: "connection reached the host but timed out during connect/TLS; check VPN, firewall, routing, or switch provider",
+        return ProviderErrorDiagnostic::classified(
+            "connect_timeout",
+            "tls_or_connect",
+            "connection reached the host but timed out during connect/TLS; check VPN, firewall, routing, or switch provider",
             endpoint,
-        };
+        );
     }
 
     if lower.contains("client error (connect)") || lower.contains("connection refused") {
-        return ProviderErrorDiagnostic {
-            kind: "connect",
-            phase: "connect",
-            hint: "could not open provider connection; check network, VPN, or firewall",
+        return ProviderErrorDiagnostic::classified(
+            "connect",
+            "connect",
+            "could not open provider connection; check network, VPN, or firewall",
             endpoint,
-        };
+        );
     }
 
     if lower.contains("timed out") || lower.contains("timeout") {
-        return ProviderErrorDiagnostic {
-            kind: "timeout",
-            phase: "request",
-            hint: "provider request timed out; retry or switch provider",
+        return ProviderErrorDiagnostic::classified(
+            "timeout",
+            "request",
+            "provider request timed out; retry or switch provider",
             endpoint,
-        };
+        );
     }
 
     if lower.contains("dns") || lower.contains("resolve") {
-        return ProviderErrorDiagnostic {
-            kind: "dns",
-            phase: "dns",
-            hint: "DNS resolution failed; check network or provider host",
+        return ProviderErrorDiagnostic::classified(
+            "dns",
+            "dns",
+            "DNS resolution failed; check network or provider host",
             endpoint,
-        };
+        );
     }
 
     if has_model_not_found_hint(&lower) {
-        return ProviderErrorDiagnostic {
-            kind: "model_not_found",
-            phase: "http_response",
-            hint: "check the configured model id for this provider",
+        return ProviderErrorDiagnostic::classified(
+            "model_not_found",
+            "http_response",
+            "check the configured model id for this provider",
             endpoint,
-        };
+        );
     }
 
-    ProviderErrorDiagnostic {
-        kind: "provider_error",
-        phase: "unknown",
-        hint: "inspect provider error or switch provider",
+    ProviderErrorDiagnostic::classified(
+        "provider_error",
+        "unknown",
+        "inspect provider error or switch provider",
         endpoint,
-    }
+    )
 }
 
 fn provider_failure_attrs(
@@ -1945,6 +2020,7 @@ fn reliable_terminal_error_with_cause(
                 diagnostic.endpoint,
                 failure_aggregate(&failures),
             )
+            .with_stream_idle_timeout_secs(diagnostic.stream_idle_timeout_secs)
             .with_provider(provider.unwrap_or_default())
         })
     }
@@ -2620,12 +2696,12 @@ impl ReliableModelProvider {
     }
 
     fn record_cooldown_skip_failure(failures: &mut FailureEvents, max_attempts: u32) {
-        let diagnostic = ProviderErrorDiagnostic {
-            kind: "rate_limited",
-            phase: "cooldown",
-            hint: "wait for provider cooldown or switch provider",
-            endpoint: None,
-        };
+        let diagnostic = ProviderErrorDiagnostic::classified(
+            "rate_limited",
+            "cooldown",
+            "wait for provider cooldown or switch provider",
+            None,
+        );
         push_failure(
             failures,
             0,
@@ -9130,6 +9206,47 @@ mod tests {
     }
 
     #[test]
+    fn stream_idle_timeout_classifies_separately_from_request_timeout() {
+        let idle = anyhow::Error::msg(
+            "no data from provider for 480s (stream idle timeout; raise timeout_secs above 480s to wait longer): error sending request for url (http://gateway.example/v1/chat/completions): operation timed out",
+        );
+        let diagnostic = provider_error_diagnostic(&idle);
+        assert_eq!(diagnostic.kind, "stream_idle_timeout");
+        assert_eq!(diagnostic.phase, "stream");
+        assert_eq!(diagnostic.stream_idle_timeout_secs, Some(480));
+
+        let failure = ReliableProviderTerminalFailure::from_error(&idle);
+        assert_eq!(
+            failure.kind(),
+            ReliableProviderTerminalFailureKind::StreamIdleTimeout
+        );
+        assert_eq!(failure.stream_idle_timeout_secs(), Some(480));
+
+        let request = anyhow::Error::msg("request timed out while waiting for provider");
+        assert_eq!(provider_error_diagnostic(&request).kind, "timeout");
+        assert_eq!(
+            ReliableProviderTerminalFailure::from_error(&request).kind(),
+            ReliableProviderTerminalFailureKind::Timeout
+        );
+        assert_eq!(
+            ReliableProviderTerminalFailure::from_error(&request).stream_idle_timeout_secs(),
+            None
+        );
+
+        let wrapped = anyhow::Error::new(crate::traits::StreamError::Http(
+            "no data from provider for 300s (stream idle timeout; raise timeout_secs above 300s to wait longer): operation timed out"
+                .to_string(),
+        ))
+        .context("model_provider stream error");
+        let wrapped_failure = ReliableProviderTerminalFailure::from_error(&wrapped);
+        assert_eq!(
+            wrapped_failure.kind(),
+            ReliableProviderTerminalFailureKind::StreamIdleTimeout
+        );
+        assert_eq!(wrapped_failure.stream_idle_timeout_secs(), Some(300));
+    }
+
+    #[test]
     fn provider_error_diagnostic_prioritizes_wrapped_structured_http_status() {
         for (status, expected_kind) in [
             (reqwest::StatusCode::UNAUTHORIZED, "auth"),
@@ -9211,6 +9328,35 @@ mod tests {
     }
 
     #[test]
+    fn terminal_provider_failure_keeps_stream_idle_timeout_bound() {
+        let mut failures = FailureEvents::default();
+        failures.push("event 1 (retry 1/1): retryable; provider detail".to_string());
+        let error = reliable_terminal_error_with_cause(
+            Some("custom.truefoundry"),
+            failures,
+            RejectedAttemptUsage::default(),
+            false,
+            Some(anyhow::Error::msg(
+                "no data from provider for 300s (stream idle timeout; raise timeout_secs above 300s to wait longer): operation timed out",
+            )),
+        );
+
+        let failure = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>())
+            .expect("terminal provider failure must retain its typed presentation cause");
+        assert_eq!(
+            failure.kind(),
+            ReliableProviderTerminalFailureKind::StreamIdleTimeout
+        );
+        assert_eq!(failure.stream_idle_timeout_secs(), Some(300));
+        assert!(
+            !error.to_string().contains("no data from provider"),
+            "presentation Display must keep the retry envelope, not the idle wording"
+        );
+    }
+
+    #[test]
     fn terminal_provider_failure_preserves_rejected_usage_accounting() {
         let mut failures = FailureEvents::default();
         failures.push("event 1 (retry 1/1): retryable; provider detail".to_string());
@@ -9268,12 +9414,12 @@ mod tests {
 
     #[test]
     fn failure_summary_contains_only_safe_diagnostic_fields() {
-        let diagnostic = ProviderErrorDiagnostic {
-            kind: "connect_timeout",
-            phase: "tls_or_connect",
-            hint: "check network, VPN, or firewall",
-            endpoint: Some("https://api.deepseek.com/chat/completions".to_string()),
-        };
+        let diagnostic = ProviderErrorDiagnostic::classified(
+            "connect_timeout",
+            "tls_or_connect",
+            "check network, VPN, or firewall",
+            Some("https://api.deepseek.com/chat/completions".to_string()),
+        );
         let mut failures = FailureEvents::default();
 
         push_failure(&mut failures, 1, 3, "retryable", Some(&diagnostic));
