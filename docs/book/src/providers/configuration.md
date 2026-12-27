@@ -1073,6 +1073,15 @@ fallback notice.
 
 For non-streaming structured chat responses that include a per-attempt usage
 breakdown, accounting can report each model's tokens separately.
+
+Before relying on daily or monthly cost limits, check the rates for every
+model ID Anthropic reports, including fallback models. A rate for the
+requested model alone may leave fallback usage unpriced. Unpriced tokens
+do not increase the dollar totals used by these limits. If a rate is
+missing, add it under `[cost.rates.providers.models.anthropic.<resource>]`
+using the reported model ID as the resource. See
+[pricing at request time](../ops/cost-tracking.md#pricing-at-request-time).
+
 Reported tokens from an attributed refusal known to be unbilled still count
 toward token totals but have zero cost. When available provider evidence does
 not establish whether a refusal is billed, its usage remains unpriced rather
