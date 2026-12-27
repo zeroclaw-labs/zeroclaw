@@ -635,8 +635,8 @@ use zeroclaw_config::schema::{
     Synap402ModelProviderConfig, SyntheticModelProviderConfig, TelnyxModelProviderConfig,
     TogetherModelProviderConfig, TrustedRouterModelProviderConfig, UpstageModelProviderConfig,
     VeniceModelProviderConfig, VercelModelProviderConfig, VllmModelProviderConfig,
-    XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
-    ZerorouterModelProviderConfig,
+    XaiModelProviderConfig, XinduModelProviderConfig, YiModelProviderConfig,
+    ZaiModelProviderConfig, ZerorouterModelProviderConfig,
 };
 
 #[must_use]
@@ -821,6 +821,11 @@ impl CompatFamilySpec for Synap402ModelProviderConfig {
 impl CompatFamilySpec for GmiCloudModelProviderConfig {
     const DISPLAY: &'static str = "GMI Cloud";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::GmiCloudEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+}
+impl CompatFamilySpec for XinduModelProviderConfig {
+    const DISPLAY: &'static str = "Xindu";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::XinduEndpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
 }
 impl CompatFamilySpec for ZerorouterModelProviderConfig {
@@ -3188,6 +3193,127 @@ mod tests {
             GmiCloudEndpoint::default().uri(),
             "https://api.gmi-serving.com/v1"
         );
+    }
+
+    #[test]
+    fn xindu_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{ModelEndpoint, XinduEndpoint};
+        assert_eq!(
+            <XinduModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            XinduEndpoint::default().uri(),
+            "schema XinduEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(XinduEndpoint::default().uri(), "https://xindu.xyz/v1");
+    }
+
+    #[tokio::test]
+    async fn xindu_factory_sends_bearer_to_chat_and_models_endpoints() {
+        use axum::http::{HeaderMap, Uri};
+        use axum::routing::{get, post};
+        use axum::{Json, Router, extract::State};
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+
+        type Capture = Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>>;
+
+        fn record(capture: &Capture, uri: &Uri, headers: &HeaderMap, model: Option<String>) {
+            let auth = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            capture.lock().expect("capture lock poisoned").push((
+                uri.path().to_string(),
+                auth,
+                model,
+            ));
+        }
+
+        async fn capture_chat(
+            State(capture): State<Capture>,
+            uri: Uri,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            record(
+                &capture,
+                &uri,
+                &headers,
+                body["model"].as_str().map(str::to_string),
+            );
+            Json(json!({
+                "choices": [{"message": {"content": "ok"}}]
+            }))
+        }
+
+        async fn capture_models(
+            State(capture): State<Capture>,
+            uri: Uri,
+            headers: HeaderMap,
+        ) -> Json<Value> {
+            record(&capture, &uri, &headers, None);
+            Json(json!({
+                "data": [
+                    {"id": "gpt-5.4"},
+                    {"id": "deepseek-v3.2"},
+                    {"id": "claude-sonnet-4-6"},
+                    {"id": "gemini-2.5-pro"}
+                ]
+            }))
+        }
+
+        let capture: Capture = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        let app = Router::new()
+            .route("/v1/chat/completions", post(capture_chat))
+            .route("/v1/models", get(capture_models))
+            .with_state(capture.clone());
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.expect("serve test server");
+        });
+
+        let provider = XinduModelProviderConfig::default()
+            .create_provider(
+                "default",
+                Some("xindu-test-key"),
+                Some(&format!("http://{addr}/v1")),
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .expect("xindu provider should build");
+
+        assert_eq!(
+            provider
+                .chat_with_system(None, "hello", "deepseek-v3.2", Some(0.7))
+                .await
+                .expect("xindu chat should reach the compat endpoint"),
+            "ok"
+        );
+        assert_eq!(
+            provider.list_models().await.expect("list xindu models"),
+            vec![
+                "claude-sonnet-4-6".to_string(),
+                "deepseek-v3.2".to_string(),
+                "gemini-2.5-pro".to_string(),
+                "gpt-5.4".to_string(),
+            ]
+        );
+
+        let expected_auth = Some("Bearer xindu-test-key".to_string());
+        let seen = capture.lock().expect("capture lock poisoned").clone();
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    "/v1/chat/completions".to_string(),
+                    expected_auth.clone(),
+                    Some("deepseek-v3.2".to_string()),
+                ),
+                ("/v1/models".to_string(), expected_auth, None),
+            ]
+        );
+        server.abort();
     }
 
     #[tokio::test]

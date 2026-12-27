@@ -952,6 +952,26 @@ To bridge an existing `GMI_API_KEY` shell variable into ZeroClaw's
 schema-mirror env surface, set
 `ZEROCLAW_providers__models__gmicloud__default__api_key="$GMI_API_KEY"`.
 
+**Xindu**: slot `xindu`. OpenAI-compatible LLM gateway at
+`https://xindu.xyz/v1` with bearer-token auth. Model IDs are bare (no vendor
+prefix), for example `deepseek-v3.2`, `gpt-5.4`, `gpt-5.4-mini`,
+`claude-sonnet-4-6`, `claude-opus-4-6`, `gemini-2.5-pro`, or
+`gemini-2.5-flash`. `GET /v1/models` requires a key and returns the models
+enabled for that key group, so the model picker stays empty until you paste a
+credential. Once a key is set, ZeroClaw lists models from Xindu's live
+`/v1/models` endpoint. Create an [API key](https://xindu.xyz). Use the
+canonical `xindu` slot only.
+
+```toml
+[providers.models.xindu.default]
+model = "deepseek-v3.2"
+api_key = "..."
+```
+
+To bridge an existing `XINDU_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__xindu__default__api_key="$XINDU_API_KEY"`.
+
 > Credentials come only from config (`api_key`) or the `--credential` override at run
 > time, these slots do **not** read a per-provider `*_API_KEY` environment variable.
 

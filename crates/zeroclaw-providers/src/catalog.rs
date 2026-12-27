@@ -126,7 +126,7 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         | "avian" | "deepmyst" | "astrai" | "sglang" | "vllm" | "osaurus" | "litellm"
         | "llamacpp" | "ollama" | "hailo_ollama" | "manifest" | "morph" | "github_models"
         | "upstage" | "featherless" | "arcee" | "lambda_ai" | "inception" | "cheaperinference"
-        | "bf16" | "hopscotch" | "gmicloud" | "custom" => (None, None),
+        | "bf16" | "hopscotch" | "gmicloud" | "xindu" | "custom" => (None, None),
         _ => return None,
     };
     Some(pair)
@@ -162,6 +162,8 @@ struct NearaiArchitecture {
 struct OpenAiModelsCatalog {
     #[serde(default)]
     data: Vec<OpenAiModelEntry>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,6 +173,19 @@ struct OpenAiModelEntry {
 
 pub(crate) fn parse_openai_models_catalog(bytes: &[u8]) -> Result<Vec<String>> {
     let catalog: OpenAiModelsCatalog = serde_json::from_slice(bytes)?;
+    if catalog.data.is_empty()
+        && let Some(ref error) = catalog.error
+        && !error.is_null()
+    {
+        let message = match error {
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            serde_json::Value::Object(_) => crate::compatible::structured_api_error_message(error),
+            _ => None,
+        };
+        let fallback = error.to_string();
+        let sanitized = crate::sanitize_api_error(message.as_deref().unwrap_or(&fallback));
+        anyhow::bail!("OpenAI-compatible models catalog returned error: {sanitized}");
+    }
     let mut ids: Vec<String> = catalog
         .data
         .into_iter()
@@ -764,6 +779,24 @@ mod tests {
         let (md, or) = catalog_source_for("gmicloud").expect("gmicloud is canonical");
         assert_eq!(md, None);
         assert_eq!(or, None);
+    }
+
+    #[test]
+    fn xindu_family_has_no_keyless_catalog_source() {
+        let (md, or) = catalog_source_for("xindu").expect("xindu is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn parse_openai_models_catalog_rejects_http_200_error_envelope() {
+        let raw = r#"{"error":{"message":"Service temporarily unavailable","code":"503"}}"#;
+        let err = parse_openai_models_catalog(raw.as_bytes())
+            .expect_err("HTTP-200 error envelope must not parse as an empty catalog");
+        assert!(
+            err.to_string().contains("Service temporarily unavailable"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

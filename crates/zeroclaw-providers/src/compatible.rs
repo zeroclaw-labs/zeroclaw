@@ -336,7 +336,7 @@ fn zhipu_jwt_bearer_or_refuse(credential: &str, provider: &str) -> anyhow::Resul
     })
 }
 
-fn structured_api_error_message(value: &serde_json::Value) -> Option<String> {
+pub(crate) fn structured_api_error_message(value: &serde_json::Value) -> Option<String> {
     let object = value.as_object()?;
 
     let nested_message = object.get("error").and_then(|error| match error {
@@ -425,12 +425,12 @@ pub(crate) async fn read_body_capped(
     Ok(body)
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 pub(crate) struct ModelsResponse {
     data: Vec<ModelEntry>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct ModelEntry {
     id: String,
     /// Pricing data from the provider's `/models` endpoint.
@@ -461,6 +461,66 @@ where
     })
 }
 
+fn models_response_error_message(bytes: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let object = value.as_object()?;
+    let error = object.get("error")?;
+    if error.is_null() {
+        return None;
+    }
+    let has_models = object
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    if has_models {
+        return None;
+    }
+    let extracted = structured_api_error_message(&value).or_else(|| {
+        error
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    });
+    let fallback = error.to_string();
+    Some(super::sanitize_api_error(
+        extracted.as_deref().unwrap_or(&fallback),
+    ))
+}
+
+fn decode_models_response(provider_name: &str, raw: &[u8]) -> anyhow::Result<ModelsResponse> {
+    if let Some(error_message) = models_response_error_message(raw) {
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({
+                    "model_provider": provider_name,
+                    "phase": "model_list_error_envelope",
+                    "error": &error_message,
+                })),
+            "compatible: model list returned error envelope"
+        );
+        anyhow::bail!("{provider_name} model list returned error: {error_message}");
+    }
+    serde_json::from_slice(raw).map_err(|e| {
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({
+                    "model_provider": provider_name,
+                    "phase": "model_list_parse",
+                    "error": super::format_error_chain(&e),
+                })),
+            "compatible: model list returned invalid JSON"
+        );
+        anyhow::Error::msg(format!(
+            "{provider_name} model list returned invalid JSON: {e}"
+        ))
+    })
+}
+
 fn normalize_model_ids(body: ModelsResponse) -> Vec<String> {
     let mut ids: Vec<String> = body
         .data
@@ -469,16 +529,21 @@ fn normalize_model_ids(body: ModelsResponse) -> Vec<String> {
         .filter(|id| !id.is_empty())
         .collect();
     ids.sort();
+    ids.dedup();
     ids
 }
 
 pub(crate) fn parse_model_ids_from_bytes(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
+    if let Some(error_message) = models_response_error_message(bytes) {
+        anyhow::bail!("model list returned error: {error_message}");
+    }
     let body: ModelsResponse = serde_json::from_slice(bytes)?;
     Ok(normalize_model_ids(body))
 }
 
 /// Extract model IDs with pricing from a ModelsResponse.
-/// Returns sorted list of `ModelInfo` with pricing data where available.
+/// Returns sorted, deduplicated list of `ModelInfo` with pricing data preserved
+/// when duplicate entries disagree on whether pricing is populated.
 fn normalize_models_with_pricing(
     body: ModelsResponse,
 ) -> Vec<zeroclaw_api::model_provider::ModelInfo> {
@@ -494,7 +559,11 @@ fn normalize_models_with_pricing(
             context_window: None,
         })
         .collect();
-    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models.sort_by(|a, b| {
+        a.id.cmp(&b.id)
+            .then_with(|| b.pricing.is_some().cmp(&a.pricing.is_some()))
+    });
+    models.dedup_by(|a, b| a.id == b.id);
     models
 }
 
@@ -1268,7 +1337,27 @@ impl OpenAiCompatibleModelProvider {
         )
     }
 
+    /// Build the full URL for model listing, normalizing a `base_url` that already
+    /// carries `/models` or `/chat/completions` symmetrically with [`Self::chat_completions_url`].
     fn models_url(&self) -> String {
+        if let Ok(mut url) = reqwest::Url::parse(&self.base_url) {
+            let trimmed_path = url.path().trim_end_matches('/').to_string();
+            if trimmed_path.ends_with("/models") {
+                return self.base_url.clone();
+            }
+            if let Some(prefix) = trimmed_path.strip_suffix("/chat/completions") {
+                url.set_path(&format!("{prefix}/models"));
+                return url.to_string();
+            }
+        } else {
+            let trimmed = self.base_url.trim_end_matches('/');
+            if trimmed.ends_with("/models") {
+                return trimmed.to_string();
+            }
+            if let Some(prefix) = trimmed.strip_suffix("/chat/completions") {
+                return format!("{prefix}/models");
+            }
+        }
         format!("{}/models", self.base_url)
     }
 
@@ -2590,6 +2679,10 @@ struct StreamChunkResponse {
     /// `stream_options.include_usage: true` and the provider supports it.
     #[serde(default)]
     usage: Option<UsageInfo>,
+    /// In-band error envelope emitted by gateways when an upstream error
+    /// occurs after HTTP 200 SSE headers have already been flushed.
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2827,9 +2920,22 @@ fn parse_sse_chunk(line: &str) -> StreamResult<Option<StreamChunkResponse>> {
         return Ok(None);
     }
 
-    serde_json::from_str(data)
-        .map(Some)
-        .map_err(StreamError::Json)
+    let chunk: StreamChunkResponse = serde_json::from_str(data).map_err(StreamError::Json)?;
+    if chunk.choices.is_empty()
+        && let Some(ref error) = chunk.error
+        && !error.is_null()
+    {
+        let message = match error {
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            serde_json::Value::Object(_) => structured_api_error_message(error),
+            _ => None,
+        };
+        let fallback = error.to_string();
+        let sanitized = super::sanitize_api_error(message.as_deref().unwrap_or(&fallback));
+        return Err(StreamError::ModelProvider(sanitized));
+    }
+
+    Ok(Some(chunk))
 }
 
 /// Parse custom proxy tool events from SSE lines.
@@ -4700,23 +4806,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                         self.name
                     ))
                 })?;
-            let body: ModelsResponse = serde_json::from_slice(&raw).map_err(|e| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({
-                            "model_provider": &self.name,
-                            "phase": "model_list_parse",
-                            "error": super::format_error_chain(&e),
-                        })),
-                    "compatible: model list returned invalid JSON"
-                );
-                anyhow::Error::msg(format!(
-                    "{} model list returned invalid JSON: {e}",
-                    self.name
-                ))
-            })?;
+            let body = decode_models_response(&self.name, &raw)?;
             return Ok(normalize_model_ids(body));
         }
         // No credential — try models.dev first, then OpenRouter as a
@@ -4803,23 +4893,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                         self.name
                     ))
                 })?;
-            let body: ModelsResponse = serde_json::from_slice(&raw).map_err(|e| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({
-                            "model_provider": &self.name,
-                            "phase": "model_list_parse",
-                            "error": super::format_error_chain(&e),
-                        })),
-                    "compatible: model list returned invalid JSON"
-                );
-                anyhow::Error::msg(format!(
-                    "{} model list returned invalid JSON: {e}",
-                    self.name
-                ))
-            })?;
+            let body = decode_models_response(&self.name, &raw)?;
             return Ok(normalize_models_with_pricing(body));
         }
         // No credential — try models.dev first (no pricing from that source),
@@ -11161,17 +11235,61 @@ mod tests {
     }
 
     #[test]
-    fn normalize_model_ids_trims_filters_and_sorts() {
+    fn normalize_model_ids_trims_filters_sorts_and_dedups() {
         let body = serde_json::from_value(serde_json::json!({
             "data": [
                 {"id": " zeta-model "},
                 {"id": ""},
-                {"id": "alpha-model"}
+                {"id": "alpha-model"},
+                {"id": "zeta-model"}
             ]
         }))
         .unwrap();
 
         assert_eq!(normalize_model_ids(body), vec!["alpha-model", "zeta-model"]);
+    }
+
+    #[test]
+    fn normalize_models_with_pricing_dedups_and_retains_priced_entry() {
+        let body: ModelsResponse = serde_json::from_value(serde_json::json!({
+            "data": [
+                {"id": "deepseek-v3.2"},
+                {
+                    "id": " deepseek-v3.2 ",
+                    "pricing": {"prompt": "0.000001", "completion": "0.000002"}
+                },
+                {"id": "gpt-5.4"}
+            ]
+        }))
+        .unwrap();
+
+        let models = normalize_models_with_pricing(body);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "deepseek-v3.2");
+        assert!(models[0].pricing.is_some());
+        assert_eq!(models[1].id, "gpt-5.4");
+    }
+
+    #[test]
+    fn decode_models_response_surfaces_http_200_error_envelope() {
+        let raw = br#"{"error":{"message":"Invalid API key","code":"invalid_api_key"}}"#;
+        let err =
+            decode_models_response("Xindu", raw).expect_err("HTTP-200 error envelope must fail");
+        assert!(
+            err.to_string()
+                .contains("Xindu model list returned error: Invalid API key"),
+            "unexpected error: {err}"
+        );
+
+        let raw_with_empty_data =
+            br#"{"data":[],"error":{"message":"Key group has insufficient balance"}}"#;
+        let err = parse_model_ids_from_bytes(raw_with_empty_data)
+            .expect_err("HTTP-200 error envelope with empty data must fail");
+        assert!(
+            err.to_string()
+                .contains("Key group has insufficient balance"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -12102,6 +12220,39 @@ mod tests {
         assert_eq!(
             p.chat_completions_url(),
             "https://api.example.com/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn models_url_normalizes_full_chat_completions_and_models_paths() {
+        let base = make_model_provider("test", "https://xindu.xyz/v1", None);
+        assert_eq!(base.models_url(), "https://xindu.xyz/v1/models");
+
+        let full_chat =
+            make_model_provider("custom", "https://xindu.xyz/v1/chat/completions", None);
+        assert_eq!(full_chat.models_url(), "https://xindu.xyz/v1/models");
+
+        let full_chat_query = make_model_provider(
+            "custom",
+            "https://my-api.example.com/v2/llm/chat/completions?api-version=2026-01",
+            None,
+        );
+        assert_eq!(
+            full_chat_query.models_url(),
+            "https://my-api.example.com/v2/llm/models?api-version=2026-01"
+        );
+
+        let already_models = make_model_provider("custom", "https://xindu.xyz/v1/models", None);
+        assert_eq!(already_models.models_url(), "https://xindu.xyz/v1/models");
+
+        let partial_suffix = make_model_provider(
+            "custom",
+            "https://my-api.example.com/v2/llm/chat/completions-proxy",
+            None,
+        );
+        assert_eq!(
+            partial_suffix.models_url(),
+            "https://my-api.example.com/v2/llm/chat/completions-proxy/models"
         );
     }
 
@@ -15313,6 +15464,105 @@ mod tests {
         let line = "data: [DONE]";
         let result = parse_sse_line(line).unwrap();
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn parse_sse_chunk_rejects_in_band_error_envelope_and_allows_null_error() {
+        let error_line = r#"data: {"error":{"message":"Upstream rate limit exceeded","type":"rate_limit_error"}}"#;
+        let err = parse_sse_chunk(error_line)
+            .expect_err("in-band SSE error envelope must fail the stream");
+        assert!(
+            matches!(err, StreamError::ModelProvider(ref msg) if msg.contains("Upstream rate limit exceeded")),
+            "expected StreamError::ModelProvider with upstream message, got: {err:?}"
+        );
+
+        let ok_with_null_error =
+            r#"data: {"choices":[{"delta":{"content":"hello"}}],"error":null}"#;
+        let chunk = parse_sse_chunk(ok_with_null_error)
+            .expect("null error field on normal delta chunk must succeed")
+            .expect("chunk present");
+        assert_eq!(chunk.choices[0].delta.content.as_deref(), Some("hello"));
+    }
+
+    #[tokio::test]
+    async fn stream_chat_surfaces_in_band_sse_error_before_done() {
+        use axum::Router;
+        use axum::routing::post;
+
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Partial \"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"Quota exhausted mid-stream\"}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    sse_body,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let provider = OpenAiCompatibleModelProvider::builder("xindu")
+            .display_name("Xindu")
+            .base_url(&format!("http://{addr}/v1"))
+            .credential(Some("test-xindu-key"))
+            .auth_style(AuthStyle::Bearer)
+            .build();
+
+        let messages = [ChatMessage::user("hello")];
+        let request = ProviderChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking_level: None,
+            thinking: None,
+        };
+        let mut stream = provider.stream_chat(
+            request,
+            "deepseek-v3.2",
+            None,
+            StreamOptions {
+                enabled: true,
+                count_tokens: false,
+            },
+        );
+
+        let mut saw_partial = false;
+        let mut terminal_error: Option<StreamError> = None;
+        let mut saw_final = false;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(StreamEvent::TextDelta(chunk)) if chunk.delta == "Partial " => {
+                    saw_partial = true;
+                }
+                Ok(StreamEvent::Final) => {
+                    saw_final = true;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    terminal_error = Some(err);
+                    break;
+                }
+            }
+        }
+        server.abort();
+
+        assert!(saw_partial, "initial text delta should be delivered");
+        assert!(
+            !saw_final,
+            "stream must not emit Final after an in-band SSE error frame"
+        );
+        let err = terminal_error.expect("stream must surface in-band SSE error");
+        assert!(
+            matches!(err, StreamError::ModelProvider(ref msg) if msg.contains("Quota exhausted mid-stream")),
+            "unexpected terminal error: {err:?}"
+        );
     }
 
     #[test]

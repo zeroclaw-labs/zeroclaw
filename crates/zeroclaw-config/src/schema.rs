@@ -3535,6 +3535,77 @@ pub struct GmiCloudModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── Xindu ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum XinduEndpoint {
+    #[default]
+    Default,
+}
+
+impl XinduEndpoint {
+    /// Canonical Xindu endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `XinduModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://xindu.xyz/v1";
+}
+
+impl ModelEndpoint for XinduEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+/// Xindu OpenAI-compatible LLM gateway (`https://xindu.xyz/v1`). Create an API key at <https://xindu.xyz>.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.xindu"]
+pub struct XinduModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+#[cfg(test)]
+mod xindu_tests {
+    use super::*;
+
+    #[test]
+    fn xindu_endpoint_uri() {
+        assert_eq!(XinduEndpoint::default().uri(), "https://xindu.xyz/v1");
+    }
+
+    #[test]
+    fn xindu_config_defaults_empty() {
+        let cfg = XinduModelProviderConfig::default();
+        assert!(cfg.base.api_key.is_none());
+        assert!(cfg.base.model.is_none());
+        assert!(cfg.base.uri.is_none());
+    }
+
+    #[test]
+    fn xindu_alias_round_trips_through_config() {
+        let toml = r#"
+[providers.models.xindu.default]
+model = "deepseek-v3.2"
+"#;
+        let config: Config = toml::from_str(toml).expect("xindu alias deserializes");
+        let alias = config
+            .providers
+            .models
+            .xindu
+            .get("default")
+            .expect("xindu.default present");
+        assert_eq!(alias.base.model.as_deref(), Some("deepseek-v3.2"));
+    }
+}
+
 // ── OVH ──
 
 #[derive(
@@ -4856,6 +4927,7 @@ impl_default_family_endpoint! {
     DropRouterModelProviderConfig,
     Synap402ModelProviderConfig,
     GmiCloudModelProviderConfig,
+    XinduModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,

@@ -35,7 +35,8 @@ use super::schema::{
     SyntheticModelProviderConfig, TelnyxModelProviderConfig, TogetherModelProviderConfig,
     TrustedRouterModelProviderConfig, UpstageModelProviderConfig, VeniceModelProviderConfig,
     VercelModelProviderConfig, VllmModelProviderConfig, XaiModelProviderConfig,
-    YiModelProviderConfig, ZaiModelProviderConfig, ZerorouterModelProviderConfig,
+    XinduModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
+    ZerorouterModelProviderConfig,
 };
 use super::schema::{
     AssemblyAiTranscriptionProviderConfig, DeepgramTranscriptionProviderConfig,
@@ -224,6 +225,7 @@ macro_rules! for_each_model_provider_slot {
             (droprouter, "droprouter", DropRouterModelProviderConfig),
             (synap402, "synap402", Synap402ModelProviderConfig),
             (gmicloud, "gmicloud", GmiCloudModelProviderConfig),
+            (xindu, "xindu", XinduModelProviderConfig),
             (ovh, "ovh", OvhModelProviderConfig),
             (copilot, "copilot", CopilotModelProviderConfig),
             (lmstudio, "lmstudio", LmstudioModelProviderConfig),
