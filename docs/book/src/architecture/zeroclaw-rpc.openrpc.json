@@ -2105,6 +2105,11 @@
             "type": "string"
           },
           {
+            "const": "mariadb",
+            "description": "MariaDB/MySQL (`crates/zeroclaw-memory/src/mariadb.rs`, feature\n`memory-mariadb`). Keyword recall only; no embeddings or vector search.",
+            "type": "string"
+          },
+          {
             "const": "qdrant",
             "description": "Qdrant vector store (`crates/zeroclaw-memory/src/qdrant.rs`).",
             "type": "string"
@@ -2804,6 +2809,37 @@
           "content"
         ],
         "type": "object"
+      },
+      "PlanPersistenceOperation": {
+        "description": "ACP plan-store operation whose durable projection failed.",
+        "enum": [
+          "load",
+          "write"
+        ],
+        "type": "string"
+      },
+      "PlanPersistenceState": {
+        "description": "Active ACP plan-persistence failure state projected on `session/state`.\nOmitted when durable plan storage is healthy or no failure is active for\nthe live session.",
+        "properties": {
+          "operation": {
+            "$ref": "#/components/schemas/PlanPersistenceOperation"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PlanPersistenceStatus"
+          }
+        },
+        "required": [
+          "operation",
+          "status"
+        ],
+        "type": "object"
+      },
+      "PlanPersistenceStatus": {
+        "description": "Stable status reported when ACP plan persistence is unavailable.",
+        "enum": [
+          "unavailable"
+        ],
+        "type": "string"
       },
       "PlanPriority": {
         "description": "Relative importance of a plan entry. Defaults to `Medium` when a\ncaller omits it; ACP requires `priority` on the outward projection,\nso normalization to a concrete value happens at parse time here.",
@@ -3955,6 +3991,17 @@
               "null"
             ]
           },
+          "plan_persistence": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PlanPersistenceState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Active ACP TodoWrite plan-persistence failure state for the live\nsession. Omitted when durable plan storage is healthy or no failure\nis active, so clients resynchronizing after notification loss can\nrecover or clear failure notices without a new RPC method."
+          },
           "session_id": {
             "type": "string"
           },
@@ -4304,6 +4351,31 @@
               "depth",
               "tool_call_id",
               "tool_name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Emitted when the TodoWrite plan remains live in memory, but the ACP\ndurable store could not load or save the persisted projection. The\ndetails stay in logs; the client gets a stable status it can present\nwithout parsing storage errors.",
+            "properties": {
+              "operation": {
+                "$ref": "#/components/schemas/PlanPersistenceOperation"
+              },
+              "session_id": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/components/schemas/PlanPersistenceStatus"
+              },
+              "type": {
+                "const": "plan_persistence",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "session_id",
+              "operation",
+              "status"
             ],
             "type": "object"
           },
