@@ -4448,24 +4448,17 @@ mod tests {
         let _env_guard = env_override_test_lock().await;
         let tmp = TempDir::new().unwrap();
         let cfg_path = tmp.path().join("config.toml");
-        let base = test_config(&tmp).await;
+        let base = Box::pin(test_config(&tmp)).await;
         const ALIAS: &str = "probe_unavailable_model_case";
 
         let server = MockServer::start().await;
         mount_model_not_found(&server, "gpt-missing").await;
 
-        let mut saved = (*base).clone();
-        {
-            let entry = saved.providers.models.ensure("openai", ALIAS).unwrap();
-            entry.api_key = Some("sk-test-key".to_string());
-            entry.model = Some("gpt-known".to_string());
-            entry.uri = Some(format!("{}/v1", server.uri()));
-        }
-        saved.save().await.unwrap();
+        let saved = Box::pin(seed_probed_alias(&base, &server, ALIAS)).await;
         let before = read_saved_provider_entry(&cfg_path, "openai", ALIAS)
             .expect("precondition: the alias exists before set_default updates it");
 
-        let tool = ModelRoutingConfigTool::new(Arc::new(saved), test_security());
+        let tool = ModelRoutingConfigTool::new(saved, test_security());
         let result = tool
             .execute(json!({
                 "action": "set_default",
@@ -4828,26 +4821,19 @@ mod tests {
         let _env_guard = env_override_test_lock().await;
         let tmp = TempDir::new().unwrap();
         let cfg_path = tmp.path().join("config.toml");
-        let base = test_config(&tmp).await;
+        let base = Box::pin(test_config(&tmp)).await;
         const ALIAS: &str = "probe_env_model_diagnostic_case";
 
         let server = MockServer::start().await;
         mount_model_not_found(&server, "gpt-env-missing").await;
 
-        let mut saved = (*base).clone();
-        {
-            let entry = saved.providers.models.ensure("openai", ALIAS).unwrap();
-            entry.api_key = Some("sk-test-key".to_string());
-            entry.model = Some("gpt-known".to_string());
-            entry.uri = Some(format!("{}/v1", server.uri()));
-        }
-        saved.save().await.unwrap();
+        let saved = Box::pin(seed_probed_alias(&base, &server, ALIAS)).await;
 
         let model_var =
             "ZEROCLAW_providers__models__openai__probe_env_model_diagnostic_case__model";
         let _model = TestEnvVar::set(&_env_guard, model_var, "gpt-env-missing");
 
-        let tool = ModelRoutingConfigTool::new(Arc::new(saved), test_security());
+        let tool = ModelRoutingConfigTool::new(saved, test_security());
         let result = tool
             .execute(json!({
                 "action": "set_default",

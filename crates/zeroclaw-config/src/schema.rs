@@ -57412,12 +57412,12 @@ channel = "notion"
                 Some(crate::migration::INFERRED_SCHEMA_VERSION),
                 "{raw}"
             );
-            reads_like(
+            Box::pin(reads_like(
                 &raw,
                 &format!("schema_version = 3\n{raw}"),
                 &["transcription", "providers.transcription"],
                 rejected_field,
-            )
+            ))
             .await;
             let loaded = crate::migration::migrate_to_current(&raw).unwrap();
             assert_eq!(
@@ -57431,10 +57431,10 @@ channel = "notion"
             );
         }
         // A V2 TTS block beside a V3 TTS alias of another type is a mix.
-        refused_on_every_path(
+        Box::pin(refused_on_every_path(
             "[tts.openai]\nvoice = \"alloy\"\n\n\
              [providers.tts.elevenlabs.main]\napi_key = \"KEEP-ELEVEN-KEY\"\n",
-        )
+        ))
         .await;
     }
 

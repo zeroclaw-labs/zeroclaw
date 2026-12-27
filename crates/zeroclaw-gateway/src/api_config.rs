@@ -5877,7 +5877,7 @@ mod tests {
         let revision_before = state.config.revision();
 
         let (status, body) = response_json(
-            handle_migrate(State(state.clone()), None)
+            Box::pin(handle_migrate(State(state.clone()), None))
                 .await
                 .into_response(),
         )
