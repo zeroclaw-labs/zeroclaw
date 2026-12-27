@@ -495,6 +495,34 @@ impl DingTalkChannel {
         }
     }
 
+    /// Text of a robot callback. Plain messages carry it in `text.content`;
+    /// text sent together with an inline picture arrives as msgtype
+    /// `richText`, whose `content.richText` list holds the text segments
+    /// alongside the picture items.
+    fn extract_text(data: &serde_json::Value) -> String {
+        if data.get("msgtype").and_then(|t| t.as_str()) == Some("richText") {
+            return data
+                .get("content")
+                .and_then(|c| c.get("richText"))
+                .and_then(|r| r.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+        }
+        data.get("text")
+            .and_then(|t| t.get("content"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string()
+    }
+
     fn resolve_chat_id(data: &serde_json::Value, sender_id: &str) -> String {
         let is_private_chat = data
             .get("conversationType")
@@ -777,12 +805,8 @@ impl Channel for DingTalkChannel {
                     };
 
                     // Extract message content
-                    let content = data
-                        .get("text")
-                        .and_then(|t| t.get("content"))
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("")
-                        .trim();
+                    let content = Self::extract_text(&data);
+                    let content = content.trim();
 
                     if content.is_empty() {
                         continue;
@@ -1324,6 +1348,52 @@ client_secret = "secret"
             parsed.get("text").and_then(|v| v.get("content")),
             Some(&serde_json::json!("hello"))
         );
+    }
+
+    #[tokio::test]
+    async fn listener_forwards_text_of_a_rich_text_message() {
+        time::timeout(TEST_TIMEOUT, async {
+            let (mut channel, _gateway, socket) = mock_stream_gateway().await;
+            channel.peer_resolver = Arc::new(|| vec!["*".to_string()]);
+            let (tx, mut rx) = mpsc::channel::<ChannelMessage>(1);
+            // Shape from DingTalk's robot message callback: text with an
+            // inline picture arrives as msgtype `richText`, not `text`.
+            let data = serde_json::json!({
+                "msgtype": "richText",
+                "content": {
+                    "richText": [
+                        {"text": "what is in"},
+                        {"type": "picture", "downloadCode": "dl-1"},
+                        {"text": "this picture?"}
+                    ]
+                },
+                "senderStaffId": "staff-1",
+                "conversationType": "1",
+            });
+            let frame = serde_json::json!({
+                "type": "CALLBACK",
+                "headers": {"topic": DINGTALK_BOT_CALLBACK_TOPIC, "messageId": "m-1"},
+                "data": data.to_string(),
+            });
+            let peer = async {
+                let (stream, _) = socket.accept().await.unwrap();
+                let mut stream = accept_async(stream).await.unwrap();
+                stream
+                    .send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+                let message = rx.recv().await.expect("rich text message was dropped");
+                assert_eq!(message.content, "what is in\nthis picture?");
+                assert_eq!(message.sender, "staff-1");
+                stream
+            };
+            tokio::select! {
+                _ = peer => {}
+                result = channel.listen(tx) => panic!("listener exited: {result:?}"),
+            }
+        })
+        .await
+        .expect("rich text message was not forwarded");
     }
 
     #[test]
