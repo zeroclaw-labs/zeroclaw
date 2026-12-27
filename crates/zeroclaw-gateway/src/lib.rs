@@ -18547,6 +18547,7 @@ data: [DONE]\n\n";
             explicitly_addressed: false,
             conversation_scope: Default::default(),
             references: Vec::new(),
+            merged_message_ids: Vec::new(),
             voice_origin: false,
         }
     }

@@ -20952,10 +20952,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "test capture guards serialize process-global logging state"
-    )]
     #[tokio::test]
     async fn matrix_context_window_failure_is_delivered_and_logged_before_provider_dispatch() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -27261,10 +27257,6 @@ runtime_profile = "hinted"
         ) && event.pointer("/event/outcome").and_then(|v| v.as_str()) == Some("success")
     }
 
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "test capture guards serialize process-global logging state"
-    )]
     #[tokio::test]
     async fn process_channel_message_delivery_logs_wait_for_confirmed_delivery() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -27367,10 +27359,6 @@ runtime_profile = "hinted"
         }
     }
 
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "test capture guards serialize process-global logging state"
-    )]
     #[tokio::test]
     async fn process_channel_message_delivery_logs_cover_fallback_and_suppressed_delivery() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -27680,10 +27668,6 @@ runtime_profile = "hinted"
         assert!(starts[0].2.is_some(), "brackets must carry a turn_id");
     }
 
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "test capture guards serialize process-global logging state"
-    )]
     #[tokio::test]
     async fn provider_query_secret_is_absent_from_channel_error_log_and_reply() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -29767,10 +29751,6 @@ BTC is currently around $65,000 based on latest tool output."#
         );
     }
 
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "test capture guards serialize process-global logging state"
-    )]
     #[tokio::test]
     async fn assemble_channel_agent_tools_attributes_assembly_logs_to_agent_and_model() {
         use zeroclaw_config::schema::{
@@ -35592,10 +35572,6 @@ api_key = "other-key"
         );
     }
 
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "test capture guards serialize process-global logging state"
-    )]
     #[tokio::test]
     async fn process_channel_message_precheck_log_uses_span_attribution_not_attrs() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -47903,10 +47879,6 @@ api_key = "other-key"
     /// reported failure.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "test capture guards serialize process-global logging state"
-    )]
     async fn message_dispatch_late_revoked_model_picker_selection_stays_inert() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -48100,10 +48072,6 @@ api_key = "other-key"
     /// revoked registration instead of retaining it until daemon teardown.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "test capture guards serialize process-global logging state"
-    )]
     async fn message_dispatch_unowned_selection_reclaims_revoked_registration() {
         let _registry_guard = crate::model_picker_delivery::registry_test_lock();
         let selection = picker_selection_message("telegram_model_picker_selection_unowned_revoked");
@@ -48137,10 +48105,6 @@ api_key = "other-key"
     /// nothing reported as handled.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "test capture guards serialize process-global logging state"
-    )]
     async fn message_dispatch_hook_cancel_reclaims_revoked_model_picker_selection() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -48191,10 +48155,6 @@ api_key = "other-key"
     /// registered.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "test capture guards serialize process-global logging state"
-    )]
     async fn message_dispatch_hook_cancel_releases_waiting_model_picker_callback() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -48241,10 +48201,6 @@ api_key = "other-key"
     /// leaves both the registry and route untouched.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "test capture guards serialize process-global logging state"
-    )]
     async fn conversation_lane_cancelled_while_waiting_for_previous_turn_settles_model_picker_selection()
      {
         // Serialize on the crate-wide registry test lock: the picker
@@ -48339,10 +48295,6 @@ api_key = "other-key"
     /// timed-out selection must therefore stay revoked across that rewrite.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "test capture guards serialize process-global logging state"
-    )]
     async fn message_dispatch_hook_id_rewrite_preserves_picker_revocation() {
         let _registry_guard = crate::model_picker_delivery::registry_test_lock();
         let tmp = tempfile::TempDir::new().unwrap();
@@ -48385,10 +48337,6 @@ api_key = "other-key"
     /// past the early gate, so the gate cannot mask a missing late check.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "test capture guards serialize process-global logging state"
-    )]
     async fn runtime_command_late_revoked_model_picker_selection_does_not_mutate_route() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -48450,10 +48398,6 @@ api_key = "other-key"
 
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "test capture guards serialize process-global logging state"
-    )]
     async fn runtime_command_late_revoked_model_picker_auto_does_not_mutate_route() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -48513,10 +48457,6 @@ api_key = "other-key"
 
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "test capture guards serialize process-global logging state"
-    )]
     async fn telegram_model_picker_username_change_updates_only_current_sender_session() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -56012,6 +55952,7 @@ This is an example JSON object for profile settings."#;
         let intentionally_unsupported = HashSet::from([
             "speech-to-speech",
             "speech_to_speech",
+            "xmpp",
             "nextcloud",
             "feishu",
             "nostr",
@@ -56028,6 +55969,7 @@ This is an example JSON object for profile settings."#;
             "plugin",
             "acp-server",
             "acp_server",
+            "xmpp",
         ]);
 
         for (_, type_keys, compiled) in crate::listing::channel_compile_specs_for_tests() {

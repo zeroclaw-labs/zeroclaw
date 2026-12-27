@@ -424,13 +424,9 @@ impl VerifiedWebhookMessages {
 
     /// Read-only access for adapter-owned asynchronous interception before the
     /// verified set is narrowed with [`Self::retain`].
-    #[cfg(feature = "channel-whatsapp-cloud")]
-    pub(crate) fn messages(&self) -> impl Iterator<Item = &ChannelMessage> {
-        self.messages.iter()
-    }
-
-    /// Borrow the verified batch for Sendblue read receipts before dispatch.
-    #[cfg(feature = "channel-sendblue")]
+    /// Borrow the verified batch for adapter-owned interception and read
+    /// receipts before dispatch.
+    #[cfg(any(feature = "channel-whatsapp-cloud", feature = "channel-sendblue"))]
     pub(crate) fn messages(&self) -> &[ChannelMessage] {
         &self.messages
     }
