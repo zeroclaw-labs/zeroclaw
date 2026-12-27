@@ -29,11 +29,12 @@ pub enum WebSearchProvider {
     ContextDev,
     Codex,
     Exa,
+    Seltz,
 }
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::DuckDuckGo,
         Self::Brave,
         Self::Tavily,
@@ -55,6 +56,7 @@ impl WebSearchProvider {
         Self::ContextDev,
         Self::Codex,
         Self::Exa,
+        Self::Seltz,
     ];
 
     /// The provider an empty or `default` setting selects.
@@ -84,6 +86,7 @@ impl WebSearchProvider {
             Self::ContextDev => "contextdev",
             Self::Codex => "codex",
             Self::Exa => "exa",
+            Self::Seltz => "seltz",
         }
     }
 
@@ -120,6 +123,7 @@ impl WebSearchProvider {
             "contextdev" | "context.dev" | "context-dev" | "context_dev" => Self::ContextDev,
             "codex" => Self::Codex,
             "exa" | "exa-search" | "exa_search" => Self::Exa,
+            "seltz" | "seltz-search" | "seltz_search" => Self::Seltz,
             _ => return None,
         };
         Some(provider)

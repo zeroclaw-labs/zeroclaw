@@ -395,6 +395,12 @@ tool-web-search-tool-error-exa-config-parse = Failed to parse config file { $pat
 tool-web-search-tool-error-exa-config-parse-line = , line={ $line }
 tool-web-search-tool-error-exa-invalid-response = Invalid Exa API response
 tool-web-search-tool-error-exa-invalid-search-type = Invalid [web_search] exa_search_type { $value }: expected "auto" or "lite"
+tool-web-search-tool-error-seltz-api-key-not-configured = Seltz API key not configured. Set [web_search] seltz_api_key in config.toml (or ZEROCLAW_web_search__seltz_api_key). Create one at https://console.seltz.ai/api-keys
+tool-web-search-tool-error-seltz-api-key-decrypted-empty = Seltz API key not configured (decrypted value is empty)
+tool-web-search-tool-error-seltz-config-read = Failed to read config file { $path } for Seltz API key: { $error }
+tool-web-search-tool-error-seltz-config-parse = Failed to parse config file { $path } for Seltz API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-seltz-config-parse-line = , line={ $line }
+tool-web-search-tool-error-seltz-invalid-response = Invalid Seltz API response
 tool-web-search-tool-error-autom-api-key-not-configured = Autom API key not configured. Set [web_search] autom_api_key in config.toml (or ZEROCLAW_web_search__autom_api_key). Obtain one at https://autom.dev
 tool-web-search-tool-error-autom-api-key-decrypted-empty = Autom API key not configured (decrypted value is empty)
 tool-web-search-tool-error-autom-config-read = Failed to read config file { $path } for Autom API key: { $error }

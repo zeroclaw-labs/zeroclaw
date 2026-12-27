@@ -166,7 +166,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, TinyFish, Perplexity, DeepSeek, Context.dev (no key required), Exa, or Codex (opt-in subscription) |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, TinyFish, Perplexity, DeepSeek, Context.dev (no key required), Exa, Seltz, or Codex (opt-in subscription) |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -379,6 +379,32 @@ rejects `contents.summary`, `outputSchema`, `subpages` and freshness
 parameters. Selecting this provider sends search queries to a third-party
 service. It does not change the default provider and is not used as an
 automatic fallback.
+
+### Seltz provider
+
+[Seltz](https://docs.seltz.ai/search/search-concepts) is an explicit, opt-in
+backend for `web_search_tool` that searches Seltz's own web index:
+
+```toml
+[web_search]
+search_provider = "seltz"
+seltz_api_key = "..." # create one at https://console.seltz.ai/api-keys
+```
+
+The key can also come from `ZEROCLAW_web_search__seltz_api_key`. Search queries
+and the configured result limit are sent to `https://api.seltz.ai/v1/search`,
+with the key only in the `x-api-key` header, and redirects are not followed.
+Each result is a URL with the passages that best match the query. The API
+returns no page title, so the title is the page's opening heading, or its URL
+when there is none. Selecting this provider sends search queries to a
+third-party service. It does not change the default provider and is not used as
+an automatic fallback.
+
+Live check, with `SELTZ_API_KEY` exported:
+
+```bash
+cargo test -p zeroclaw-tools --features tools-external --lib seltz_live -- --ignored --nocapture
+```
 
 ### Autom provider
 
