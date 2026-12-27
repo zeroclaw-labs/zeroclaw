@@ -765,6 +765,38 @@ async fn send_unless_lost(
     }
 }
 
+/// Forward one shared broadcast event to a chat socket when it belongs to the
+/// socket's session. Returns `None` when the event was filtered or the
+/// broadcast channel lagged or closed, so no frame was sent. A lagged receiver
+/// has already missed the oldest queued frames, which are skipped rather than
+/// replayed.
+async fn forward_chat_broadcast_event(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    session: &mut Option<crate::dashboard_session::SessionWatch>,
+    state: &AppState,
+    session_id: &str,
+    event: Result<serde_json::Value, tokio::sync::broadcast::error::RecvError>,
+) -> Option<Sent> {
+    use tokio::sync::broadcast::error::RecvError;
+    let event = match event {
+        Ok(event) => event,
+        Err(RecvError::Lagged(_)) => return None,
+        Err(RecvError::Closed) => return None,
+    };
+    if !event_matches_session(&event, session_id) || is_observability_telemetry(&event) {
+        return None;
+    }
+    Some(
+        send_unless_lost(
+            sender,
+            Message::Text(event.to_string().into()),
+            session,
+            state,
+        )
+        .await,
+    )
+}
+
 /// Answer a turn the agent lifecycle did not admit. Returns `true` when the
 /// socket is finished: a retired or replaced generation never admits this
 /// socket again, so it is closed, and a refusal that could not be delivered
@@ -1205,6 +1237,14 @@ async fn handle_socket(
     // stop of this gateway instance has to end it here. Subscribed before any
     // setup awaits so a stop during setup is still seen.
     let mut gateway_stopping = state.shutdown_tx.subscribe();
+    // Subscribe to the shared broadcast channel before the greeting and the
+    // first-frame wait so cron/heartbeat results and pushed session messages
+    // published while the client has not sent anything are queued instead of
+    // missed. The channel is shared and bounded (256 slots, also carrying log
+    // and observer frames), so delivery is best-effort: a burst that outruns
+    // this receiver, including while setup or a turn delays draining it,
+    // lags and skips the oldest queued frames.
+    let mut broadcast_rx = state.event_tx.subscribe();
 
     // Run the canonical-key + atomic-ownership-claim gate before
     // any history load. The gate is mandatory whenever a session
@@ -1410,6 +1450,36 @@ async fn handle_socket(
                     Sent::Delivered => {}
                     Sent::PeerGone => return,
                     Sent::SessionLost(code) => {
+                        close_with(&mut sender, &mut receiver, code, "dashboard session ended")
+                            .await;
+                        return;
+                    }
+                }
+                continue;
+            }
+            event = broadcast_rx.recv() => {
+                // Do not forward events on behalf of a stale incarnation that
+                // the post-first-frame checks below will refuse.
+                if state.agent_lifecycle.alias_generation(&agent_alias)
+                    != hs.handshake_generation
+                    || (state.session_backend.is_some()
+                        && state.session_queue.lifecycle_generation(&session_key).await
+                            != session_generation)
+                {
+                    continue;
+                }
+                match forward_chat_broadcast_event(
+                    &mut sender,
+                    &mut session_watch,
+                    &state,
+                    &session_id,
+                    event,
+                )
+                .await
+                {
+                    None | Some(Sent::Delivered) => {}
+                    Some(Sent::PeerGone) => return,
+                    Some(Sent::SessionLost(code)) => {
                         close_with(&mut sender, &mut receiver, code, "dashboard session ended")
                             .await;
                         return;
@@ -1900,10 +1970,6 @@ async fn handle_socket(
         }
     }
 
-    // Subscribe to the shared broadcast channel so cron/heartbeat events
-    // are forwarded to this WebSocket client.
-    let mut broadcast_rx = state.event_tx.subscribe();
-
     loop {
         tokio::select! {
             // Polled in order: a client frame that has already arrived is
@@ -2202,19 +2268,21 @@ async fn handle_socket(
 
             // ── Broadcast event (cron/heartbeat results) ──────────────
             event = broadcast_rx.recv() => {
-                if let Ok(event) = event
-                    && event_matches_session(&event, &session_id)
-                    && !is_observability_telemetry(&event)
-                    && let Sent::SessionLost(code) = send_unless_lost(
-                        &mut sender,
-                        Message::Text(event.to_string().into()),
-                        &mut session_watch,
-                        &state,
-                    )
-                    .await
+                match forward_chat_broadcast_event(
+                    &mut sender,
+                    &mut session_watch,
+                    &state,
+                    &session_id,
+                    event,
+                )
+                .await
                 {
-                    close_with(&mut sender, &mut receiver, code, "dashboard session ended").await;
-                    break;
+                    None | Some(Sent::Delivered | Sent::PeerGone) => {}
+                    Some(Sent::SessionLost(code)) => {
+                        close_with(&mut sender, &mut receiver, code, "dashboard session ended")
+                            .await;
+                        break;
+                    }
                 }
             }
 
@@ -9700,6 +9768,248 @@ data: {\"type\":\"message_stop\"}\n\n",
         });
         assert!(event_matches_session(&assistant_inject, "operator-1"));
         assert!(!event_matches_session(&assistant_inject, "operator-2"));
+    }
+
+    #[test]
+    fn chat_receives_session_and_cron_events_before_its_first_frame() {
+        run_ws_regression(
+            "ws-events-before-first-frame",
+            chat_receives_session_and_cron_events_before_its_first_frame_inner,
+        );
+    }
+
+    async fn chat_receives_session_and_cron_events_before_its_first_frame_inner() {
+        let fixture = ParkedTurnFixture::spawn().await;
+        let session_id = "events-before-first-frame";
+        let (mut client, _) = fixture.connect(session_id).await;
+
+        for event in [
+            serde_json::json!({
+                "type": "message",
+                "session_id": "other-session",
+                "role": "assistant",
+                "content": "other session"
+            }),
+            serde_json::json!({
+                "type": "message",
+                "session_id": session_id,
+                "role": "assistant",
+                "content": "telemetry",
+                "source": "observability"
+            }),
+            serde_json::json!({
+                "type": "message",
+                "session_id": session_id,
+                "role": "assistant",
+                "content": "pushed before any frame",
+                "source": "api"
+            }),
+            serde_json::json!({
+                "type": "cron_result",
+                "output": "cron before any frame"
+            }),
+        ] {
+            fixture.state.event_tx.send(event).expect("broadcast event");
+        }
+
+        let pushed = next_text_frame(&mut client).await;
+        assert_eq!(pushed["type"], "message");
+        assert_eq!(pushed["session_id"], session_id);
+        assert_eq!(pushed["role"], "assistant");
+        assert_eq!(pushed["content"], "pushed before any frame");
+        assert_eq!(pushed["source"], "api");
+
+        let cron = next_text_frame(&mut client).await;
+        assert_eq!(cron["type"], "cron_result");
+        assert_eq!(cron["output"], "cron before any frame");
+
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn chat_does_not_forward_events_after_alias_replaces_before_its_first_frame() {
+        run_ws_regression(
+            "ws-stale-alias-event-before-first-frame",
+            chat_does_not_forward_events_after_alias_replaces_before_its_first_frame_inner,
+        );
+    }
+
+    async fn chat_does_not_forward_events_after_alias_replaces_before_its_first_frame_inner() {
+        let fixture = ParkedTurnFixture::spawn().await;
+        let session_id = "stale-alias-event-before-first-frame";
+        let (mut client, _) = fixture.connect(session_id).await;
+
+        {
+            let mut delete = fixture
+                .state
+                .agent_lifecycle
+                .begin_delete("web")
+                .expect("an idle alias grants its delete reservation");
+            delete.commit_destructive_mutation();
+        }
+        fixture
+            .state
+            .event_tx
+            .send(serde_json::json!({
+                "type": "message",
+                "session_id": session_id,
+                "role": "assistant",
+                "content": "stale incarnation event",
+                "source": "api"
+            }))
+            .expect("broadcast event");
+
+        let leaked = tokio::time::timeout(Duration::from_millis(200), client.next()).await;
+        assert!(
+            leaked.is_err(),
+            "the replaced socket must not receive an event for its stale incarnation"
+        );
+
+        send_chat(&mut client, "first frame").await;
+        let refusal = next_text_frame(&mut client).await;
+        assert_eq!(refusal["type"], "error");
+        assert_eq!(refusal["code"], "AGENT_REPLACED");
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn chat_does_not_forward_events_after_session_deletes_before_its_first_frame() {
+        run_ws_regression(
+            "ws-stale-session-event-before-first-frame",
+            chat_does_not_forward_events_after_session_deletes_before_its_first_frame_inner,
+        );
+    }
+
+    async fn chat_does_not_forward_events_after_session_deletes_before_its_first_frame_inner() {
+        let fixture = ParkedTurnFixture::spawn().await;
+        let session_id = "stale-session-event-before-first-frame";
+        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let (mut client, _) = fixture.connect(session_id).await;
+
+        fixture.state.session_queue.invalidate(&session_key).await;
+        fixture
+            .state
+            .event_tx
+            .send(serde_json::json!({
+                "type": "message",
+                "session_id": session_id,
+                "role": "assistant",
+                "content": "deleted session event",
+                "source": "api"
+            }))
+            .expect("broadcast event");
+
+        let leaked = tokio::time::timeout(Duration::from_millis(200), client.next()).await;
+        assert!(
+            leaked.is_err(),
+            "the deleted socket must not receive an event for its stale session"
+        );
+
+        send_chat(&mut client, "first frame").await;
+        let refusal = next_text_frame(&mut client).await;
+        assert_eq!(refusal["type"], "error");
+        assert_eq!(refusal["code"], "SESSION_NOT_FOUND");
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn chat_receives_event_published_during_its_first_turn() {
+        run_ws_regression(
+            "ws-event-during-first-turn",
+            chat_receives_event_published_during_its_first_turn_inner,
+        );
+    }
+
+    async fn chat_receives_event_published_during_its_first_turn_inner() {
+        let mut fixture = ParkedTurnFixture::spawn().await;
+        let session_id = "event-during-first-turn";
+        let (mut client, _) = fixture.connect(session_id).await;
+
+        fixture.start_parked_turn(&mut client, "first prompt").await;
+        fixture
+            .state
+            .event_tx
+            .send(serde_json::json!({
+                "type": "cron_result",
+                "output": "cron during first turn"
+            }))
+            .expect("broadcast event");
+        fixture
+            .state
+            .event_tx
+            .send(serde_json::json!({
+                "type": "message",
+                "session_id": session_id,
+                "role": "assistant",
+                "content": "message during first turn",
+                "source": "api"
+            }))
+            .expect("broadcast event");
+        fixture
+            .state
+            .event_tx
+            .send(serde_json::json!({
+                "type": "message",
+                "session_id": "other-session",
+                "role": "assistant",
+                "content": "other session during first turn",
+                "source": "api"
+            }))
+            .expect("broadcast event");
+        fixture.release_next();
+
+        let mut chunks = String::new();
+        let mut done = None;
+        let mut cron = None;
+        let mut pushed = None;
+        let mut kinds = Vec::new();
+        while done.is_none() || cron.is_none() || pushed.is_none() {
+            let frame = next_text_frame(&mut client).await;
+            let kind = frame["type"].as_str().expect("frame type");
+            kinds.push(kind.to_string());
+            match kind {
+                "chunk" => chunks.push_str(frame["content"].as_str().expect("chunk content")),
+                "done" => {
+                    assert!(done.is_none(), "duplicate done frame: {frame}");
+                    assert_eq!(frame["full_response"], PARKED_TURN_RESPONSE);
+                    done = Some(frame);
+                }
+                "cron_result" => {
+                    assert!(cron.is_none(), "duplicate cron_result frame: {frame}");
+                    cron = Some(frame);
+                }
+                "message" => {
+                    assert!(pushed.is_none(), "duplicate message frame: {frame}");
+                    pushed = Some(frame);
+                }
+                "error" => panic!("the first turn failed: {frame}"),
+                other => panic!("unexpected {other} frame during the first turn: {frame}"),
+            }
+        }
+        assert_eq!(chunks, PARKED_TURN_RESPONSE);
+        assert_eq!(kinds, ["chunk", "done", "cron_result", "message"]);
+        let cron = cron.expect("the cron_result published during the first turn is forwarded");
+        assert_eq!(
+            cron,
+            serde_json::json!({"type": "cron_result", "output": "cron during first turn"})
+        );
+        let pushed = pushed
+            .expect("the session-scoped message published during the first turn is forwarded");
+        assert_eq!(
+            pushed,
+            serde_json::json!({
+                "type": "message",
+                "session_id": session_id,
+                "role": "assistant",
+                "content": "message during first turn",
+                "source": "api"
+            })
+        );
+        let extra =
+            tokio::time::timeout(Duration::from_millis(200), next_text_frame(&mut client)).await;
+        assert!(extra.is_err(), "unexpected frame after the turn: {extra:?}");
+
+        fixture.shutdown();
     }
 
     #[test]
