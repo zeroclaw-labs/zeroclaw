@@ -2272,6 +2272,10 @@ async fn run_tool_call_loop_scoped<'a>(
 
     turn_state.sync_pending();
 
+    // The single-shot loop mints this id once per invocation, outside
+    // tool rounds and model switches. Never synthesize a chat session.
+    let cron_turn = (ingress.origin == zeroclaw_api::ingress::TurnOrigin::Cron).then_some(turn_id);
+
     let ingress_policy_cfg = IngressPolicy::default();
 
     // Stamp the initiating internal principal into the turn trace, keyed by
@@ -2702,7 +2706,10 @@ async fn run_tool_call_loop_scoped<'a>(
                     );
                     let summary_result = zeroclaw_providers::dispatch::scope_profile_effort(
                         bridge_profile_effort,
-                        Box::pin(summary_call),
+                        zeroclaw_providers::dispatch::scope_cron_turn(
+                            cron_turn,
+                            Box::pin(summary_call),
+                        ),
                     )
                     .await;
                     *history_has_trim_breadcrumb = turn_state.crumb_present;
@@ -3514,7 +3521,7 @@ async fn run_tool_call_loop_scoped<'a>(
             image_recovery_succeeded,
         } = zeroclaw_providers::dispatch::scope_profile_effort(
             bridge_profile_effort,
-            Box::pin(provider_call),
+            zeroclaw_providers::dispatch::scope_cron_turn(cron_turn, Box::pin(provider_call)),
         )
         .await?;
         let accepted_request_messages = if image_recovery_succeeded {
@@ -4728,7 +4735,7 @@ async fn run_tool_call_loop_scoped<'a>(
     );
     let summary_result = zeroclaw_providers::dispatch::scope_profile_effort(
         bridge_profile_effort,
-        Box::pin(summary_call),
+        zeroclaw_providers::dispatch::scope_cron_turn(cron_turn, Box::pin(summary_call)),
     )
     .await;
     *history_has_trim_breadcrumb = turn_state.crumb_present;
