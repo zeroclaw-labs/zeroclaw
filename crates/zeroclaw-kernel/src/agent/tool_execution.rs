@@ -3489,13 +3489,11 @@ mod tests {
             Some("call-1".to_string()),
             outcome,
         ))];
-        let mut history: Vec<ChatMessage> = Vec::new();
         let mut detector = LoopDetector::new(LoopDetectorConfig::default());
         let ignore: HashSet<&str> = HashSet::new();
         let collected = collect_tool_results(
             &ordered,
             &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
-            &mut history,
             &mut detector,
             &ignore,
             0,

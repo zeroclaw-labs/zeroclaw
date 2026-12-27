@@ -2448,6 +2448,19 @@ async fn run_tool_call_loop_scoped<'a>(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .recovery_call_hash()
         });
+    // A note stays pending until a reply to a request that carried it is
+    // accepted, or the final summary carried it. The guard holds it too, for a
+    // run that ends before that, such as one that yields to steering.
+    let mut loop_note = history_window::join_loop_notes(
+        repetition_guard
+            .filter(|_| pacing.loop_detection_enabled)
+            .and_then(|guard| {
+                guard
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .undelivered_advice()
+            }),
+    );
     let mut loop_detector = crate::agent::loop_detector::LoopDetector::new(
         crate::agent::loop_detector::LoopDetectorConfig {
             enabled: pacing.loop_detection_enabled && repetition_guard.is_none(),
@@ -2662,6 +2675,7 @@ async fn run_tool_call_loop_scoped<'a>(
                         turn_id,
                         config.is_none_or(|c| c.channels.session_prompts_enabled),
                     );
+                    let mut note_carried = false;
                     let summary_call = finish_after_max_iterations(
                         injected_memory_preamble,
                         model_provider,
@@ -2703,6 +2717,7 @@ async fn run_tool_call_loop_scoped<'a>(
                             keep_prior_turns: keep_tool_context_turns,
                             known_tools: &known_tool_names,
                         },
+                        loop_note.as_deref().zip(Some(&mut note_carried)),
                     );
                     let summary_result = zeroclaw_providers::dispatch::scope_profile_effort(
                         bridge_profile_effort,
@@ -2712,6 +2727,9 @@ async fn run_tool_call_loop_scoped<'a>(
                         ),
                     )
                     .await;
+                    if summary_result.is_ok() && note_carried {
+                        repetition::mark_advice_delivered(repetition_guard);
+                    }
                     *history_has_trim_breadcrumb = turn_state.crumb_present;
                     return summary_result;
                 }
@@ -2880,6 +2898,14 @@ async fn run_tool_call_loop_scoped<'a>(
                 .iter()
                 .zip(pre_hook_messages.iter())
                 .all(|(a, b)| a.role == b.role && a.content == b.content);
+        // Added after the hook ran, so an edit the hook makes to a message can
+        // neither cut the note off nor look like a structural change, and before
+        // the suffix is taken, so a trim rebuilds the request with the note.
+        let carries_loop_note = history_window::append_loop_note(
+            &mut provider_request_messages,
+            hook_appended_suffix_only.then_some(pre_hook_messages.len()),
+            loop_note.as_deref(),
+        );
         let hook_suffix = if hook_appended_suffix_only {
             provider_request_messages[pre_hook_messages.len()..].to_vec()
         } else {
@@ -3860,6 +3886,11 @@ async fn run_tool_call_loop_scoped<'a>(
             return Err(outcome::MalformedToolProtocolExhausted.into());
         }
 
+        if carries_loop_note {
+            loop_note = None;
+            repetition::mark_advice_delivered(repetition_guard);
+        }
+
         // Earlier physical leaves are rejected routing/retry work. The final
         // accepted response remains settled by `record_accepted_chat_response`
         // so only it updates context-window telemetry.
@@ -4417,6 +4448,7 @@ async fn run_tool_call_loop_scoped<'a>(
                 pacing.loop_detection_max_repeats,
             );
             warned_call = guard.recovery_call_hash();
+            loop_note = history_window::join_loop_notes(guard.undelivered_advice());
             disposition
         } else {
             repetition::RepetitionDisposition::default()
@@ -4468,7 +4500,6 @@ async fn run_tool_call_loop_scoped<'a>(
         let collected = collect_tool_results(
             &ordered_results,
             &detection_calls,
-            turn_state.history,
             &mut loop_detector,
             &loop_ignore_tools,
             max_tool_result_chars,
@@ -4498,6 +4529,12 @@ async fn run_tool_call_loop_scoped<'a>(
         });
 
         if let Ok(collected) = &collected {
+            loop_note = history_window::join_loop_notes(
+                loop_note
+                    .take()
+                    .into_iter()
+                    .chain(collected.loop_notes.iter().cloned()),
+            );
             turn_state.append_tool_round(
                 assistant_history_content,
                 &native_tool_calls,
@@ -4587,8 +4624,6 @@ async fn run_tool_call_loop_scoped<'a>(
             accumulated_display_text.push_str(&visible_reason);
             if repetition_disposition.close {
                 closeout_reply = Some(reason);
-            } else {
-                turn_state.push_dual(ChatMessage::system(reason));
             }
         }
 
@@ -4691,6 +4726,7 @@ async fn run_tool_call_loop_scoped<'a>(
         turn_id,
         config.is_none_or(|c| c.channels.session_prompts_enabled),
     );
+    let mut note_carried = false;
     let summary_call = finish_after_max_iterations(
         injected_memory_preamble,
         model_provider,
@@ -4732,12 +4768,16 @@ async fn run_tool_call_loop_scoped<'a>(
             keep_prior_turns: keep_tool_context_turns,
             known_tools: &known_tool_names,
         },
+        loop_note.as_deref().zip(Some(&mut note_carried)),
     );
     let summary_result = zeroclaw_providers::dispatch::scope_profile_effort(
         bridge_profile_effort,
         zeroclaw_providers::dispatch::scope_cron_turn(cron_turn, Box::pin(summary_call)),
     )
     .await;
+    if summary_result.is_ok() && note_carried {
+        repetition::mark_advice_delivered(repetition_guard);
+    }
     *history_has_trim_breadcrumb = turn_state.crumb_present;
     summary_result
 }
@@ -11584,6 +11624,208 @@ mod tool_lifecycle_abandonment_tests {
                 .iter()
                 .any(|message| message.role == "user" && message.content == user)
         );
+    }
+
+    #[tokio::test]
+    async fn a_loop_note_survives_request_hooks_with_and_without_a_trim() {
+        use crate::hooks::{HookHandler, HookResult, HookRunner};
+
+        struct Recording(ScriptedProvider, Mutex<Vec<Vec<ChatMessage>>>);
+
+        impl zeroclaw_api::attribution::Attributable for Recording {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Attributable::role(&self.0)
+            }
+            fn alias(&self) -> &str {
+                "Recording"
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ModelProvider for Recording {
+            fn supports_native_tools(&self) -> bool {
+                true
+            }
+            async fn chat_with_system(
+                &self,
+                _: Option<&str>,
+                _: &str,
+                _: &str,
+                _: Option<f64>,
+            ) -> anyhow::Result<String> {
+                Ok("done".into())
+            }
+            async fn chat(
+                &self,
+                request: zeroclaw_api::model_provider::ChatRequest<'_>,
+                model: &str,
+                temperature: Option<f64>,
+            ) -> anyhow::Result<ChatResponse> {
+                self.1.lock().unwrap().push(request.messages.to_vec());
+                self.0.chat(request, model, temperature).await
+            }
+        }
+
+        const LIMIT: usize = 64;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Hook {
+            CapResults,
+            AddUser,
+            AddSystem,
+            AddAssistant,
+        }
+
+        #[async_trait::async_trait]
+        impl HookHandler for Hook {
+            fn name(&self) -> &str {
+                "request-hook"
+            }
+            async fn before_llm_call(
+                &self,
+                messages: &mut Vec<ChatMessage>,
+                _model: &mut String,
+            ) -> HookResult<()> {
+                match self {
+                    Hook::CapResults => {
+                        // Drop whatever follows the final summary prompt, too.
+                        let end = crate::agent::history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX;
+                        for message in messages.iter_mut().filter(|m| m.role == "user") {
+                            if let Some(at) = message.content.find(end) {
+                                message.content.truncate(at + end.len());
+                            }
+                        }
+                        for message in messages.iter_mut().filter(|m| m.role == "tool") {
+                            let mut result: serde_json::Value =
+                                serde_json::from_str(&message.content).unwrap();
+                            let text = result["content"].as_str().unwrap();
+                            if text.len() > LIMIT {
+                                result["content"] = text[..LIMIT].into();
+                                message.content = result.to_string();
+                            }
+                        }
+                    }
+                    Hook::AddUser => messages.push(ChatMessage::user("hook context")),
+                    Hook::AddSystem => messages.push(ChatMessage::system("hook context")),
+                    Hook::AddAssistant => messages.push(ChatMessage::assistant("hook context")),
+                }
+                HookResult::Continue(())
+            }
+        }
+
+        // Each result is exactly as long as the hook allows. The loop adds the
+        // channel to the arguments the tool echoes.
+        let result =
+            |text: String| serde_json::json!({ "channel": "cli", "text": text }).to_string();
+        let text = "x".repeat(LIMIT - result(String::new()).len());
+        let args = serde_json::json!({ "text": text }).to_string();
+        let registry = registry_with(vec![Box::new(EchoTool {
+            name: "poll".into(),
+        })]);
+        let specs: Vec<_> = registry.iter().map(|tool| tool.spec()).collect();
+        let schema_tokens = crate::agent::history::estimate_tool_schema_tokens(&specs);
+        // Two rounds end in an ordinary request with the note, three in the final
+        // summary, where the summary prompt carries it.
+        for (hook, rounds, carrier) in [
+            (Hook::CapResults, 2, "tool"),
+            (Hook::AddUser, 2, "tool"),
+            (Hook::AddSystem, 2, "tool"),
+            (Hook::AddAssistant, 2, "tool"),
+            (Hook::CapResults, 3, "user"),
+            (Hook::AddUser, 3, "user"),
+            (Hook::AddSystem, 3, "user"),
+            (Hook::AddAssistant, 3, "user"),
+        ] {
+            let pacing = zeroclaw_config::schema::PacingConfig {
+                loop_detection_max_repeats: rounds,
+                ..Default::default()
+            };
+            let mut budget = 0;
+            for trims in [false, true] {
+                let mut runner = HookRunner::new();
+                runner.register(Box::new(hook));
+                let call = |n: usize| ChatResponse {
+                    tool_calls: vec![zeroclaw_api::model_provider::ToolCall {
+                        id: format!("c{n}"),
+                        name: "poll".into(),
+                        arguments: args.clone(),
+                        extra_content: None,
+                    }],
+                    text: None,
+                    ..text_response()
+                };
+                let provider = Recording(
+                    ScriptedProvider {
+                        responses: Mutex::new((0..rounds).map(call).collect()),
+                        calls: Mutex::new(0),
+                    },
+                    Mutex::default(),
+                );
+                let mut history = vec![
+                    ChatMessage::system("system"),
+                    // What a turn that reached its limit leaves behind. The
+                    // final summary below asks with the same words.
+                    ChatMessage::user(format!(
+                        "{}{}",
+                        max_iter::CompletionLimit::LocalIterations(3).explanation(),
+                        crate::agent::history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX
+                    )),
+                    ChatMessage::assistant("old turn ".repeat(40)),
+                    ChatMessage::user("poll it"),
+                ];
+                run_scripted_loop_with_budget(
+                    &provider,
+                    &registry,
+                    &NoopObserver,
+                    Some(&runner),
+                    &pacing,
+                    "turn-hook-loop-note",
+                    false,
+                    None,
+                    &mut history,
+                    budget,
+                    None,
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{hook:?}, rounds {rounds}, trims {trims}: {error}")
+                });
+
+                let requests = provider.1.into_inner().unwrap();
+                assert_eq!(requests.len(), rounds + 1);
+                let last = &requests[rounds];
+                let noted: Vec<_> = last
+                    .iter()
+                    .filter(|m| m.content.contains("Loop detection"))
+                    .collect();
+                assert_eq!(
+                    noted.len(),
+                    1,
+                    "{hook:?}, rounds {rounds}, trims {trims}: {last:?}"
+                );
+                assert_eq!(
+                    noted[0].role, carrier,
+                    "{hook:?}, rounds {rounds}, trims {trims}"
+                );
+                let whole = serde_json::json!(result(text.clone())).to_string();
+                let whole = whole.trim_end_matches('"');
+                assert_eq!(
+                    last.iter().filter(|m| m.content.contains(whole)).count(),
+                    rounds,
+                    "{hook:?}: the hook had nothing to cut"
+                );
+                assert_eq!(
+                    last.iter().any(|m| m.content.contains("old turn")),
+                    !trims,
+                    "{hook:?}: only the tight budget drops the older turn"
+                );
+                assert!(!format!("{history:?}").contains("Loop detection"));
+                // One token short of the request that was just sent in full.
+                // The final summary is sent without tools.
+                let schema_tokens = if rounds == 2 { schema_tokens } else { 0 };
+                budget = crate::agent::history::estimate_history_tokens(last) + schema_tokens - 1;
+            }
+        }
     }
 
     #[tokio::test]
