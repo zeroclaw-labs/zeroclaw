@@ -83,7 +83,7 @@
         "data": {
           "agent_alias": "web",
           "channel": "daemon",
-          "cost_usd": 0.0,
+          "cost_usd": null,
           "duration_ms": "<duration>",
           "input_tokens": 10,
           "model": "fixture-model",

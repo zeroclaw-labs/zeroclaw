@@ -212,6 +212,7 @@
               "provider": "custom.fixture",
               "providerRef": "custom.fixture",
               "tokensUsed": 15,
+              "transcriptPersisted": true,
               "usageByProvider": [
                 {
                   "cachedInputTokens": 0,
@@ -224,7 +225,6 @@
               ]
             }
           },
-          "transcriptPersisted": true,
           "content": "ACP reply from the fixture.",
           "sessionId": "<uuid:1>",
           "stopReason": "end_turn"

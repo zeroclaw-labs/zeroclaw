@@ -528,6 +528,10 @@ pub struct DelegateTool {
     /// tool itself refuses delegation for callers whose risk profile would
     /// prompt (supervised default or `always_ask`), failing closed.
     operator_approval_available: bool,
+    /// Explicit `always_ask` entries passed down by bounded ancestor callers.
+    /// A bounded child retains the caller's stricter approval requirement even
+    /// when its own target profile would otherwise auto-approve a tool.
+    inherited_caller_always_ask: Vec<String>,
     /// Parent tool registry for agentic sub-agents.
     parent_tools: OwnedParentTools,
     /// Whether child registries withhold the tools that require an
@@ -748,6 +752,7 @@ impl DelegateTool {
             max_delegation_depth: None,
             background_task_management: true,
             operator_approval_available: true,
+            inherited_caller_always_ask: Vec::new(),
             parent_tools: OwnedParentTools::default(),
             unrestricted_tools: UnrestrictedToolWithholding::default(),
             runtime: None,
@@ -809,6 +814,7 @@ impl DelegateTool {
             max_delegation_depth: None,
             background_task_management: true,
             operator_approval_available: true,
+            inherited_caller_always_ask: Vec::new(),
             parent_tools: OwnedParentTools::default(),
             unrestricted_tools: UnrestrictedToolWithholding::default(),
             runtime: None,
@@ -2008,7 +2014,11 @@ impl DelegateTool {
                 ))
             })?;
         let binding = self.target_binding();
-        let tool_config = Arc::new(config.clone());
+        // Independent targets must not inherit MCP servers that explicitly
+        // opted out of delegate inheritance. Keep this filtered snapshot as
+        // the single config used for memory and registry construction.
+        let tool_config = Arc::new(crate::tools::config_for_delegated_agent(config));
+        let config = tool_config.as_ref();
         let tool_request = crate::composition::ToolRequest {
             config: &tool_config,
             agent_alias: agent_name,
@@ -2022,7 +2032,7 @@ impl DelegateTool {
         } else {
             crate::composition::RegistryConstruction::SuppliedOnly
         };
-        let built = match selected_recipe {
+        let mut built = match selected_recipe {
             Some(recipe) => recipe(crate::composition::NativeRecipeInputs {
                 request: &tool_request,
                 workspace_dir: &target_policy.workspace_dir,
@@ -2037,6 +2047,11 @@ impl DelegateTool {
             })?,
             None => crate::tools::supplied_registry_base()?,
         };
+        // A delegated target keeps the selected model route; it must not be
+        // able to switch the parent or child route through an inherited tool.
+        built
+            .unfiltered_tool_arcs
+            .retain(|tool| tool.name() != super::ModelSwitchTool::NAME);
         let crate::composition::PreparedRegistry {
             built: all_tools_result,
             construction,
@@ -2094,7 +2109,7 @@ impl DelegateTool {
         // Strip the delegate tool from the ALREADY-sealed registry via the
         // `retain` mutator - no unseal/reseal round-trip through a raw `Vec`.
         // Same set removed as before (`tool.name() != Self::NAME`).
-        registry.retain(|tool| tool.name() != Self::NAME);
+        registry.retain(|tool| !matches!(tool.name(), Self::NAME | super::ModelSwitchTool::NAME));
         if self.withholds_unrestricted_tools() {
             // Tools that cannot carry the caller's principal, and the skill
             // aliases and builders that would restore them, must not be
@@ -2513,6 +2528,58 @@ impl DelegateTool {
             Some(list) if list.is_empty() => false,
             Some(list) => list.iter().any(|t| t == name) || name.contains("__"),
         }
+    }
+
+    /// Carry the caller's explicit approval floor into bounded descendants.
+    fn bounded_caller_always_ask(&self, config: Option<&Config>) -> Result<Vec<String>, String> {
+        let mut entries = self.inherited_caller_always_ask.clone();
+        let profile_name = self.security.risk_profile_name.trim();
+        if !profile_name.is_empty() {
+            let profile = match config {
+                Some(config) => config.risk_profiles.get(profile_name),
+                None => self.risk_profiles.get(profile_name),
+            };
+            let Some(profile) = profile else {
+                return Err(format!(
+                    "caller risk profile {profile_name:?} could not be resolved for bounded delegation"
+                ));
+            };
+            entries.extend(profile.always_ask.iter().cloned());
+        }
+        entries.sort();
+        entries.dedup();
+        Ok(entries)
+    }
+
+    fn config_withholds_delegate_tool(
+        config: Option<&Config>,
+        registry: Option<&zeroclaw_tools::mcp_client::McpRegistry>,
+        name: &str,
+    ) -> bool {
+        let Some(config) = config else {
+            return false;
+        };
+        let any_withheld = config
+            .mcp
+            .servers
+            .iter()
+            .any(|server| server.deny_delegate_inheritance);
+        if any_withheld && name == "tool_search" {
+            return true;
+        }
+        if any_withheld && matches!(name, "mcp_resources" | "mcp_prompts") {
+            let Some(registry) = registry else {
+                return true;
+            };
+            let connected = registry.server_names();
+            return config.mcp.servers.iter().any(|server| {
+                server.deny_delegate_inheritance && connected.contains(&server.name)
+            });
+        }
+        config.mcp.servers.iter().any(|configured| {
+            configured.deny_delegate_inheritance
+                && crate::tools::mcp_tool_name_belongs_to_server(name, &configured.name, registry)
+        })
     }
 
     /// Resolve every configured skill bundle alias to its directory.
@@ -4075,6 +4142,7 @@ impl DelegateTool {
         let max_delegation_depth = self.max_delegation_depth;
         let background_task_management = self.background_task_management;
         let operator_approval_available = self.operator_approval_available;
+        let inherited_caller_always_ask = self.inherited_caller_always_ask.clone();
         // The rebuilt worker runs as the target (`security` above), so its
         // bounded assembly cannot apply this caller's name filter itself.
         // Hand it only the inherited tools this caller may use: the filter
@@ -4212,6 +4280,7 @@ impl DelegateTool {
                     max_delegation_depth,
                     background_task_management,
                     operator_approval_available,
+                    inherited_caller_always_ask,
                     parent_tools,
                     runtime,
                     multimodal_config,
@@ -4529,6 +4598,7 @@ impl DelegateTool {
             let max_delegation_depth = self.max_delegation_depth;
             let background_task_management = self.background_task_management;
             let operator_approval_available = self.operator_approval_available;
+            let inherited_caller_always_ask = self.inherited_caller_always_ask.clone();
             let parent_tools = self.same_hop_parent_tools();
             let runtime = self.runtime.clone();
             let multimodal_config = self.multimodal_config.clone();
@@ -4615,6 +4685,7 @@ impl DelegateTool {
                         max_delegation_depth,
                         background_task_management,
                         operator_approval_available,
+                        inherited_caller_always_ask,
                         parent_tools,
                         runtime,
                         multimodal_config,
@@ -5637,6 +5708,23 @@ impl DelegateTool {
                     )),
                 });
             };
+            let bounded_caller_always_ask = match target_mode {
+                DelegateExecutionMode::Bounded => {
+                    match self
+                        .bounded_caller_always_ask(target_config.or(self.root_config.as_deref()))
+                    {
+                        Ok(entries) => entries,
+                        Err(error) => {
+                            return Ok(ToolResult {
+                                success: false,
+                                output: ToolOutput::default(),
+                                error: Some(error),
+                            });
+                        }
+                    }
+                }
+                DelegateExecutionMode::Independent => Vec::new(),
+            };
             let approval_route = Self::independent_approval_route(target_mode, target_risk_profile);
             let approval_channel = approval_route.and_then(|route| {
                 target_config
@@ -5647,9 +5735,10 @@ impl DelegateTool {
                     })
             });
             let approval_manager = Some(match target_mode {
-                DelegateExecutionMode::Bounded => {
-                    ApprovalManager::for_bounded_non_interactive(target_risk_profile, &[])
-                }
+                DelegateExecutionMode::Bounded => ApprovalManager::for_bounded_non_interactive(
+                    target_risk_profile,
+                    &bounded_caller_always_ask,
+                ),
                 DelegateExecutionMode::Independent if approval_route.is_some() => {
                     ApprovalManager::for_non_interactive_backchannel(target_risk_profile)
                 }
@@ -5685,13 +5774,12 @@ impl DelegateTool {
                             ),
                         });
                     };
-                    match self
-                        .independent_agentic_tools_for_target_from_config(
-                            config,
-                            agent_name,
-                            Arc::clone(&target_policy),
-                        )
-                        .await
+                    match Box::pin(self.independent_agentic_tools_for_target_from_config(
+                        config,
+                        agent_name,
+                        Arc::clone(&target_policy),
+                    ))
+                    .await
                     {
                         Ok(independent) => {
                             sub_deferred_section = independent.deferred_section;
@@ -5725,6 +5813,10 @@ impl DelegateTool {
                     // `parent_tools` is the parent's build list, not its narrowed
                     // registry, so a withholding session filters it here too.
                     let withhold_unrestricted = self.withholds_unrestricted_tools();
+                    // This bounded registry does not own a connected MCP
+                    // registry; when a server opts out, fail closed for its
+                    // derived tools as well as the shared helpers.
+                    let mcp_registry = None;
                     // Snapshot actual objects once, with parent -> origin lock order.
                     // Neither guard survives a source call or an await.
                     let snapshot = {
@@ -5733,7 +5825,16 @@ impl DelegateTool {
                     };
                     let inherited = snapshot
                         .into_iter()
-                        .filter(|(tool, _)| tool.name() != Self::NAME)
+                        .filter(|(tool, _)| {
+                            !matches!(tool.name(), Self::NAME | super::ModelSwitchTool::NAME)
+                        })
+                        .filter(|(tool, _)| {
+                            !Self::config_withholds_delegate_tool(
+                                target_config.or(self.root_config.as_deref()),
+                                mcp_registry,
+                                tool.name(),
+                            )
+                        })
                         .filter(|(tool, _)| {
                             !withhold_unrestricted || !tool.requires_unrestricted_principal()
                         })
@@ -5854,6 +5955,7 @@ impl DelegateTool {
                             // route, so this tool enforces the target profile's
                             // own delegation-approval decision itself.
                             operator_approval_available: false,
+                            inherited_caller_always_ask: bounded_caller_always_ask.clone(),
                             parent_tools: self.bounded_parent_tools(
                                 Arc::clone(&target_parent_tools),
                                 &target_policy,

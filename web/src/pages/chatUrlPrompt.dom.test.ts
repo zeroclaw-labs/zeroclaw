@@ -590,7 +590,7 @@ test('a fresh link reuses the mounted pane and puts q in the fresh draft once it
     assert.ok(picker);
     await act(async () => { picker.click(); });
     await settle();
-    assert.match(pane.querySelector('[role="group"]')?.textContent ?? '', /Earlier conversation/);
+    assert.match(pane.querySelector('[role="group"]')?.textContent ?? '', /New conversation/);
 
     await chat.reload();
     chat.assertAddress('/agent/ops?keep=one&keep=two#notes');
@@ -623,7 +623,7 @@ test('a direct fresh link waits for storage capability and holds q through dicta
     assert.equal(chat.box().value, 'hello and my words');
     assert.deepEqual(socket.sent, []);
     await pressEnter(chat.box());
-    assert.deepEqual(socket.sent, [{ type: 'message', content: 'hello and my words' }]);
+    assert.deepEqual(socket.sent, [{ type: 'message', content: 'hello and my words', attachments: [] }]);
   } finally { await chat.unmount(); }
 });
 
@@ -691,7 +691,7 @@ test('a scoped per-socket conversation survives a fresh link with q', async () =
     await chat.go('/agent/ops/new?q=hello');
     chat.assertAddress('/agent/ops');
     assert.equal(chat.socket(), socket);
-    assert.deepEqual(socket.sent, [{ type: 'message', content: 'Earlier draft' }]);
+    assert.deepEqual(socket.sent, [{ type: 'message', content: 'Earlier draft', attachments: [] }]);
     assert.match(chat.activePane().textContent ?? '', /Response on this socket/);
     assert.equal(chat.box().value, 'hello');
   } finally { await chat.unmount(); }
