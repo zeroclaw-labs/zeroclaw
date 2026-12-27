@@ -10,10 +10,7 @@ use zeroclaw_api::media::{
     image_mime_from_magic, is_provider_image_mime,
 };
 use zeroclaw_api::model_provider::ChatMessage;
-use zeroclaw_api::tool_carrier::{
-    CarrierKind, CarrierParts, classify, image_refs, is_tool_result_carrier, rebuild_carrier,
-    render_prompt_tool_carrier,
-};
+use zeroclaw_api::tool_carrier::{classify, is_tool_result_carrier, rebuild_carrier};
 use zeroclaw_config::schema::MultimodalConfig;
 
 pub const IMAGE_MARKER_PREFIX: &str = "[IMAGE:";
@@ -1010,8 +1007,8 @@ pub fn image_marker_summary(content: &str) -> ImageMarkerSummary {
 /// lines lifted (non-image lines retained) for a prompt carrier. That is
 /// what a current-turn dispatch delivers; a stale carrier is priced as its
 /// bytes by the estimator instead (see `ImageMarkerDisposition::Stripped`).
-/// Every other message falls back to the text-level [`image_marker_summary`]
-/// scan of its content.
+/// Every other message is plain text. Marker-looking text is not a transport
+/// envelope and is therefore never scanned or rewritten.
 pub fn message_image_summary(message: &ChatMessage) -> ImageMarkerSummary {
     if !message.attachments.is_empty() || message.tool_result.is_some() {
         return ImageMarkerSummary {
@@ -1019,39 +1016,9 @@ pub fn message_image_summary(message: &ChatMessage) -> ImageMarkerSummary {
             image_refs: message_image_count(message),
         };
     }
-    let Some(parts) = classify(&message.role, &message.content) else {
-        return image_marker_summary(&message.content);
-    };
-    if !parts.declared {
-        // Legacy carrier, raw tool text included: the fixed position
-        // declared nothing, so no image is promoted; the body is delivered
-        // as text, markers included.
-        return ImageMarkerSummary {
-            text_bytes: parts.text.len(),
-            image_refs: 0,
-        };
-    }
-    let image_ref_count = image_refs(&parts).len();
-    match parts.kind {
-        CarrierKind::Native => ImageMarkerSummary {
-            text_bytes: parts.text.len(),
-            image_refs: image_ref_count,
-        },
-        CarrierKind::Prompt => {
-            // The user arm's delivered text: image attachment lines lift out
-            // as image parts, non-image lines stay, and the count header
-            // re-renders with the retained attachments.
-            let retained: Vec<AttachmentReference> = parts
-                .attachments
-                .iter()
-                .filter(|marker| marker.kind != AttachmentKind::Image)
-                .cloned()
-                .collect();
-            ImageMarkerSummary {
-                text_bytes: render_prompt_tool_carrier(&parts.text, &retained).len(),
-                image_refs: image_ref_count,
-            }
-        }
+    ImageMarkerSummary {
+        text_bytes: message.content.len(),
+        image_refs: 0,
     }
 }
 
@@ -1534,7 +1501,7 @@ pub fn sanitize_audio_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
                         .iter()
                         .any(|marker| marker.kind == AttachmentKind::Audio)
             }
-            None => AUDIO_MARKER_RE.is_match(&m.content),
+            None => false,
         }
     }) {
         return Cow::Borrowed(messages);
@@ -1589,12 +1556,7 @@ pub fn sanitize_audio_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
                 }
                 return m.clone();
             }
-            let (content, n) = rewrite_model_visible_text(m, strip_unplayable_audio_markers);
-            stripped += n;
-            ChatMessage {
-                content,
-                ..m.clone()
-            }
+            m.clone()
         })
         .collect();
 
@@ -1706,7 +1668,7 @@ pub fn sanitize_image_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
                             ))
                     })
             }
-            None => IMAGE_MARKER_RE.is_match(&m.content),
+            None => false,
         }
     }) {
         return Cow::Borrowed(messages);
@@ -1766,16 +1728,9 @@ pub fn sanitize_image_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
                 }
                 return m.clone();
             }
-            // Only messages `classify` does not treat as carriers at all
-            // reach the historical body sweep: every carrier shape, legacy
-            // included, returns above with its body untouched, so the sweep
-            // sees ordinary message text only.
-            let (content, n) = rewrite_model_visible_text(m, strip_undeliverable_image_markers);
-            stripped += n;
-            ChatMessage {
-                content,
-                ..m.clone()
-            }
+            // Marker-looking ordinary text is literal text. Only typed
+            // attachments participate in provider-side degradation.
+            m.clone()
         })
         .collect();
 
@@ -2039,23 +1994,6 @@ pub fn omit_image_attachments(message: &ChatMessage) -> ChatMessage {
     result
 }
 
-fn strip_tool_result_image_markers(message: &ChatMessage) -> ChatMessage {
-    // A declared carrier empties its attachment list at the fixed position;
-    // the body was never scanned, so it stays verbatim. Every other carrier
-    // is legacy and is delivered as its bytes: nothing is stripped from it.
-    // (Non-carriers never reach this helper; the replay path calls it only
-    // for carriers.)
-    let Some(parts) = classify(&message.role, &message.content).filter(|parts| parts.declared)
-    else {
-        return message.clone();
-    };
-    let emptied: Vec<AttachmentReference> = Vec::new();
-    ChatMessage {
-        content: rebuild_carrier(&message.role, &message.content, &parts, &emptied),
-        ..message.clone()
-    }
-}
-
 fn replay_message_without_stale_tool_images(
     index: usize,
     message: &ChatMessage,
@@ -2073,87 +2011,10 @@ fn replay_message_without_stale_tool_images(
                 ..message.clone()
             };
         }
-        strip_tool_result_image_markers(message)
+        message.clone()
     } else {
         message.clone()
     }
-}
-
-/// Normalize a declared carrier's image attachments into data URIs at the
-/// fixed position, keeping the body verbatim (a load-failure note is the only
-/// text ever appended).
-///
-/// `None` when the message is not a carrier that declared image attachments:
-/// legacy carriers and text-only carriers pass through untouched, because
-/// their bodies are text under the attachment-identity contract and are never
-/// scanned.
-async fn normalize_carrier_attachments(
-    message: &ChatMessage,
-    config: &MultimodalConfig,
-    max_bytes: usize,
-    nat64_prefixes: &[String],
-    ctx: &ImageNormalizeCtx<'_>,
-    cache: Option<&mut LocalImageCache>,
-    remaining_budget: &mut u64,
-) -> Option<(ChatMessage, bool)> {
-    if message.tool_result.is_some() {
-        return None;
-    }
-    let parts = classify(&message.role, &message.content)?;
-    if !parts.declared {
-        return None;
-    }
-    let refs = image_refs(&parts);
-    if refs.is_empty() {
-        return None;
-    }
-
-    let normalized = normalize_image_references(
-        &refs,
-        config,
-        max_bytes,
-        nat64_prefixes,
-        ctx,
-        cache,
-        remaining_budget,
-    )
-    .await;
-    // Non-image attachments carry through untouched; image entries become the
-    // successfully normalized URIs (in declaration order). Entries that could
-    // not be loaded drop out of the list and are reported in the body note.
-    let mut rebuilt: Vec<AttachmentReference> = parts
-        .attachments
-        .iter()
-        .filter(|marker| marker.kind != AttachmentKind::Image)
-        .cloned()
-        .collect();
-    rebuilt.extend(normalized.data_uris.iter().map(|uri| AttachmentReference {
-        target: uri.clone(),
-        kind: AttachmentKind::Image,
-    }));
-    let text = if normalized.skipped_count > 0 {
-        append_skipped_image_note(&parts.text, normalized.skipped_count, refs.len())
-    } else {
-        parts.text.clone()
-    };
-    let rebuilt_parts = CarrierParts {
-        text,
-        attachments: rebuilt,
-        declared: true,
-        kind: parts.kind,
-    };
-    Some((
-        ChatMessage {
-            content: rebuild_carrier(
-                &message.role,
-                &message.content,
-                &rebuilt_parts,
-                &rebuilt_parts.attachments,
-            ),
-            ..message.clone()
-        },
-        !normalized.data_uris.is_empty(),
-    ))
 }
 
 async fn normalize_structured_attachments(
@@ -2264,15 +2125,9 @@ async fn prepare_messages_inner(
     mut cache: Option<&mut LocalImageCache>,
 ) -> anyhow::Result<PreparedMessages> {
     let config = policy.config;
-    // Strip loadable audio markers before any provider sees the history. Left
-    // in place, an audio path reaches the model as literal text and fails
-    // silently — the model typically hallucinates having played the file,
-    // which is worse than an explicit degradation. `[IMAGE:...]` markers are
-    // handled by the normalization below; other media kinds keep their
-    // payloads for delivery. The shared seam borrows the input untouched when
-    // no audio marker is present, so the common hot path stays allocation-free.
-    let sanitized = sanitize_audio_markers(messages);
-    let messages: &[ChatMessage] = &sanitized;
+    // Message text is opaque. Attachments are the only media input to this
+    // preparation path; legacy marker parsing is confined to migration.
+    let messages: &[ChatMessage] = messages;
 
     let (max_images, max_image_size_mb) = config.effective_limits();
     let max_bytes = max_image_size_mb.saturating_mul(1024 * 1024);
@@ -2426,29 +2281,9 @@ async fn prepare_messages_inner(
         }
 
         if is_tool_result_message(message) {
-            // Current-turn carrier: normalize the declared attachments at the
-            // fixed position. Legacy and text-only carriers pass through with
-            // the body untouched — a carrier body is never scanned for
-            // markers.
-            match normalize_carrier_attachments(
-                message,
-                config,
-                max_bytes,
-                policy.nat64_prefixes,
-                &ImageNormalizeCtx {
-                    message_index: index,
-                    role: &message.role,
-                },
-                cache.as_deref_mut(),
-                &mut remaining_decode_budget,
-            )
-            .await
-            {
-                Some((prepared, _contains_images)) => {
-                    normalized_messages.push(prepared);
-                }
-                None => normalized_messages.push(message.clone()),
-            }
+            // Tool-result bodies are opaque. Typed attachments were handled
+            // above; legacy carrier syntax is retained as literal history.
+            normalized_messages.push(message.clone());
             continue;
         }
 
@@ -2504,33 +2339,6 @@ pub fn provider_image_ids(messages: &[ChatMessage]) -> Vec<ProviderImageId> {
         .collect()
 }
 
-fn omit_provider_image_ids_from_content(content: &str, omitted: &[ProviderImageId]) -> String {
-    let (mut text, references) = parse_image_markers(content);
-    if references.is_empty() {
-        return content.to_string();
-    }
-
-    let retained: Vec<String> = references
-        .iter()
-        .filter(|reference| !omitted.contains(&ProviderImageId::from_reference(reference)))
-        .cloned()
-        .collect();
-    if retained.len() == references.len() {
-        return content.to_string();
-    }
-    if retained.is_empty() {
-        // Leave a fixed trace of the removed images, so a captioned message
-        // still reads as an image message rather than a text-only follow-up.
-        let caption = text.trim();
-        text = if caption.is_empty() {
-            IMAGE_REMOVED_PLACEHOLDER.to_string()
-        } else {
-            format!("{caption}\n\n{IMAGE_REMOVED_PLACEHOLDER}")
-        };
-    }
-    compose_multimodal_message(&text, &retained)
-}
-
 /// Build a provider-only replay view with selected normalized images removed.
 /// The caller retains canonical history unchanged.
 pub fn omit_provider_image_ids(
@@ -2566,29 +2374,9 @@ pub fn omit_provider_image_ids(
                 };
             }
 
-            if let Some(parts) = classify(&message.role, &message.content) {
-                let retained: Vec<AttachmentReference> = parts
-                    .attachments
-                    .iter()
-                    .filter(|marker| {
-                        marker.kind != AttachmentKind::Image
-                            || !omitted.contains(&ProviderImageId::from_reference(&marker.target))
-                    })
-                    .cloned()
-                    .collect();
-                if retained.len() == parts.attachments.len() {
-                    return message.clone();
-                }
-                return ChatMessage {
-                    content: rebuild_carrier(&message.role, &message.content, &parts, &retained),
-                    ..message.clone()
-                };
-            }
-
-            ChatMessage {
-                content: omit_provider_image_ids_from_content(&message.content, omitted),
-                ..message.clone()
-            }
+            // Marker-looking text and legacy carrier bodies are literal text;
+            // only the typed attachment field can be omitted here.
+            message.clone()
         })
         .collect()
 }
@@ -2637,22 +2425,10 @@ fn trim_images_by_age(messages: &[ChatMessage], max_turns: usize) -> Vec<ChatMes
                         ..m.clone()
                     };
                 }
-                let parsed = parse_image_markers_inner(&m.content, ParseMode::RewriteOnly);
-                // An empty candidate list is not "no change": a rejected
-                // marker rewrites the text without ever producing a
-                // candidate.
-                if parsed.loadable_count == 0 && parsed.rejected_count == 0 {
-                    return m.clone();
-                }
-                let text = if parsed.cleaned.trim().is_empty() {
-                    IMAGE_REMOVED_PLACEHOLDER.to_string()
-                } else {
-                    parsed.cleaned
-                };
-                ChatMessage {
-                    content: text,
-                    ..m.clone()
-                }
+                // Marker-looking text is literal text. Legacy history is
+                // migrated once at the storage boundary and is not inferred
+                // again during provider preparation.
+                m.clone()
             } else {
                 m.clone()
             }
@@ -2760,43 +2536,8 @@ fn trimmed_span(before: &[ChatMessage], after: &[ChatMessage]) -> Option<(usize,
         .zip(before.iter().zip(after.iter()).rposition(differs))
 }
 
-/// Drop the `drop_here` oldest image markers from `text`, keeping the newest.
-///
-/// The retained set is selected from the borrowed span offsets the rewrite
-/// pass records while stripping every marker from the cleaned text; only the
-/// retained references are then collapsed into owned strings. A message
-/// holding many more images than the budget allows must not materialize the
-/// bodies being evicted — ownership is reserved for the surviving set, the
-/// same contract the counting passes keep.
-fn trim_image_markers(text: &str, drop_here: usize) -> String {
-    let parsed = parse_image_markers_inner(text, ParseMode::RewriteOnly);
-    // Newest images within the message survive, matching the oldest-first
-    // eviction order across messages.
-    let retained_spans = parsed.loadable_spans.get(drop_here..).unwrap_or(&[]);
-    if retained_spans.is_empty() {
-        if parsed.cleaned.trim().is_empty() {
-            IMAGE_REMOVED_PLACEHOLDER.to_string()
-        } else {
-            parsed.cleaned
-        }
-    } else {
-        let retained: Vec<String> = retained_spans
-            .iter()
-            .map(|&(start, end)| {
-                let candidate = collapse_wrapped_marker(
-                    text.get(start..end)
-                        .expect("marker bounds are on UTF-8 boundaries"),
-                );
-                #[cfg(test)]
-                record_candidate_ownership(candidate.len());
-                candidate.into_owned()
-            })
-            .collect();
-        compose_multimodal_message(&parsed.cleaned, &retained)
-    }
-}
-
-/// Apply [`trim_image_markers`] to a message, keeping a native tool-result JSON
+/// Apply the typed image cap to a message while keeping marker-looking text
+/// and legacy tool-result bodies unchanged.
 /// envelope intact.
 ///
 /// A `role = "tool"` message may carry a serialized `{"tool_call_id": ..,
@@ -2831,46 +2572,8 @@ fn trim_message_images(message: &ChatMessage, drop_here: usize) -> ChatMessage {
     // A declared carrier drops its oldest image attachments at the fixed
     // position; the body is never touched. Non-image attachments always
     // survive the image cap.
-    if let Some(parts) = classify(&message.role, &message.content)
-        && parts.declared
-    {
-        let mut dropped = 0usize;
-        let retained: Vec<AttachmentReference> = parts
-            .attachments
-            .iter()
-            .filter(|marker| {
-                if marker.kind == AttachmentKind::Image && dropped < drop_here {
-                    dropped += 1;
-                    false
-                } else {
-                    true
-                }
-            })
-            .cloned()
-            .collect();
-        return ChatMessage {
-            content: rebuild_carrier(&message.role, &message.content, &parts, &retained),
-            ..message.clone()
-        };
-    }
-
-    if message.role == "tool"
-        && let Ok(serde_json::Value::Object(mut obj)) =
-            serde_json::from_str::<serde_json::Value>(&message.content)
-        && let Some(serde_json::Value::String(inner)) = obj.get("content").cloned()
-    {
-        let trimmed = trim_image_markers(&inner, drop_here);
-        obj.insert("content".to_string(), serde_json::Value::String(trimmed));
-        return ChatMessage {
-            content: serde_json::Value::Object(obj).to_string(),
-            ..message.clone()
-        };
-    }
-
-    ChatMessage {
-        content: trim_image_markers(&message.content, drop_here),
-        ..message.clone()
-    }
+    // Marker-looking text and legacy carrier bodies are literal text.
+    message.clone()
 }
 
 fn compose_multimodal_message(text: &str, data_uris: &[String]) -> String {

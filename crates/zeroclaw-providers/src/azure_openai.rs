@@ -85,23 +85,14 @@ struct ImageUrlPart {
 
 impl MessageContent {
     fn user(content: &str) -> Self {
-        // Keep prompt-mode tool results in the same text form as native results.
-        if !content.contains(multimodal::IMAGE_MARKER_PREFIX)
-            || zeroclaw_api::tool_carrier::is_tool_result_carrier("user", content)
-        {
-            return Self::Text(content.to_string());
-        }
+        Self::Text(content.to_string())
+    }
 
-        let (text, mut image_refs) = multimodal::parse_user_message_image_refs(content);
-        // Only lift inline image data. Loading files and fetching URLs belong
-        // to the shared multimodal preparation step.
-        image_refs.retain(|url| {
-            multimodal::split_base64_image_data_uri(url, multimodal::MAX_IMAGE_MARKER_BYTES).is_ok()
-        });
+    fn typed_user(message: &zeroclaw_api::model_provider::ChatMessage) -> Self {
+        let (text, image_refs) = multimodal::parse_user_message(message);
         if image_refs.is_empty() {
-            return Self::Text(content.to_string());
+            return Self::Text(text);
         }
-
         let mut parts = Vec::with_capacity(image_refs.len() + 1);
         if !text.is_empty() {
             parts.push(MessagePart::Text { text });
@@ -566,7 +557,7 @@ impl AzureOpenAiModelProvider {
                 }
 
                 let content = if m.role == "user" {
-                    MessageContent::user(&m.content)
+                    MessageContent::typed_user(m)
                 } else {
                     MessageContent::Text(m.content.clone())
                 };

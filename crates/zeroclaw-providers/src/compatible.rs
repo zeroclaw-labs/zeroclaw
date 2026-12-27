@@ -4025,15 +4025,7 @@ impl OpenAiCompatibleModelProvider {
             }
             return MessageContent::Parts(parts);
         }
-        Self::content_with_image_parts(content)
-    }
-
-    fn content_with_image_parts(content: &str) -> MessageContent {
-        let (cleaned_text, image_refs) = multimodal::parse_image_markers(content);
-        if image_refs.is_empty() {
-            return MessageContent::Text(content.to_string());
-        }
-        Self::content_with_image_references(&cleaned_text, image_refs)
+        MessageContent::Text(content.to_string())
     }
 
     fn content_with_image_references(text: &str, image_refs: Vec<String>) -> MessageContent {
