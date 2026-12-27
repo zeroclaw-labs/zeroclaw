@@ -301,32 +301,51 @@ pub enum StaleSettlement {
 }
 
 /// Where a reader's view of a transcript ended. Assigned by the store and
-/// meaningful only to the store that issued it, within this process.
+/// meaningful only to the store that issued it, within this process. It holds
+/// while nothing the view saw has changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TranscriptCursor(pub(crate) CursorKind);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CursorKind {
-    /// SQLite: id of the last row seen, `0` for an empty transcript. Ids are
-    /// never reused, so only an empty view needs `stamp`: the session it was
-    /// taken from, `None` if there was none yet.
-    Row { id: i64, stamp: Option<u64> },
-    /// JSONL: length and hash of the bytes seen, and the resets and deletions
-    /// of the file by then, which an empty prefix cannot show.
+    /// SQLite: id of the last row seen (`0` for an empty transcript), how many
+    /// rows ended there and the digest of that last row. Ids are never reused,
+    /// so a removal lowers the count and an update changes the digest. `stamp`
+    /// only matters to an empty view: the session it was taken from, `None` if
+    /// there was none yet.
+    Row {
+        id: i64,
+        rows: i64,
+        digest: [u8; 32],
+        stamp: Option<u64>,
+    },
+    /// JSONL: length and digest of the bytes seen, and how often by then the
+    /// file was deleted, reset or changed other than by appending, which the
+    /// bytes alone cannot show.
     Prefix {
         bytes: usize,
-        hash: u64,
+        digest: [u8; 32],
         resets: u64,
     },
     /// Default implementation: number of rows seen.
     Count(usize),
 }
 
+/// Whether two runs of rows hold the same roles and contents in the same order.
+pub(crate) fn same_rows(first: &[ChatMessage], second: &[ChatMessage]) -> bool {
+    first.len() == second.len()
+        && first
+            .iter()
+            .zip(second)
+            .all(|(a, b)| a.role == b.role && a.content == b.content)
+}
+
 /// Outcome of [`SessionBackend::remove_identified`].
 #[derive(Debug)]
 pub enum RowRemoval {
     /// The row is gone. `cursor` ends the transcript that remains, and is set
-    /// only when no row followed the removed one.
+    /// only when no row followed the removed one and nothing before it had
+    /// changed since the row was written.
     Removed { cursor: Option<TranscriptCursor> },
     /// The row can no longer be told apart. Nothing was written.
     Unidentified,
@@ -1098,8 +1117,9 @@ pub trait SessionBackend: Send + Sync {
     /// Read the rows, the flag and the cursor of one state.
     ///
     /// The default implementations of this and the three methods below count
-    /// rows across separate calls: they are NOT atomic and cannot tell a
-    /// rewrite that kept the length. Both built-in backends override them.
+    /// rows across separate calls: they are NOT atomic and cannot tell that the
+    /// rows a view saw were rewritten or removed once the transcript is as long
+    /// again. Both built-in backends override them.
     fn read_conversation(&self, session_key: &str) -> std::io::Result<ConversationView> {
         let messages = self.try_load(session_key)?;
         let cursor = TranscriptCursor(CursorKind::Count(messages.len()));
@@ -1147,19 +1167,23 @@ pub trait SessionBackend: Send + Sync {
         })
     }
 
-    /// The cursor `rows` rows past `seen`, only when exactly that many follow
-    /// it. `rows == 0` asks whether a view is still current.
+    /// The cursor past `written`, only while the view still holds and exactly
+    /// those rows follow it. An empty `written` asks whether a view is still
+    /// current.
     fn advance_cursor(
         &self,
         session_key: &str,
         seen: &TranscriptCursor,
-        rows: usize,
+        written: &[ChatMessage],
     ) -> std::io::Result<Option<TranscriptCursor>> {
         let CursorKind::Count(count) = seen.0 else {
             return Ok(None);
         };
-        let now = self.try_load(session_key)?.len();
-        Ok((now == count + rows).then_some(TranscriptCursor(CursorKind::Count(now))))
+        let stored = self.try_load(session_key)?;
+        Ok(stored
+            .get(count..)
+            .is_some_and(|later| same_rows(later, written))
+            .then_some(TranscriptCursor(CursorKind::Count(stored.len()))))
     }
 
     /// Read a session's transcript and breadcrumb flag, let `decide` choose

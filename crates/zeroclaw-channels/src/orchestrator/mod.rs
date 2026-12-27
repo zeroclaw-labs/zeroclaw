@@ -917,15 +917,15 @@ impl PersistSlot {
     }
 }
 
-/// Move a sender's cursor past `rows` rows this process just appended, and
-/// return where the appended view now ends. A row of another writer in
-/// between leaves the cursor behind, so the next inbound message reloads.
-fn advance_seen(ctx: &ChannelRuntimeContext, sender_key: &str, rows: usize) -> Seen {
+/// Move a sender's cursor past the rows this process just appended, and return
+/// where the appended view now ends. Anything else stored there leaves the
+/// cursor behind, so the next inbound message reloads.
+fn advance_seen(ctx: &ChannelRuntimeContext, sender_key: &str, written: &[ChatMessage]) -> Seen {
     let slot = acquire_persist_lock(ctx, sender_key);
     let (Some(store), Seen::At(cursor)) = (ctx.session_store.as_ref(), slot.seen()) else {
         return slot.seen();
     };
-    match store.advance_cursor(sender_key, &cursor, rows) {
+    match store.advance_cursor(sender_key, &cursor, written) {
         Ok(Some(next)) => {
             slot.set_seen(Seen::At(next));
             Seen::At(next)
@@ -964,7 +964,7 @@ fn refresh_tracked_cache(ctx: &ChannelRuntimeContext, sender_key: &str) -> bool 
     };
     match slot.seen() {
         Seen::Untracked => return cached,
-        Seen::At(cursor) if cached => match store.advance_cursor(sender_key, &cursor, 0) {
+        Seen::At(cursor) if cached => match store.advance_cursor(sender_key, &cursor, &[]) {
             Ok(Some(_)) => return true,
             Ok(None) => {}
             // Unreadable is not moved: run on the cache and ask again later.
@@ -4832,7 +4832,7 @@ fn append_sender_turn_admitted(
 
     // A failed append leaves the store where it was, and the cursor with it.
     let seen = if matches!(row, AdmittedRow::Stored(_)) {
-        advance_seen(ctx, sender_key, 1)
+        advance_seen(ctx, sender_key, std::slice::from_ref(&turn))
     } else {
         persist_lock.seen()
     };
@@ -5049,7 +5049,7 @@ fn append_bound_exchange(
     if failure.is_some() {
         acquire_persist_lock(ctx, sender_key).set_seen(Seen::Lost);
     } else {
-        advance_seen(ctx, sender_key, kept);
+        advance_seen(ctx, sender_key, &messages[..kept]);
     }
 
     if kept > 0 {
@@ -5395,7 +5395,7 @@ fn resync_sender_history_after_trim(
                         // new cursor is what names that row from now on.
                         *row = AdmittedRow::Stored(Some(cursor));
                         persist_lock.set_seen(Seen::At(cursor));
-                        advance_seen(ctx, sender_key, kept.len());
+                        advance_seen(ctx, sender_key, &kept);
                         published_turns.extend(kept);
                         true
                     }
@@ -5749,7 +5749,7 @@ fn rollback_orphan_user_turn(
         };
         if let Some(row) = row {
             let was_current = matches!(persist_lock.seen(), Seen::At(cursor)
-                if matches!(store.advance_cursor(sender_key, &cursor, 0), Ok(Some(_))));
+                if matches!(store.advance_cursor(sender_key, &cursor, &[]), Ok(Some(_))));
             let message = ChatMessage::user(expected_content);
             match store.remove_identified(sender_key, row, &message) {
                 // Keeping the cache keeps its in-memory compaction. That holds

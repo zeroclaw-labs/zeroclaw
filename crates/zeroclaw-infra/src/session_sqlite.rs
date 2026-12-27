@@ -1,5 +1,6 @@
 //! SQLite-backed session persistence with FTS5 search.
 
+use crate::session_backend::same_rows;
 use crate::session_backend::{
     SessionBackend, SessionContext, SessionDeletionAdmission, SessionDeletionAuthorization,
     SessionDeletionCandidate, SessionMetadata, SessionPromptBudget, SessionPromptOwner,
@@ -830,8 +831,39 @@ impl SqliteSessionBackend {
             params![session_key],
             |row| row.get(0),
         )?;
+        let (rows, digest) = Self::view_ending_at(conn, session_key, id)?.unwrap_or_default();
         let stamp = Self::session_stamp_on(conn, session_key)?.map(|(stamp, _)| stamp);
-        Ok(TranscriptCursor(CursorKind::Row { id, stamp }))
+        Ok(TranscriptCursor(CursorKind::Row {
+            id,
+            rows,
+            digest,
+            stamp,
+        }))
+    }
+
+    /// How many rows end at row `id` and the digest of that row, `None` when
+    /// there is no such row.
+    fn view_ending_at(
+        conn: &Connection,
+        session_key: &str,
+        id: i64,
+    ) -> rusqlite::Result<Option<(i64, [u8; 32])>> {
+        conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM sessions WHERE session_key = ?1 AND id <= ?2), \
+                    role, content \
+             FROM sessions WHERE session_key = ?1 AND id = ?2",
+            params![session_key, id],
+            |row| {
+                let mut hasher = Sha256::new();
+                for column in [1, 2] {
+                    let value = row.get_ref(column)?.as_bytes()?;
+                    hasher.update((value.len() as u64).to_le_bytes());
+                    hasher.update(value);
+                }
+                Ok((row.get(0)?, hasher.finalize().into()))
+            },
+        )
+        .optional()
     }
 
     /// What tells this session from an earlier one under the same key, or from
@@ -856,22 +888,23 @@ impl SqliteSessionBackend {
         .optional()
     }
 
-    /// Whether what a cursor ends at is still there.
+    /// Whether everything a cursor saw is still there unchanged.
     fn view_holds_on(
         conn: &Connection,
         session_key: &str,
-        id: i64,
-        stamp: Option<u64>,
+        seen: &crate::session_backend::TranscriptCursor,
     ) -> rusqlite::Result<bool> {
+        let crate::session_backend::CursorKind::Row {
+            id,
+            rows,
+            digest,
+            stamp,
+        } = seen.0
+        else {
+            return Ok(false);
+        };
         if id != 0 {
-            return conn
-                .query_row(
-                    "SELECT 1 FROM sessions WHERE session_key = ?1 AND id = ?2",
-                    params![session_key, id],
-                    |_| Ok(()),
-                )
-                .optional()
-                .map(|found| found.is_some());
+            return Ok(Self::view_ending_at(conn, session_key, id)? == Some((rows, digest)));
         }
         Ok(match (stamp, Self::session_stamp_on(conn, session_key)?) {
             (Some(seen), Some((now, _))) => seen == now,
@@ -2253,7 +2286,7 @@ impl SessionBackend for SqliteSessionBackend {
         breadcrumb_present: bool,
     ) -> std::io::Result<crate::session_backend::ViewWrite> {
         use crate::session_backend::{CursorKind, ViewWrite};
-        let CursorKind::Row { id: seen, stamp } = seen.0 else {
+        let CursorKind::Row { id: seen_id, .. } = seen.0 else {
             return Ok(ViewWrite::Stale);
         };
         let mut conn = self.conn.lock();
@@ -2272,7 +2305,7 @@ impl SessionBackend for SqliteSessionBackend {
         if !exists {
             return Ok(ViewWrite::Missing);
         }
-        if !Self::view_holds_on(&tx, session_key, seen, stamp).map_err(std::io::Error::other)? {
+        if !Self::view_holds_on(&tx, session_key, seen).map_err(std::io::Error::other)? {
             return Ok(ViewWrite::Stale);
         }
         let later: Vec<StoredRow> = {
@@ -2282,7 +2315,7 @@ impl SessionBackend for SqliteSessionBackend {
                      WHERE session_key = ?1 AND id > ?2 ORDER BY id ASC",
                 )
                 .map_err(std::io::Error::other)?;
-            stmt.query_map(params![session_key, seen], |row| {
+            stmt.query_map(params![session_key, seen_id], |row| {
                 Ok(StoredRow {
                     role: row.get(0)?,
                     content: row.get(1)?,
@@ -2296,7 +2329,7 @@ impl SessionBackend for SqliteSessionBackend {
         // behind it with their own times.
         tx.execute(
             "DELETE FROM sessions WHERE session_key = ?1 AND id > ?2",
-            params![session_key, seen],
+            params![session_key, seen_id],
         )
         .map_err(std::io::Error::other)?;
         Self::rewrite_messages_on(&tx, session_key, messages, Some(breadcrumb_present))
@@ -2326,36 +2359,60 @@ impl SessionBackend for SqliteSessionBackend {
         &self,
         session_key: &str,
         seen: &crate::session_backend::TranscriptCursor,
-        rows: usize,
+        written: &[ChatMessage],
     ) -> std::io::Result<Option<crate::session_backend::TranscriptCursor>> {
         use crate::session_backend::{CursorKind, TranscriptCursor};
-        let CursorKind::Row { id: seen, stamp } = seen.0 else {
+        let CursorKind::Row {
+            id: seen_id,
+            rows,
+            digest,
+            stamp,
+        } = seen.0
+        else {
             return Ok(None);
         };
         let mut conn = self.conn.lock();
         // One snapshot: a reset between the two reads must not pair them.
         let tx = conn.transaction().map_err(std::io::Error::other)?;
-        if !Self::view_holds_on(&tx, session_key, seen, stamp).map_err(std::io::Error::other)? {
+        if !Self::view_holds_on(&tx, session_key, seen).map_err(std::io::Error::other)? {
             return Ok(None);
         }
-        let later: Vec<i64> = tx
+        let later: Vec<(i64, ChatMessage)> = tx
             .prepare_cached(
-                "SELECT id FROM sessions WHERE session_key = ?1 AND id > ?2 ORDER BY id",
+                "SELECT id, role, content FROM sessions \
+                 WHERE session_key = ?1 AND id > ?2 ORDER BY id",
             )
             .and_then(|mut stmt| {
-                stmt.query_map(params![session_key, seen], |row| row.get(0))
-                    .and_then(Iterator::collect)
+                stmt.query_map(params![session_key, seen_id], |row| {
+                    Ok((
+                        row.get(0)?,
+                        ChatMessage {
+                            role: row.get(1)?,
+                            content: row.get(2)?,
+                        },
+                    ))
+                })
+                .and_then(Iterator::collect)
             })
             .map_err(std::io::Error::other)?;
-        if later.len() != rows {
+        let (ids, later): (Vec<i64>, Vec<ChatMessage>) = later.into_iter().unzip();
+        if !same_rows(&later, written) {
             return Ok(None);
         }
-        let id = later.last().copied().unwrap_or(seen);
+        let id = ids.last().copied().unwrap_or(seen_id);
+        let (rows, digest) = Self::view_ending_at(&tx, session_key, id)
+            .map_err(std::io::Error::other)?
+            .unwrap_or((rows, digest));
         let stamp = Self::session_stamp_on(&tx, session_key)
             .map_err(std::io::Error::other)?
             .map(|(now, _)| now)
             .filter(|_| id != 0 || stamp.is_some());
-        Ok(Some(TranscriptCursor(CursorKind::Row { id, stamp })))
+        Ok(Some(TranscriptCursor(CursorKind::Row {
+            id,
+            rows,
+            digest,
+            stamp,
+        })))
     }
 
     /// Existence-guarded replacement in one transaction: when the metadata
@@ -2448,6 +2505,7 @@ impl SessionBackend for SqliteSessionBackend {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(std::io::Error::other)?;
+        let held = Self::view_holds_on(&tx, session_key, row).map_err(std::io::Error::other)?;
         // Ids are never reused, so this can only be the row that was written.
         let deleted = tx
             .execute(
@@ -2474,7 +2532,7 @@ impl SessionBackend for SqliteSessionBackend {
             .optional()
             .map_err(std::io::Error::other)?
             .is_some();
-        let cursor = if followed {
+        let cursor = if followed || !held {
             None
         } else {
             Some(Self::cursor_on(&tx, session_key).map_err(std::io::Error::other)?)
@@ -9022,8 +9080,8 @@ mod tests {
         };
         assert_eq!(kept.len(), 1);
         assert_eq!(texts(&store, "s"), ["same", "same"]);
-        assert!(store.advance_cursor("s", &cursor, 0).unwrap().is_none());
-        assert!(store.advance_cursor("s", &cursor, 1).unwrap().is_some());
+        assert!(store.advance_cursor("s", &cursor, &[]).unwrap().is_none());
+        assert!(store.advance_cursor("s", &cursor, &kept).unwrap().is_some());
     }
 
     #[test]
@@ -9060,7 +9118,7 @@ mod tests {
         SessionBackend::append(&store, "s", &ChatMessage::user("first")).unwrap();
         assert!(
             store
-                .advance_cursor("s", &before.cursor, 1)
+                .advance_cursor("s", &before.cursor, &[ChatMessage::user("first")])
                 .unwrap()
                 .is_some()
         );
@@ -9075,7 +9133,7 @@ mod tests {
         assert!(matches!(outcome, ViewWrite::Stale), "{outcome:?}");
         assert!(
             store
-                .advance_cursor("s", &emptied.cursor, 0)
+                .advance_cursor("s", &emptied.cursor, &[])
                 .unwrap()
                 .is_none()
         );
@@ -9084,7 +9142,7 @@ mod tests {
         SessionBackend::delete_session(&store, "s").unwrap();
         assert!(
             store
-                .advance_cursor("s", &empty_again.cursor, 0)
+                .advance_cursor("s", &empty_again.cursor, &[])
                 .unwrap()
                 .is_none()
         );

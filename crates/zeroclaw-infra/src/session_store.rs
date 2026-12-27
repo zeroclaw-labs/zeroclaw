@@ -78,7 +78,8 @@ fn possibly_same_transcript(_first: &Path, _second: &Path) -> bool {
     true
 }
 
-/// Resets and deletions of each transcript file in this process.
+/// Deletions, resets and other non-appending changes of each transcript file in
+/// this process.
 static TRANSCRIPT_RESETS: OnceLock<parking_lot::Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
 
 fn transcript_resets(path: &Path) -> u64 {
@@ -91,13 +92,23 @@ fn note_transcript_reset(path: PathBuf) {
     *resets.entry(path).or_insert(0) += 1;
 }
 
+/// Call once `next` has replaced `previous` at `path`. A file that no longer
+/// starts with what it held before can grow back into bytes a cursor saw.
+fn note_unless_extended(path: &Path, previous: std::io::Result<Vec<u8>>, next: &[u8]) {
+    let extended = match previous {
+        Ok(previous) => next.starts_with(&previous),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !extended {
+        note_transcript_reset(path.to_path_buf());
+    }
+}
+
 fn prefix_cursor(bytes: &[u8], resets: u64) -> crate::session_backend::TranscriptCursor {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut hasher);
+    use sha2::{Digest, Sha256};
     crate::session_backend::TranscriptCursor(crate::session_backend::CursorKind::Prefix {
         bytes: bytes.len(),
-        hash: hasher.finish(),
+        digest: Sha256::digest(bytes).into(),
         resets,
     })
 }
@@ -694,15 +705,20 @@ impl SessionStore {
         F: FnOnce(tempfile::NamedTempFile, &Path) -> std::io::Result<()>,
     {
         let path = self.session_path(session_key);
-        let mut temp = tempfile::Builder::new().make_in(&self.sessions_dir, create_staging_file)?;
+        let mut next = Vec::new();
         for msg in messages {
-            serde_json::to_writer(&mut temp, msg)
+            serde_json::to_writer(&mut next, msg)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            temp.write_all(b"\n")?;
+            next.push(b'\n');
         }
+        let mut temp = tempfile::Builder::new().make_in(&self.sessions_dir, create_staging_file)?;
+        temp.write_all(&next)?;
 
         temp.as_file().sync_all()?;
-        persist(temp, &path)
+        let previous = std::fs::read(&path);
+        persist(temp, &path)?;
+        note_unless_extended(&path, previous, &next);
+        Ok(())
     }
 
     /// Clear all messages from a session by truncating its JSONL file.
@@ -1069,8 +1085,11 @@ impl SessionBackend for SessionStore {
         temp.write_all(&remaining)?;
         temp.as_file().sync_all()?;
         publish_staged_rewrite(temp, &path)?;
+        note_unless_extended(&path, Ok(bytes.clone()), &remaining);
         Ok(RowRemoval::Removed {
-            cursor: later.is_empty().then(|| prefix_cursor(&remaining, resets)),
+            cursor: later
+                .is_empty()
+                .then(|| prefix_cursor(&remaining, transcript_resets(&path))),
         })
     }
 
@@ -1197,6 +1216,8 @@ impl SessionBackend for SessionStore {
             .map(<[u8]>::len)
             .sum();
         written.truncate(lines);
+        // Read again: the rewrite above may itself have counted.
+        let resets = transcript_resets(&self.session_path(session_key));
         Ok(ViewWrite::Written {
             cursor: prefix_cursor(&written, resets),
             kept,
@@ -1207,7 +1228,7 @@ impl SessionBackend for SessionStore {
         &self,
         session_key: &str,
         seen: &crate::session_backend::TranscriptCursor,
-        rows: usize,
+        written: &[ChatMessage],
     ) -> std::io::Result<Option<crate::session_backend::TranscriptCursor>> {
         let _guard = self.mutation_guard()?;
         let bytes = self.transcript_bytes(session_key)?;
@@ -1215,7 +1236,10 @@ impl SessionBackend for SessionStore {
         let Some(later) = bytes_after(&bytes, seen, resets) else {
             return Ok(None);
         };
-        Ok((parse_rows(later)?.len() == rows).then(|| prefix_cursor(&bytes, resets)))
+        Ok(
+            crate::session_backend::same_rows(&parse_rows(later)?, written)
+                .then(|| prefix_cursor(&bytes, resets)),
+        )
     }
 
     fn replace_conversation_state_if_exists(
@@ -2735,8 +2759,8 @@ mod tests {
         };
         assert_eq!(kept.len(), 1);
         assert_eq!(texts(&store, "s"), ["same", "same"]);
-        assert!(store.advance_cursor("s", &cursor, 0).unwrap().is_none());
-        assert!(store.advance_cursor("s", &cursor, 1).unwrap().is_some());
+        assert!(store.advance_cursor("s", &cursor, &[]).unwrap().is_none());
+        assert!(store.advance_cursor("s", &cursor, &kept).unwrap().is_some());
     }
 
     #[test]
@@ -2773,7 +2797,7 @@ mod tests {
         SessionBackend::append(&store, "s", &ChatMessage::user("first")).unwrap();
         assert!(
             store
-                .advance_cursor("s", &before.cursor, 1)
+                .advance_cursor("s", &before.cursor, &[ChatMessage::user("first")])
                 .unwrap()
                 .is_some()
         );
@@ -2788,7 +2812,7 @@ mod tests {
         assert!(matches!(outcome, ViewWrite::Stale), "{outcome:?}");
         assert!(
             store
-                .advance_cursor("s", &emptied.cursor, 0)
+                .advance_cursor("s", &emptied.cursor, &[])
                 .unwrap()
                 .is_none()
         );
@@ -2797,7 +2821,7 @@ mod tests {
         SessionBackend::delete_session(&store, "s").unwrap();
         assert!(
             store
-                .advance_cursor("s", &empty_again.cursor, 0)
+                .advance_cursor("s", &empty_again.cursor, &[])
                 .unwrap()
                 .is_none()
         );

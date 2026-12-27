@@ -19,7 +19,7 @@ fn advance(
     seen: &TranscriptCursor,
     written: &[ChatMessage],
 ) -> Option<TranscriptCursor> {
-    store.advance_cursor(KEY, seen, written.len()).unwrap()
+    store.advance_cursor(KEY, seen, written).unwrap()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
