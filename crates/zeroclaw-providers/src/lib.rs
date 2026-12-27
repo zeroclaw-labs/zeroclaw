@@ -6034,7 +6034,7 @@ model = "{MODEL}"
     }
 
     #[test]
-    fn api_key_prefix_mismatch_error_does_not_split_a_multibyte_key() {
+    fn api_key_prefix_mismatch_error_redacts_multibyte_key() {
         // `sk-ant-` is seven bytes, so an eight-byte cut lands inside the `é`.
         let Err(error) = create_model_provider(
             "openai",
@@ -6044,10 +6044,9 @@ model = "{MODEL}"
             panic!("an Anthropic-shaped key for OpenAI must be refused");
         };
         let message = error.to_string();
-        assert!(
-            message.contains("API key prefix mismatch: key \"sk-ant-...\""),
-            "{message}"
-        );
+        assert!(message.contains("API key prefix mismatch: [REDACTED]"));
+        assert!(!message.contains("sk-ant-"));
+        assert!(!message.contains("é-not-a-real-key"));
     }
 
     #[test]

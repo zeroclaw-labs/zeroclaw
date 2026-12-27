@@ -24,10 +24,23 @@ pub(crate) struct ChatHttpTimeouts {
 }
 
 impl ChatHttpTimeouts {
+    pub(crate) fn request_only(secs: u64) -> Self {
+        Self {
+            request: Some(Duration::from_secs(secs)),
+            read: None,
+        }
+    }
+
     pub(crate) fn from_options(options: &crate::ModelProviderRuntimeOptions) -> Self {
         Self {
-            request: (!options.provider_timeout_disabled)
-                .then(|| Duration::from_secs(options.provider_timeout_secs.unwrap_or(120))),
+            request: (!options.provider_timeout_disabled).then(|| {
+                Duration::from_secs(
+                    options
+                        .provider_timeout_secs
+                        .filter(|secs| *secs > 0)
+                        .unwrap_or(zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS),
+                )
+            }),
             read: (!options.provider_read_timeout_disabled)
                 .then(|| Duration::from_secs(options.provider_read_timeout_secs.unwrap_or(300))),
         }

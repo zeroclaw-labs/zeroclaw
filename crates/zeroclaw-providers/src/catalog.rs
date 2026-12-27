@@ -897,7 +897,7 @@ mod tests {
     #[tokio::test]
     async fn minimax_gateway_catalog_prefers_current_models_without_filtering() {
         let app = axum::Router::new().route(
-            "/models",
+            "/v1/models",
             axum::routing::get(|| async {
                 axum::Json(serde_json::json!({
                     "data": [
@@ -914,11 +914,20 @@ mod tests {
         let server = ::zeroclaw_spawn::spawn!(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let mut config = zeroclaw_config::schema::Config::default();
-        let profile = config.providers.models.ensure("openai", "gateway").unwrap();
-        profile.uri = Some(format!("http://{address}"));
-        profile.api_key = Some("catalog-test-key".into());
-        profile.model = Some("minimax/minimax-m2.7".into());
+        let config = zeroclaw_config::schema::Config {
+            providers: serde_json::from_value(serde_json::json!({
+                "connections": {"gateway": {
+                    "kind": "openai", "uri": format!("http://{address}/v1"),
+                    "auth": {"mode": "api_key", "api_key": "catalog-test-key"},
+                }},
+                "models": {"openai.gateway": {
+                    "capability": "chat", "provider": "gateway", "model": "minimax/minimax-m2.7",
+                    "api": {"wire_api": "responses"},
+                }},
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
         let (models, _, live) = model_catalog_with_config_result(Some(&config), "openai.gateway")
             .await
             .unwrap();
@@ -934,13 +943,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            config
-                .providers
-                .models
-                .find("openai", "gateway")
-                .unwrap()
-                .model
-                .as_deref(),
+            config.resolve_model_id("openai.gateway").as_deref(),
             Some("minimax/minimax-m2.7")
         );
     }

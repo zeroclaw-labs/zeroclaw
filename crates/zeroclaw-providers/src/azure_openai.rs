@@ -276,7 +276,7 @@ impl NativeResponseMessage {
 /// reasoning effort and the output cap are optional.
 #[must_use]
 pub struct AzureOpenAiBuilder {
-    http_timeouts: crate::transport::ChatHttpTimeouts,
+    http_timeouts: Option<crate::transport::ChatHttpTimeouts>,
     alias: String,
     resource_name: Option<String>,
     deployment_name: Option<String>,
@@ -289,7 +289,7 @@ pub struct AzureOpenAiBuilder {
 
 impl AzureOpenAiBuilder {
     pub(crate) fn http_timeouts(mut self, options: &crate::ModelProviderRuntimeOptions) -> Self {
-        self.http_timeouts = crate::transport::ChatHttpTimeouts::from_options(options);
+        self.http_timeouts = Some(crate::transport::ChatHttpTimeouts::from_options(options));
         self
     }
 
@@ -378,15 +378,18 @@ impl AzureOpenAiBuilder {
         );
         #[cfg(test)]
         let base_url = TEST_BASE_URL.try_with(Clone::clone).unwrap_or(base_url);
+        let timeout_secs = self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS);
         AzureOpenAiModelProvider {
-            http_timeouts: self.http_timeouts,
+            http_timeouts: self
+                .http_timeouts
+                .unwrap_or_else(|| crate::transport::ChatHttpTimeouts::request_only(timeout_secs)),
             alias: self.alias,
             auth: self.auth,
             api_version: version,
             base_url,
             reasoning_effort: self.reasoning_effort,
             max_tokens: self.max_tokens,
-            timeout_secs: self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS),
+            timeout_secs,
         }
     }
 }

@@ -759,7 +759,7 @@ pub struct BedrockModelProvider {
 /// Bedrock through the AWS environment.
 #[must_use]
 pub struct BedrockBuilder {
-    http_timeouts: crate::transport::ChatHttpTimeouts,
+    http_timeouts: Option<crate::transport::ChatHttpTimeouts>,
     alias: String,
     bearer_token: Option<String>,
     region: Option<String>,
@@ -770,7 +770,7 @@ pub struct BedrockBuilder {
 
 impl BedrockBuilder {
     pub(crate) fn http_timeouts(mut self, options: &crate::ModelProviderRuntimeOptions) -> Self {
-        self.http_timeouts = crate::transport::ChatHttpTimeouts::from_options(options);
+        self.http_timeouts = Some(crate::transport::ChatHttpTimeouts::from_options(options));
         self
     }
 
@@ -823,8 +823,11 @@ impl BedrockBuilder {
         } else {
             resolve_ambient_auth_blocking()
         };
+        let timeout_secs = self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS);
         BedrockModelProvider {
-            http_timeouts: self.http_timeouts,
+            http_timeouts: self
+                .http_timeouts
+                .unwrap_or_else(|| crate::transport::ChatHttpTimeouts::request_only(timeout_secs)),
             alias: self.alias,
             auth,
             region: self.region,
@@ -832,7 +835,7 @@ impl BedrockBuilder {
             max_tokens: self
                 .max_tokens
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_MAX_TOKENS),
-            timeout_secs: self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS),
+            timeout_secs,
             cred_cache: Mutex::new(None),
             #[cfg(test)]
             test_base_url: TEST_BASE_URL.try_with(Clone::clone).ok(),
@@ -848,8 +851,11 @@ impl BedrockBuilder {
         } else {
             resolve_ambient_auth_async().await
         };
+        let timeout_secs = self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS);
         BedrockModelProvider {
-            http_timeouts: self.http_timeouts,
+            http_timeouts: self
+                .http_timeouts
+                .unwrap_or_else(|| crate::transport::ChatHttpTimeouts::request_only(timeout_secs)),
             alias: self.alias,
             auth,
             region: self.region,
@@ -857,7 +863,7 @@ impl BedrockBuilder {
             max_tokens: self
                 .max_tokens
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_MAX_TOKENS),
-            timeout_secs: self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS),
+            timeout_secs,
             cred_cache: Mutex::new(None),
             #[cfg(test)]
             test_base_url: TEST_BASE_URL.try_with(Clone::clone).ok(),

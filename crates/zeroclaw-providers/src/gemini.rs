@@ -831,7 +831,7 @@ pub struct GeminiBuilder {
     oauth_project_seed: Option<String>,
     oauth_client_id: Option<String>,
     oauth_client_secret: Option<String>,
-    http_timeouts: crate::transport::ChatHttpTimeouts,
+    http_timeouts: Option<crate::transport::ChatHttpTimeouts>,
 }
 
 impl GeminiBuilder {
@@ -980,7 +980,7 @@ impl GeminiBuilder {
     }
 
     pub(crate) fn http_timeouts(mut self, options: &crate::ModelProviderRuntimeOptions) -> Self {
-        self.http_timeouts = crate::transport::ChatHttpTimeouts::from_options(options);
+        self.http_timeouts = Some(crate::transport::ChatHttpTimeouts::from_options(options));
         self
     }
 
@@ -1038,13 +1038,14 @@ impl GeminiBuilder {
             (None, None) => (load_cli_oauth(), false),
         };
 
+        let timeout_secs = self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS);
         GeminiModelProvider {
             alias: self.alias,
             base_url: self.base_url.unwrap_or_else(|| BASE_URL.to_string()),
             api_mode: self.api_mode,
             oauth_mode: self.oauth_mode,
             max_output_tokens: self.max_output_tokens,
-            timeout_secs: self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS),
+            timeout_secs,
             extra_headers: self.extra_headers,
             provider_extra: self.provider_extra,
             reasoning_effort: self.reasoning_effort,
@@ -1063,7 +1064,9 @@ impl GeminiBuilder {
             auth_profile_override: self.profile_override,
             oauth_client_id: self.oauth_client_id,
             oauth_client_secret: self.oauth_client_secret,
-            http_timeouts: self.http_timeouts,
+            http_timeouts: self
+                .http_timeouts
+                .unwrap_or_else(|| crate::transport::ChatHttpTimeouts::request_only(timeout_secs)),
         }
     }
 }
