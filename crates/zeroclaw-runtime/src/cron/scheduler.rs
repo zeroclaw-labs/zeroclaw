@@ -1432,7 +1432,6 @@ async fn process_due_jobs(
 
 struct ScheduledJobResult {
     job_id: String,
-    job_type: JobType,
     success: bool,
     output: String,
 }
@@ -1502,7 +1501,6 @@ fn prepare_due_job(
         .await;
         let result = result.map(|(job_id, success, output)| ScheduledJobResult {
             job_id,
-            job_type: job.job_type,
             success,
             output,
         });
@@ -1515,7 +1513,6 @@ fn prepare_due_job(
 fn report_job_result(event_tx: &EventBroadcast, result: ScheduledJobResult) {
     let ScheduledJobResult {
         job_id,
-        job_type,
         success,
         output,
     } = result;
