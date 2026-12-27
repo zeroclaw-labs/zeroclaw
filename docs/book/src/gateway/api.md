@@ -232,9 +232,11 @@ lists the reason codes for a batch left pending reload.
 
 Unlike the HTTP editor, `zeroclaw config patch` requires the entire
 configuration to pass validation, even when an error predates the edit.
-`zeroclaw config set` can save a single-property edit while retaining an
-unrelated pre-existing error that it can safely keep. It reports the
-retained error on stderr, leaving `--json` output on stdout.
+`zeroclaw config set` can save a single-property edit while retaining a
+pre-existing error. It reports the retained error on stderr, leaving
+`--json` output on stdout. This warning does not establish that the rest
+of the configuration is valid. Fix the reported error and validate the
+configuration again.
 
 ## Secrets: write-only over HTTP
 
