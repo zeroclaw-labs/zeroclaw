@@ -1046,13 +1046,15 @@ function SessionsTab() {
     maxEvents: 1,
   });
   const listRequest = useRef<AbortController | null>(null);
+  const [deleteRevision, setDeleteRevision] = useState(0);
 
   useEffect(() => {
     // Share the initial GET, but don't coalesce a refresh with a read that
-    // started before the turn ended.
+    // started before the turn or deletion finished.
     const request = new AbortController();
     listRequest.current = request;
-    getSessions(events.length ? request.signal : undefined)
+    const refresh = events.length > 0 || deleteRevision > 0;
+    getSessions(refresh ? request.signal : undefined)
       .then((data) => {
         if (request.signal.aborted) return;
         setSessions(data);
@@ -1065,7 +1067,7 @@ function SessionsTab() {
         setLoading(false);
       });
     return () => request.abort();
-  }, [events]);
+  }, [events, deleteRevision]);
 
   const knownAgents = useMemo(() => {
     const s = new Set<string>();
@@ -1146,8 +1148,10 @@ function SessionsTab() {
     setDeleting(session.session_key);
     try {
       await deleteSession(session.session_key);
-      // A list read before the delete must not restore the removed row.
+      // Discard any pre-delete read, then fetch again so a concurrent
+      // turn in another chat is still reflected in the list.
       listRequest.current?.abort();
+      setDeleteRevision((revision) => revision + 1);
       setSessions((prev) =>
         prev.filter((s) => s.session_key !== session.session_key),
       );

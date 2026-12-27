@@ -31,6 +31,7 @@ function list(id: string) {
 test("Sessions refreshes on gateway turn completion and ignores superseded lists", async (context) => {
   let stream!: ReadableStreamDefaultController<Uint8Array>;
   let resolvePending!: (response: Response) => void;
+  let finishDelete!: (response: Response) => void;
   let loads = 0;
   let holdNext = true;
   context.mock.method(globalThis, "fetch", async (input: string, init?: RequestInit) => {
@@ -46,7 +47,7 @@ test("Sessions refreshes on gateway turn completion and ignores superseded lists
         return list(`turn-${loads}`);
       case "/api/sessions/gw_turn-3":
         assert.equal(init?.method, "DELETE");
-        return Response.json({ deleted: true });
+        return new Promise<Response>((resolve) => { finishDelete = resolve; });
       case "/api/cost": return Response.json({ cost: {} });
       case "/api/config/map-keys": return Response.json({ keys: [] });
       case "/api/quickstart/state": return Response.json({ agents: [] });
@@ -83,9 +84,6 @@ test("Sessions refreshes on gateway turn completion and ignores superseded lists
 
   await emit("agent_end");
   assert.ok(hasRow("turn-3"));
-  holdNext = true;
-  await emit("agent_end");
-  assert.equal(loads, 4);
   await act(async () => view.root.findByProps({ title: t("dashboard.delete_session") }).props.onClick());
   const dialog = view.root.findByProps({ role: "dialog" });
   const confirm = dialog.findAllByType("button").find((button) =>
@@ -93,9 +91,19 @@ test("Sessions refreshes on gateway turn completion and ignores superseded lists
   );
   assert.ok(confirm);
   await act(async () => confirm.props.onClick());
+
+  // A different chat finishes while DELETE is pending. Its refresh started
+  // before the delete committed, so the list must be read again afterwards.
+  holdNext = true;
+  await emit("agent_end");
+  assert.equal(loads, 4);
+  await act(async () => finishDelete(Response.json({ deleted: true })));
   assert.ok(!hasRow("turn-3"));
+  assert.equal(loads, 5);
+  assert.ok(hasRow("turn-5"));
   await act(async () => resolvePending(list("turn-3")));
   assert.ok(!hasRow("turn-3"));
+  assert.ok(hasRow("turn-5"));
 
   // A refresh after a failed read must also clear the old error.
   holdNext = true;
@@ -105,5 +113,5 @@ test("Sessions refreshes on gateway turn completion and ignores superseded lists
     node.children.some((text) => typeof text === "string" && text.includes("API 500")),
   ));
   await emit("session_update");
-  assert.ok(hasRow("turn-6"));
+  assert.ok(hasRow("turn-7"));
 });
