@@ -1775,10 +1775,6 @@ impl MattermostChannel {
 }
 
 impl MattermostChannel {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The inbound post handler receives the protocol fields needed to preserve channel routing"
-    )]
     async fn process_inbound_post(
         &self,
         post: &serde_json::Value,
@@ -2069,7 +2065,6 @@ impl MattermostChannel {
                 generation,
                 crate::approval::PendingApprovalReply {
                     token: &token,
-                    registration_id: None,
                     response,
                     actor: crate::approval::reply_actor(self, user_id),
                     destination: &destination,
@@ -2170,7 +2165,6 @@ impl MattermostChannel {
             generation,
             crate::approval::PendingApprovalReply {
                 token: &token,
-                registration_id: None,
                 response,
                 actor: crate::approval::reply_actor(self, user_id),
                 destination: reply_channel,
@@ -2181,10 +2175,6 @@ impl MattermostChannel {
         Ok(ApprovalReplyOutcome::Consumed)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The polling handler receives the protocol fields needed to preserve channel routing"
-    )]
     async fn poll_channel(
         &self,
         target: &TargetChannel,
@@ -2457,7 +2447,9 @@ fn find_bot_mention_spans(text: &str, bot_username: &str) -> Vec<(usize, usize)>
 
         if is_match {
             let end = index + mention_len;
-            let at_boundary = text[end..]
+            let at_boundary = text
+                .get(end..)
+                .unwrap_or_default()
                 .chars()
                 .next()
                 .is_none_or(|next| !is_mattermost_username_char(next));
@@ -2468,7 +2460,10 @@ fn find_bot_mention_spans(text: &str, bot_username: &str) -> Vec<(usize, usize)>
             }
         }
 
-        let step = text[index..].chars().next().map_or(1, char::len_utf8);
+        let step = text
+            .get(index..)
+            .and_then(|remaining| remaining.chars().next())
+            .map_or(1, char::len_utf8);
         index += step;
     }
 
@@ -5369,7 +5364,6 @@ mod approval_lifecycle_tests {
             generation,
             crate::approval::PendingApprovalReply {
                 token: "abc123",
-                registration_id: None,
                 response: ChannelApprovalResponse::Approve,
                 actor: crate::approval::reply_actor(&ch, ALLOWED_USER),
                 destination: ORIGIN_CHANNEL,

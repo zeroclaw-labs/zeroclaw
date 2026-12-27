@@ -82,7 +82,7 @@ enum TerminalOutcome {
         live_provider_ref: String,
         final_context_limits: Option<ResolvedContextLimits>,
         fallback_limits: Option<ResolvedContextLimits>,
-        safeguard_fallback: Option<SafeguardFallbackNotice>,
+        safeguard_fallback: Option<Box<SafeguardFallbackNotice>>,
         consolidation_target: Option<(Arc<dyn Memory>, String, String)>,
     },
     Cancelled,
@@ -3109,7 +3109,7 @@ impl AcpServer {
                         live_provider_ref,
                         final_context_limits: success.final_context_limits,
                         fallback_limits,
-                        safeguard_fallback: success.safeguard_fallback,
+                        safeguard_fallback: success.safeguard_fallback.map(Box::new),
                         consolidation_target,
                     }
                 }
@@ -3382,7 +3382,7 @@ impl AcpServer {
         // returning the terminal `session/prompt` result. Display-only and
         // privacy-preserving: `SafeguardFallbackDisplay` omits `category`.
         if let Some(notification) =
-            Self::safeguard_fallback_notification(&session_id, safeguard_fallback.as_ref())
+            Self::safeguard_fallback_notification(&session_id, safeguard_fallback.as_deref())
         {
             self.write_notification(&notification).await;
         }
