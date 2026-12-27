@@ -10634,8 +10634,12 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 Arc::new(zeroclaw::session_events::NativeSessionHub::new(
                     authority.execution_capability().config_handle(),
                 ));
-            let execution = Box::pin(agent::run(
+            let execution = Box::pin(agent::run_with_capability_source(
                 config,
+                agent::AgentCapabilitySource::FromConfig(
+                    zeroclaw::composition::DefaultCapabilities::from_config,
+                ),
+                None,
                 &agent_alias,
                 message,
                 model_provider,
