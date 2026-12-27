@@ -730,6 +730,7 @@ enum ParseMode {
     /// Count loadable and rejected markers. Builds no text and owns no
     /// candidate bodies — it records only borrowed span offsets.
     Scan,
+    #[cfg(test)]
     /// Rewrite the text — loadable markers removed, over-ceiling markers
     /// replaced — but collect no candidate bodies.
     RewriteOnly,
@@ -1326,6 +1327,7 @@ pub fn strip_media_markers(text: &str) -> String {
 
 /// Matches the audio-kind markers ([`AUDIO_MARKER_KINDS`]), capturing the
 /// payload for the loadable-reference check.
+#[cfg(test)]
 static AUDIO_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(&format!(
         r"(?i)\[(?:{}):([^\]]*)\]",
@@ -1346,6 +1348,7 @@ static AUDIO_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock:
 /// also cleans a marker embedded in a native tool-result JSON blob
 /// (`{"content":"…[AUDIO:/clip.wav]…"}`); see [`MEDIA_PLACEHOLDER`] for why
 /// the surrounding object stays valid.
+#[cfg(test)]
 fn strip_unplayable_audio_markers(text: &str) -> (String, usize) {
     let mut stripped = 0usize;
     let out = AUDIO_MARKER_RE.replace_all(text, |caps: &regex::Captures<'_>| {
@@ -1566,6 +1569,7 @@ pub fn sanitize_audio_markers(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]
 /// check. Built from [`IMAGE_MARKER_PREFIX`] so this seam helper and
 /// [`parse_image_markers`] agree on exactly which markers are image markers;
 /// the match is case-sensitive for the same reason.
+#[cfg(test)]
 static IMAGE_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(&format!(
         r"{}([^\]]*)\]",
@@ -1595,6 +1599,7 @@ fn is_undeliverable_image_reference(payload: &str) -> bool {
     !payload.is_empty() && is_loadable_image_reference(payload) && !payload.starts_with("data:")
 }
 
+#[cfg(test)]
 fn strip_undeliverable_image_markers(text: &str) -> (String, usize) {
     let mut stripped = 0usize;
     let out = IMAGE_MARKER_RE.replace_all(text, |caps: &regex::Captures<'_>| {
