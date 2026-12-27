@@ -6895,7 +6895,12 @@ impl SecurityPolicy {
                 parent: parent.max_cost_per_day_cents,
             });
         }
-        if self.shell_timeout_secs > parent.shell_timeout_secs {
+        // An explicit timeout replaces the global timeout. Without that
+        // global value, neither switch between explicit and inherited
+        // timeouts can be proven to preserve the parent's ceiling.
+        if self.shell_timeout_secs > parent.shell_timeout_secs
+            || (self.shell_timeout_secs == 0 && parent.shell_timeout_secs > 0)
+        {
             return Err(EscalationViolation::ShellTimeoutExceeded {
                 child: self.shell_timeout_secs,
                 parent: parent.shell_timeout_secs,
