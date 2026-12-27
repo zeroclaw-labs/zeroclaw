@@ -129,15 +129,14 @@ void loop() {
   while (Serial.available()) {
     char c = Serial.read();
     if (c == '\n' || c == '\r') {
-      if (lineLen > 0) {
+      // A full buffer has no room for the terminator. Drop the entire frame.
+      if (lineLen > 0 && lineLen < MAX_LINE) {
         lineBuf[lineLen] = '\0';
         handleLine(lineBuf);
-        lineLen = 0;
       }
-    } else if (lineLen < MAX_LINE - 1) {
+      lineLen = 0;
+    } else if (lineLen < MAX_LINE) {
       lineBuf[lineLen++] = c;
-    } else {
-      lineLen = 0;  // Overflow, discard
     }
   }
 }
