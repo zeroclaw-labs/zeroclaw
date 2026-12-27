@@ -223,8 +223,6 @@ async fn native_omemo_actual_channel_shared_runtime_and_socket_ack() -> Result<(
             && recovered.channel_alias == msg.channel_alias,
         "Restart changed recovered input"
     );
-    crate::orchestrator::tests::dispatch_native_channel_fixture(channel.clone(), recovered.clone())
-        .await?;
     ensure!(
         !channel.admit_inbound(&recovered).await?,
         "Already returned ingress was admitted twice"

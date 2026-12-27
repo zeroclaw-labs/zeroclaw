@@ -52322,6 +52322,8 @@ This is an example JSON object for profile settings."#;
                 reply_queue_depth_max: 0,
                 approval_timeout_secs: 300,
                 purpose_as_instructions: false,
+                max_file_size_mb: 0,
+                file_retention_days: 7,
             },
         );
         // A channel is only collected when an enabled agent references it.
@@ -52373,6 +52375,8 @@ This is an example JSON object for profile settings."#;
                 reply_queue_depth_max: 0,
                 approval_timeout_secs: 300,
                 purpose_as_instructions: false,
+                max_file_size_mb: 0,
+                file_retention_days: 7,
             },
         );
         config.agents.clear();
