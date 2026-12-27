@@ -4805,6 +4805,49 @@ impl Agent {
             }
         };
         for (index, msg) in loop_messages.iter().enumerate() {
+            // New runtime messages carry tool identity, arguments, reasoning,
+            // and outcomes in typed fields. Project those fields directly into
+            // the agent's canonical conversation history; parsing the visible
+            // content as a JSON envelope would silently turn every structured
+            // tool round back into an ordinary chat message.
+            let typed_message = if msg.tool_result.is_some()
+                || !msg.tool_calls.is_empty()
+                || (msg.role == "assistant" && msg.reasoning_content.is_some())
+            {
+                let mut projection = msg.clone();
+                // ConversationMessage intentionally has no per-entry timestamp;
+                // the session store retains it on the ChatMessage projection.
+                // Clear it only for this in-memory canonical grouping.
+                projection.timestamp = None;
+                Some(projection.into_conversation())
+            } else {
+                None
+            };
+            if let Some(message) = typed_message {
+                match message {
+                    ConversationMessage::AssistantToolCalls {
+                        text,
+                        tool_calls,
+                        reasoning_content,
+                    } => {
+                        for call in &tool_calls {
+                            tool_names.insert(call.id.clone(), call.name.clone());
+                        }
+                        replayed.push(ConversationMessage::AssistantToolCalls {
+                            text,
+                            tool_calls,
+                            reasoning_content,
+                        });
+                    }
+                    ConversationMessage::ToolResults(results) => {
+                        push_tool_results(&mut replayed, results);
+                    }
+                    ConversationMessage::Chat(message) => {
+                        replayed.push(ConversationMessage::Chat(message));
+                    }
+                }
+                continue;
+            }
             if msg.role == "assistant"
                 && let Ok(serde_json::Value::Object(obj)) =
                     serde_json::from_str::<serde_json::Value>(&msg.content)
