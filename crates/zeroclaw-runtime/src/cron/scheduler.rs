@@ -836,12 +836,16 @@ async fn poll_due_jobs(
                     "Cron scheduler shutting down via cancellation token"
                 );
                 while let Some((result, _execution_admission)) = running.next().await {
-                    report_job_result(event_tx, result);
+                    if let Some(result) = result {
+                        report_job_result(event_tx, result);
+                    }
                 }
                 return Ok(());
             }
             Some((result, _execution_admission)) = running.next(), if !running.is_empty() => {
-                report_job_result(event_tx, result);
+                if let Some(result) = result {
+                    report_job_result(event_tx, result);
+                }
                 Wake::Refill
             }
             _ = next_scheduler_tick(&mut interval, last_tick, live.as_ref()) => {
@@ -1426,6 +1430,117 @@ async fn process_due_jobs(
                 "timestamp": chrono::Utc::now().to_rfc3339(),
             }));
         }
+    }
+}
+
+struct ScheduledJobResult {
+    job_id: String,
+    job_type: JobType,
+    success: bool,
+    output: String,
+}
+
+/// Resolve a claimed job's owner, admission and security policy, and return
+/// its run. A job that cannot be resolved is released and returns `None`.
+/// The run owns everything it uses, so it can outlive the poll that claimed it.
+fn prepare_due_job(
+    config: &Config,
+    job: CronJob,
+    component: &str,
+    execution_selection: Option<&AgentExecutionSelection>,
+) -> Option<
+    impl std::future::Future<Output = (Option<ScheduledJobResult>, Option<AgentExecutionAdmission>)>
+    + Send
+    + use<>,
+> {
+    // Selection already drops unowned jobs; this guards callers that
+    // hand in jobs from elsewhere.
+    if resolve_owning_agent(config, &job).is_none() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(super::store::ownership_refusal_attrs(config, &job)),
+            NO_OWNER_MESSAGE
+        );
+        let _ = release_job(config, &job.id);
+        return None;
+    }
+    let (agent_alias, execution_admission, execution_config) =
+        match resolve_execution_target(config, &job, execution_selection) {
+            Ok(target) => target,
+            Err(error) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(
+                            ::serde_json::json!({"job_id": job.id, "error": error.to_string()})
+                        ),
+                    "Cron job: target admission failed"
+                );
+                let _ = release_job(config, &job.id);
+                return None;
+            }
+        };
+    let security = match SecurityPolicy::for_agent(&execution_config, &agent_alias) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"job_id": job.id, "agent": agent_alias, "error": format!("{}", e)})), "Cron job: failed to build SecurityPolicy for owning agent");
+            let _ = release_job(&execution_config, &job.id);
+            return None;
+        }
+    };
+    let config = execution_config;
+    let component = component.to_owned();
+    Some(async move {
+        let result = Box::pin(execute_and_persist_job(
+            &config,
+            security.as_ref(),
+            &agent_alias,
+            &job,
+            &component,
+            execution_admission.clone(),
+        ))
+        .await;
+        let result = result.map(|(job_id, success, output)| ScheduledJobResult {
+            job_id,
+            job_type: job.job_type,
+            success,
+            output,
+        });
+        (result, execution_admission)
+    })
+}
+
+/// Log a failed run, and broadcast its result to dashboard/SSE clients unless
+/// the job returned a quiet acknowledgement.
+fn report_job_result(event_tx: &EventBroadcast, result: ScheduledJobResult) {
+    let ScheduledJobResult {
+        job_id,
+        job_type,
+        success,
+        output,
+    } = result;
+    if !success {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"job_id": job_id, "output": output})),
+            "Scheduler job '' failed: "
+        );
+    }
+    if let Some(tx) = event_tx
+        && cron_announce_decision(&job_type, &output).should_deliver()
+    {
+        let _ = tx.send(serde_json::json!({
+            "type": "cron_result",
+            "job_id": job_id,
+            "success": success,
+            "output": output,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        }));
     }
 }
 
