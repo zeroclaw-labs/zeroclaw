@@ -21,6 +21,7 @@
 //! Exactly one `MemoryRecall` observer event is emitted per render,
 //! covering all recalls.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::time::Instant;
@@ -331,6 +332,243 @@ fn stored_on(timestamp: &str) -> Option<&str> {
     ok.then_some(date)
 }
 
+/// Maximum characters of the normalized user message kept as the automatic
+/// memory recall query. A giant attachment preview must never become the raw
+/// FTS5 retrieval query; the memory crate also caps/dedupes terms defensively.
+const MAX_MEMORY_RECALL_QUERY_CHARS: usize = 512;
+
+/// Inline attachment markers stripped before a message becomes an automatic
+/// memory recall query.
+///
+/// Mirrors `zeroclaw-channels::util::ATTACHMENT_KINDS` (not importable from
+/// `zeroclaw-kernel` per microkernel dependency direction), plus `ATTACHMENT`
+/// for Lark/Slack fallback markers.
+static ATTACHMENT_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)\[\s*(?:IMAGE|PHOTO|DOCUMENT|FILE|VIDEO|AUDIO|VOICE|LOCATION|ATTACHMENT)\s*:[^\]]*\]",
+    )
+    .expect("attachment marker regex must compile")
+});
+
+/// `[Document: name]` marker header; paired with `strip_document_markers` to
+/// also remove an immediately following saved path (including filenames with
+/// spaces) without stripping same-line user prose.
+static DOCUMENT_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\[\s*DOCUMENT\s*:([^\]]*)\]")
+        .expect("document marker regex must compile")
+});
+
+static DOCUMENT_PATH_PREFIX_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:/|~/|\.\.?[\\/]|[A-Za-z]:[\\/]|\\\\|[a-zA-Z][a-zA-Z0-9+.-]*://)")
+            .expect("document path prefix regex must compile")
+    });
+
+/// Build the automatic memory recall query from a raw turn message: drop
+/// inline attachment markers and file preview blocks, collapse whitespace, and
+/// cap the normalized output at `MAX_MEMORY_RECALL_QUERY_CHARS`.
+fn memory_recall_query(raw: &str) -> String {
+    let without_preview = strip_file_previews(raw);
+    let without_documents = strip_document_markers(&without_preview);
+    let without_markers = ATTACHMENT_MARKER_RE.replace_all(&without_documents, " ");
+    let mut query = String::with_capacity(MAX_MEMORY_RECALL_QUERY_CHARS);
+    let mut chars = 0usize;
+    for token in without_markers.split_whitespace() {
+        if !query.is_empty() {
+            if chars + 1 >= MAX_MEMORY_RECALL_QUERY_CHARS {
+                break;
+            }
+            query.push(' ');
+            chars += 1;
+        } else if chars >= MAX_MEMORY_RECALL_QUERY_CHARS {
+            break;
+        }
+        for ch in token.chars() {
+            if chars >= MAX_MEMORY_RECALL_QUERY_CHARS {
+                break;
+            }
+            query.push(ch);
+            chars += 1;
+        }
+    }
+    query
+}
+
+/// Strip `[Document: name]` markers and any immediately following saved path on
+/// the same line (including paths whose filename contains spaces), while
+/// preserving trailing user prose.
+fn strip_document_markers(raw: &str) -> Cow<'_, str> {
+    let Some(first) = DOCUMENT_MARKER_RE.captures(raw) else {
+        return Cow::Borrowed(raw);
+    };
+    let mut out = String::with_capacity(raw.len().min(MAX_MEMORY_RECALL_QUERY_CHARS * 2));
+    let mut cursor = 0usize;
+    let mut next_caps = Some(first);
+    while let Some(caps) = next_caps {
+        let Some(whole) = caps.get(0) else {
+            break;
+        };
+        out.push_str(raw.get(cursor..whole.start()).unwrap_or_default());
+        out.push(' ');
+        let name = caps.get(1).map_or("", |m| m.as_str()).trim();
+        let after_marker = whole.end();
+        cursor = after_marker
+            + document_path_tail_len(raw.get(after_marker..).unwrap_or_default(), name);
+        next_caps = DOCUMENT_MARKER_RE.captures_at(raw, cursor);
+    }
+    out.push_str(raw.get(cursor..).unwrap_or_default());
+    Cow::Owned(out)
+}
+
+/// Maximum bytes scanned past a `[Document: name]` marker when looking for a
+/// same-line saved path (including filenames with spaces). Keeps per-marker
+/// work strictly O(1) on long single-line inputs.
+const MAX_DOCUMENT_PATH_SCAN_BYTES: usize = 1024;
+
+/// Return the byte length of an optional same-line saved path immediately
+/// following a `[Document: name]` marker (including leading horizontal spaces).
+fn document_path_tail_len(rest: &str, doc_name: &str) -> usize {
+    let ws_len = rest
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    if ws_len == 0 {
+        return 0;
+    }
+    let after_ws = rest.get(ws_len..).unwrap_or_default();
+    let mut scan_limit = after_ws.len().min(MAX_DOCUMENT_PATH_SCAN_BYTES);
+    while scan_limit > 0 && !after_ws.is_char_boundary(scan_limit) {
+        scan_limit -= 1;
+    }
+    let window = after_ws.get(..scan_limit).unwrap_or_default();
+    if !DOCUMENT_PATH_PREFIX_RE.is_match(window) {
+        return 0;
+    }
+    let line_len = window.find('\n').unwrap_or(window.len());
+    let line = window
+        .get(..line_len)
+        .unwrap_or_default()
+        .trim_end_matches('\r');
+
+    // Prefer matching up to the declared filename so paths containing spaces
+    // (e.g. `/tmp/telegram_files/annual report.pdf`) are stripped completely
+    // without eating a trailing same-line user question.
+    if !doc_name.is_empty() {
+        let mut search_from = 0usize;
+        while let Some(rel) = line.get(search_from..).and_then(|s| s.find(doc_name)) {
+            let start = search_from + rel;
+            let end = start + doc_name.len();
+            let prefix = line.get(..start).unwrap_or_default();
+            let valid_before = prefix
+                .bytes()
+                .last()
+                .is_some_and(|b| matches!(b, b'/' | b'\\' | b'_' | b'-'));
+            let valid_after = line
+                .get(end..)
+                .and_then(|s| s.bytes().next())
+                .is_none_or(|b| b.is_ascii_whitespace());
+            if valid_before && valid_after && !prefix.contains(" /") && !prefix.contains(" \\") {
+                return ws_len + end;
+            }
+            search_from = start + 1;
+            while search_from < line.len() && !line.is_char_boundary(search_from) {
+                search_from += 1;
+            }
+        }
+    }
+
+    // Fallback for content-addressed or renamed paths (e.g. sha256 hashes):
+    // strip the single whitespace-delimited path token (advancing the outer
+    // cursor past the entire token keeps total work linear).
+    let token_len = after_ws
+        .bytes()
+        .take_while(|b| !b.is_ascii_whitespace())
+        .count();
+    ws_len + token_len
+}
+
+/// Remove each `[FILE:...]` fenced preview block while preserving text outside
+/// the preview (for example a debounced follow-up question and its code block).
+fn strip_file_previews(raw: &str) -> Cow<'_, str> {
+    static FILE_PREVIEW_HEADER_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i)\[\s*FILE\s*:[^\]]*\]\s*```[^\n]*\n")
+                .expect("file preview header regex must compile")
+        });
+
+    let Some(first_header) = FILE_PREVIEW_HEADER_RE.find(raw) else {
+        return Cow::Borrowed(raw);
+    };
+    let mut out = String::with_capacity(raw.len().min(MAX_MEMORY_RECALL_QUERY_CHARS * 2));
+    let mut cursor = 0;
+    let mut next_header = Some(first_header);
+    while let Some(header) = next_header {
+        // Offsets come from regex matches plus ASCII newline/fence scans, so
+        // every range is a UTF-8 char boundary.
+        out.push_str(raw.get(cursor..header.start()).unwrap_or_default());
+        let body_start = header.end();
+        let Some(body_end) = find_file_preview_body_end(raw, body_start) else {
+            // A malformed preview has no unambiguous end. Drop the remaining
+            // suffix so preview bytes never become recall text and no later
+            // header rescans it.
+            out.push(' ');
+            return Cow::Owned(out);
+        };
+        out.push(' ');
+        cursor = body_end;
+        next_header = FILE_PREVIEW_HEADER_RE.find_at(raw, cursor);
+    }
+    out.push_str(raw.get(cursor..).unwrap_or_default());
+    Cow::Owned(out)
+}
+
+/// Return the byte offset of the newline terminating a preview's closing fence
+/// line (or `raw.len()`), or `None` if the header has no closing fence. Embedded
+/// Markdown fences (backtick or tilde, tracking their opening run length) are
+/// paired before treating a column-0 bare three-backtick line as the preview
+/// close.
+fn find_file_preview_body_end(raw: &str, body_start: usize) -> Option<usize> {
+    let mut offset = body_start;
+    let mut embedded_fence: Option<(u8, usize)> = None;
+    while offset < raw.len() {
+        let rest = raw.get(offset..)?;
+        let line_end = rest.find('\n').map_or(raw.len(), |index| offset + index);
+        let line = raw.get(offset..line_end)?;
+        let line = line.trim_end_matches('\r');
+        let leading_spaces = line.bytes().take_while(|b| *b == b' ').count();
+        // CommonMark fenced code blocks allow at most 3 leading spaces; outer
+        // preview closing fences are emitted at column 0.
+        if leading_spaces <= 3 {
+            let trimmed = line.get(leading_spaces..).unwrap_or_default();
+            let fence_char = trimmed.bytes().next().filter(|b| *b == b'`' || *b == b'~');
+            if let Some(ch) = fence_char {
+                let fence_len = trimmed.bytes().take_while(|b| *b == ch).count();
+                if fence_len >= 3 {
+                    let info = trimmed.get(fence_len..).unwrap_or_default().trim();
+                    if let Some((open_ch, open_len)) = embedded_fence {
+                        if ch == open_ch && fence_len >= open_len && info.is_empty() {
+                            embedded_fence = None;
+                        }
+                    } else if leading_spaces == 0 && ch == b'`' && fence_len == 3 && info.is_empty()
+                    {
+                        return Some(line_end);
+                    } else if ch == b'~' || !info.contains('`') {
+                        // CommonMark forbids backticks in a backtick fence info
+                        // string, so inline code spans like ```code``` are not
+                        // fence openers.
+                        embedded_fence = Some((ch, fence_len));
+                    }
+                }
+            }
+        }
+        if line_end == raw.len() {
+            break;
+        }
+        offset = line_end + 1;
+    }
+    None
+}
+
 pub async fn render_memory_context(
     mem: &dyn Memory,
     observer: &dyn Observer,
@@ -341,7 +579,6 @@ pub async fn render_memory_context(
     turn: TurnMeta<'_>,
 ) -> String {
     let backend = mem.name().to_string();
-    let query_summary = make_query_summary(user_msg);
 
     // Over-fetch a larger candidate pool only when reranking is enabled;
     // otherwise recall exactly `limit` so the default path is unchanged.
@@ -356,17 +593,25 @@ pub async fn render_memory_context(
         cfg.limit
     };
 
+    let recall_query = if backend == "none" || recall_limit == 0 {
+        String::new()
+    } else {
+        memory_recall_query(user_msg)
+    };
+    let skip_recall = recall_query.is_empty();
+    let query_summary = make_query_summary(&recall_query);
+
     let start = Instant::now();
     let mut entries: Vec<MemoryEntry> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
-    let mut any_ok = false;
+    let mut any_ok = skip_recall;
     // A turn with no session scopes still recalls once, unscoped.
     let scopes: &[Option<&str>] = if sessions.is_empty() {
         &[None]
     } else {
         sessions
     };
-    for session_id in scopes {
+    for session_id in scopes.iter().filter(|_| !skip_recall) {
         // Without reranking, recall asks for exactly `recall_limit` rows. Rows
         // the renderer drops (the turn's own autosaved input, assistant
         // autosaves, history blobs) would then take slots that a stored
@@ -381,7 +626,10 @@ pub async fn render_memory_context(
         let mut want = recall_limit;
         let mut page = None;
         for round in 0..=MAX_REFILL_ROUNDS {
-            match mem.recall(user_msg, want, *session_id, None, None).await {
+            match mem
+                .recall(&recall_query, want, *session_id, None, None)
+                .await
+            {
                 Ok(recalled) => {
                     any_ok = true;
                     let dropped = recalled
@@ -451,7 +699,10 @@ pub async fn render_memory_context(
         ));
     }
 
-    if cfg.rerank_enabled {
+    if skip_recall {
+        // Attachment-only / empty normalized query: keep the observer and
+        // injection-record contracts without calling the recent-entries path.
+    } else if cfg.rerank_enabled {
         // Relevance plane: blend (retrieval + importance + recency), collapse
         // near-duplicates, optionally diversify via MMR, apply the floor, and
         // trim back to the recall limit. The blend's recency factor subsumes
@@ -463,7 +714,13 @@ pub async fn render_memory_context(
         entries = match (&cfg.external_rerank, cfg.rerank.strategy) {
             (Some(external), rerank::RerankStrategy::External) => record.external_rerank(
                 external
-                    .rerank_pool(entries, &cfg.rerank, is_eligible, user_msg, turn.turn_id)
+                    .rerank_pool(
+                        entries,
+                        &cfg.rerank,
+                        is_eligible,
+                        &recall_query,
+                        turn.turn_id,
+                    )
                     .await,
             ),
             _ => rerank::run(entries, &cfg.rerank, is_eligible),
@@ -602,6 +859,7 @@ mod tests {
         honor_limit: bool,
         recalls: std::sync::atomic::AtomicUsize,
         recorded_limits: Mutex<Vec<usize>>,
+        recorded_queries: Mutex<Vec<String>>,
     }
 
     impl FixtureMemory {
@@ -627,6 +885,7 @@ mod tests {
                 honor_limit: false,
                 recalls: std::sync::atomic::AtomicUsize::new(0),
                 recorded_limits: Mutex::new(Vec::new()),
+                recorded_queries: Mutex::new(Vec::new()),
             }
         }
 
@@ -638,6 +897,7 @@ mod tests {
                 honor_limit: false,
                 recalls: std::sync::atomic::AtomicUsize::new(0),
                 recorded_limits: Mutex::new(Vec::new()),
+                recorded_queries: Mutex::new(Vec::new()),
             }
         }
     }
@@ -656,7 +916,7 @@ mod tests {
 
         async fn recall(
             &self,
-            _query: &str,
+            query: &str,
             limit: usize,
             session_id: Option<&str>,
             _since: Option<&str>,
@@ -666,6 +926,7 @@ mod tests {
                 .recalls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.recorded_limits.lock().push(limit);
+            self.recorded_queries.lock().push(query.to_string());
             if self.fail || call >= self.fail_from_call {
                 anyhow::bail!("backend down");
             }
@@ -1055,6 +1316,210 @@ mod tests {
 
         assert!(context.is_empty());
         assert_eq!(observer.recalls.lock().as_slice(), &[(0, true)]);
+    }
+
+    #[tokio::test]
+    async fn render_memory_context_cleans_and_bounds_attachment_preview_query() {
+        let preview = "attachment preview repeated token ".repeat(1_500);
+        let raw = format!(
+            "summarize this file\n[Document: notes.txt] /tmp/lark_files/notes.txt\n[FILE:notes.txt]\n```txt\n{preview}\n```"
+        );
+        let mem = FixtureMemory::with(vec![]);
+        let observer = RecordingObserver::default();
+
+        let context = render_memory_context(
+            &mem,
+            &observer,
+            &raw,
+            &[],
+            &MemoryInjectConfig::default(),
+            false,
+            TurnMeta {
+                parent_agent_alias: None,
+                agent_alias: None,
+                turn_id: "t",
+                channel_name: "test",
+            },
+        )
+        .await;
+
+        assert!(context.is_empty());
+        let queries = mem.recorded_queries.lock();
+        assert_eq!(queries.as_slice(), &["summarize this file".to_string()]);
+        assert!(queries[0].chars().count() <= MAX_MEMORY_RECALL_QUERY_CHARS);
+    }
+
+    #[tokio::test]
+    async fn attachment_only_message_skips_backend_recall_and_emits_event() {
+        let mem = FixtureMemory::with(vec![entry(
+            "old_fact",
+            "unrelated recent memory",
+            MemoryCategory::Core,
+            Some(0.9),
+        )]);
+        let observer = RecordingObserver::default();
+
+        let context = render_memory_context(
+            &mem,
+            &observer,
+            "[Document: notes.txt] /tmp/lark_files/notes.txt\n[FILE:notes.txt]\n```txt\nhello\n```",
+            &[],
+            &MemoryInjectConfig::default(),
+            false,
+            TurnMeta {
+                parent_agent_alias: None,
+                agent_alias: None,
+                turn_id: "t",
+                channel_name: "test",
+            },
+        )
+        .await;
+
+        assert!(
+            context.is_empty(),
+            "attachment-only turn must not inject unrelated memories: {context}"
+        );
+        assert_eq!(
+            mem.recalls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "backend recall/recent-entry path must be skipped"
+        );
+        assert_eq!(observer.recalls.lock().as_slice(), &[(0, true)]);
+    }
+
+    #[test]
+    fn memory_recall_query_strips_giant_attachment_preview() {
+        let repeated = "attachment preview repeated token ".repeat(1_500);
+        let raw = format!(
+            "summarize this file\n[Document: notes.txt] /tmp/lark_files/notes.txt\n[FILE:notes.txt]\n```txt\n{repeated}\n```"
+        );
+        let query = memory_recall_query(&raw);
+        assert_eq!(query, "summarize this file");
+        assert!(!query.contains("/tmp/lark_files/notes.txt"));
+        assert!(!query.contains("attachment preview repeated token"));
+    }
+
+    #[test]
+    fn memory_recall_query_strips_embedded_fences_in_markdown_preview() {
+        let raw = "summarize this\n[FILE:readme.md]\n```md\n# Title\n```rust\nlet x = 1;\n```\nsecret trailing attachment text\n```";
+        let query = memory_recall_query(raw);
+        assert_eq!(query, "summarize this");
+        assert!(!query.contains("secret trailing attachment text"));
+    }
+
+    #[test]
+    fn memory_recall_query_handles_long_and_tilde_embedded_fences() {
+        let long_fence = "summarize\n[FILE:doc.md]\n```md\n````md\n```rust\nlet x = 1;\n```\n````\n```\nfollow up";
+        assert_eq!(memory_recall_query(long_fence), "summarize follow up");
+        let tilde_fence =
+            "summarize\n[FILE:doc.md]\n```md\n~~~rust\nlet x = 1;\n~~~\n```\nfollow up";
+        assert_eq!(memory_recall_query(tilde_fence), "summarize follow up");
+    }
+
+    #[test]
+    fn memory_recall_query_preserves_follow_up_question_after_preview() {
+        let raw = "summarize this\n[FILE:readme.md]\n```md\n# Title\n```rust\nlet x = 1;\n```\nsecret preview body\n```\nwhat does the snippet mean?\n```sql\nSELECT 1;\n```";
+        let query = memory_recall_query(raw);
+        assert!(query.contains("what does the snippet mean?"));
+        assert!(query.contains("SELECT 1;"));
+        assert!(!query.contains("secret preview body"));
+    }
+
+    #[test]
+    fn memory_recall_query_caps_plain_oversized_message() {
+        let raw = "word ".repeat(10_000);
+        let query = memory_recall_query(&raw);
+        assert!(query.chars().count() <= MAX_MEMORY_RECALL_QUERY_CHARS);
+        assert!(query.split_whitespace().count() > 0);
+    }
+
+    #[test]
+    fn memory_recall_query_drops_malformed_preview_tail() {
+        // Each header opens a fence with no bare closing fence. Dropping the
+        // malformed tail stops on the first unmatched header so preview bytes
+        // never leak and later headers are not rescanned.
+        let raw = format!("prefix text\n{}", "[FILE:x]\n```txt\n".repeat(20_000));
+        let query = memory_recall_query(&raw);
+        assert_eq!(query, "prefix text");
+        assert!(memory_recall_query(&"[FILE:x]\n```txt\n".repeat(20_000)).is_empty());
+    }
+
+    #[test]
+    fn memory_recall_query_skips_attachment_only_markers() {
+        assert!(memory_recall_query("[IMAGE:data:image/png;base64,AAAA]").is_empty());
+        assert!(memory_recall_query("[Document: report.pdf] /tmp/files/report.pdf").is_empty());
+    }
+
+    #[test]
+    fn memory_recall_query_preserves_same_line_question_after_document_marker() {
+        assert_eq!(
+            memory_recall_query("[Document: report.pdf] /tmp/media/report.pdf summarize this"),
+            "summarize this"
+        );
+        assert_eq!(
+            memory_recall_query("[DOCUMENT:https://example.com/report.pdf] Ecco il file."),
+            "Ecco il file."
+        );
+        assert_eq!(
+            memory_recall_query("Before [DOCUMENT:/doc.pdf] middle [PHOTO:/p.jpg] after"),
+            "Before middle after"
+        );
+        assert_eq!(
+            memory_recall_query("[Document: report.pdf] /tmp/uploads/sha256_abc.pdf my report.pdf"),
+            "my report.pdf"
+        );
+    }
+
+    #[test]
+    fn memory_recall_query_strips_document_path_with_spaces_in_filename() {
+        assert!(
+            memory_recall_query(
+                "[Document: annual report.pdf] /tmp/telegram_files/annual report.pdf"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            memory_recall_query(
+                "[Document: annual report.pdf] /tmp/telegram_files/annual report.pdf summarize this"
+            ),
+            "summarize this"
+        );
+        assert_eq!(
+            memory_recall_query(
+                "[Document: annual report.pdf] /tmp/telegram_files/12345_annual report.pdf what changed?"
+            ),
+            "what changed?"
+        );
+    }
+
+    #[test]
+    fn memory_recall_query_bounds_repeated_single_line_document_markers() {
+        let prose_repeated = "[Document:x] prose ".repeat(20_000);
+        let query = memory_recall_query(&prose_repeated);
+        assert!(query.starts_with("prose prose"));
+        assert!(query.chars().count() <= MAX_MEMORY_RECALL_QUERY_CHARS);
+
+        let path_repeated = "[Document:x] /tmp/other ".repeat(20_000);
+        assert!(memory_recall_query(&path_repeated).is_empty());
+    }
+
+    #[test]
+    fn memory_recall_query_ignores_indented_fences_and_inline_backtick_spans_in_preview() {
+        let indented = "ask\n[FILE:doc.md]\n```md\n    ```\nstill inside preview\n```\nfollow up";
+        assert_eq!(memory_recall_query(indented), "ask follow up");
+
+        let inline_span =
+            "ask\n[FILE:doc.md]\n```md\n```inline_code```\nstill inside preview\n```\nfollow up";
+        assert_eq!(memory_recall_query(inline_span), "ask follow up");
+    }
+
+    #[test]
+    fn memory_recall_query_has_no_trailing_space_at_char_cap() {
+        let prefix = "a".repeat(MAX_MEMORY_RECALL_QUERY_CHARS - 1);
+        let raw = format!("{prefix} next");
+        let query = memory_recall_query(&raw);
+        assert_eq!(query.chars().count(), MAX_MEMORY_RECALL_QUERY_CHARS - 1);
+        assert!(!query.ends_with(' '));
     }
 
     #[tokio::test]

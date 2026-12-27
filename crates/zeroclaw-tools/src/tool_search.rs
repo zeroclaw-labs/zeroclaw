@@ -957,6 +957,22 @@ mod tests {
             "{}",
             cjk.output
         );
+        for (query, expected) in [
+            ("查询milestone", "issues__list"),
+            // One character is dropped beside other words, and searched when it is alone.
+            ("milestone搜", "issues__list"),
+            ("搜", "notes__search"),
+        ] {
+            let result = tool
+                .execute(serde_json::json!({"query": query}))
+                .await
+                .unwrap();
+            let names: Vec<_> = returned_schemas(&result)
+                .iter()
+                .map(|schema| schema["name"].clone())
+                .collect();
+            assert_eq!(names, [expected], "{query}: {}", result.output);
+        }
     }
 
     #[tokio::test]
