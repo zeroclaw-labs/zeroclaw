@@ -525,7 +525,7 @@ for (const scenario of ['unknown', 'disabled'] as const) {
 test('picker labels prefer a title, then the id', async () => {
   listedSessions = [
     {
-      session_id: 'A', message_count: 2,
+      session_id: 'A', creation_source: 'gateway', message_count: 2,
       last_activity: '2026-08-05T00:00:00Z', created_at: '2026-08-05T00:00:00Z',
       agent_alias: 'ops', channel_id: null,
     },

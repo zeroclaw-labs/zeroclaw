@@ -224,9 +224,13 @@ async fn native_omemo_actual_channel_shared_runtime_and_socket_ack() -> Result<(
         "Restart changed recovered input"
     );
     ensure!(
-        !channel.admit_inbound(&recovered).await?,
-        "Already returned ingress was admitted twice"
+        channel.admit_inbound(&recovered).await?,
+        "Recovered pending ingress was not admitted"
     );
+    channel
+        .inbound_runtime_bound(&recovered, "fixture-owner", "fixture-history")
+        .await?;
+    channel.inbound_returned(&recovered).await?;
     drop(rx);
     let mut rx = recovered_rx;
     pins.lock().unwrap().clear();

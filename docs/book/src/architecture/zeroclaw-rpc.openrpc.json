@@ -217,12 +217,13 @@
           "agents",
           "skill_bundles",
           "knowledge_bundles",
-          "mcp_bundles"
+          "mcp_bundles",
+          "mcp_servers"
         ],
         "type": "string"
       },
       "AttachmentKind": {
-        "description": "The attachment capability selected by its producing adapter.",
+        "description": "The provider-facing kind of a structured attachment reference.",
         "enum": [
           "image",
           "audio",
@@ -2120,11 +2121,6 @@
             "const": "markdown",
             "description": "Markdown files in the agent's workspace\n(`crates/zeroclaw-memory/src/markdown.rs`).",
             "type": "string"
-          },
-          {
-            "const": "lucid",
-            "description": "Hybrid local SQLite + external Lucid CLI\n(`crates/zeroclaw-memory/src/lucid.rs`).",
-            "type": "string"
           }
         ]
       },
@@ -2223,6 +2219,7 @@
             ]
           },
           "session_id": {
+            "description": "Session filter. As in `memory/store`, `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same filter value.",
             "type": [
               "string",
               "null"
@@ -2275,6 +2272,7 @@
             "type": "string"
           },
           "session_id": {
+            "description": "Session filter. As in `memory/store`, `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same filter value.",
             "type": [
               "string",
               "null"
@@ -2345,6 +2343,7 @@
             ]
           },
           "session_id": {
+            "description": "Session ID stored with the entry. `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same session scope.",
             "type": [
               "string",
               "null"
@@ -2376,6 +2375,13 @@
         "properties": {
           "content": {
             "type": "string"
+          },
+          "created_at": {
+            "description": "RFC 3339 store time, absent when the backend cannot supply it.\nACP prompts use the turn start; subsequent rows use finalization.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "file_ids": {
             "items": {
@@ -3411,6 +3417,13 @@
           "request_id": {
             "type": "string"
           },
+          "retryable": {
+            "description": "The bound request rejected this action and was still pending when\nthe response was produced. Missing means retryability is unknown.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "session_id": {
             "type": "string"
           }
@@ -3578,7 +3591,7 @@
         "type": "object"
       },
       "SessionIdParams": {
-        "description": "Shared param for methods that only need a session ID:\n`session/close`, `session/cancel`, `session/messages`,\n`session/state`, `session/delete`.",
+        "description": "Shared param for methods that only need a session ID:\n`session/close`, `session/cancel`, `session/messages`,\n`session/state`.",
         "properties": {
           "session_id": {
             "type": "string"
@@ -4094,6 +4107,13 @@
           },
           {
             "properties": {
+              "allow_always": {
+                "description": "Whether the viewer may offer persistent approval. Absent on older\nservers, which used the ordinary approval affordance.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "arguments_summary": {
                 "type": "string"
               },
@@ -5993,6 +6013,7 @@
           "name": "session_id",
           "required": false,
           "schema": {
+            "description": "Session filter. As in `memory/store`, `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same filter value.",
             "type": [
               "string",
               "null"
@@ -6063,6 +6084,7 @@
           "name": "session_id",
           "required": false,
           "schema": {
+            "description": "Session filter. As in `memory/store`, `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same filter value.",
             "type": [
               "string",
               "null"
@@ -6210,6 +6232,7 @@
           "name": "session_id",
           "required": false,
           "schema": {
+            "description": "Session ID stored with the entry. `sanitize_session_key` preserves\nUnicode alphanumeric characters, `_`, and `-`. It replaces all other\ncharacters with `_`. For example, `project.1` and `project_1` share\nthe same session scope.",
             "type": [
               "string",
               "null"
