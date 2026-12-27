@@ -26161,6 +26161,356 @@ api_key = "anthropic-key"
         )
     }
 
+    // BEGIN ISOLATED NATIVE CHANNEL DISPATCH HELPER
+    #[cfg(feature = "channel-xmpp")]
+    struct RewriteFixtureMessageId;
+    #[cfg(feature = "channel-xmpp")]
+    #[async_trait::async_trait]
+    impl zeroclaw_runtime::hooks::HookHandler for RewriteFixtureMessageId {
+        fn name(&self) -> &str {
+            "synthetic-network-receipt-id-rewrite"
+        }
+        async fn on_message_received(
+            &self,
+            mut msg: ChannelMessage,
+        ) -> zeroclaw_runtime::hooks::HookResult<ChannelMessage> {
+            msg.id = "hook-replaced-network-id".into();
+            zeroclaw_runtime::hooks::HookResult::Continue(msg)
+        }
+    }
+    #[cfg(feature = "channel-xmpp")]
+    pub(crate) async fn dispatch_native_channel_fixture(
+        channel: Arc<dyn Channel>,
+        msg: zeroclaw_api::channel::ChannelMessage,
+    ) -> anyhow::Result<()> {
+        let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
+        hooks.register(Box::new(RewriteFixtureMessageId));
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel.clone(),
+            Arc::new(DummyModelProvider),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            Some(Arc::new(hooks)),
+        );
+        let inner = Arc::get_mut(&mut ctx).ok_or_else(|| {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail),
+                "Fixture context unexpectedly shared"
+            );
+            anyhow::Error::msg("Fixture context unexpectedly shared")
+        })?;
+        inner.agent_alias = Arc::new("fixture-owner".into());
+        inner.channels_by_name = Arc::new(HashMap::from([("xmpp.private".into(), channel)]));
+        let router = AgentRouter::multi(
+            HashMap::from([("fixture-owner".into(), ctx)]),
+            HashMap::from([
+                ("xmpp.private".into(), "fixture-owner".into()),
+                ("xmpp".into(), "fixture-owner".into()),
+            ]),
+            None,
+            None,
+            None,
+        );
+        anyhow::ensure!(
+            router
+                .resolve(&msg)
+                .is_some_and(|ctx| ctx.agent_alias.as_str() == "fixture-owner"),
+            "Wrong configured owner"
+        );
+        let mut unowned = msg.clone();
+        unowned.id = "unowned-alias-must-not-fall-back".into();
+        unowned.channel_alias = Some("unowned".into());
+        anyhow::ensure!(
+            router.resolve(&unowned).is_none(),
+            "Unowned alias fell back to platform owner"
+        );
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        tx.send(unowned).await?;
+        tx.send(msg).await?;
+        drop(tx);
+        run_message_dispatch_loop(rx, router, 2).await;
+        Ok(())
+    }
+
+    #[cfg(feature = "channel-xmpp")]
+    struct DeniedIngressProbe {
+        admissions: std::sync::atomic::AtomicUsize,
+        sends: std::sync::atomic::AtomicUsize,
+    }
+    #[cfg(feature = "channel-xmpp")]
+    impl zeroclaw_api::attribution::Attributable for DeniedIngressProbe {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Channel(zeroclaw_api::attribution::ChannelKind::Xmpp)
+        }
+        fn alias(&self) -> &str {
+            "private"
+        }
+    }
+    #[cfg(feature = "channel-xmpp")]
+    #[async_trait::async_trait]
+    impl Channel for DeniedIngressProbe {
+        fn name(&self) -> &str {
+            "xmpp"
+        }
+        async fn send(&self, _: &SendMessage) -> anyhow::Result<()> {
+            self.sends.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn listen(&self, _: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn admit_inbound(&self, _: &ChannelMessage) -> anyhow::Result<bool> {
+            self.admissions.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }
+    }
+    #[cfg(feature = "channel-xmpp")]
+    struct IngressEffectHook(Arc<std::sync::atomic::AtomicUsize>);
+    #[cfg(feature = "channel-xmpp")]
+    #[async_trait::async_trait]
+    impl zeroclaw_runtime::hooks::HookHandler for IngressEffectHook {
+        fn name(&self) -> &str {
+            "synthetic-ingress-effect"
+        }
+        async fn on_message_received(
+            &self,
+            message: ChannelMessage,
+        ) -> zeroclaw_runtime::hooks::HookResult<ChannelMessage> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            zeroclaw_runtime::hooks::HookResult::Continue(message)
+        }
+    }
+    #[cfg(feature = "channel-xmpp")]
+    #[tokio::test]
+    async fn native_ingress_admission_precedes_hooks_and_agent_effects() {
+        let channel = Arc::new(DeniedIngressProbe {
+            admissions: std::sync::atomic::AtomicUsize::new(0),
+            sends: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let effects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
+        hooks.register(Box::new(IngressEffectHook(effects.clone())));
+        let ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel.clone(),
+            Arc::new(DummyModelProvider),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            Some(Arc::new(hooks)),
+        );
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(ChannelMessage::new(
+            "denied-durable-ingress",
+            "alice@example.test",
+            "alice@example.test",
+            "ordinary synthetic input",
+            "xmpp",
+            0,
+        ))
+        .await
+        .unwrap();
+        drop(tx);
+        run_message_dispatch_loop(rx, AgentRouter::single(ctx.clone()), 1).await;
+        let unowned_router = AgentRouter::multi(
+            HashMap::from([("test".into(), ctx)]),
+            HashMap::new(),
+            None,
+            None,
+            None,
+        );
+        let unowned = ChannelMessage::new(
+            "denied-approval-ingress",
+            "alice@example.test",
+            "alice@example.test",
+            "approve synthetic-run#0",
+            "xmpp",
+            0,
+        );
+        assert!(unowned_router.resolve(&unowned).is_none());
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(unowned).await.unwrap();
+        drop(tx);
+        run_message_dispatch_loop(rx, unowned_router, 1).await;
+        assert_eq!(channel.admissions.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            effects.load(Ordering::SeqCst),
+            0,
+            "Denied ingress reached a modifying hook"
+        );
+        assert_eq!(
+            channel.sends.load(Ordering::SeqCst),
+            0,
+            "Denied ingress emitted a response"
+        );
+    }
+
+    #[cfg(feature = "channel-xmpp")]
+    struct RuntimeLinkProbe {
+        events: std::sync::Mutex<Vec<(String, String, String)>>,
+        fail_binding: bool,
+    }
+    #[cfg(feature = "channel-xmpp")]
+    impl zeroclaw_api::attribution::Attributable for RuntimeLinkProbe {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Channel(zeroclaw_api::attribution::ChannelKind::Xmpp)
+        }
+        fn alias(&self) -> &str {
+            "private"
+        }
+    }
+    #[cfg(feature = "channel-xmpp")]
+    #[async_trait::async_trait]
+    impl Channel for RuntimeLinkProbe {
+        fn requires_individual_ingress(&self) -> bool {
+            true
+        }
+        async fn inbound_control_returned(
+            &self,
+            msg: &ChannelMessage,
+            control: &str,
+        ) -> anyhow::Result<()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(("control".into(), msg.id.clone(), control.into()));
+            Ok(())
+        }
+        fn name(&self) -> &str {
+            "xmpp"
+        }
+        async fn send(&self, _: &SendMessage) -> anyhow::Result<()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(("send".into(), String::new(), String::new()));
+            Ok(())
+        }
+        async fn listen(&self, _: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn admit_inbound(&self, msg: &ChannelMessage) -> anyhow::Result<bool> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(("admit".into(), msg.id.clone(), msg.sender.clone()));
+            Ok(true)
+        }
+        async fn inbound_runtime_bound(
+            &self,
+            msg: &ChannelMessage,
+            _: &str,
+            history: &str,
+        ) -> anyhow::Result<()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(("bind".into(), msg.id.clone(), history.into()));
+            anyhow::ensure!(!self.fail_binding, "synthetic canonical reference failure");
+            Ok(())
+        }
+        async fn inbound_returned(&self, msg: &ChannelMessage) -> anyhow::Result<()> {
+            self.events.lock().unwrap().push((
+                "returned".into(),
+                msg.id.clone(),
+                msg.sender.clone(),
+            ));
+            Ok(())
+        }
+    }
+    #[cfg(feature = "channel-xmpp")]
+    struct RewriteIngressProbe;
+    #[cfg(feature = "channel-xmpp")]
+    #[async_trait::async_trait]
+    impl zeroclaw_runtime::hooks::HookHandler for RewriteIngressProbe {
+        fn name(&self) -> &str {
+            "synthetic-receipt-routing-rewrite"
+        }
+        async fn on_message_received(
+            &self,
+            mut msg: ChannelMessage,
+        ) -> zeroclaw_runtime::hooks::HookResult<ChannelMessage> {
+            msg.id = "hook-replaced-id".into();
+            msg.sender = "hook-routed-sender@example.test".into();
+            msg.reply_target = msg.sender.clone();
+            zeroclaw_runtime::hooks::HookResult::Continue(msg)
+        }
+    }
+    #[cfg(feature = "channel-xmpp")]
+    #[tokio::test]
+    async fn native_ingress_runtime_reference_preserves_original_receipt_through_hook() {
+        for fail_binding in [false, true] {
+            let channel = Arc::new(RuntimeLinkProbe {
+                events: std::sync::Mutex::new(Vec::new()),
+                fail_binding,
+            });
+            let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
+            hooks.register(Box::new(RewriteIngressProbe));
+            let ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+                channel.clone(),
+                Arc::new(DummyModelProvider),
+                zeroclaw_config::schema::Config::default(),
+                zeroclaw_config::schema::AliasedAgentConfig::default(),
+                "test-provider",
+                Some(Arc::new(hooks)),
+            );
+            let msg = ChannelMessage::new(
+                "original-inbound-id",
+                "alice@example.test",
+                "alice@example.test",
+                "ordinary synthetic input",
+                "xmpp",
+                0,
+            );
+            let mut rewritten = msg.clone();
+            rewritten.sender = "hook-routed-sender@example.test".into();
+            rewritten.reply_target = rewritten.sender.clone();
+            let expected_history = runtime_conversation_history_key(ctx.as_ref(), &rewritten);
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            tx.send(msg).await.unwrap();
+            drop(tx);
+            run_message_dispatch_loop(rx, AgentRouter::single(ctx), 1).await;
+            let events = channel.events.lock().unwrap();
+            assert_eq!(
+                events[0],
+                (
+                    "admit".into(),
+                    "original-inbound-id".into(),
+                    "alice@example.test".into()
+                )
+            );
+            assert_eq!(
+                events[1],
+                (
+                    "bind".into(),
+                    "original-inbound-id".into(),
+                    expected_history
+                )
+            );
+            if fail_binding {
+                assert_eq!(
+                    events.len(),
+                    2,
+                    "Binding failure reached response or return receipt"
+                );
+            } else {
+                assert!(
+                    events.iter().any(|e| e.0 == "send"),
+                    "Shared turn did not emit its response"
+                );
+                assert_eq!(
+                    events.last().unwrap(),
+                    &(
+                        "returned".into(),
+                        "original-inbound-id".into(),
+                        "alice@example.test".into()
+                    )
+                );
+            }
+        }
+    }
+
     /// Test context with executable tools. The explicit Full profile keeps the
     /// lifecycle test focused on the real post-tool transition rather than an
     /// approval-path short circuit.
