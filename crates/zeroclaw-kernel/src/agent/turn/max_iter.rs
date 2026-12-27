@@ -248,11 +248,6 @@ pub(crate) async fn finish_after_max_iterations(
                 && messages.iter().zip(&pre_hook_messages).all(|(a, b)| {
                     a.role == b.role && a.content == b.content && a.timestamp == b.timestamp
                 });
-            let mut hook_suffix = if suffix_only {
-                messages[pre_hook_messages.len()..].to_vec()
-            } else {
-                Vec::new()
-            };
             // Loop notes are transient request context. Add them after hooks so
             // they are carried across a retry/trim without entering durable history.
             if let Some((note, carried)) = loop_note {
@@ -261,9 +256,6 @@ pub(crate) async fn finish_after_max_iterations(
                     suffix_only.then_some(pre_hook_messages.len()),
                     Some(note),
                 );
-                if suffix_only {
-                    hook_suffix = messages[pre_hook_messages.len()..].to_vec();
-                }
             }
             let transient_suffix = if suffix_only {
                 messages[prepared_message_count..].to_vec()
