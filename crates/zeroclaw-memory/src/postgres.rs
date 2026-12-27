@@ -78,7 +78,7 @@ impl Default for PostgresRecallSettings {
 impl PostgresRecallSettings {
     pub(crate) fn from_memory_config(config: &zeroclaw_config::schema::MemoryConfig) -> Self {
         Self {
-            search_mode: config.search_mode.clone(),
+            search_mode: config.search_mode,
             vector_weight: config.vector_weight as f32,
             keyword_weight: config.keyword_weight as f32,
             query_prefix: config
@@ -1292,7 +1292,7 @@ impl PostgresMemory {
         let query = normalize_recent_recall_query(query).trim().to_string();
         let recent_only = query.is_empty();
         let recall_settings = (self.recall_settings)();
-        let mode = recall_settings.search_mode.clone();
+        let mode = recall_settings.search_mode;
         let snapshot = self.vector.read().clone();
         let vector_live = !recent_only
             && self.vector_enabled
@@ -1391,7 +1391,7 @@ impl PostgresMemory {
         } else {
             limit
         };
-        let mode_for_thread = mode.clone();
+        let mode_for_thread = mode;
         let vector_literal = query_literal;
         let expected_identity = snapshot.identity.clone();
         let client = self.client.get().clone();
@@ -2156,7 +2156,8 @@ impl Memory for PostgresMemory {
         };
 
         let current = self.vector.read().clone();
-        let include_embedding_column = self.vector_enabled && current.column_dimensions.is_some();
+        let known_vector_column = current.column_dimensions.is_some();
+        let include_embedding_column = self.vector_enabled && known_vector_column;
         let mut embedding_literal: Option<String> = None;
         if include_embedding_column && let Some(embedding) = computed_embedding {
             let still_compatible = current.ready
@@ -2299,11 +2300,29 @@ impl Memory for PostgresMemory {
                         }
                     }
                 }
+                let row_existed: bool = tx
+                    .query_one(
+                        &format!(
+                            "SELECT EXISTS (
+                                SELECT 1 FROM {qualified_table}
+                                WHERE key = $1
+                                  AND agent_id = COALESCE(
+                                      $2,
+                                      (SELECT id FROM {qualified_agents} WHERE alias = 'default' LIMIT 1)
+                                  )
+                            )"
+                        ),
+                        &[&key, &aid],
+                    )?
+                    .get(0);
                 tx.execute(
                     &stmt_plain,
                     &[&id, &key, &content, &category, &now, &now, &sid, &aid],
                 )?;
-                if column_state.is_vector() || vector_enabled {
+                let could_retain_old_vector =
+                    row_existed && (column_state.is_vector() || known_vector_column);
+                let mut stale_marked = false;
+                if column_state.is_vector() || vector_enabled || known_vector_column {
                     let marker_write = {
                         let mut sp = tx.savepoint("zc_vectors_stale")?;
                         match Self::mark_vectors_stale_tx(&mut sp, &qualified_meta, &table) {
@@ -2317,21 +2336,30 @@ impl Memory for PostgresMemory {
                             }
                         }
                     };
-                    if let Err(marker_error) = marker_write {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({
-                                "key": key.as_str(),
-                                "error": format!("{marker_error}"),
-                            })),
-                            "memory store: saved content without updating the embedding column, but could not mark table vectors stale"
-                        );
+                    match marker_write {
+                        Ok(()) => stale_marked = true,
+                        Err(marker_error) => {
+                            ::zeroclaw_log::record!(
+                                WARN,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Note
+                                )
+                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({
+                                    "key": key.as_str(),
+                                    "error": format!("{marker_error}"),
+                                })),
+                                "memory store: saved content without updating the embedding column, but could not mark table vectors stale"
+                            );
+                        }
                     }
+                }
+                if could_retain_old_vector && !stale_marked {
+                    anyhow::bail!(
+                        "cannot update memory key {:?}: old embedding could not be cleared and vectors could not be marked stale; fixing embedding write access or memory_meta availability is required",
+                        key
+                    );
                 }
                 tx.commit()?;
                 Ok(())
@@ -4641,6 +4669,149 @@ mod tests {
             "k"
         ));
     }
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_store_fails_when_vector_cannot_be_cleared_or_marked_stale() {
+        let database_url = postgres_test_url();
+        let mut schema = TestSchema::create(&database_url, "stale_both_unavailable");
+        let runtime = vector_test_runtime();
+        let memory = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Hybrid,
+            Arc::new(TestEmbedding::new(4)),
+            Some(test_identity("model-a", 4)),
+            true,
+        );
+        runtime.block_on(async {
+            memory
+                .store("k", "teal old content", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        });
+        let schema_ident = quote_identifier(&schema.name);
+        schema
+            .admin
+            .batch_execute(&format!(
+                "ALTER TABLE {} RENAME COLUMN embedding TO embedding_old;
+                 ALTER TABLE {schema_ident}.memory_meta RENAME TO memory_meta_hidden;",
+                memory.qualified_table
+            ))
+            .unwrap();
+        runtime.block_on(async {
+            let error = memory
+                .store("k", "updated content", MemoryCategory::Core, None)
+                .await
+                .expect_err(
+                    "write must fail when neither vector clearing nor stale marking can succeed",
+                );
+            assert!(
+                error
+                    .to_string()
+                    .contains("old embedding could not be cleared")
+            );
+        });
+        let content: String = schema
+            .admin
+            .query_one(
+                &format!(
+                    "SELECT content FROM {} WHERE key = 'k'",
+                    memory.qualified_table
+                ),
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(content, "teal old content");
+
+        schema
+            .admin
+            .batch_execute(&format!(
+                "ALTER TABLE {} RENAME COLUMN embedding_old TO embedding;
+                 ALTER TABLE {schema_ident}.memory_meta_hidden RENAME TO memory_meta;",
+                memory.qualified_table
+            ))
+            .unwrap();
+        runtime.block_on(async {
+            let hits = memory.recall("teal", 5, None, None, None).await.unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].key, "k");
+            assert_eq!(hits[0].content, "teal old content");
+            assert_eq!(memory.reindex().await.unwrap(), 0);
+            let hits = memory.recall("teal", 5, None, None, None).await.unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].content, "teal old content");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_store_inserts_new_key_when_vector_and_metadata_unavailable() {
+        let database_url = postgres_test_url();
+        let mut schema = TestSchema::create(&database_url, "new_key_no_vector");
+        let runtime = vector_test_runtime();
+        let memory = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Hybrid,
+            Arc::new(TestEmbedding::new(4)),
+            Some(test_identity("model-a", 4)),
+            true,
+        );
+        let schema_ident = quote_identifier(&schema.name);
+        schema
+            .admin
+            .batch_execute(&format!(
+                "ALTER TABLE {} RENAME COLUMN embedding TO embedding_old;
+                 ALTER TABLE {schema_ident}.memory_meta RENAME TO memory_meta_hidden;",
+                memory.qualified_table
+            ))
+            .unwrap();
+        runtime.block_on(async {
+            memory
+                .store("fresh_key", "fresh content", MemoryCategory::Core, None)
+                .await
+                .expect("a new key has no old vector and should still be inserted");
+        });
+        let content: String = schema
+            .admin
+            .query_one(
+                &format!(
+                    "SELECT content FROM {} WHERE key = 'fresh_key'",
+                    memory.qualified_table
+                ),
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(content, "fresh content");
+
+        schema
+            .admin
+            .batch_execute(&format!(
+                "ALTER TABLE {} RENAME COLUMN embedding_old TO embedding;
+                 ALTER TABLE {schema_ident}.memory_meta_hidden RENAME TO memory_meta;",
+                memory.qualified_table
+            ))
+            .unwrap();
+        runtime.block_on(async {
+            let hits = memory
+                .recall("fresh content", 5, None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].key, "fresh_key");
+            assert_eq!(memory.reindex().await.unwrap(), 1);
+        });
+        assert!(!embedding_is_null(
+            &mut schema,
+            &memory.qualified_table,
+            "fresh_key"
+        ));
+    }
+
     #[test]
     #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
     fn postgres_disabled_handle_invalidates_vectors_written_after_it_opened() {
