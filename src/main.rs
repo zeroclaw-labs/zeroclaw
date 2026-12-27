@@ -1054,8 +1054,6 @@ mod sop;
 #[cfg(feature = "agent-runtime")]
 mod tools;
 #[cfg(feature = "agent-runtime")]
-mod trust;
-#[cfg(feature = "agent-runtime")]
 mod tunnel;
 #[cfg(feature = "agent-runtime")]
 mod util;

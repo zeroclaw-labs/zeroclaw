@@ -470,17 +470,6 @@ pub struct RequestAuth {
     session: Option<Arc<SessionAuth>>,
 }
 
-#[cfg(test)]
-impl RequestAuth {
-    pub(crate) fn for_test_open(authority: Arc<GatewayInboundAuth>) -> Self {
-        Self {
-            principal: None,
-            authority,
-            session: None,
-        }
-    }
-}
-
 /// The extractor a mutating handler declares to receive its
 /// [`RequestAuth`]. Absent only when the handler is invoked outside the
 /// route group (unit tests call handlers directly); nothing is enforced

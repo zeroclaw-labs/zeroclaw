@@ -35,12 +35,14 @@ impl Input {
         self
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn allow_empty(mut self, val: bool) -> Self {
         self.allow_empty = val;
         self
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn default<S: Into<String>>(mut self, value: S) -> Self {
         self.default = Some(value.into());

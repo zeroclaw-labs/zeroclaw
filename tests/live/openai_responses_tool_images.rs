@@ -11,7 +11,7 @@ use zeroclaw::providers::ModelProviderRuntimeOptions;
 use zeroclaw::providers::auth::{AuthService, openai_oauth};
 use zeroclaw::providers::openai_codex::OpenAiCodexModelProvider;
 use zeroclaw::tools::scoped::ScopedToolRegistry;
-use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
+use zeroclaw_api::media::{AttachmentKind, AttachmentReference, MarkerKind, RenderedMarker};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 
 // Synthetic 64x64 solid-color PNGs. Labels stay in the test oracle; the tool
@@ -69,7 +69,15 @@ impl Tool for SyntheticImages {
         eprintln!("tool_invocation=synthetic_images");
         let mut output = ToolOutput::text("Four images attached in order.");
         for image in &self.images {
-            output = output.with_attachment(image.clone());
+            output = output.with_attachment(RenderedMarker {
+                target: image.target.clone(),
+                kind: match image.kind {
+                    AttachmentKind::Image => MarkerKind::Image,
+                    AttachmentKind::Audio => MarkerKind::Audio,
+                    AttachmentKind::Video => MarkerKind::Video,
+                    AttachmentKind::Document => MarkerKind::Document,
+                },
+            });
         }
         Ok(ToolResult {
             success: true,
