@@ -189,6 +189,7 @@ class FakeSocket implements SessionSocket {
   onOpen: (() => void) | null = null;
   onClose: ((ev: CloseEvent) => void) | null = null;
   onError: ((ev: Event) => void) | null = null;
+  closeSession?: () => Promise<void>;
   connectCalls = 0;
   disconnectCalls = 0;
   sent: string[] = [];
@@ -667,6 +668,7 @@ test('switch resets capability, hydrates the target, and ignores the old socket'
   assert.deepEqual(mounted.context().messages, []);
   assert.equal(mounted.context().hydrated, false);
   assert.equal(mounted.context().sessionPersistence, null);
+  assert.equal(mounted.context().connected, false);
   assert.equal(runtime.sockets[0]?.disconnectCalls, 1);
   assert.equal(runtime.sockets[1]?.sessionId, 'B');
 
@@ -681,6 +683,7 @@ test('switch resets capability, hydrates the target, and ignores the old socket'
   assert.equal(mounted.context().sessionId, 'B');
   assert.equal(mounted.context().sessionPersistence, true);
   assert.equal(mounted.context().hydrated, true);
+  assert.equal(mounted.context().connected, true);
   assert.deepEqual(mounted.context().messages.map((message) => message.content), ['from B']);
   await unmount(mounted.renderer);
 });
@@ -1325,11 +1328,20 @@ test('CAPABILITY_MISSING refuses the request but keeps the running turn', async 
   assert.equal(mounted.context().typing, true);
 
   await act(async () => {
-    runtime.sockets[0]!.emitMessage({
+    const socket = runtime.sockets[0]!;
+    socket.emitMessage({ type: 'thinking', content: 'Checking' });
+    socket.emitMessage({ type: 'chunk', content: 'In progress' });
+    socket.emitMessage({
+      type: 'approval_request', request_id: 'pending', tool: 'shell', timeout_secs: 120,
+    });
+    socket.emitMessage({
       type: 'error', code: 'CAPABILITY_MISSING', message: 'Steering is not available here',
     } as WsMessage);
   });
   assert.equal(mounted.context().typing, true);
+  assert.equal(mounted.context().streamingThinking, 'Checking');
+  assert.equal(mounted.context().streamingContent, 'In progress');
+  assert.equal(mounted.context().pendingApproval?.requestId, 'pending');
   assert.ok(mounted.context().messages.some((message) =>
     message.content.includes('Steering is not available here')));
 
@@ -1339,6 +1351,27 @@ test('CAPABILITY_MISSING refuses the request but keeps the running turn', async 
     } as WsMessage);
   });
   assert.equal(mounted.context().typing, false);
+  await unmount(mounted.renderer);
+});
+
+test('approval refusal uses the web catalogue and keeps the turn running', async () => {
+  const { t, tLocale } = await import('../lib/i18n.ts');
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime, true);
+  await openSocket(runtime, 0);
+  await settle();
+  await act(async () => { mounted.context().sendMessage('hello'); });
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'error', code: 'APPROVAL_ACTION_UNAVAILABLE', message: 'untranslated server text',
+    } as WsMessage);
+  });
+  const message = t('agent.approval_action_unavailable');
+  assert.notEqual(message, 'agent.approval_action_unavailable');
+  assert.notEqual(tLocale('agent.approval_action_unavailable', 'fr'), 'agent.approval_action_unavailable');
+  assert.ok(mounted.context().messages.some((item) => item.content.includes(message)));
+  assert.ok(nodeText(mounted.renderer.root).includes(message));
+  assert.equal(mounted.context().typing, true);
   await unmount(mounted.renderer);
 });
 
@@ -1470,6 +1503,115 @@ const answered = (...contents: string[]): SessionMessagesResponse => ({
 const stateCallsFor = (runtime: FakeSessionRuntime, id: string) =>
   runtime.stateCalls.filter((call) => call.id === id).length;
 
+test('a failed ACP replay restores the saved prompt and partial reply while keeping the error', async () => {
+  const runtime = new FakeSessionRuntime();
+  Object.defineProperty(runtime, 'getState', { value: undefined });
+  runtime.queueMessages('A', async () => answered('earlier', 'old answer'));
+  runtime.queueMessages('A', async () => answered('earlier', 'old answer', 'resumed prompt', 'partial reply'));
+  const mounted = await mountChat(runtime);
+  try {
+    await openSocket(runtime, 0);
+    await settle();
+    const socket = runtime.sockets[0]!;
+    await act(async () => {
+      socket.emitMessage({ type: 'thinking', content: 'replayed reasoning' });
+      socket.emitMessage({ type: 'chunk', content: 'partial reply' });
+      socket.emitMessage({
+        type: 'error', code: 'PROVIDER_ERROR', message: 'Upstream interrupted', replayed_completion: true,
+      });
+    });
+    await settle();
+    const { messages, typing } = mounted.context();
+    assert.equal(typing, false);
+    assert.deepEqual(messages.slice(0, -1).map((m) => m.content), [
+      'earlier', 'old answer', 'resumed prompt', 'partial reply',
+    ]);
+    assert.equal(messages[3]?.thinking, 'replayed reasoning');
+    assert.match(messages[4]!.content, /Upstream interrupted/);
+  } finally {
+    await unmount(mounted.renderer);
+  }
+});
+
+test('an idle ACP attachment catches a reply committed after the first history read exactly once', async () => {
+  const runtime = new FakeSessionRuntime();
+  Object.defineProperty(runtime, 'getState', { value: undefined });
+  runtime.queueMessages('A', async () => answered('earlier', 'old answer'));
+  const mounted = await mountChat(runtime);
+  try {
+    await settle();
+    const contents = () => mounted.context().messages.map((message) => message.content);
+    assert.deepEqual(contents(), ['earlier', 'old answer']);
+    runtime.queueMessages('A', async () => answered('earlier', 'old answer', 'last prompt', 'saved reply'));
+    await act(async () => {
+      const socket = runtime.sockets[0]!;
+      socket.emitMessage({ type: 'turn_reset' });
+      socket.emitOpen();
+      socket.emitMessage({ type: 'session_start', session_id: 'A', message_count: 2 });
+    });
+    await settle();
+    assert.deepEqual(runtime.messageCalls, ['A', 'A']);
+    assert.deepEqual(contents(), ['earlier', 'old answer', 'last prompt', 'saved reply']);
+    assert.equal(mounted.context().hydrated, true);
+  } finally {
+    await unmount(mounted.renderer);
+  }
+});
+
+for (const historyIncludesReply of [false, true]) {
+  test(`an ACP replay uses saved history when the initial load ${historyIncludesReply ? 'already included' : 'missed'} its reply`, async () => {
+    const runtime = new FakeSessionRuntime();
+    Object.defineProperty(runtime, 'getState', { value: undefined });
+    const timestamp = '2026-08-05T00:00:00Z';
+    storage.setItem('zeroclaw_chat_history_v1:A', JSON.stringify({ messages: [
+      { id: 'old-prompt', role: 'user', content: 'earlier', timestamp },
+      {
+        id: 'old-tool', role: 'agent', content: 'read a file', timestamp,
+        toolCall: { id: 'old-call', name: 'file_read', output: 'old output' },
+      },
+      { id: 'old-answer', role: 'agent', content: 'same answer', thinking: 'earlier reasoning', timestamp },
+    ] }));
+    const committed = answered('earlier', 'same answer', 'resumed prompt', 'same answer');
+    const initial = historyIncludesReply ? committed : answered('earlier', 'same answer');
+    runtime.queueMessages('A', () => Promise.resolve(initial));
+    const replayHistory = new Deferred<SessionMessagesResponse>();
+    runtime.queueMessages('A', () => replayHistory.promise);
+    const mounted = await mountChat(runtime, true);
+    try {
+      await openSocket(runtime, 0);
+      await settle();
+      const socket = runtime.sockets[0]!;
+      await act(async () => {
+        socket.emitMessage({ type: 'thinking', content: 'replayed reasoning' });
+        socket.emitMessage({ type: 'tool_call', id: 'replayed-call', name: 'shell', args: { command: 'pwd' } });
+        socket.emitMessage({ type: 'tool_result', id: 'replayed-call', name: 'shell', output: '/workspace' });
+        socket.emitMessage({ type: 'chunk', content: 'same answer' });
+        socket.emitMessage({ type: 'done', full_response: 'same answer', replayed_completion: true });
+      });
+      assert.deepEqual(
+        mounted.context().messages.filter((message) => !message.toolCall).map((message) => message.content),
+        initial.messages.map((row) => row.content),
+      );
+      assert.equal(mounted.context().hydrated, false);
+      await act(async () => { replayHistory.resolve(committed); });
+      await settle();
+      const messages = mounted.context().messages;
+      assert.deepEqual(messages.map((message) => message.toolCall?.id ?? message.content), [
+        'earlier', 'old-call', 'same answer', 'resumed prompt', 'replayed-call', 'same answer',
+      ]);
+      assert.deepEqual(messages.filter((message) => message.thinking).map((message) => message.thinking), [
+        'earlier reasoning', 'replayed reasoning',
+      ]);
+      assert.equal(messages[4]?.toolCall?.output, '/workspace');
+      assert.equal(mounted.context().hydrated, true);
+      assert.equal(mounted.context().typing, false);
+      assert.deepEqual(runtime.messageCalls, ['A', 'A']);
+    } finally {
+      await unmount(mounted.renderer);
+    }
+  });
+}
+
 test('a socket that reopens while its turn still runs shows the turn and loads the answer once it ends', async () => {
   const runtime = new FakeSessionRuntime();
   const mounted = await mountChat(runtime, true);
@@ -1570,6 +1712,29 @@ test('a page that loads while its turn runs shows the turn and loads the outcome
     await unmount(mounted.renderer);
   } finally {
     mock.timers.reset();
+  }
+});
+
+test('Stop uses HTTP while the ACP socket cannot send and uses the socket once connected', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime);
+  try {
+    await openSocket(runtime, 0);
+    await settle();
+    abortReply = 'aborted';
+    const abort = mock.fn(async () => {});
+    const socket = Object.assign(runtime.sockets[0]!, { abortSession: abort });
+    await act(async () => { mounted.context().sendMessage('hello'); });
+    socket.beginClosing();
+    await act(async () => { await mounted.context().abortSession(); });
+    assert.equal(abort.mock.callCount(), 0);
+    assert.ok(requestedUrls.includes('POST /api/sessions/A/abort'));
+    await openSocket(runtime, 0);
+    await act(async () => { await mounted.context().abortSession(); });
+    assert.equal(abort.mock.callCount(), 1);
+    assert.equal(requestedUrls.filter((url) => url.endsWith('/abort')).length, 1);
+  } finally {
+    await unmount(mounted.renderer);
   }
 });
 
@@ -3231,9 +3396,47 @@ test('a new conversation closes this one, clears the page, and deletes nothing',
     assert.deepEqual(runtime.deleteCalls, []);
     assert.equal(requestedUrls.some((u) => u.startsWith('DELETE')), false);
     // The next message starts the next conversation.
-    await startConversation(mounted, runtime, 'fresh', 'core-2');
+    const next = await startConversation(mounted, runtime, 'fresh', 'core-2');
+    assert.notEqual(next.sessionId, socket.sessionId);
+    assert.notEqual(socket.sessionId, mounted.context().sessionId);
     assert.equal(runtime.sockets.length, 2);
     await unmount(mounted.renderer);
+  });
+});
+
+test('scoped ACP Clear waits for the active conversation to close before discarding it', async () => {
+  await withSession(scopedSession, async () => {
+    const runtime = new FakeSessionRuntime();
+    const mounted = await mountChat(runtime);
+    const socket = await startConversation(mounted, runtime, 'running work', 'acp-1');
+    const close = new Deferred<void>();
+    let closeCalls = 0;
+    socket.closeSession = () => {
+      closeCalls += 1;
+      return close.promise;
+    };
+    try {
+      await act(async () => { mounted.context().clearAllMessages(); });
+      await act(async () => {
+        mounted.context().clearAllMessages();
+        mounted.context().sendMessage('too early');
+      });
+      assert.equal(closeCalls, 1);
+      assert.equal(socket.disconnectCalls, 0);
+      assert.deepEqual(socket.sent, ['running work']);
+      assert.equal(mounted.context().startsConversationOnSend, false);
+      assert.equal(mounted.context().messages[0]?.content, 'running work');
+
+      await act(async () => { close.resolve(); });
+      await settle();
+      assert.ok(socket.disconnectCalls > 0);
+      assert.deepEqual(mounted.context().messages, []);
+      assert.deepEqual(runtime.deleteCalls, []);
+      const next = await startConversation(mounted, runtime, 'fresh', 'acp-2');
+      assert.notEqual(next.sessionId, socket.sessionId);
+    } finally {
+      await unmount(mounted.renderer);
+    }
   });
 });
 
@@ -3405,5 +3608,37 @@ test('Escape in the composer closes the command hint, not the model menu', async
   assert.equal(prevented, true);
   assert.equal(hintRows().length, 0);
   assert.equal(modelButton()!.props['aria-expanded'], true);
+  await unmount(mounted.renderer);
+});
+
+// The live bubble renders the stream verbatim with `whitespace-pre-wrap`, and
+// a model can stream blank lines — or nothing but blank lines — around a tool
+// call. None of that may reach the bubble.
+test('whitespace streamed around a tool call never renders as blank lines', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime, true);
+  await openSocket(runtime, 0);
+  await settle();
+
+  const streamedParagraphs = () => mounted.renderer.root
+    .findAllByType('p')
+    .filter((paragraph) => String(paragraph.props.className ?? '').includes('whitespace-pre-wrap'))
+    .map(nodeText);
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({ type: 'chunk', content: '\n\n' });
+  });
+  assert.deepEqual(streamedParagraphs(), []);
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({ type: 'tool_call', id: 'call-1', name: 'web_search', args: { query: 'x' } } as WsMessage);
+    runtime.sockets[0]!.emitMessage({ type: 'chunk', content: '\n\n' });
+  });
+  assert.deepEqual(streamedParagraphs(), []);
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({ type: 'chunk', content: 'Latest is 1.2.3.' });
+  });
+  assert.deepEqual(streamedParagraphs(), ['Latest is 1.2.3.']);
   await unmount(mounted.renderer);
 });

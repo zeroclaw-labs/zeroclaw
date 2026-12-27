@@ -131,6 +131,21 @@ fn valid_identity(value: &str) -> bool {
 /// process-local directory mutex; readers of immutable opened transcripts
 /// don't need either lock.
 pub(crate) fn lock_directory(dir: &Path, create: bool) -> io::Result<File> {
+    let lock = open_directory_lock(dir, create)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+pub(crate) fn try_lock_directory(dir: &Path) -> io::Result<File> {
+    let lock = open_directory_lock(dir, false)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn open_directory_lock(dir: &Path, create: bool) -> io::Result<File> {
     let metadata = fs::symlink_metadata(dir)?;
     if !metadata.is_dir() || is_reparse_point(&metadata) {
         return Err(invalid_path("JSONL sessions path must be a real directory"));
@@ -150,7 +165,6 @@ pub(crate) fn lock_directory(dir: &Path, create: bool) -> io::Result<File> {
         Err(error) => return Err(error),
     };
     check_private(&lock)?;
-    lock.lock()?;
     Ok(lock)
 }
 

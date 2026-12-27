@@ -989,21 +989,23 @@ async fn goal_parent_occurrence_follows_negotiated_delivery_and_saved_row() {
         let expected_tail = occurrence.as_ref().map(|id| json!(id));
         assert!(tails.iter().all(|tail| tail == &expected_tail));
         let chunks = &case.a.live_reply_chunks;
-        let before_tool = chunks
-            .iter()
-            .find(|(s, _)| s == "draft before child\n")
-            .expect("pre-tool narration was delivered");
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>(),
+            ["draft before child", "\n", "Which option", " should I use?"]
+        );
+        let before_tool = &chunks[0];
         if first_opted_in {
             assert!(before_tool.1.is_some());
             assert_ne!(before_tool.1, occurrence);
         } else {
             assert!(before_tool.1.is_none());
         }
-        for fragment in ["Which option ", "should I use?"] {
-            let (_, id) = chunks
-                .iter()
-                .find(|(s, _)| s == fragment)
-                .expect("both real streamed question fragments were delivered");
+        // The kernel closes the narration with a separate, untagged newline.
+        assert!(chunks[1].1.is_none());
+        for (_, id) in &chunks[2..] {
             assert_eq!(id.as_deref(), occurrence.as_deref());
         }
 
@@ -1098,6 +1100,8 @@ async fn goal_legacy_reader_cannot_displace_live_owner_after_full_history() {
                 "",
                 &zeroclaw_api::channel::ChannelApprovalRequest {
                     tool_name: "synthetic-approval-fixture".into(),
+                    strict_session_prompt_approval: false,
+                    thread_ts: None,
                     arguments_summary: "No operation will execute.".into(),
                     raw_arguments: None,
                     position: None,

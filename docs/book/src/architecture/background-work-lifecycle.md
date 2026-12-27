@@ -19,9 +19,9 @@ Durable metadata is not the same as durable execution. A result file or task row
 
 Cron combines declarative membership with a SQLite execution store. Runtime-created jobs and reconciled config jobs both carry an owning `agent_alias`; execution resolves that agent's security policy instead of running under an ambient daemon identity.
 
-The scheduler polls for due, enabled, unclaimed rows. Claiming a row prevents duplicate selection while it is in flight. Completion records bounded output, then reschedules a recurring job, deletes a successful auto-delete one-shot, or disables another one-shot. If the process exits before releasing a claim, the next scheduler startup clears the stale lock.
+The scheduler polls for due, enabled, unclaimed rows, and keeps polling while jobs run. `scheduler.max_concurrent` caps how many jobs run at once across polls. A poll claims only as many rows as there are free slots, and a slot freed between polls goes at once to a row that was due at the last poll. Claiming a row prevents duplicate selection while it is in flight. Completion records bounded output, then reschedules a recurring job, deletes a successful auto-delete one-shot, or disables another one-shot. If the process exits before releasing a claim, the next scheduler startup clears the stale lock.
 
-Startup behavior is explicit. With catch-up enabled, overdue jobs are considered for execution. Otherwise an overdue one-shot is disabled with a skipped result, while a recurring job advances to its next future occurrence without recording a run result. The scheduler checks its cancellation token between polling iterations, so shutdown waits for the current due-job batch to finish before the loop exits. Cancelling the scheduler is not a promise that an already-dispatched external side effect can be rolled back.
+Startup behavior is explicit. With catch-up enabled, overdue jobs are considered for execution. Otherwise an overdue one-shot is disabled with a skipped result, while a recurring job advances to its next future occurrence without recording a run result. On cancellation the scheduler starts no new job and waits for the jobs it is running to finish before the loop exits; the daemon aborts it if they outlast its shutdown grace, which cancels them. Cancelling the scheduler is not a promise that an already-dispatched external side effect can be rolled back.
 
 ## SOP runs
 
@@ -81,6 +81,8 @@ command nor resumes a Goal; resume still needs explicit authorization.
 Goal children invoked by `delegate` or `spawn_subagent` remain in the parent's foreground operation. They share its accountant and ledger and obey the cross-tool depth-one child limit. A Goal-spawned subagent requires an owner-bound task row linked to the Goal and settles that row before returning; synchronous delegation does not create an additional task row. Cancellation or deadline signals the child and awaits settlement and required row cleanup before the parent publishes its terminal outcome; dropping the caller's future is not a substitute for that cleanup. Existing authorization, approval, target, and ordinary spend policies still apply.
 
 The candidate's parent and verifier calls use the ordinary daily/monthly cost tracker as well as the Goal budget. The Goal accountant remains the only writer for their usage. An ordinary pre-call spend refusal can pause the Goal only after accounting and the actual tool phase are clean. Wait for the ordinary limit to reset or raise it, then explicitly resume; resumption checks the same ordinary gate again. Missing or invalid accounting, unresolved tool work, and genuine operation failures do not become resumable merely because a budget error is also present.
+
+After a tool batch, the host must also verify the call/result pairs and save the partial turn durably before the Goal can pause.
 
 Production generation startup keeps Goal Start and Resume admission closed
 until policy reconciliation is wired; other Goal commands still use their

@@ -121,6 +121,23 @@ pub fn exclude_wrappers_of_excluded(tools: &[Box<dyn Tool>], excluded: &mut Vec<
     excluded.dedup();
 }
 
+/// Add registered spellings and skill wrappers for exclusions before rendering
+/// a prompt whose available-tool list uses the registered names.
+pub fn exclude_registered_matches(tools: &[Box<dyn Tool>], excluded: &mut Vec<String>) {
+    let matching_names: Vec<_> = tools
+        .iter()
+        .filter(|tool| {
+            std::iter::once(tool.name())
+                .chain(tool.wrapped_tool_name())
+                .any(|name| excluded.iter().any(|entry| same_tool(entry, name)))
+        })
+        .map(|tool| tool.name().to_owned())
+        .collect();
+    excluded.extend(matching_names);
+    excluded.sort();
+    excluded.dedup();
+}
+
 fn same_tool(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
@@ -185,6 +202,31 @@ mod tests {
         let mut excluded = vec!["http_request".to_string()];
         exclude_wrappers_of_excluded(&tools, &mut excluded);
         assert_eq!(excluded, vec!["http_request", "ops__fetch"]);
+    }
+
+    #[test]
+    fn registered_matches_resolve_names_and_wrappers_with_channel_normalization() {
+        let tools: Vec<Box<dyn Tool>> = vec![
+            Box::new(Wrapper {
+                name: "file_read",
+                wraps: None,
+            }),
+            Box::new(Wrapper {
+                name: "ops__read",
+                wraps: Some("File_Read"),
+            }),
+            Box::new(Wrapper {
+                name: "glob_search",
+                wraps: None,
+            }),
+        ];
+
+        let mut excluded = vec![" FILE_READ ".to_owned(), " OPS__READ ".to_owned()];
+        exclude_registered_matches(&tools, &mut excluded);
+        assert_eq!(
+            excluded,
+            [" FILE_READ ", " OPS__READ ", "file_read", "ops__read"]
+        );
     }
 
     #[tokio::test]

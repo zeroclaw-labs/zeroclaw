@@ -26,8 +26,8 @@ use zeroclaw_goal::{
     GoalSessionExecutionLease, GoalSessionKey, GoalSessionLease, GoalTaskRegistry,
     GoalTransitionResult, GoalVerifierResult, GoalVerifierTurn,
     accounting::{
-        GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure, GoalOperationFenced,
-        GoalOperationRequest, GoalOperationSettlement, GoalUsageEvent,
+        GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure, GoalBudgetExhausted, GoalOperationFenced,
+        GoalOperationRequest, GoalOperationSettlement, GoalOrdinarySpendRefusal, GoalUsageEvent,
     },
 };
 use zeroclaw_runtime::{
@@ -64,10 +64,10 @@ enum Refusal {
 fn accounting_failure_chain(refusal: Refusal) -> &'static str {
     match refusal {
         Refusal::Pending => {
-            "Goal failure lost its execution fence: Goal accounting is incomplete: an earlier Goal model call has not settled; no further Goal model call will be admitted"
+            "Goal accounting is incomplete: an earlier Goal model call has not settled; no further Goal model call will be admitted"
         }
         Refusal::Missing => {
-            "Goal failure lost its execution fence: Goal accounting is incomplete: usage was not reported for an earlier Goal model call; no further Goal model call will be admitted"
+            "Goal accounting is incomplete: usage was not reported for an earlier Goal model call; no further Goal model call will be admitted"
         }
         _ => panic!("only incomplete accounting owns a native core error in this fixture"),
     }
@@ -79,7 +79,7 @@ struct Observation {
     gates: AtomicUsize,
     admissions: AtomicUsize,
     settlements: AtomicUsize,
-    budget_fences: AtomicUsize,
+    budget_refusals: AtomicUsize,
     parents: AtomicUsize,
     verifiers: AtomicUsize,
     events: Mutex<Vec<String>>,
@@ -152,8 +152,9 @@ impl Lease {
                         output_tokens: Some(2),
                         cached_input_tokens: Some(0),
                         cache_creation_input_tokens: Some(0),
+                        ..Default::default()
                     },
-                    priceable: true,
+                    pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
                 }],
             })
             .await?;
@@ -197,8 +198,8 @@ impl Lease {
             // The public marker alone is not proof of a committed fence.
             anyhow::Error::new(GoalOperationFenced::NOT_RUNNING)
         } else if self.control == Control::StillRunningBudget {
-            // A forged budget marker cannot substitute for a durable pause.
-            anyhow::Error::new(GoalOperationFenced::BUDGET_EXHAUSTED)
+            // A bare budget error does not attest to the host's tool phase.
+            anyhow::Error::new(GoalBudgetExhausted::default())
         } else if self.refusal == Refusal::Plain {
             anyhow::Error::msg("fixture untyped error after pause")
         } else {
@@ -209,20 +210,23 @@ impl Lease {
                 .await
                 .expect_err("the committed transition must refuse admission")
         };
-        if self.control == Control::Budget {
-            // Observe the causal type without panicking before the actual
-            // engine consumer and supervisor drain receive this error.
-            if error.downcast_ref::<GoalOperationFenced>().is_some() {
-                self.observation
-                    .budget_fences
-                    .fetch_add(1, Ordering::SeqCst);
-            }
+        if self.control == Control::Budget && error.downcast_ref::<GoalBudgetExhausted>().is_some()
+        {
+            self.observation
+                .budget_refusals
+                .fetch_add(1, Ordering::SeqCst);
         }
         self.observation
             .events
             .lock()
             .unwrap()
             .push(format!("host_error:{error}"));
+        let error = if self.control == Control::Budget {
+            // Match the real host's pre-dispatch refusal with no tool batch.
+            anyhow::Error::new(GoalOrdinarySpendRefusal::new(error, true))
+        } else {
+            error
+        };
         // Preserve the actual error type through context, as ordinary hosts do.
         Err(error.context("fixture host operation"))
     }
@@ -230,6 +234,13 @@ impl Lease {
 
 #[async_trait]
 impl GoalSessionExecutionLease for Lease {
+    async fn checkpoint_refused_parent_turn(
+        &mut self,
+        _scope: &zeroclaw_goal::GoalExecutionScope,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("fixture does not own a refused parent checkpoint")
+    }
+
     fn session_key(&self) -> &GoalSessionKey {
         &self.key
     }
@@ -361,7 +372,7 @@ async fn run_case(key: GoalSessionKey, window: Window, control: Control, refusal
         gates: AtomicUsize::new(0),
         admissions: AtomicUsize::new(0),
         settlements: AtomicUsize::new(0),
-        budget_fences: AtomicUsize::new(0),
+        budget_refusals: AtomicUsize::new(0),
         parents: AtomicUsize::new(0),
         verifiers: AtomicUsize::new(0),
         events: Mutex::new(vec![]),
@@ -563,7 +574,7 @@ async fn run_case(key: GoalSessionKey, window: Window, control: Control, refusal
                     .await
                     .unwrap()
                     .unwrap(),
-                GoalExecutionOutcome::Fenced
+                GoalExecutionOutcome::BudgetPaused
             );
             None
         }
@@ -596,7 +607,7 @@ async fn run_case(key: GoalSessionKey, window: Window, control: Control, refusal
     };
     let events = observation.events.lock().unwrap().clone();
     if control == Control::Budget {
-        assert_eq!(observation.budget_fences.load(Ordering::SeqCst), 1);
+        assert_eq!(observation.budget_refusals.load(Ordering::SeqCst), 1);
         assert_eq!(events[0], "host_error:Goal budget is exhausted");
     }
     assert_eq!(

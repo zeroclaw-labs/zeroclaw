@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use crate::autonomy::AutonomyLevel;
 use crate::autonomy::{DelegationMode, DelegationPolicy};
 use crate::policy::{default_allowed_commands, default_forbidden_paths};
-use crate::schema::{RiskProfileConfig, RuntimeProfileConfig, SkillsPromptInjectionMode};
+use crate::schema::{
+    RiskProfileConfig, RuntimeProfileConfig, SandboxPolicyConfig, SkillsPromptInjectionMode,
+};
 
 // ─────────────────────────────────────────────────────────────────────
 // Risk presets
@@ -39,7 +41,8 @@ pub const RISK_PRESETS: &[RiskPreset] = &[
         preset_name: "locked_down",
         label: "Locked Down",
         help: "Tightest defaults. Workspace-only filesystem access, approval \
-               required for medium and high risk, no shell environment passthrough.",
+               required for medium risk, high-risk commands blocked outright \
+               even when allowlisted, no shell environment passthrough.",
         values: locked_down_risk,
     },
     RiskPreset {
@@ -48,7 +51,8 @@ pub const RISK_PRESETS: &[RiskPreset] = &[
         help: "Trusted daily driver for a personal dev box. Supervised, \
                workspace-scoped with sensitive paths blocked and the sandbox \
                on. Any command runs without an allowlist, but high-risk \
-               commands stay blocked unless explicitly allowlisted. \
+               commands stay blocked even when allowlisted; set \
+               block_high_risk_commands = false to allow them under approval. \
                Recommended for most users.",
         values: balanced_risk,
     },
@@ -80,6 +84,8 @@ fn locked_down_risk() -> RiskProfileConfig {
         shell_env_passthrough: vec![],
         auto_approve: vec![],
         always_ask: vec![],
+        approval_preview_chars: crate::schema::DEFAULT_APPROVAL_PREVIEW_CHARS,
+        session_prompt_approval: None,
         allowed_roots: vec![],
         delegation_policy: DelegationPolicy::default(),
         approval_route: None,
@@ -90,6 +96,7 @@ fn locked_down_risk() -> RiskProfileConfig {
         sandbox_backend: None,
         sandbox_image: None,
         firejail_args: vec![],
+        sandbox_policy: SandboxPolicyConfig::default(),
         file_read_allowed_patterns: vec![],
     }
 }
@@ -105,6 +112,8 @@ fn balanced_risk() -> RiskProfileConfig {
         shell_env_passthrough: vec![],
         auto_approve: vec![],
         always_ask: vec![],
+        approval_preview_chars: crate::schema::DEFAULT_APPROVAL_PREVIEW_CHARS,
+        session_prompt_approval: None,
         allowed_roots: vec![],
         delegation_policy: DelegationPolicy {
             mode: DelegationMode::Allow,
@@ -117,6 +126,7 @@ fn balanced_risk() -> RiskProfileConfig {
         sandbox_backend: None,
         sandbox_image: None,
         firejail_args: vec![],
+        sandbox_policy: SandboxPolicyConfig::default(),
         file_read_allowed_patterns: vec![],
     }
 }
@@ -132,6 +142,8 @@ fn yolo_risk() -> RiskProfileConfig {
         shell_env_passthrough: vec![],
         auto_approve: vec!["*".to_string()],
         always_ask: vec![],
+        approval_preview_chars: crate::schema::DEFAULT_APPROVAL_PREVIEW_CHARS,
+        session_prompt_approval: None,
         allowed_roots: vec![],
         delegation_policy: DelegationPolicy {
             mode: DelegationMode::Allow,
@@ -144,6 +156,7 @@ fn yolo_risk() -> RiskProfileConfig {
         sandbox_backend: None,
         sandbox_image: None,
         firejail_args: vec![],
+        sandbox_policy: SandboxPolicyConfig::default(),
         file_read_allowed_patterns: vec![],
     }
 }
@@ -553,9 +566,8 @@ mod tests {
         assert!(v.workspace_only);
         assert_eq!(v.sandbox_enabled, Some(true));
         // Any command runs without an allowlist, but high-risk is blocked, not
-        // prompted: the `*` wildcard is not an explicit exemption, so
-        // block_high_risk_commands rejects high-risk commands outright while
-        // medium-risk friction is off.
+        // prompted: block_high_risk_commands rejects high-risk commands
+        // outright while medium-risk friction is off.
         assert_eq!(v.allowed_commands, vec!["*".to_string()]);
         assert!(v.block_high_risk_commands);
         assert!(!v.require_approval_for_medium_risk);
@@ -579,9 +591,8 @@ mod tests {
             );
         }
         // High-risk command passes the allowlist but is blocked outright at
-        // execution: the `*` wildcard is not an explicit allowlist entry, so
-        // block_high_risk_commands rejects it even when approved=true. This is
-        // a hard block, not an approval prompt.
+        // execution: block_high_risk_commands rejects it even when
+        // approved=true. This is a hard block, not an approval prompt.
         assert!(policy.is_command_allowed("rm -rf node_modules"));
         let err_unapproved = policy
             .validate_command_execution("rm -rf node_modules", false)

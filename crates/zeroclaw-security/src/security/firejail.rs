@@ -251,6 +251,22 @@ impl FirejailSandbox {
         launcher: &Path,
         invocation: &[OsString],
     ) -> std::io::Result<()> {
+        // Firejail stops parsing its own options at the first token without a
+        // leading '-', so only the wrapped program slot could be misread as a
+        // Firejail flag. Refuse a dash-led program instead of adding `--`:
+        // in Firejail `--` also switches from direct execvp to running the
+        // command through the passwd shell (`/sbin/nologin` for the service
+        // account), which would break execution and add an unchecked parse.
+        if invocation
+            .first()
+            .is_some_and(|program| program.as_encoded_bytes().starts_with(b"-"))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to sandbox a program name starting with '-'",
+            ));
+        }
+
         let current_dir = cmd.get_current_dir().map(std::path::Path::to_path_buf);
 
         // Build firejail wrapper with security flags
@@ -561,6 +577,10 @@ mod tests {
         let args = args(&cmd);
 
         assert!(
+            !args.iter().any(|a| a == "--"),
+            "must not insert '--': Firejail would run the command via the passwd shell"
+        );
+        assert!(
             args.contains(&"ls".to_string()),
             "original program must be passed as argument"
         );
@@ -572,6 +592,23 @@ mod tests {
             args.contains(&"/workspace".to_string()),
             "original args must be preserved"
         );
+    }
+
+    #[test]
+    fn firejail_wrap_rejects_dash_led_program_to_prevent_option_injection() {
+        let sandbox = FirejailSandbox::for_test();
+        let mut cmd = Command::new("--join=existing-sandbox");
+        cmd.arg("--noprofile");
+        let error = sandbox
+            .wrap_command_with_support(&mut cmd, FirejailHardeningSupport::default())
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            cmd.get_program(),
+            "--join=existing-sandbox",
+            "rejected command must be left untouched"
+        );
+        assert_eq!(args(&cmd), vec!["--noprofile".to_string()]);
     }
 
     // ── firejail_args ──────────────────────────────────────────

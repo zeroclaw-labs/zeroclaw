@@ -1174,10 +1174,8 @@ async fn aborting_committed_launch_audit_cannot_strand_the_epoch() {
     assert!(committing.await.unwrap_err().is_cancelled());
     assert_unlaunched_epoch_paused(&registry, &task.id, task.execution_epoch).await;
     wait.add_permits(1);
-    assert!(matches!(
-        wait_for_settlement(&registry).await,
-        IntentState::Settled(GoalControlIntentSettlement::Abandoned { .. })
-    ));
+    // Cancelling the audit cannot undo the committed Start.
+    assert_exact_retry(&registry, GoalControlIntentSettlement::Applied).await;
     assert!(driver.command.try_lock().is_ok());
     assert!(driver.boundary.try_lock().is_ok());
 }
@@ -1554,7 +1552,7 @@ async fn failed_audit_settlement_does_not_strand_a_new_epoch_without_a_worker() 
     );
     drop(ordinary);
     let ready = deferred.wait().await.unwrap();
-    registry.0.lock().unwrap().fail_settlement = true;
+    registry.0.lock().unwrap().fail_next_settlement = true;
     let result = ready.commit(&settings(&config)).await;
     assert!(result.is_err());
     assert_eq!(
@@ -1563,8 +1561,9 @@ async fn failed_audit_settlement_does_not_strand_a_new_epoch_without_a_worker() 
         "audit failure after creation must reconcile an unlaunched epoch"
     );
     assert_eq!(registry.0.lock().unwrap().transitions, ["start", "finish"]);
-    registry.0.lock().unwrap().fail_settlement = false;
-    wait_for_settlement(&registry).await;
+    // The launch failed, but Start committed; retry only its audit.
+    assert_exact_retry(&registry, GoalControlIntentSettlement::Applied).await;
+    assert_eq!(registry.0.lock().unwrap().transitions, ["start", "finish"]);
 }
 
 #[tokio::test]
@@ -1841,6 +1840,17 @@ async fn wait_for_settlement(registry: &Registry) -> IntentState {
     .expect("every deferred owner exit must settle its audit intent")
 }
 
+async fn assert_exact_retry(registry: &Registry, expected: GoalControlIntentSettlement) {
+    assert_eq!(
+        wait_for_settlement(registry).await,
+        IntentState::Settled(expected.clone())
+    );
+    assert_eq!(
+        registry.0.lock().unwrap().settlement_attempts,
+        [expected.clone(), expected]
+    );
+}
+
 async fn queued_pause_fixture() -> (
     Arc<SerializedBoundaryDriver>,
     GoalIngressContext,
@@ -1888,6 +1898,96 @@ async fn stale_claim_never_runs_a_controller_transition() {
         wait_for_settlement(&registry).await,
         IntentState::Settled(_)
     ));
+}
+
+#[tokio::test]
+async fn failed_wait_settlement_retries_its_exact_abandon_reason() {
+    // Session closure takes precedence over a caller's fallback drop reason.
+    let (_, ingress, registry, supervisor, ordinary, deferred) = queued_pause_fixture().await;
+    let deferred =
+        deferred.with_abandon_reason(zeroclaw_goal::GoalControlAbandonReason::ConnectionClosed);
+    supervisor
+        .dispose_session(&ingress.session_key().durable_id())
+        .await
+        .unwrap();
+    let before = registry.0.lock().unwrap().transitions.clone();
+    registry.0.lock().unwrap().fail_next_settlement = true;
+    assert!(deferred.wait().await.is_err());
+    assert_exact_retry(
+        &registry,
+        GoalControlIntentSettlement::Abandoned {
+            reason: "session_closed".into(),
+        },
+    )
+    .await;
+    assert_eq!(registry.0.lock().unwrap().transitions, before);
+    drop(ordinary);
+}
+
+async fn fail_superseded_audit() -> Arc<Registry> {
+    let (_, _, registry, _, ordinary, deferred) = queued_pause_fixture().await;
+    drop(ordinary);
+    let ready = deferred.wait().await.unwrap();
+    {
+        let mut state = registry.0.lock().unwrap();
+        let task = state.task.as_mut().unwrap();
+        task.execution_epoch += 1;
+        task.status = TaskStatus::Paused;
+        state.fail_next_settlement = true;
+    }
+    assert!(ready.commit(&settings(&goal_config())).await.is_err());
+    registry
+}
+
+#[tokio::test]
+async fn failed_superseded_settlement_retries_its_exact_reason() {
+    // A competing epoch already changed the binding; do not apply the pause.
+    let registry = fail_superseded_audit().await;
+    assert_exact_retry(
+        &registry,
+        GoalControlIntentSettlement::Superseded {
+            reason: "binding_changed".into(),
+        },
+    )
+    .await;
+    assert!(registry.0.lock().unwrap().transitions.is_empty());
+}
+
+#[tokio::test]
+async fn late_settlement_retry_preserves_settled_and_missing_intents() {
+    for missing in [false, true] {
+        let registry = fail_superseded_audit().await;
+        // On the current-thread runtime, change the row before yielding to Drop.
+        let prior = IntentState::Settled(GoalControlIntentSettlement::Abandoned {
+            reason: "restart".into(),
+        });
+        {
+            let mut state = registry.0.lock().unwrap();
+            if missing {
+                state.intents.clear();
+            } else {
+                state.intents[0].1 = prior.clone();
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while registry.0.lock().unwrap().settlement_attempts.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cleanup retries once");
+        let state = registry.0.lock().unwrap();
+        let expected = GoalControlIntentSettlement::Superseded {
+            reason: "binding_changed".into(),
+        };
+        assert_eq!(state.settlement_attempts, [expected.clone(), expected]);
+        if missing {
+            assert!(state.intents.is_empty());
+        } else {
+            assert_eq!(state.intents[0].1, prior);
+        }
+        assert!(state.transitions.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1941,10 +2041,15 @@ async fn superseded_pause_respects_fresh_disabled_settings() {
 async fn dropped_deferred_control_abandons_the_intent_without_touching_an_ordinary_turn() {
     let (driver, _, registry, _, ordinary, deferred) = queued_pause_fixture().await;
     drop(deferred);
-    assert!(matches!(
+    // Without an attempted write, the default drop reason still applies.
+    let expected = GoalControlIntentSettlement::Abandoned {
+        reason: "control_dropped".into(),
+    };
+    assert_eq!(
         wait_for_settlement(&registry).await,
-        IntentState::Settled(GoalControlIntentSettlement::Abandoned { .. })
-    ));
+        IntentState::Settled(expected.clone())
+    );
+    assert_eq!(registry.0.lock().unwrap().settlement_attempts, [expected]);
     assert!(driver.boundary.try_lock().is_err());
     assert!(driver.command.try_lock().is_ok());
     assert!(registry.0.lock().unwrap().transitions.is_empty());

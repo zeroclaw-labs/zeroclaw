@@ -1,5 +1,6 @@
 use super::types::{
-    AgentCostStats, BudgetCheck, CostRecord, CostSummary, ModelStats, TokenUsage, UsagePeriod,
+    AgentCostStats, BudgetCheck, ConversationCostStats, CostRecord, CostSummary, ModelSpend,
+    ModelStats, PeriodModelCosts, TokenUsage, UsagePeriod,
 };
 use crate::schema::CostConfig;
 use anyhow::{Context, Result};
@@ -482,20 +483,8 @@ impl CostTracker {
         // derived tracker can only be stricter than the base tracker,
         // never looser. Own entry first, then ancestors nearest first, so
         // the nearest violated ceiling wins and names its agent.
-        if let BudgetScope::Agent { own, inherited } = &self.budget_scope {
-            for entry in std::iter::once(own).chain(inherited.iter()) {
-                let agent_daily = storage.get_daily_cost_for_agent(&entry.alias);
-                let descendants_usd = entry.descendants_usd_for(day);
-                let projected = agent_daily + descendants_usd + estimated_cost_usd;
-                if projected > entry.daily_ceiling_usd {
-                    return Ok(BudgetCheck::Exceeded {
-                        current_usd: agent_daily + descendants_usd,
-                        limit_usd: entry.daily_ceiling_usd,
-                        period: UsagePeriod::Day,
-                        agent_alias: Some(entry.alias.clone()),
-                    });
-                }
-            }
+        if let Some(exceeded) = self.exceeded_agent_ceiling(&storage, day, estimated_cost_usd) {
+            return Ok(exceeded);
         }
 
         // Check monthly limit
@@ -531,6 +520,66 @@ impl CostTracker {
         }
 
         Ok(BudgetCheck::Allowed)
+    }
+
+    /// The per-hop and per-agent daily ceilings alone, without the shared
+    /// daily and monthly limits that [`Self::check_budget`] checks first.
+    /// `Exceeded` names the ceiling the current spend already breaks;
+    /// `Allowed` when none does, and always for a tracker that carries no
+    /// ceiling (the process-global one and [`Self::derived_shared`]). The
+    /// runtime asks this when `[cost.enforcement] mode` lets an exceeded
+    /// shared limit through: `check_budget` returns at the first limit it
+    /// finds exceeded, so a delegation's own ceiling would otherwise go
+    /// unchecked behind an exceeded shared limit.
+    pub fn check_ceilings(&self) -> Result<BudgetCheck> {
+        let (enabled, _) = self.mode();
+        if !enabled {
+            return Ok(BudgetCheck::Allowed);
+        }
+        let mut storage = self.lock_storage();
+        let (daily_cost, _) = storage.get_aggregated_costs_at_period(ReportingPeriod::current())?;
+        let day = storage.reporting_period().day;
+        if let BudgetScope::SharedCapped { daily_ceiling_usd } = &self.budget_scope
+            && daily_cost > *daily_ceiling_usd
+        {
+            return Ok(BudgetCheck::Exceeded {
+                current_usd: daily_cost,
+                limit_usd: *daily_ceiling_usd,
+                period: UsagePeriod::Day,
+                agent_alias: None,
+            });
+        }
+        Ok(self
+            .exceeded_agent_ceiling(&storage, day, 0.0)
+            .unwrap_or(BudgetCheck::Allowed))
+    }
+
+    /// The nearest per-agent daily ceiling that `estimated_cost_usd` on top
+    /// of today's spend would break, for a tracker derived for an agent:
+    /// the agent's own entry first, then its delegation ancestors nearest
+    /// first. `None` when no ceiling binds or the scope is not per-agent.
+    fn exceeded_agent_ceiling(
+        &self,
+        storage: &CostStorage,
+        day: NaiveDate,
+        estimated_cost_usd: f64,
+    ) -> Option<BudgetCheck> {
+        let BudgetScope::Agent { own, inherited } = &self.budget_scope else {
+            return None;
+        };
+        std::iter::once(own)
+            .chain(inherited.iter())
+            .find_map(|entry| {
+                let agent_daily = storage.get_daily_cost_for_agent(&entry.alias);
+                let descendants_usd = entry.descendants_usd_for(day);
+                let projected = agent_daily + descendants_usd + estimated_cost_usd;
+                (projected > entry.daily_ceiling_usd).then(|| BudgetCheck::Exceeded {
+                    current_usd: agent_daily + descendants_usd,
+                    limit_usd: entry.daily_ceiling_usd,
+                    period: UsagePeriod::Day,
+                    agent_alias: Some(entry.alias.clone()),
+                })
+            })
     }
 
     /// Record a usage event without per-agent attribution.
@@ -633,22 +682,28 @@ impl CostTracker {
     }
 
     /// Persist ordered task-scoped usage events with their actual provider
-    /// routes in one ledger append and one durable sync. This is for one
+    /// routes in one ledger append and one file sync. Before reporting success,
+    /// also sync the ledger's directory entries where the platform supports
+    /// it. A sync error can follow a completed append. This is for one
     /// already-admitted logical operation whose provider path surfaced more
     /// than one billed event; it does not coalesce or reattribute events.
     /// Each event updates every derived total and inherited ancestor exactly
-    /// as the single scoped writer would.
+    /// as the single scoped writer would. The optional conversation ID is the
+    /// public ID bound to the admitted session, not the daemon tracker ID.
     pub fn record_scoped_usage_batch_with_owned_task_and_provider_attribution(
         &self,
         events: Vec<(TokenUsage, String)>,
         agent_alias: Option<&str>,
         task_id: Option<String>,
+        conversation_id: Option<String>,
     ) -> Result<()> {
         self.record_scoped_usage_batch_with_owned_task_and_provider_attribution_with_sync(
             events,
             agent_alias,
             task_id,
+            conversation_id,
             File::sync_all,
+            crate::migration::sync_directory,
         )
     }
 
@@ -657,7 +712,9 @@ impl CostTracker {
         events: Vec<(TokenUsage, String)>,
         agent_alias: Option<&str>,
         task_id: Option<String>,
+        conversation_id: Option<String>,
         sync_file: fn(&File) -> std::io::Result<()>,
+        sync_directory: fn(&Path) -> Result<()>,
     ) -> Result<()> {
         if events.is_empty() {
             return Ok(());
@@ -683,25 +740,30 @@ impl CostTracker {
             );
             totals.push((usage.cost_usd, usage.total_tokens));
             record_days_and_costs.push((usage.timestamp.naive_utc().date(), usage.cost_usd));
-            records.push(CostRecord::with_attribution_and_provider(
-                &self.session_id,
-                effective_alias.clone(),
-                task_id.clone(),
-                Some(provider_ref),
-                usage,
-            ));
+            records.push(
+                CostRecord::with_attribution_and_provider(
+                    &self.session_id,
+                    effective_alias.clone(),
+                    task_id.clone(),
+                    Some(provider_ref),
+                    usage,
+                )
+                .with_conversation_id(conversation_id.clone()),
+            );
         }
 
         let mut storage = self.lock_storage();
-        let append_outcome = storage.add_records_with_sync(records, sync_file)?;
+        let append_outcome = storage.add_records_with_sync(records, sync_file, sync_directory)?;
 
         {
             let mut session_totals = self.lock_session_totals();
             let entry = session_totals.entry(effective_alias).or_default();
             for (cost_usd, total_tokens) in totals {
                 entry.cost_usd += cost_usd;
-                entry.total_tokens += total_tokens;
-                entry.request_count += 1;
+                // The durable append has already happened. Reporting totals
+                // must retain a lower bound instead of wrapping or panicking.
+                entry.total_tokens = entry.total_tokens.saturating_add(total_tokens);
+                entry.request_count = entry.request_count.saturating_add(1);
             }
         }
 
@@ -809,8 +871,8 @@ impl CostTracker {
             let mut totals = self.lock_session_totals();
             let entry = totals.entry(effective_alias).or_default();
             entry.cost_usd += cost_usd;
-            entry.total_tokens += total_tokens;
-            entry.request_count += 1;
+            entry.total_tokens = entry.total_tokens.saturating_add(total_tokens);
+            entry.request_count = entry.request_count.saturating_add(1);
         }
 
         drop(storage);
@@ -864,6 +926,24 @@ impl CostTracker {
         self.get_summary_filtered(None)
     }
 
+    /// Paid spend per model for the current UTC day and month, read from the
+    /// cached period aggregates.
+    pub fn get_period_model_costs(&self) -> Result<PeriodModelCosts> {
+        self.get_period_model_costs_at_period(ReportingPeriod::current())
+    }
+
+    fn get_period_model_costs_at_period(
+        &self,
+        period: ReportingPeriod,
+    ) -> Result<PeriodModelCosts> {
+        let mut storage = self.lock_storage();
+        storage.ensure_period_cache_current_at(period)?;
+        Ok(PeriodModelCosts {
+            daily: sorted_model_spend(&storage.daily_cost_by_model),
+            monthly: sorted_model_spend(&storage.monthly_cost_by_model),
+        })
+    }
+
     /// Per-model rollup over every record in the current UTC month.
     ///
     /// [`CostSummary::by_model`] stays daily-scoped for dashboard and RPC
@@ -893,14 +973,30 @@ impl CostTracker {
         from: Option<DateTime<Utc>>,
         to: Option<DateTime<Utc>>,
     ) -> Result<CostSummary> {
-        let (daily_cost, monthly_cost, records, rejected_records) = {
+        Ok(self.get_summary_in_bounds_with_period_models(from, to)?.0)
+    }
+
+    /// [`Self::get_summary_in_bounds`] paired with the current UTC day/month
+    /// paid-model breakdown read under the same storage lock and period.
+    pub fn get_summary_in_bounds_with_period_models(
+        &self,
+        from: Option<DateTime<Utc>>,
+        to: Option<DateTime<Utc>>,
+    ) -> Result<(CostSummary, PeriodModelCosts)> {
+        let (daily_cost, monthly_cost, period_models, records, rejected_records) = {
             let mut storage = self.lock_storage();
             let (d, m) = storage.get_aggregated_costs()?;
+            let models = PeriodModelCosts {
+                daily: sorted_model_spend(&storage.daily_cost_by_model),
+                monthly: sorted_model_spend(&storage.monthly_cost_by_model),
+            };
             let (recs, rejected) = storage.records_in_bounds(from, to)?;
-            (d, m, recs, rejected)
+            (d, m, models, recs, rejected)
         };
         let total_cost: f64 = records.iter().map(|r| r.usage.cost_usd).sum();
-        let total_tokens: u64 = records.iter().map(|r| r.usage.total_tokens).sum();
+        let total_tokens = records.iter().fold(0_u64, |total, record| {
+            total.saturating_add(record.usage.total_tokens)
+        });
         let request_count = records.len();
         let by_model = build_model_stats(records.iter());
         let by_agent = if self.config_snapshot().track_per_agent {
@@ -908,16 +1004,19 @@ impl CostTracker {
         } else {
             HashMap::new()
         };
-        Ok(CostSummary {
-            session_cost_usd: total_cost,
-            daily_cost_usd: daily_cost,
-            monthly_cost_usd: monthly_cost,
-            total_tokens,
-            request_count,
-            rejected_records,
-            by_model,
-            by_agent,
-        })
+        Ok((
+            CostSummary {
+                session_cost_usd: total_cost,
+                daily_cost_usd: daily_cost,
+                monthly_cost_usd: monthly_cost,
+                total_tokens,
+                request_count,
+                rejected_records,
+                by_model,
+                by_agent,
+            },
+            period_models,
+        ))
     }
 
     /// Get the current cost summary scoped to a single agent alias. The
@@ -957,6 +1056,40 @@ impl CostTracker {
     ) -> Result<(u64, f64, bool)> {
         let mut storage = self.lock_storage();
         storage.usage_totals_for_task_with_pricing(task_id)
+    }
+
+    /// Totals for the records attributed to any of `conversation_ids`, read
+    /// from the persisted ledger. Several ids let one conversation be found
+    /// under each key form its transports record.
+    pub fn get_conversation_stats(
+        &self,
+        conversation_ids: &[&str],
+    ) -> Result<ConversationCostStats> {
+        let storage = self.lock_storage();
+        let mut stats = ConversationCostStats::default();
+        storage.for_each_record(|record| {
+            if !record
+                .conversation_id
+                .as_deref()
+                .is_some_and(|id| conversation_ids.contains(&id))
+            {
+                return;
+            }
+            let usage = &record.usage;
+            stats.cost_usd += usage.cost_usd;
+            stats.input_tokens += usage.input_tokens;
+            stats.output_tokens += usage.output_tokens;
+            stats.cached_input_tokens += usage.cached_input_tokens;
+            stats.cache_creation_input_tokens += usage.cache_creation_input_tokens;
+            stats.total_tokens += usage.total_tokens;
+            stats.request_count += 1;
+            add_model_stats(&mut stats.by_model, &record);
+        })?;
+        // The per-model rollup owns the unpriced-token rule; total what it says.
+        stats.unpriced_tokens = stats.by_model.values().fold(0, |total, model| {
+            total.saturating_add(model.unpriced_tokens)
+        });
+        Ok(stats)
     }
 
     /// Derive task-attributed totals from a structurally valid canonical ledger.
@@ -1002,8 +1135,8 @@ impl CostTracker {
                 .fold((0.0_f64, 0_u64, 0_usize), |(c, t, r), (_, v)| {
                     (
                         c + v.cost_usd,
-                        t + v.total_tokens,
-                        r + v.request_count as usize,
+                        t.saturating_add(v.total_tokens),
+                        r.saturating_add(v.request_count as usize),
                     )
                 })
         };
@@ -1212,6 +1345,13 @@ fn resolve_storage_path(workspace_dir: &Path) -> Result<PathBuf> {
     Ok(storage_path)
 }
 
+/// The directory holding `path`; a bare relative name lives in `.`.
+fn containing_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 fn build_model_stats<'a, I>(records: I) -> HashMap<String, ModelStats>
 where
     I: IntoIterator<Item = &'a CostRecord>,
@@ -1247,10 +1387,14 @@ fn add_model_stats(by_model: &mut HashMap<String, ModelStats>, record: &CostReco
 
 fn add_usage_to_model_stats(entry: &mut ModelStats, record: &CostRecord) {
     entry.cost_usd += record.usage.cost_usd;
-    entry.total_tokens += record.usage.total_tokens;
-    entry.input_tokens += record.usage.input_tokens;
-    entry.output_tokens += record.usage.output_tokens;
-    entry.cached_input_tokens += record.usage.cached_input_tokens;
+    entry.total_tokens = entry.total_tokens.saturating_add(record.usage.total_tokens);
+    entry.input_tokens = entry.input_tokens.saturating_add(record.usage.input_tokens);
+    entry.output_tokens = entry
+        .output_tokens
+        .saturating_add(record.usage.output_tokens);
+    entry.cached_input_tokens = entry
+        .cached_input_tokens
+        .saturating_add(record.usage.cached_input_tokens);
     if record.usage.unpriced_tokens > 0 {
         entry.unpriced_tokens = entry
             .unpriced_tokens
@@ -1263,7 +1407,7 @@ fn add_usage_to_model_stats(entry: &mut ModelStats, record: &CostRecord) {
             .unpriced_tokens
             .saturating_add(record.usage.total_tokens);
     }
-    entry.request_count += 1;
+    entry.request_count = entry.request_count.saturating_add(1);
 }
 
 fn build_agent_stats(records: &[CostRecord]) -> HashMap<String, AgentCostStats> {
@@ -1300,11 +1444,15 @@ fn add_agent_stats(by_agent: &mut HashMap<String, AgentCostStats>, record: &Cost
 
 fn add_usage_to_agent_stats(entry: &mut AgentCostStats, record: &CostRecord) {
     entry.cost_usd += record.usage.cost_usd;
-    entry.total_tokens += record.usage.total_tokens;
-    entry.input_tokens += record.usage.input_tokens;
-    entry.output_tokens += record.usage.output_tokens;
-    entry.cached_input_tokens += record.usage.cached_input_tokens;
-    entry.request_count += 1;
+    entry.total_tokens = entry.total_tokens.saturating_add(record.usage.total_tokens);
+    entry.input_tokens = entry.input_tokens.saturating_add(record.usage.input_tokens);
+    entry.output_tokens = entry
+        .output_tokens
+        .saturating_add(record.usage.output_tokens);
+    entry.cached_input_tokens = entry
+        .cached_input_tokens
+        .saturating_add(record.usage.cached_input_tokens);
+    entry.request_count = entry.request_count.saturating_add(1);
 }
 
 #[derive(Default)]
@@ -1336,8 +1484,8 @@ impl CostSummaryAccumulator {
         if period.contains_month(record.usage.timestamp) {
             self.monthly_cost += record.usage.cost_usd;
         }
-        self.total_tokens += record.usage.total_tokens;
-        self.request_count += 1;
+        self.total_tokens = self.total_tokens.saturating_add(record.usage.total_tokens);
+        self.request_count = self.request_count.saturating_add(1);
         add_model_stats(&mut self.by_model, record);
         add_agent_stats(&mut self.by_agent, record);
     }
@@ -1356,6 +1504,30 @@ impl CostSummaryAccumulator {
     }
 }
 
+/// Free, local, and unpriced usage never enters the per-model buckets.
+fn add_model_spend(buckets: &mut HashMap<String, f64>, model: &str, cost_usd: f64) {
+    if cost_usd.is_finite() && cost_usd > 0.0 {
+        *buckets.entry(model.to_string()).or_insert(0.0) += cost_usd;
+    }
+}
+
+fn sorted_model_spend(buckets: &HashMap<String, f64>) -> Vec<ModelSpend> {
+    let mut spend: Vec<ModelSpend> = buckets
+        .iter()
+        .filter(|(_, cost_usd)| cost_usd.is_finite() && **cost_usd > 0.0)
+        .map(|(model, &cost_usd)| ModelSpend {
+            model: model.clone(),
+            cost_usd,
+        })
+        .collect();
+    spend.sort_by(|a, b| {
+        b.cost_usd
+            .total_cmp(&a.cost_usd)
+            .then_with(|| a.model.cmp(&b.model))
+    });
+    spend
+}
+
 struct CostStorage {
     /// JSONL ledger path.
     path: PathBuf,
@@ -1368,6 +1540,10 @@ struct CostStorage {
     /// the append path and rebuilt in the same pass as `daily_cost_usd`,
     /// so per-agent budget checks never rescan the ledger.
     daily_cost_by_agent: HashMap<String, f64>,
+    /// Cached paid spend per model for the current UTC day and month,
+    /// maintained alongside `daily_cost_usd` and `monthly_cost_usd`.
+    daily_cost_by_model: HashMap<String, f64>,
+    monthly_cost_by_model: HashMap<String, f64>,
     /// Day represented by `daily_cost_usd`.
     cached_day: NaiveDate,
     /// Year represented by `monthly_cost_usd`.
@@ -1432,6 +1608,8 @@ impl CostStorage {
             daily_cost_usd: 0.0,
             monthly_cost_usd: 0.0,
             daily_cost_by_agent: HashMap::new(),
+            daily_cost_by_model: HashMap::new(),
+            monthly_cost_by_model: HashMap::new(),
             cached_day: now.date_naive(),
             cached_year: now.year(),
             cached_month: now.month(),
@@ -1519,12 +1697,28 @@ impl CostStorage {
     where
         F: FnMut(CostRecord) -> Result<()>,
     {
-        if !self.path.exists() {
-            return Ok(());
-        }
-
-        let file = File::open(&self.path)
-            .with_context(|| format!("Failed to read cost storage from {}", self.path.display()))?;
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(&self.path) {
+                    Err(metadata_error)
+                        if metadata_error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        return Ok(());
+                    }
+                    _ => {
+                        return Err(error).with_context(|| {
+                            format!("Failed to read cost storage from {}", self.path.display())
+                        });
+                    }
+                }
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed to read cost storage from {}", self.path.display())
+                });
+            }
+        };
         for (line_number, line) in BufReader::new(file).lines().enumerate() {
             let raw_line = line.with_context(|| {
                 format!(
@@ -1555,12 +1749,19 @@ impl CostStorage {
         let mut daily_cost = 0.0;
         let mut monthly_cost = 0.0;
         let mut daily_by_agent: HashMap<String, f64> = HashMap::new();
+        let mut daily_by_model: HashMap<String, f64> = HashMap::new();
+        let mut monthly_by_model: HashMap<String, f64> = HashMap::new();
 
         self.for_each_record(|record| {
             let timestamp = record.usage.timestamp.naive_utc();
 
             if timestamp.date() == day {
                 daily_cost += record.usage.cost_usd;
+                add_model_spend(
+                    &mut daily_by_model,
+                    &record.usage.model,
+                    record.usage.cost_usd,
+                );
                 if let Some(agent_alias) = &record.agent_alias {
                     *daily_by_agent.entry(agent_alias.clone()).or_insert(0.0) +=
                         record.usage.cost_usd;
@@ -1569,12 +1770,19 @@ impl CostStorage {
 
             if timestamp.year() == year && timestamp.month() == month {
                 monthly_cost += record.usage.cost_usd;
+                add_model_spend(
+                    &mut monthly_by_model,
+                    &record.usage.model,
+                    record.usage.cost_usd,
+                );
             }
         })?;
 
         self.daily_cost_usd = daily_cost;
         self.monthly_cost_usd = monthly_cost;
         self.daily_cost_by_agent = daily_by_agent;
+        self.daily_cost_by_model = daily_by_model;
+        self.monthly_cost_by_model = monthly_by_model;
         self.cached_day = day;
         self.cached_year = year;
         self.cached_month = month;
@@ -1634,6 +1842,11 @@ impl CostStorage {
         let timestamp = record.usage.timestamp.naive_utc();
         if timestamp.date() == self.cached_day {
             self.daily_cost_usd += record.usage.cost_usd;
+            add_model_spend(
+                &mut self.daily_cost_by_model,
+                &record.usage.model,
+                record.usage.cost_usd,
+            );
             if let Some(agent_alias) = &record.agent_alias {
                 *self
                     .daily_cost_by_agent
@@ -1648,13 +1861,35 @@ impl CostStorage {
         }
         if timestamp.year() == self.cached_year && timestamp.month() == self.cached_month {
             self.monthly_cost_usd += record.usage.cost_usd;
+            add_model_spend(
+                &mut self.monthly_cost_by_model,
+                &record.usage.model,
+                record.usage.cost_usd,
+            );
         }
+    }
+
+    /// Sync the ledger's name in `state/`, then `state/` in the data directory.
+    /// Startup, ordinary appends, or migration may have created either name
+    /// without syncing it. The control plane shares the data directory, so
+    /// losing the data directory itself also loses the task state.
+    fn sync_ledger_entries(&self, sync_directory: fn(&Path) -> Result<()>) -> Result<()> {
+        let state_dir = containing_directory(&self.path);
+        sync_directory(state_dir)
+            .and_then(|()| sync_directory(containing_directory(state_dir)))
+            .with_context(|| {
+                format!(
+                    "Failed to sync directory entries for cost storage at {}",
+                    self.path.display()
+                )
+            })
     }
 
     fn add_records_with_sync(
         &mut self,
         records: Vec<CostRecord>,
         sync_file: fn(&File) -> std::io::Result<()>,
+        sync_directory: fn(&Path) -> Result<()>,
     ) -> Result<AppendOutcome> {
         self.ensure_period_cache_current()?;
         let mut encoded = Vec::new();
@@ -1683,7 +1918,8 @@ impl CostStorage {
         }
 
         let sync_result = sync_file(&file)
-            .with_context(|| format!("Failed to sync cost storage at {}", self.path.display()));
+            .with_context(|| format!("Failed to sync cost storage at {}", self.path.display()))
+            .and_then(|()| self.sync_ledger_entries(sync_directory));
 
         Ok(match sync_result {
             Ok(()) => AppendOutcome::Synced,
@@ -1827,7 +2063,7 @@ impl CostStorage {
                 .context("task usage total overflow while aggregating ledger records")?;
             cost_usd += record.usage.cost_usd;
             anyhow::ensure!(cost_usd.is_finite(), "task usage cost total is not finite");
-            if !record.usage.pricing_available {
+            if !record.usage.pricing_available || record.usage.unpriced_tokens > 0 {
                 pricing_available = false;
             }
             Ok(())
@@ -1877,6 +2113,31 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn with_unsyncable_cost_directory<T>(path: &Path, body: impl FnOnce() -> T) -> Option<T> {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode<'a>(&'a Path, u32);
+
+        impl Drop for RestoreMode<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let original = fs::metadata(path).unwrap().permissions().mode();
+        let guard = RestoreMode(path, original);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o300)).unwrap();
+        if File::open(path).is_ok() {
+            eprintln!("skipping directory-sync permission fault: directory can still be opened");
+            return None;
+        }
+        let outcome = body();
+        fs::set_permissions(path, fs::Permissions::from_mode(original)).unwrap();
+        drop(guard);
+        Some(outcome)
+    }
+
     fn record_at(
         model: &str,
         cost_usd: f64,
@@ -1890,6 +2151,9 @@ mod tests {
             cached_input_tokens: 0,
             cache_creation_input_tokens: 0,
             total_tokens: 20,
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             cost_usd,
             pricing_available: true,
             unpriced_tokens: 0,
@@ -1915,6 +2179,9 @@ mod tests {
             cached_input_tokens: 0,
             cache_creation_input_tokens: 0,
             total_tokens: unpriced_tokens,
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             cost_usd: 0.0,
             pricing_available: false,
             unpriced_tokens,
@@ -1952,6 +2219,157 @@ mod tests {
             writeln!(file, "{}", serde_json::to_string(record).unwrap()).unwrap();
         }
         file.sync_all().unwrap();
+    }
+
+    fn spend(model: &str, cost_usd: f64) -> ModelSpend {
+        ModelSpend {
+            model: model.to_string(),
+            cost_usd,
+        }
+    }
+
+    fn period_on(year: i32, month: u32, day: u32) -> ReportingPeriod {
+        ReportingPeriod {
+            day: NaiveDate::from_ymd_opt(year, month, day).unwrap(),
+            year,
+            month,
+        }
+    }
+
+    #[test]
+    fn period_model_costs_list_only_paid_models_costliest_first() {
+        let tmp = TempDir::new().unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 3, 15, 12, 0, 0).unwrap();
+        write_records(
+            &resolve_storage_path(tmp.path()).unwrap(),
+            &[
+                record_at("model/b", 1.0, now, None),
+                record_at("model/c", 2.0, now, None),
+                record_at("model/a", 0.5, now, None),
+                record_at("model/a", 0.5, now, None),
+                record_at("local/free", 0.0, now, None),
+                unpriced_record_at("local/unpriced", 30, now),
+            ],
+        );
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+
+        let costs = tracker
+            .get_period_model_costs_at_period(period_on(2026, 3, 15))
+            .unwrap();
+
+        let expected = vec![
+            spend("model/c", 2.0),
+            spend("model/a", 1.0),
+            spend("model/b", 1.0),
+        ];
+        assert_eq!(costs.daily, expected);
+        assert_eq!(costs.monthly, expected);
+    }
+
+    #[test]
+    fn period_model_costs_follow_utc_day_and_month_boundaries() {
+        let tmp = TempDir::new().unwrap();
+        let at = |month, day| Utc.with_ymd_and_hms(2026, month, day, 12, 0, 0).unwrap();
+        write_records(
+            &resolve_storage_path(tmp.path()).unwrap(),
+            &[
+                record_at("model/today", 3.0, at(3, 15), None),
+                record_at("model/yesterday", 2.0, at(3, 14), None),
+                record_at("model/last-month", 1.0, at(2, 15), None),
+            ],
+        );
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let on = |month, day| {
+            tracker
+                .get_period_model_costs_at_period(period_on(2026, month, day))
+                .unwrap()
+        };
+        let month = vec![spend("model/today", 3.0), spend("model/yesterday", 2.0)];
+
+        let today = on(3, 15);
+        assert_eq!(today.daily, vec![spend("model/today", 3.0)]);
+        assert_eq!(today.monthly, month);
+
+        let next_day = on(3, 16);
+        assert!(next_day.daily.is_empty());
+        assert_eq!(next_day.monthly, month);
+
+        assert_eq!(on(4, 1), PeriodModelCosts::default());
+    }
+
+    #[test]
+    fn period_model_costs_appends_match_a_fresh_ledger_scan() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        // Prime the cache so the records below take the incremental path.
+        assert_eq!(
+            tracker.get_period_model_costs().unwrap(),
+            PeriodModelCosts::default()
+        );
+
+        for (model, price) in [("model/a", 1.0), ("model/b", 4.0), ("model/a", 1.0)] {
+            tracker
+                .record_usage(TokenUsage::new(model, 1_000_000, 0, 0, price, 0.0, 0.0))
+                .unwrap();
+        }
+        tracker
+            .record_usage(TokenUsage::new("local/free", 1000, 0, 0, 0.0, 0.0, 0.0))
+            .unwrap();
+
+        let appended = tracker.get_period_model_costs().unwrap();
+        let expected = vec![spend("model/b", 4.0), spend("model/a", 2.0)];
+        assert_eq!(appended.daily, expected);
+        assert_eq!(appended.monthly, expected);
+        let fresh = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        assert_eq!(fresh.get_period_model_costs().unwrap(), appended);
+    }
+
+    #[test]
+    fn conversation_stats_total_only_the_requested_conversation() {
+        let tmp = TempDir::new().unwrap();
+        let now = Utc::now();
+        let attributed = |model: &str, conversation: Option<&str>| {
+            let mut record = record_at(model, 0.5, now, None)
+                .with_conversation_id(conversation.map(str::to_string));
+            record.usage.cached_input_tokens = 4;
+            record.usage.cache_creation_input_tokens = 2;
+            record
+        };
+        let mut unpriced = unpriced_record_at("local/model", 30, now);
+        unpriced.conversation_id = Some("chat-1".into());
+        write_records(
+            &resolve_storage_path(tmp.path()).unwrap(),
+            &[
+                attributed("model/a", Some("gw_chat-1")),
+                attributed("model/b", Some("chat-1")),
+                attributed("model/a", Some("gw_chat-2")),
+                attributed("model/a", None),
+                unpriced,
+            ],
+        );
+
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let stats = tracker
+            .get_conversation_stats(&["gw_chat-1", "chat-1"])
+            .unwrap();
+
+        assert!((stats.cost_usd - 1.0).abs() < 1e-9);
+        assert_eq!(stats.input_tokens, 50);
+        assert_eq!(stats.output_tokens, 20);
+        assert_eq!(stats.cached_input_tokens, 8);
+        assert_eq!(stats.cache_creation_input_tokens, 4);
+        assert_eq!(stats.total_tokens, 70);
+        assert_eq!(stats.unpriced_tokens, 30);
+        assert_eq!(stats.request_count, 3);
+        assert_eq!(stats.by_model.len(), 3);
+        assert_eq!(stats.by_model["model/a"].request_count, 1);
+        assert_eq!(
+            tracker
+                .get_conversation_stats(&["absent"])
+                .unwrap()
+                .request_count,
+            0
+        );
     }
 
     #[test]
@@ -2048,6 +2466,9 @@ mod tests {
             cached_input_tokens: 0,
             cache_creation_input_tokens: 0,
             total_tokens: 20,
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             cost_usd: 1.0,
             pricing_available: true,
             unpriced_tokens: 0,
@@ -2238,6 +2659,117 @@ mod tests {
                 .get_strict_usage_totals_for_task_with_pricing("goal-a")
                 .is_err(),
             "Goal admission must fail closed rather than treating malformed JSONL as no usage"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strict_task_usage_totals_reject_inaccessible_ledger() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let path = resolve_storage_path(tmp.path()).unwrap();
+        tracker
+            .record_usage_with_task_attribution(
+                TokenUsage::new("test/model", 2, 1, 0, 1.0, 1.0, 0.0),
+                Some("agent-a"),
+                Some("goal-a"),
+            )
+            .unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(path.file_name().unwrap(), &path).unwrap();
+
+        assert!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("goal-a")
+                .is_err(),
+            "an unreadable ledger must not be treated as an empty ledger"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strict_task_usage_totals_reject_dangling_ledger_link() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let path = resolve_storage_path(tmp.path()).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("missing-ledger", &path).unwrap();
+        assert!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("goal-a")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn strict_task_usage_totals_mark_unpriced_tokens_without_flag_as_incomplete() {
+        let tmp = TempDir::new().unwrap();
+        let path = resolve_storage_path(tmp.path()).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut usage = TokenUsage::new("test/model", 2, 1, 0, 0.0, 0.0, 0.0);
+        usage.unpriced_tokens = 3;
+        let record = CostRecord::with_attribution(
+            "session-a",
+            Some("agent-a".into()),
+            Some("goal-a".into()),
+            usage,
+        );
+        let row = serde_json::to_value(record).unwrap();
+        for omit_flag in [false, true] {
+            let mut row = row.clone();
+            if omit_flag {
+                row["usage"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("pricing_available");
+            }
+            fs::write(&path, format!("{row}\n")).unwrap();
+            let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+
+            assert_eq!(
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing("goal-a")
+                    .unwrap(),
+                (3, 0.0, false),
+                "explicit unpriced tokens must override the compatibility pricing flag"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_task_usage_totals_accept_a_pristine_absent_ledger() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("goal-a")
+                .unwrap(),
+            (0, 0.0, true)
+        );
+    }
+
+    #[test]
+    fn strict_task_usage_totals_preserve_legacy_pricing_defaults() {
+        let tmp = TempDir::new().unwrap();
+        let path = resolve_storage_path(tmp.path()).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let record = CostRecord::with_attribution(
+            "session-a",
+            Some("agent-a".into()),
+            Some("goal-a".into()),
+            TokenUsage::new("test/model", 2, 1, 0, 0.0, 0.0, 0.0),
+        );
+        let mut row = serde_json::to_value(record).unwrap();
+        let usage = row["usage"].as_object_mut().unwrap();
+        usage.remove("unpriced_tokens");
+        usage.remove("pricing_available");
+        fs::write(&path, format!("{row}\n")).unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing("goal-a")
+                .unwrap(),
+            (3, 0.0, true)
         );
     }
 
@@ -2474,6 +3006,7 @@ mod tests {
                 ],
                 Some("agent-a"),
                 Some("goal-a".to_owned()),
+                None,
             )
             .unwrap();
 
@@ -2489,6 +3022,46 @@ mod tests {
         assert_eq!(records[1].usage.model, "second-model");
         assert_eq!(records[1].provider_ref.as_deref(), Some("openai.fallback"));
         assert_eq!(tracker.get_summary().unwrap().request_count, 2);
+    }
+
+    #[test]
+    fn scoped_task_usage_batch_preserves_conversation_and_omits_absent_id() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let event = |provider: &str| {
+            (
+                TokenUsage::new("model", 2, 1, 0, 0.0, 0.0, 0.0),
+                provider.to_owned(),
+            )
+        };
+        tracker
+            .record_scoped_usage_batch_with_owned_task_and_provider_attribution(
+                vec![event("primary"), event("fallback")],
+                Some("agent"),
+                Some("goal".to_owned()),
+                Some("conversation".to_owned()),
+            )
+            .unwrap();
+        tracker
+            .record_scoped_usage_batch_with_owned_task_and_provider_attribution(
+                vec![event("unbound")],
+                Some("agent"),
+                Some("goal".to_owned()),
+                None,
+            )
+            .unwrap();
+        let path = resolve_storage_path(tmp.path()).unwrap();
+        let rows: Vec<serde_json::Value> = fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["provider_ref"], "primary");
+        assert_eq!(rows[1]["provider_ref"], "fallback");
+        assert_eq!(rows[0]["conversation_id"], "conversation");
+        assert_eq!(rows[1]["conversation_id"], "conversation");
+        assert!(rows[2].get("conversation_id").is_none());
     }
 
     #[test]
@@ -2517,11 +3090,250 @@ mod tests {
                 ],
                 Some("agent-a"),
                 Some("goal-a".to_owned()),
+                None,
                 count_sync,
+                crate::migration::sync_directory,
             )
             .unwrap();
 
         assert_eq!(SYNC_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn scoped_batch_syncs_file_then_state_then_data_directory() {
+        use std::cell::RefCell;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum SyncStep {
+            File,
+            Directory(PathBuf),
+        }
+
+        thread_local! {
+            static STEPS: RefCell<Vec<SyncStep>> = const { RefCell::new(Vec::new()) };
+        }
+
+        fn record_file(_: &File) -> std::io::Result<()> {
+            STEPS.with_borrow_mut(|steps| steps.push(SyncStep::File));
+            Ok(())
+        }
+
+        fn fail_file(file: &File) -> std::io::Result<()> {
+            record_file(file)?;
+            Err(std::io::Error::other("fixture file sync failure"))
+        }
+
+        fn record_directory(path: &Path) -> Result<()> {
+            STEPS.with_borrow_mut(|steps| steps.push(SyncStep::Directory(path.to_path_buf())));
+            Ok(())
+        }
+
+        fn fail_directory(path: &Path) -> Result<()> {
+            record_directory(path)?;
+            anyhow::bail!("fixture directory sync failure");
+        }
+
+        // Existing names need the same ordering, whether an ordinary append
+        // or the legacy migration created them before this batch.
+        for (existing, legacy, file_failure, directory_failure) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            let temp = TempDir::new().unwrap();
+            if legacy {
+                let path = temp.path().join(".zeroclaw").join("costs.db");
+                fs::create_dir(path.parent().unwrap()).unwrap();
+                let mut wire =
+                    serde_json::to_string(&record_at("legacy", 0.0, Utc::now(), None)).unwrap();
+                wire.push('\n');
+                fs::write(&path, wire).unwrap();
+            }
+            let tracker = CostTracker::new(enabled_config(), temp.path()).unwrap();
+            if existing && !legacy {
+                tracker
+                    .record_usage(TokenUsage::new("ordinary", 1, 1, 0, 0.0, 0.0, 0.0))
+                    .unwrap();
+            }
+            let state = temp.path().join("state");
+            assert_eq!(state.join("costs.jsonl").exists(), existing);
+            STEPS.with_borrow_mut(Vec::clear);
+            let result = tracker
+                .record_scoped_usage_batch_with_owned_task_and_provider_attribution_with_sync(
+                    vec![(
+                        TokenUsage::new("goal-model", 3, 2, 0, 0.0, 0.0, 0.0),
+                        "provider".to_owned(),
+                    )],
+                    Some("agent"),
+                    Some("goal".to_owned()),
+                    None,
+                    if file_failure { fail_file } else { record_file },
+                    if directory_failure {
+                        fail_directory
+                    } else {
+                        record_directory
+                    },
+                );
+            assert_eq!(result.is_err(), file_failure || directory_failure);
+            let mut expected = vec![SyncStep::File];
+            if !file_failure {
+                expected.push(SyncStep::Directory(state));
+                if !directory_failure {
+                    expected.push(SyncStep::Directory(temp.path().to_path_buf()));
+                }
+            }
+            assert_eq!(STEPS.with_borrow_mut(std::mem::take), expected);
+        }
+    }
+
+    #[test]
+    fn containing_directory_resolves_bare_relative_names() {
+        let state = containing_directory(Path::new("state/costs.jsonl"));
+        assert_eq!(state, Path::new("state"));
+        assert_eq!(containing_directory(state), Path::new("."));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_append_does_not_require_directory_sync() {
+        let temp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), temp.path()).unwrap();
+        let state = temp.path().join("state");
+        if let Some(result) = with_unsyncable_cost_directory(&state, || {
+            tracker.record_usage(TokenUsage::new("ordinary", 1, 1, 0, 0.0, 0.0, 0.0))
+        }) {
+            result.unwrap();
+            assert_eq!(
+                fs::read_to_string(state.join("costs.jsonl"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_batch_reports_directory_sync_failure_after_append() {
+        for existing_ledger in [false, true] {
+            for lock_state_directory in [false, true] {
+                let temp = TempDir::new().unwrap();
+                let tracker = CostTracker::new(enabled_config(), temp.path()).unwrap();
+                if existing_ledger {
+                    tracker
+                        .record_usage(TokenUsage::new("ordinary", 1, 1, 0, 0.0, 0.0, 0.0))
+                        .unwrap();
+                }
+                let state = temp.path().join("state");
+                let locked_dir = if lock_state_directory {
+                    state.as_path()
+                } else {
+                    temp.path()
+                };
+                let append = |model, input| {
+                    tracker.record_scoped_usage_batch_with_owned_task_and_provider_attribution(
+                        vec![(
+                            TokenUsage::new(model, input, 2, 0, 0.0, 0.0, 0.0),
+                            "provider".to_owned(),
+                        )],
+                        Some("agent"),
+                        Some("goal".to_owned()),
+                        None,
+                    )
+                };
+
+                let Some(first) = with_unsyncable_cost_directory(locked_dir, || append("first", 4))
+                else {
+                    return;
+                };
+                let error = first.expect_err("a failed directory sync must not report settlement");
+                assert!(format!("{error:#}").contains("sync directory entries for cost storage"));
+                assert_eq!(
+                    tracker
+                        .get_strict_usage_totals_for_task_with_pricing("goal")
+                        .unwrap()
+                        .0,
+                    6
+                );
+
+                append("second", 7).unwrap();
+                assert_eq!(
+                    tracker
+                        .get_strict_usage_totals_for_task_with_pricing("goal")
+                        .unwrap()
+                        .0,
+                    15
+                );
+                let raw = fs::read_to_string(state.join("costs.jsonl")).unwrap();
+                let goal_rows: Vec<_> = raw
+                    .lines()
+                    .map(|line| serde_json::from_str::<CostRecord>(line).unwrap())
+                    .filter(|record| record.task_id.as_deref() == Some("goal"))
+                    .map(|record| record.usage.model)
+                    .collect();
+                assert_eq!(goal_rows, ["first", "second"]);
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_batch_overflow_preserves_rows_and_saturates_reporting() {
+        for prepopulate in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let mut config = enabled_config();
+            config.track_per_agent = true;
+            let tracker = CostTracker::new(config, tmp.path()).unwrap();
+            let usage = |tokens| TokenUsage::new("model", tokens, 0, 0, 0.0, 0.0, 0.0);
+            if prepopulate {
+                tracker
+                    .record_scoped_usage_with_owned_task_and_provider_attribution(
+                        usage(1),
+                        Some("agent"),
+                        Some("goal".into()),
+                        "provider",
+                    )
+                    .unwrap();
+            }
+            tracker
+                .record_scoped_usage_batch_with_owned_task_and_provider_attribution(
+                    vec![
+                        (usage(u64::MAX), "provider".into()),
+                        (usage(1), "provider".into()),
+                    ],
+                    Some("agent"),
+                    Some("goal".into()),
+                    None,
+                )
+                .unwrap();
+
+            let count = if prepopulate { 3 } else { 2 };
+            let summary = tracker.get_summary().unwrap();
+            assert_eq!(summary.total_tokens, u64::MAX);
+            assert_eq!(summary.request_count, count);
+            assert_eq!(summary.by_model["model"].total_tokens, u64::MAX);
+            assert_eq!(summary.by_agent["agent"].total_tokens, u64::MAX);
+            assert_eq!(
+                tracker
+                    .get_summary_in_bounds(None, None)
+                    .unwrap()
+                    .total_tokens,
+                u64::MAX
+            );
+            assert_eq!(
+                tracker.get_summary_for_task("goal").unwrap().total_tokens,
+                u64::MAX
+            );
+            assert!(
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing("goal")
+                    .is_err()
+            );
+            let path = resolve_storage_path(tmp.path()).unwrap();
+            assert_eq!(fs::read_to_string(path).unwrap().lines().count(), count);
+        }
     }
 
     #[test]
@@ -2547,6 +3359,7 @@ mod tests {
             ],
             Some("main"),
             Some("goal-a".to_owned()),
+            None,
         )
         .unwrap();
 
@@ -2592,6 +3405,7 @@ mod tests {
             vec![(usage_costing_at(1.0, now), "provider.batch".to_owned())],
             Some("main"),
             Some("goal-a".to_owned()),
+            None,
         )
         .unwrap();
         base.record_usage_with_agent(usage_costing_at(2.0, now), Some("other"))
@@ -2600,6 +3414,7 @@ mod tests {
             vec![(usage_costing_at(3.0, now), "provider.unassigned".to_owned())],
             None,
             Some("goal-a".to_owned()),
+            None,
         )
         .unwrap();
 
@@ -2643,6 +3458,7 @@ mod tests {
             ],
             Some("main"),
             Some("goal-a".to_owned()),
+            None,
         )
         .unwrap();
 
@@ -2682,6 +3498,7 @@ mod tests {
             ],
             Some("main"),
             Some("goal-a".to_owned()),
+            None,
         )
         .unwrap();
 
@@ -2723,7 +3540,9 @@ mod tests {
                 ],
                 Some("main"),
                 Some("goal-a".to_owned()),
+                None,
                 fail_sync,
+                crate::migration::sync_directory,
             )
             .unwrap_err();
 
@@ -2792,6 +3611,7 @@ mod tests {
                 ],
                 Some("child"),
                 Some("goal-a".to_owned()),
+                None,
             )
             .unwrap();
 
@@ -3658,6 +4478,121 @@ mod tests {
             (derived.get_daily_cost(day).unwrap() - daily).abs() < f64::EPSILON,
             "both trackers must read the same ledger file"
         );
+    }
+
+    #[test]
+    fn check_ceilings_reads_only_the_ceilings_behind_an_exceeded_shared_limit() {
+        // $6 of agent spend against $1 shared limits: `check_budget` always
+        // reports the shared limit first, so only `check_ceilings` can say
+        // whether a per-agent or per-hop ceiling binds as well.
+        let tmp = TempDir::new().unwrap();
+        let base = CostTracker::new(
+            CostConfig {
+                enabled: true,
+                track_per_agent: true,
+                daily_limit_usd: 1.0,
+                monthly_limit_usd: 1.0,
+                ..Default::default()
+            },
+            tmp.path(),
+        )
+        .unwrap();
+        base.record_usage_with_agent(
+            TokenUsage::new("test/model", 6_000_000, 0, 0, 1.0, 1.0, 0.0),
+            Some("target"),
+        )
+        .unwrap();
+        let shared_first = |tracker: &CostTracker| {
+            matches!(
+                tracker.check_budget(0.0).unwrap(),
+                BudgetCheck::Exceeded {
+                    agent_alias: None,
+                    period: UsagePeriod::Day,
+                    ..
+                }
+            )
+        };
+
+        // No ceiling to bind on the global tracker or its shared derivation.
+        assert!(shared_first(&base));
+        assert!(matches!(
+            base.check_ceilings().unwrap(),
+            BudgetCheck::Allowed
+        ));
+        assert!(matches!(
+            base.derived_shared().check_ceilings().unwrap(),
+            BudgetCheck::Allowed
+        ));
+
+        // A per-agent ceiling above the agent's spend holds; one below it
+        // binds and names the agent.
+        let roomy = base.derived_for_agent("target", 10.0);
+        assert!(shared_first(&roomy));
+        assert!(matches!(
+            roomy.check_ceilings().unwrap(),
+            BudgetCheck::Allowed
+        ));
+        let tight = base.derived_for_agent("target", 5.0);
+        assert!(shared_first(&tight));
+        match tight.check_ceilings().unwrap() {
+            BudgetCheck::Exceeded {
+                current_usd,
+                limit_usd,
+                period: UsagePeriod::Day,
+                agent_alias: Some(alias),
+            } => {
+                assert_eq!(alias, "target");
+                assert!((current_usd - 6.0).abs() < 1e-9, "{current_usd}");
+                assert!((limit_usd - 5.0).abs() < 1e-9, "{limit_usd}");
+            }
+            other => panic!("expected the agent ceiling, got {other:?}"),
+        }
+
+        // A delegation ancestor's ceiling binds through the chain.
+        let parent = base.derived_for_agent("parent", 0.5);
+        let child =
+            base.derived_for_agent_in_chain("child", 100.0, parent.subtree_chain_for_children());
+        child
+            .record_usage_with_agent(
+                TokenUsage::new("test/model", 1_000_000, 0, 0, 1.0, 1.0, 0.0),
+                Some("child"),
+            )
+            .unwrap();
+        assert!(shared_first(&child));
+        assert!(
+            matches!(
+                child.check_ceilings().unwrap(),
+                BudgetCheck::Exceeded { agent_alias: Some(ref alias), .. } if alias == "parent"
+            ),
+            "the parent's ceiling covers what it delegated"
+        );
+
+        // Without per-agent totals the per-hop ceiling caps the shared
+        // daily total: $7 breaks a $5 cap and holds under a $10 one.
+        match base.derived_shared_capped(5.0).check_ceilings().unwrap() {
+            BudgetCheck::Exceeded {
+                limit_usd,
+                agent_alias: None,
+                ..
+            } => assert!((limit_usd - 5.0).abs() < 1e-9, "{limit_usd}"),
+            other => panic!("expected the shared cap, got {other:?}"),
+        }
+        assert!(matches!(
+            base.derived_shared_capped(10.0).check_ceilings().unwrap(),
+            BudgetCheck::Allowed
+        ));
+
+        // A tracker derived while cost tracking is off checks nothing, even
+        // with the ceiling `tight` was refused by above.
+        let mut disabled = base.config();
+        disabled.enabled = false;
+        base.update_config(disabled);
+        assert!(matches!(
+            base.derived_for_agent("target", 5.0)
+                .check_ceilings()
+                .unwrap(),
+            BudgetCheck::Allowed
+        ));
     }
 
     #[test]

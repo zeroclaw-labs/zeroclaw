@@ -56,6 +56,7 @@ impl GoalFailureNoticeDelivery {
                 &self.ingress,
                 &self.withdrawal,
                 publication,
+                false,
             )
             .await
             .is_err()

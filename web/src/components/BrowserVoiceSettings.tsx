@@ -1,13 +1,19 @@
-import { useEffect, useRef, useState } from 'react';
-import { t } from '@/lib/i18n';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { SUPPORTED_LOCALES, t, tLocale } from '@/lib/i18n';
 import { apiFetch } from '@/lib/api';
 import { Button, Select } from '@/components/ui';
-import { playVoice, releaseVoice, voicePlaybackBusy, useGlobalVoiceTimeout, saveGlobalVoiceTimeout, localRecognitionStatus, recognitionConstructor, saveVoicePreferences, useBrowserVoices, useVoicePreferences, type VoicePreferences } from '@/lib/browserVoice';
+import { playVoice, releaseVoice, voicePlaybackBusy, useGlobalVoiceTimeout, saveGlobalVoiceTimeout, localRecognitionStatus, recognitionConstructor, saveVoicePreferences, useBrowserVoices, useOidcVoiceSession, useUsableOidcVoiceSession, useVoicePreferences, type VoicePreferences } from '@/lib/browserVoice';
 
 interface PairedDevice { id: string; name: string | null; device_type: string | null }
 interface DeviceInventory { devices: PairedDevice[]; current_device_id: string | null }
 
 export default function BrowserVoiceSettings() {
+  const session = useOidcVoiceSession();
+  const usable = useUsableOidcVoiceSession();
+  return <VoiceSettings key={`${session?.principal_id ?? 'paired'}:${session?.admin ?? false}:${!!usable}`} oidc={!!session} admin={!!session?.admin} usable={!session || !!usable} />;
+}
+
+function VoiceSettings({ oidc, admin, usable }: { oidc: boolean; admin: boolean; usable: boolean }) {
   const globalTimeout = useGlobalVoiceTimeout();
   const [timeoutDraft, setTimeoutDraft] = useState('');
   const [globalSaving, setGlobalSaving] = useState(false);
@@ -26,8 +32,10 @@ export default function BrowserVoiceSettings() {
   const [inventoryLoading, setInventoryLoading] = useState(true);
   const [inventoryError, setInventoryError] = useState('');
   const { preferences: saved, ready, error: loadError, deviceId: loadedDeviceId } = useVoicePreferences(selectedDeviceId);
-  const currentDevice = !!selectedDeviceId && selectedDeviceId === loadedDeviceId && loadedDeviceId === inventory.current_device_id;
+  const accountLocal = oidc && !selectedDeviceId;
+  const currentDevice = accountLocal || !oidc && !!selectedDeviceId && selectedDeviceId === loadedDeviceId && loadedDeviceId === inventory.current_device_id;
   useEffect(() => {
+    if (oidc && !admin) return;
     let active = true;
     let pending: AbortController | undefined;
     const load = async () => {
@@ -39,8 +47,8 @@ export default function BrowserVoiceSettings() {
         if (!Array.isArray(result.devices)) throw new Error('Invalid device inventory');
         if (!active || controller.signal.aborted) return;
         setInventory(result);
-        setSelectedDeviceId(previous => result.devices.some(device => device.id === previous) ? previous
-          : result.current_device_id ?? result.devices[0]?.id);
+        setSelectedDeviceId(previous => oidc && !previous ? undefined : result.devices.some(device => device.id === previous) ? previous
+          : oidc ? undefined : result.current_device_id ?? result.devices[0]?.id);
         setInventoryError('');
       } catch {
         if (active && !controller.signal.aborted) setInventoryError(t('voice.devices_error'));
@@ -52,7 +60,7 @@ export default function BrowserVoiceSettings() {
     const focused = () => { void load(); };
     window.addEventListener('focus', focused);
     return () => { active = false; pending?.abort(); window.removeEventListener('focus', focused); };
-  }, []);
+  }, [oidc, admin]);
   const [draft, setDraft] = useState<VoicePreferences | null>(null);
   const prefs = draft ?? saved;
   const [rateDraft, setRateDraft] = useState<number | null>(null);
@@ -66,7 +74,13 @@ export default function BrowserVoiceSettings() {
   const [error, setError] = useState('');
   const [installing, setInstalling] = useState(false);
   const sample = useRef<SpeechSynthesisUtterance | null>(null);
-  useEffect(() => () => { if (sample.current) releaseVoice(sample.current, true); }, []);
+  useLayoutEffect(() => () => {
+    if (sample.current) {
+      sample.current.onend = null; sample.current.onerror = null;
+      releaseVoice(sample.current, true);
+      sample.current = null;
+    }
+  }, []);
   useEffect(() => {
     let active = true;
     if (!currentDevice) { setLocalStatus('unavailable'); return; }
@@ -95,7 +109,7 @@ export default function BrowserVoiceSettings() {
   return (
     <div className="text-pc-text">
       <p className="mt-3 max-w-2xl text-sm text-pc-text-muted">{t('voice.help_intro')}</p>
-      <fieldset className="mt-5 max-w-2xl rounded-xl border border-pc-border px-4 pb-4 pt-3 text-sm sm:px-5 sm:pb-5" disabled={globalTimeout.seconds === null || globalSaving}>
+      <fieldset className="mt-5 min-w-0 max-w-2xl rounded-xl border border-pc-border px-4 pb-4 pt-3 text-sm sm:px-5 sm:pb-5" disabled={!usable || globalTimeout.seconds === null || globalSaving}>
         <legend className="px-2 font-medium">{t('voice.global_settings')}</legend>
         <div className="flex flex-col gap-4">
           <label className="flex flex-col items-start gap-2">
@@ -109,22 +123,23 @@ export default function BrowserVoiceSettings() {
         </div>
       </fieldset>
       {(globalTimeout.error || globalError) && <p role="alert">{globalError || t('voice.global_load_error')}</p>}
-      <label className="grid gap-1 mt-3 max-w-2xl text-sm">{t('voice.device')}
+      {(!oidc || admin) && <label className="grid gap-1 mt-3 max-w-2xl text-sm">{t('voice.device')}
         <select aria-label={t('voice.device')} size={Math.min(5, Math.max(2, inventory.devices.length))}
           className="border border-pc-border rounded p-2 bg-pc-base w-full"
-          value={selectedDeviceId ?? ''} disabled={saving || inventoryLoading || !inventory.devices.length}
-          onChange={event => { setDraft(null); setError(''); setSelectedDeviceId(event.target.value); }}>
-          {!inventory.devices.length && <option value="">{t(inventoryLoading ? 'voice.loading' : 'voice.no_devices')}</option>}
+          value={selectedDeviceId ?? ''} disabled={!usable || saving || inventoryLoading || !inventory.devices.length}
+          onChange={event => { setDraft(null); setError(''); setSelectedDeviceId(event.target.value || undefined); }}>
+          {oidc && <option value="">{t('voice.account_browser')}</option>}
+          {!oidc && !inventory.devices.length && <option value="">{t(inventoryLoading ? 'voice.loading' : 'voice.no_devices')}</option>}
           {inventory.devices.map(device => <option key={device.id} value={device.id}>
             {device.name || device.device_type || t('voice.unnamed_device')} · {device.id.slice(0, 8)}{device.id === inventory.current_device_id ? ` · ${t('voice.current_device')}` : ''}
           </option>)}
         </select>
-      </label>
+      </label>}
       {inventoryError && <p role="alert">{inventoryError}</p>}
       <details className="mt-3 max-w-2xl rounded-lg border border-pc-border p-3 text-sm">
         <summary className="cursor-pointer font-medium">{t('voice.help_title')}</summary>
         <ol className="list-decimal pl-5 mt-3 space-y-3">
-          <li>{t('voice.help_setup')}</li>
+          <li>{t(accountLocal ? 'voice.oidc_setup' : 'voice.help_setup')}</li>
           <li>{t('voice.help_microphone')}</li>
           <li>{t('voice.help_once')}</li>
           <li>{t('voice.help_continuous')}</li>
@@ -132,12 +147,12 @@ export default function BrowserVoiceSettings() {
         </ol>
         <p className="mt-3">{t('voice.help_privacy')}</p>
         <p className="mt-3">{t('voice.help_limits')}</p>
-        <p className="mt-3 text-pc-text-muted">{t('voice.help_identity')}</p>
+        <p className="mt-3 text-pc-text-muted">{t(accountLocal ? 'voice.oidc_note' : 'voice.help_identity')}</p>
       </details>
-      <fieldset disabled={!ready || saving || inventoryLoading || !selectedDeviceId} className="grid gap-3 max-w-2xl mt-3 text-sm">
-        <p className="text-pc-text-muted">{t('voice.device_note')}</p>
+      <fieldset disabled={!ready || saving || (!accountLocal && (inventoryLoading || !selectedDeviceId))} className="grid min-w-0 grid-cols-1 gap-3 max-w-2xl mt-3 text-sm">
+        {!accountLocal && <p className="text-pc-text-muted">{t('voice.device_note')}</p>}
         <label><input type="checkbox" checked={prefs.dictation} onChange={e => update({ dictation: e.target.checked })} /> {t('voice.dictation')}</label>
-        <div className="grid gap-1">
+        <div className="grid min-w-0 grid-cols-1 gap-1">
           <label htmlFor="browser-voice-language">{t('voice.language')}</label>
           <Select id="browser-voice-language" aria-label={t('voice.language')}
             value={prefs.language} onChange={language => void update({ language })}
@@ -145,7 +160,7 @@ export default function BrowserVoiceSettings() {
               .map(language => ({ value: language, label: language }))}
           />
         </div>
-        <div className="grid gap-1">
+        <div className="grid min-w-0 grid-cols-1 gap-1">
           <label htmlFor="browser-voice-recognition">{t('voice.recognition')}</label>
           <Select id="browser-voice-recognition" aria-label={t('voice.recognition')}
             value={prefs.recognition} onChange={value => update({ recognition: value === 'browser' ? 'browser' : 'local' })}
@@ -160,7 +175,7 @@ export default function BrowserVoiceSettings() {
         {prefs.recognition === 'browser' && <p className="text-status-warning">{t('voice.remote_warning')}</p>}
         {currentDevice && (localStatus === 'downloadable' || localStatus === 'downloading') && <Button size="sm" disabled={installing || localStatus === 'downloading'} onClick={() => void install()}>{t('voice.install')}</Button>}
         <label><input type="checkbox" checked={prefs.reading} onChange={e => update({ reading: e.target.checked })} /> {t('voice.reading')}</label>
-        <div className="grid gap-1">
+        <div className="grid min-w-0 grid-cols-1 gap-1">
           {currentDevice ? <>
             <label htmlFor="browser-voice-narrator">{t('voice.voice')}</label>
             <Select id="browser-voice-narrator" aria-label={t('voice.voice')}
@@ -188,13 +203,21 @@ export default function BrowserVoiceSettings() {
             onBlur={e => commitRate(e.currentTarget.valueAsNumber)} />
         </label>
         {currentDevice && <Button size="sm" disabled={!prefs.voice || !voices.some(v => v.voiceURI === prefs.voice)} onClick={() => {
+          const voice = voices.find(v => v.voiceURI === prefs.voice);
+          if (!voice) return;
           if (voicePlaybackBusy()) { setError(t('voice.playback_busy')); return; }
           setError('');
-          const utterance = new SpeechSynthesisUtterance(t('voice.sample_text'));
-          utterance.voice = voices.find(v => v.voiceURI === prefs.voice) || null;
-          utterance.lang = prefs.language; utterance.rate = prefs.rate;
-          utterance.onend = () => { sample.current = null; releaseVoice(utterance); };
-          utterance.onerror = () => { sample.current = null; releaseVoice(utterance); setError(t('voice.speech_error')); };
+          const language = voice.lang || prefs.language;
+          const primary = language.split('-')[0]?.toLowerCase();
+          const locale = SUPPORTED_LOCALES.find(entry => entry.code === primary)?.code;
+          // An unsupported narrator language can still announce its own name.
+          const utterance = new SpeechSynthesisUtterance(
+            locale ? tLocale('voice.sample_text', locale) : voice.name,
+          );
+          utterance.voice = voice;
+          utterance.lang = language; utterance.rate = prefs.rate;
+          utterance.onend = () => { if (sample.current !== utterance) return; sample.current = null; releaseVoice(utterance); };
+          utterance.onerror = () => { if (sample.current !== utterance) return; sample.current = null; releaseVoice(utterance); setError(t('voice.speech_error')); };
           if (playVoice(utterance)) sample.current = utterance;
         }}>{t('voice.sample')}</Button>}
         <label><input type="checkbox" checked={prefs.automatic} onChange={e => update({ automatic: e.target.checked })} /> {t('voice.automatic')}</label>

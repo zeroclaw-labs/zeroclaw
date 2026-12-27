@@ -9,10 +9,12 @@ Every workflow lives in `.github/workflows/`. The sections below group them by t
 Fires on every PR targeting `master` and on trusted pushes to `master`.
 Composite job with multiple matrix legs:
 
+Linux GNU build and test commands that select a linker use Clang with LLVM LLD, installed through the bounded apt helper. This avoids the Ubuntu 24.04 mold 2.30 mergeable-section assertion (`ConcurrentMap is full`) observed while linking workspace tests. The selected package is installed before compilation; a missing or failing linker still fails the job.
+
 - **fmt**: `cargo fmt --all -- --check`
 - **history-guard**: fetches the whole commit graph as a treeless clone
   (`filter: tree:0`: every commit, without the trees and blobs behind them)
-  and checks the commit under test
+  and checks out only the guard, its test and the workflow. It checks the commit under test
   against `origin/master`; pull requests use the explicit
   `github.event.pull_request.head.sha`, while trusted pushes and merge-queue
   runs use `github.sha`. The guard and its fixture test reject an empty
@@ -28,12 +30,15 @@ Composite job with multiple matrix legs:
 - **test-tool-features**: the tests of the opt-in SaaS, coding-CLI and external adapters, which Cargo `default` no longer builds: `cargo nextest run` over the root, config, tools, runtime, channels and gateway library tests plus the root report-template integration tests, with `--features tools-compat`. `lint` compiles the same code under `ci-all` but runs no test
 - **test-cli-only**: the CLI-only build, which is the standard distribution without the dashboard and web gateway (`cargo generate features --selection cli-only`, resolved from `cli_excluded_features` in the root `Cargo.toml`). Runs clippy with `-D warnings` and the root crate's library, binary, component, integration, system and architecture tests on that feature set, then `scripts/ci/cli_only_ratchet.sh` against a dev build. The ratchet fails when the build links `zeroclaw-gateway` or `include_dir`, when `axum` is reached through anything but the channel listeners kept in the core, or when the binary contains `zeroclaw_gateway` symbols
 - **memory-postgres-test**: `cargo nextest run --locked -p zeroclaw-memory --features memory-postgres`, followed by the crate's serial ignored acceptance tests against an ephemeral PostgreSQL 17 service
+- **memory-mariadb-test**: `cargo nextest run --locked -p zeroclaw-memory --features memory-mariadb`, followed by the crate's serial ignored acceptance tests against an ephemeral MariaDB 11.8 service
 - **parallel-runtime-test**: repeated same-process runtime/channel tests from `scripts/ci/parallel_runtime_test_gate.sh`, run in parallel with the main test job for relevant PR paths and unconditionally on `master` pushes and merge queue runs
 - **security**: `cargo deny check bans licenses sources` on every run, then `scripts/ci/advisory_diff_gate.py`, which fails only on advisories and yanked releases the change introduces. When `Cargo.lock`, a `Cargo.toml`, `deny.toml`, `.cargo/audit.toml` or `.cargo/config.toml` differs from the first parent, it runs `cargo deny check advisories` and `cargo audit` on both trees and compares them; otherwise it skips both scans. Findings that already stand on the base are printed as warnings and left to the Daily Advisory Scan
 - **nix-eval**: evaluates the NixOS module assertions (`nixos-module-eval` flake check)
-- **docs-style**: markdown lint, em-dash prose check, and changed-line link gate via `scripts/ci/docs_quality_gate.sh` and `scripts/ci/docs_links_gate.sh`
+- **docs-style**: markdown lint, em-dash prose check, and changed-line link gate via `scripts/ci/docs_quality_gate.sh` and `scripts/ci/docs_links_gate.sh`. The gates use the pinned PR or merge-group base, fetching it with bounded retries only if the depth-two checkout lacks it. This keeps the old file contents available locally during the diff.
 
-Linux jobs in the required gate run on Blacksmith except for the kernel-dependent Landlock check: the compile-heavy fleet on `blacksmith-8vcpu-ubuntu-2404`, and the housekeeping set (`fmt`, the change detectors, repository guards, docs and policy gates, the Nix checks, the container smoke, `security`, `web-permission-tests`, and the `gate` aggregator itself) on `blacksmith-4vcpu-ubuntu-2404`. The one deliberate Linux exception is `test-landlock`, which stays on GitHub-hosted `ubuntu-24.04` because the Landlock LSM check depends on the hosted kernel. Ubuntu 26.04 runner image `20261207.23.1` refreshed apt successfully but could not locate `mold`, so the image is pinned while the package setup is repaired. Revisit the pin before the 24.04 image retires: validate linker installation and actual Landlock test execution on the replacement image, then update the workflow and its exact architecture assertion together. Do not skip the suite or weaken its failure behavior to unpin it. Windows task-owner recovery uses `blacksmith-8vcpu-windows-2025`; macOS and the other Windows jobs keep their GitHub-hosted platform runners. This split exists because GitHub's hosted-runner assignment stalled org-wide on 2026-09-14 while Blacksmith kept serving: with the housekeeping jobs moved, a hosted outage costs only the platform-specific checks instead of the whole required gate. All jobs name their runner labels and cache-provider inputs directly; `tests/architecture/ci_runner_labels.rs` checks the Linux inventories (compile fleet, housekeeping fleet, and the hosted-Linux allowlist) plus the recovery-only Windows runner and cache-writer contract. Work jobs do not wait on `fmt`; the deliberate trade-off is extra runner work on PRs that fail formatting. `CI Required Gate` still needs `fmt` directly and aggregates required results, so formatting errors still block merge. The separately label-gated advisory Windows workflow remains outside that gate. Its Linux selector also runs on the Blacksmith 4vcpu class. Branch protection pins the composite gate job. The `master` push run keeps the same quality signal while seeding trusted Rust caches for later PR runs.
+**history-guard** and **nix-hash-drift** allow two minutes per checkout attempt and retry once within their five-minute job limit. A second failure blocks the required gate.
+
+Linux jobs in the required gate run on Blacksmith except for the kernel-dependent Landlock check: the compile-heavy fleet on `blacksmith-8vcpu-ubuntu-2404`, and the housekeeping set (`fmt`, the change detectors, repository guards, docs and policy gates, the Nix checks, the container smoke, `security`, `web-permission-tests`, and the `gate` aggregator itself) on `blacksmith-4vcpu-ubuntu-2404`. The one deliberate Linux exception is `test-landlock`, which stays on GitHub-hosted `ubuntu-24.04` because the Landlock LSM check depends on the hosted kernel. Ubuntu 26.04 runner image `20261207.23.1` refreshed apt successfully but could not locate `mold`, so the image is pinned while the package setup is repaired. Revisit the pin before the 24.04 image retires: validate linker installation and actual Landlock test execution on the replacement image, then update the workflow and its exact architecture assertion together. Do not skip the suite or weaken its failure behavior to unpin it. Windows compilation, targeted Clippy and task-owner recovery use `blacksmith-8vcpu-windows-2025`. macOS and Windows Service Smoke stay GitHub-hosted. The [Blacksmith service comparison](https://github.com/zeroclaw-labs/zeroclaw/actions/runs/37418870104/job/112123521812) timed out waiting for the legacy wrapper, daemon and descendant to start. This split exists because GitHub's hosted-runner assignment stalled org-wide on 2026-09-14 while Blacksmith kept serving: with the housekeeping jobs moved, a hosted outage costs only the platform-specific checks instead of the whole required gate. All jobs name their runner labels and cache-provider inputs directly; `tests/architecture/ci_runner_labels.rs` checks the Linux inventories (compile fleet, housekeeping fleet, and the hosted-Linux allowlist) plus the Windows runner inventory and recovery cache-writer contract. Work jobs do not wait on `fmt`; the deliberate trade-off is extra runner work on PRs that fail formatting. `CI Required Gate` still needs `fmt` directly and aggregates required results, so formatting errors still block merge. The separately label-gated advisory Windows workflow remains outside that gate. Its Linux selector also runs on the Blacksmith 4vcpu class. Branch protection pins the composite gate job. The `master` push run keeps the same quality signal while seeding trusted Rust caches for later PR runs.
 
 Pull requests and merge-queue entries that change `[workspace.package] version` to a stable `X.Y.Z` also run `crates-preflight`, which calls `pub-crates.yml` with `stage: preflight`, no secret, and the compile fleet's runner label. `crates-preflight-changes` decides this with `scripts/ci/crates_preflight_trigger.sh`; every other change skips both, and a skipped job does not fail the gate. Because the job is a reusable-workflow call with no `runs-on`, `tests/architecture/ci_runner_labels.rs` inventories it separately and requires it to pass the fleet label.
 
@@ -53,13 +58,17 @@ When a definition or import is feature-gated, compare its `cfg` predicate with e
 
 The PostgreSQL memory job runs all non-ignored `zeroclaw-memory` tests with `memory-postgres` enabled, then runs the crate's ignored tests serially with `ZEROCLAW_TEST_POSTGRES_URL` pointed at its disposable service. To reproduce the database-backed half locally, provide an isolated PostgreSQL database and run `ZEROCLAW_TEST_POSTGRES_URL=postgres://<user>:<password>@127.0.0.1:5432/<database> cargo test --locked -p zeroclaw-memory --features memory-postgres -- --ignored --test-threads=1`. Each acceptance test owns a uniquely named schema and drops only that schema.
 
+The MariaDB memory job mirrors that split with `memory-mariadb` and `ZEROCLAW_TEST_MARIADB_URL` against MariaDB 11.8. Local reproduction: `ZEROCLAW_TEST_MARIADB_URL=mysql://root:<root-password>@127.0.0.1:3306/<database> cargo test --locked -p zeroclaw-memory --features memory-mariadb -- --ignored --test-threads=1`. Each acceptance test creates and drops its own uniquely named database, so the configured user needs `CREATE` and `DROP` database privileges.
+
 Required Windows compilation stays automatic without a label, but it checks only code that the commands can compile. On PRs, `scripts/ci/windows_test_scope.py --required-jobs` reuses package-root classification and reverse dependency closure. The root command runs when the affected closure contains `zeroclaw`; the voice-wake command runs when it contains `zeroclaw-channels`. Internal path edges include optional, target-specific, build and dev dependencies conservatively. A standalone ZeroCode-only edit does not run these unrelated commands. Workspace manifests, lockfiles, toolchains, Cargo configuration, workflow/action controls, unknown paths, and missing or malformed evidence select all required Windows jobs. Master pushes and merge-queue builds always run all of them. Linux/macOS compilation remains unconditional.
+
+Windows Service Smoke also runs the prebuilt installer tests under Windows PowerShell 5.1 and PowerShell 7. The user `PATH` checks modify and restore the current user's registry, so they run only on a disposable GitHub-hosted VM. Changes to `setup.bat`, the prebuilt installer, its tests or the Windows setup guide select this job.
 
 The service smoke builds `windows_service_smoke_fixture`, which owns its synthetic daemon and argument dispatch. Root CLI changes in `src/main.rs` do not automatically select it. Service source, runtime module wiring, the fixture and smoke script, config/spawn dependencies, and relevant manifest/build controls retain coverage. The task-owner recovery job retains direct control-plane and runtime module-wiring triggers. Package manifests and build scripts select these native jobs when their reverse dependency closure reaches runtime; unrelated gateway or standalone-app manifests do not. The recovery shell entrypoint delegates to the same package selector rather than maintaining a second ownership registry.
 
 The recovery tests run in their own `windows-task-owner-recovery` job on `blacksmith-8vcpu-windows-2025`, in parallel with compilation because their runtime unit-test harness cannot reuse `cargo check` output. An unselected job skips before allocating a Windows runner. `CI Required Gate` directly consumes the detector and each required Windows job, rejects missing selection outputs, and requires every selected job to succeed. A selected-but-skipped, failed or cancelled job cannot count as an intentional skip.
 
-Recovery calls the pinned `Swatinem/rust-cache` action directly with `shared-key: windows-recovery-blacksmith`, rather than assuming the GitHub build runner's cache has a compatible Rust environment hash. Only successful `push` runs on `refs/heads/master` save this dedicated dependency cache; PR and merge-queue runs only restore it. A miss builds normally and does not skip either test. Default workspace-artifact cleanup remains enabled, so the runtime harness still compiles. This adds a cache namespace that consumes repository storage; compilation and service smoke keep their existing runners and caches.
+Recovery calls the pinned `Swatinem/rust-cache` action directly with `shared-key: windows-recovery-blacksmith`, rather than assuming the Windows build cache has a compatible Rust environment hash. Only successful `push` runs on `refs/heads/master` save this dedicated dependency cache; PR and merge-queue runs only restore it. A miss builds normally and does not skip either test. Default workspace-artifact cleanup remains enabled, so the runtime harness still compiles. Windows compilation keeps `use-blacksmith: 'false'` to select `Swatinem/rust-cache` rather than the sticky-disk cache.
 
 ### Code Analysis (`ci-code-analysis.yml`)
 
@@ -202,7 +211,7 @@ When the PR changes the gitlink relative to the merge commit's first parent, the
 
 ### Docker Image PR Check (`docker-image-pr.yml`)
 
-Runs only when Docker image, Compose, or release-Docker context files change. It validates the merged default-plus-Alpine Compose configuration and, for changes beyond Compose-only edits, builds the default and Debian prebuilt smoke images plus the source Dockerfiles without pushing them. When the only Docker-path change is `release-stable-manual.yml`, it builds just the prebuilt smoke images: the release workflow's Docker job packages prebuilt binaries through `scripts/ci/prepare_docker_context.sh`, which those images exercise, and it never consumes the source Dockerfiles. A diff that also touches any source-image input (a Dockerfile, the Containerfile, Compose files, `.dockerignore`, the config template, the Docker context scripts, or this workflow) still builds the full source matrix. The default and Alpine source images build for `linux/amd64` and `linux/arm64`; the Debian source image builds for `linux/amd64`. Separate Alpine and Debian `linux/amd64` lanes enable `plugins-wasm-runtime-only` so their builder contexts continuously prove that the repository WIT contract is available to plugin-enabled source builds.
+Runs only when Docker image, Compose, release-Docker context files, or the shell-capability sources (`crates/zeroclaw-config/src/platform/**`, `crates/zeroclaw-runtime/src/tools/mod.rs`, `crates/zeroclaw-runtime/src/skills/mod.rs`, `crates/zeroclaw-api/src/runtime_traits.rs`) and the shell-free image smoke change. It validates the merged default-plus-Alpine Compose configuration and, for changes beyond Compose-only edits, builds the default and Debian prebuilt smoke images plus the source Dockerfiles without pushing them. When the only Docker-path change is `release-stable-manual.yml`, it builds just the prebuilt smoke images: the release workflow's Docker job packages prebuilt binaries through `scripts/ci/prepare_docker_context.sh`, which those images exercise, and it never consumes the source Dockerfiles. The shell-capability sources and the shell-free smoke do not count against that shortcut, because the diff also lists whatever master changed since the PR branched and those files change often; a PR that changes both the release workflow and a shell-capability source therefore builds only the prebuilt smoke images and does not run the shell-free smoke. A diff that also touches any other source-image input (a Dockerfile, the Containerfile, Compose files, `.dockerignore`, the config template, the Docker context scripts, or this workflow) still builds the full source matrix. When every source-image input in the diff is a shell-capability source or the shell-free smoke (`scripts/ci/smoke_release_image_no_shell.sh`, `scripts/ci/mock_chat_server.py`), the selection ignores files that are not source-image inputs and builds only the default `linux/amd64` source image, which is the root `Dockerfile`'s distroless release stage, and runs the checks that lane carries (the non-root user check, the Compose published-port smoke and the shell-free smoke); that case builds no prebuilt smoke images. That smoke starts the image, which has no shell, against a stand-in chat provider, requires `POST /webhook` to return the provider's reply, and requires that no tool offered to the model is `shell` or `schedule`. It runs only on pull requests that change the paths above, never on master or the merge queue. It asserts the webhook turn in that image and makes no claim about other entry points that build the native runtime through `create_runtime`; the paths above do not include those callers, so a change confined to one of them does not trigger it. The default and Alpine source images build for `linux/amd64` and `linux/arm64`; the Debian source image builds for `linux/amd64`. Separate Alpine and Debian `linux/amd64` lanes enable `plugins-wasm-runtime-only` so their builder contexts continuously prove that the repository WIT contract is available to plugin-enabled source builds.
 
 The all-features `Containerfile` source image builds for `linux/amd64` when that file or the Docker workflow changes. It uses an isolated cache scope and is neither loaded nor pushed. The Alpine amd64 lane runs both binaries, starts the built image through the merged Compose configuration, and checks the gateway health and dashboard surfaces. The Alpine arm64 lane is compile- and image-assembly coverage only. It cross-builds on `blacksmith-8vcpu-ubuntu-2404`, the existing 32 GB heavy Rust runner class, because its release link exhausted memory on `ubuntu-latest`. Other Docker jobs remain on `ubuntu-latest`; release optimization, build flags and matrix size are unchanged. Compose-only changes use a reduced Alpine amd64 matrix so they still exercise the runtime contract without rebuilding unrelated images. All jobs have read-only repository permissions and no registry write permission.
 
@@ -222,6 +231,20 @@ Keep `floating` off for an older release. A manual floating update checks
 GitHub Latest before building and again before promoting each signed image
 digest. If Latest changes during a build, the versioned image may already
 be published. Check its digest and the current floating tag before retrying.
+
+Every run that pushes a stable release ends with the `docker-hub` job, which calls Docker Hub Mirror for it.
+
+### Docker Hub Mirror (`docker-hub-mirror.yml`)
+
+Copies a published release's images from GHCR to Docker Hub: `ghcr.io/zeroclaw-labs/zeroclaw` to `docker.io/zeroclawlabs/zeroclaw`, and `ghcr.io/zeroclaw-labs/zeroclaw-zerorelay` to `docker.io/zeroclawlabs/zeroclaw-zerorelay`. GHCR stays the source: nothing is built here. `scripts/ci/mirror_release_to_dockerhub.sh` copies each image by digest with `cosign copy`, so Docker Hub serves the same manifests with the same cosign signatures. The copy waits for the images to be published and signed, not for the report-only vulnerability scans, which can still be running on GHCR.
+
+The script copies the release's pinned tags (`vX.Y.Z`, `vX.Y.Z-debian`, `<stem>-vX.Y.Z`), and a floating tag (`latest`, `debian`, `<stem>`) only when GHCR's copy of it already points at one of those images. Docker Hub's floating tags therefore follow GHCR's, and copying an older release again cannot move them back. An image with no tag for the release is skipped with a warning, and the run fails only when no image has one. `scripts/ci/mirror_release_to_dockerhub.test.sh` covers both offline.
+
+Copies run one at a time. The script reads GHCR's tags and then writes them to Docker Hub, so a copy of an older release that overlapped a newer one could put `latest` back. Every run that copies therefore waits in one shared concurrency group, for every release and for both ways of starting it, and reads the tags only once it is its turn. Waiting copies are kept, not cancelled, and their order doesn't matter. Dry runs copy nothing and don't wait.
+
+Docker Publish calls it from its `docker-hub` job after the image jobs finish, including when one matrix leg failed, and only for a stable release tag; prerelease images stay on GHCR. A release started by a tag push calls it once more, from Release Stable after its `docker` job: Docker Publish is then a separate run, and its copy can finish before the default and Debian images exist. To copy a release again, for example after a Docker Hub outage, dispatch it with the release tag: it prints the plan unless `push` is set.
+
+The token lives in the `docker-hub` environment as `DOCKERHUB_TOKEN`. GitHub resolves an environment secret in a reusable workflow only when each caller passes it on by name, so `release-stable-manual.yml` passes that one secret to both of its callers of the mirror: Docker Publish, which passes it on, and its own `docker-hub` job. Without the token, a copy is skipped with a warning annotation and the run stays green.
 
 ### Discord Release (`discord-release.yml`)
 
@@ -258,6 +281,56 @@ If the AUR RPC is unreachable the check warns and passes rather than failing. An
 Docs are built and published as part of the release pipeline rather than on every `master` push. Translation is a local-only workflow for dedicated translation-cache PRs, new locales, and release translation passes. Routine English docs PRs may defer broad generated `.po` churn. See [Docs & Translations](./docs-and-translations.md) for contributor guidance and the [Release Runbook](./release-runbook.md#refresh-and-pin-translations) for the release procedure.
 
 ## Manual and Advisory Workflows
+
+### Core benchmarks (`benchmark.yml`)
+
+Use **Actions → Core benchmarks → Run workflow** on `master`. Select one suite
+and two different, full lowercase commit IDs. Use an upstream branch tip or an
+ancestor of master. The baseline can also be an ancestor of the candidate.
+Review both commits, their build scripts and the pinned
+[zeroclaw-ab harness](https://github.com/zeroclaw-labs/zeroclaw-ab) before approval.
+Only use trusted revisions. This job runs their code.
+
+For example, to reproduce the [V4 switch review](https://github.com/zeroclaw-labs/zeroclaw/issues/13258)
+while the candidate is an upstream tip, run the following command.
+
+```sh
+gh workflow run benchmark.yml --repo zeroclaw-labs/zeroclaw --ref master \
+  -f suite=models -f runner=macos-15 \
+  -f baseline=e4cf0da262d5958b495ad84c0f73bf25a66f04cc \
+  -f candidate=07219f4f2c36216027ea3fabe0f13812b9fa971b
+```
+
+Use `macos-15` for all six suites. The `resources`, `listeners` and `endurance`
+probes require Darwin process counters. The `models`, `size` and `permissions`
+suites also accept `ubuntu-24.04`. Both model builds must read the V4 fixture.
+Listener and model candidates must support the requested live operation.
+For permissions, both commits must expose `NativeToolPolicy`. The harness
+builds its policy probe against each config crate without applying prototype
+patches. A failed correctness assertion stops publication.
+
+The protected `core-benchmarks` environment is the operator list. Configure
+individual human reviewers from the [Core membership decisions](../foundations/fnd-003-governance.md#53-recording-team-membership).
+Maintain at least two operators and remove access when someone leaves Core.
+Use a single custom deployment branch rule for `master`, prevent self-review
+and disallow administrator bypass. Leave the environment free of secrets.
+The requester must be a listed reviewer. A different listed reviewer must
+approve the run. Write access alone is insufficient. Submit a fresh request
+instead of re-running jobs. Missing policy, changed inputs or unverified
+approval stop the run before either source tree is built.
+
+The job builds the revisions in separate temporary checkouts with locked
+dependencies, using a single hosted machine. Compare paired measurements
+within each run. Treat different runner types and different runs separately.
+Read the job summary and download `benchmark-RUN_ID-1` before retention expires.
+The measurement job has read-only repository access. To preserve a public
+result, import it in a trusted zeroclaw-ab checkout with `python3 -B ci/archive.py RUN_ID`,
+regenerate the dashboard and review the five evidence files in a results PR.
+The dashboard updates when that PR lands on the benchmark repository's main
+branch. Never use a local session directory as the upload path.
+
+Run `python3 -IB scripts/github/benchmark_test.py` and
+`actionlint .github/workflows/benchmark.yml` after changing this workflow.
 
 ### Docker dist rehearsal (`docker-dist-rehearsal.yml`)
 
@@ -338,7 +411,7 @@ and `release_tools_only: false` for a finite, nonpublishing qualification.
 Empty, unknown, malformed, broad-distribution, or tools-only combinations are
 refused. Four GNU build rows run on Ubuntu22: x86_64, aarch64, armv7, and arm.
 They call the same local `build-release-payloads` action as Stable, with its
-existing linker and ARMv6 bindings, Rust1.98, locked release profile, explicit
+existing linker and ARMv6 bindings, Rust 1.100.1, locked release profile, explicit
 canonical features, ordinary Cargo jobs, three payloads per row, 90-minute
 ceiling, and inclusive 83,886,080-byte main-binary cap. Only the qualifier
 enables the action's features output; its manifest consumes that single
@@ -476,10 +549,11 @@ authoritative automation.
 | `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`, `REDDIT_REFRESH_TOKEN` | `reddit-release.yml`, only for opt-in link submissions |
 | `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_TOKEN_SECRET`, `TWITTER_CONSUMER_API_KEY`, `TWITTER_CONSUMER_API_SECRET_KEY` | `tweet-release.yml` |
 | `SCOOP_BUCKET_TOKEN` | `pub-scoop.yml`, `release-stable-manual.yml`, `scoop-bucket-canary.yml`; fine-grained PAT limited to `zeroclaw-labs/scoop-zeroclaw` with Contents read/write |
+| `DOCKERHUB_TOKEN` | Environment secret of `docker-hub`, used by `docker-hub-mirror.yml` and passed on by name from `release-stable-manual.yml` and `docker-publish.yml`; a Docker Hub access token for the `zeroclawlabs` account with Read & Write access |
 | `WEBSITE_REPO_PAT` | `release-stable-manual.yml` (triggers the website repo redeploy) |
 | `GITHUB_TOKEN` (automatic) | All workflows that push commits, open PRs, or push images to GHCR |
 
-Docker images push to GHCR using the automatic `GITHUB_TOKEN`; there is no separate registry token. Store `CARGO_REGISTRY_TOKEN` as a repository secret and map only that named secret into the reusable publisher. The called workflow references it only in the irreversible publish step, whose job requires approval through the `crates-io` environment; the tokenless preflight neither references nor exports it. The preflight packages the same immutable release commit before an approver can start the publish job.
+Docker images push to GHCR using the automatic `GITHUB_TOKEN`; only the Docker Hub copy uses a separate registry token. Store `CARGO_REGISTRY_TOKEN` as a repository secret and map only that named secret into the reusable publisher. The called workflow references it only in the irreversible publish step, whose job requires approval through the `crates-io` environment; the tokenless preflight neither references nor exports it. The preflight packages the same immutable release commit before an approver can start the publish job.
 
 Release Stable calls the publisher twice through its `stage` input. The `crates-preflight` job runs `stage: preflight` beside the binary builds, with no secret. A dispatched release has no tag yet, so it verifies the run's commit directly. The GitHub Release `publish` job needs it, so a crates failure stops the release before anything is public. After the GitHub Release, the `crates` job runs `stage: publish` with the token. That stage requires the new tag to resolve to the same commit, skips re-verification, and uploads the dashboard bundle whose digest the preflight stage recorded. A manual dispatch of `pub-crates.yml` still runs both halves in one call.
 
@@ -584,17 +658,18 @@ All third-party refs are pinned to a full commit SHA with a trailing version com
 | `dtolnay/rust-toolchain` (`stable`) | `validate-translations-pin.yml` | Build the release example checker only for a changed translation pin |
 | `actions/cache` (`v4.2.3`, `v5.0.5`) | `docker-image-pr.yml`, `tweet-release.yml` | Generic dependency and Trivy database caching |
 | `actions/setup-node` (`v7.0.0`) | `ci-sbom.yml`, `ci.yml`, `cross-platform-build-manual.yml`, `daily-npm-audit.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml` | Node toolchain for npm SBOM generation, web tests/audit, and web/desktop builds |
-| `actions/upload-artifact` (`v7.0.1`) | `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml`, `trivy-scheduled.yml` | Upload build artifacts and Trivy SARIF handoff artifacts |
+| `actions/setup-python` (`v7.1.0`) | `benchmark.yml` | Install Python 3.12 for the benchmark CLI |
+| `actions/upload-artifact` (`v7.0.1`) | `benchmark.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml`, `trivy-scheduled.yml` | Upload benchmark evidence, build artifacts and Trivy SARIF handoff artifacts |
 | `actions/download-artifact` (`v8.0.1`) | `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml` | Download build artifacts and Trivy SARIF handoff artifacts |
 | `actions/attest` (`v4.2.2`) | `release-stable-manual.yml` | Generate GitHub-hosted Build Level 2 provenance for release assets |
 | `actions/labeler` (`v6.1.0`) | `pr-path-labeler.yml` | Apply path/scope labels from `.github/labeler.yml` |
-| `dtolnay/rust-toolchain` (`stable`, `v1`) | `ci.yml`, `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `daily-audit.yml`, `desktop-check.yml`, `docs-deploy.yml`, `codeql.yml` | Install Rust toolchain |
+| `dtolnay/rust-toolchain` (`stable`, `v1`) | `benchmark.yml`, `ci.yml`, `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `daily-audit.yml`, `desktop-check.yml`, `docs-deploy.yml`, `codeql.yml` | Install Rust toolchain |
 | `Swatinem/rust-cache` (`v2.9.2`) | `ci.yml` (GitHub-hosted composite path and direct Blacksmith Windows recovery), `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `desktop-check.yml`, `docs-deploy.yml` | Cargo build/dependency caching on GitHub-hosted runners and Blacksmith Windows recovery |
 | `useblacksmith/rust-cache` (`v3.0.1`) | `ci.yml` (Blacksmith path of `./.github/actions/rust-cache`) | Cargo build/dependency caching on Blacksmith sticky disk; selected by the `use-blacksmith: 'true'` input each Blacksmith compile job passes to the composite (a checked-in constant) |
 | `docker/setup-buildx-action` (`v3.11.1`, `v4.0.0`, `v4.3.0`) | `release-stable-manual.yml`, `docker-publish.yml`, `docker-dist-rehearsal.yml` | Docker Buildx setup |
-| `docker/login-action` (`v3.4.0`, `v4.1.0`) | `release-stable-manual.yml`, `docker-publish.yml`, `trivy-scheduled.yml` | GHCR authentication |
+| `docker/login-action` (`v3.4.0`, `v4.1.0`) | `release-stable-manual.yml`, `docker-publish.yml`, `docker-hub-mirror.yml`, `trivy-scheduled.yml` | GHCR and Docker Hub authentication |
 | `docker/build-push-action` (`v6.18.0`, `v7.1.0`) | `release-stable-manual.yml`, `docker-publish.yml` | Multi-platform image build and push |
-| `sigstore/cosign-installer` (`v3.8.1`) | `release-stable-manual.yml`, `docker-publish.yml` | Install cosign for keyless GHCR container-image signing |
+| `sigstore/cosign-installer` (`v3.8.1`) | `release-stable-manual.yml`, `docker-publish.yml`, `docker-hub-mirror.yml` | Install cosign for keyless GHCR container-image signing, and for copying signed images to Docker Hub |
 | `anchore/sbom-action` (`v0.24.0`) | `release-stable-manual.yml` | Generate SPDX + CycloneDX SBOMs for each release |
 | `aquasecurity/trivy-action` (`v0.36.0`) | `docker-image-pr.yml`, `docker-publish.yml`, `trivy-scheduled.yml` | Report-only container vulnerability scanning |
 | `github/codeql-action/upload-sarif` (`v3.36.2`) | `docker-publish.yml`, `trivy-scheduled.yml`, `ci-code-analysis.yml` | Upload Trivy and Semgrep SARIF reports to the Security tab |

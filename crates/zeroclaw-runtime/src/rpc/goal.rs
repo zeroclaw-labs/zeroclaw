@@ -685,6 +685,7 @@ impl GoalSessionDriver for ZeroCodeGoalSessionDriver {
             session_generation: self.session_generation,
             history_has_trim_breadcrumb: false,
             pending_parent_occurrence: None,
+            refused_parent_checkpoint: None,
             recipient: Arc::clone(&self.recipient),
             context: Arc::clone(&self.context),
             session_key: self.session_key.clone(),
@@ -706,6 +707,7 @@ struct ZeroCodeGoalExecutionLease {
     history_has_trim_breadcrumb: bool,
     // The controller appends the successful parent result once on this lease.
     pending_parent_occurrence: Option<String>,
+    refused_parent_checkpoint: Option<(GoalExecutionScope, Vec<ChatMessage>)>,
     recipient: Arc<GoalRecipient>,
     context: Arc<RpcContext>,
     session_key: GoalSessionKey,
@@ -890,6 +892,60 @@ fn run_session_write<T>(write: impl FnOnce() -> T) -> T {
 
 #[async_trait]
 impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
+    async fn checkpoint_refused_parent_turn(&mut self, scope: &GoalExecutionScope) -> Result<()> {
+        use zeroclaw_goal::control::check_refused_parent_tool_pairs;
+        let (owner, mut rows) = self
+            .refused_parent_checkpoint
+            .take()
+            .context("missing ZeroCode Goal refused parent checkpoint")?;
+        ensure!(
+            owner.task_id() == scope.task_id()
+                && owner.execution_epoch() == scope.execution_epoch()
+                && owner.session_id() == scope.session_id()
+                && scope.session_id() == self.session_key.durable_id(),
+            "ZeroCode refused turn belongs to a different execution"
+        );
+        rows.retain(|row| {
+            row.role != "system"
+                && !(row.role == "user"
+                    && crate::agent::history_trim::is_max_iteration_summary_prompt(&row.content))
+        });
+        ensure!(
+            check_refused_parent_tool_pairs(&rows)? > 0,
+            "missing paired ZeroCode tool history"
+        );
+        let rows = crate::agent::prompt::redact_session_prompt_tool_exchanges_for_export(&rows);
+        check_refused_parent_tool_pairs(&rows)?;
+        let mut agent = self.admit_agent_effect().await?;
+        let key = format!("rpc_{}", self.raw_session_id()?);
+        let backend = self
+            .context
+            .session_backend
+            .as_ref()
+            .context("ZeroCode session persistence is disabled")?;
+        run_session_write(|| -> Result<()> {
+            if backend.append_exchange_is_atomic() {
+                backend.append_exchange(&key, &rows)?;
+            } else {
+                let mut expected = backend.try_load(&key)?;
+                expected.extend_from_slice(&rows);
+                let write = backend.append_exchange(&key, &rows);
+                let actual = backend.try_load(&key)?;
+                if actual.len() != expected.len()
+                    || actual
+                        .iter()
+                        .zip(&expected)
+                        .any(|(a, b)| a.role != b.role || a.content != b.content)
+                {
+                    write?;
+                    bail!("ZeroCode refused parent checkpoint readback mismatch");
+                }
+            }
+            Ok(())
+        })?;
+        agent.seed_history(&rows);
+        Ok(())
+    }
     fn session_key(&self) -> &GoalSessionKey {
         &self.session_key
     }
@@ -940,6 +996,8 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
     ) -> Result<GoalParentTurnResult> {
         self.recipient.clear_unsaved_candidate();
         self.pending_parent_occurrence = None;
+        self.refused_parent_checkpoint = None;
+        let mut checkpoint_rows = Vec::new();
         let occurrence = self.recipient.allocate_reply_occurrence();
         let cost_context = self.cost_context();
         let result = TOOL_LOOP_COST_TRACKING_CONTEXT
@@ -984,11 +1042,12 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                     let session_id = self.raw_session_id()?.to_owned();
                     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
                     let recall_query = self.recall_query.clone();
-                    let run = prepared.run_with_presentation(
+                    let run = prepared.run_with_checkpoint(
                         source,
                         &recall_query,
                         event_tx,
                         Some(occurrence),
+                        Some(&mut checkpoint_rows),
                     );
                     tokio::pin!(run);
 
@@ -1072,6 +1131,16 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                 Ok(parent)
             }
             Err(error) => {
+                if zeroclaw_api::turn_stop::turn_stop(&error).is_some_and(|stop| {
+                    stop.code == zeroclaw_api::turn_stop::TurnStopCode::BudgetExhausted
+                }) && !error.is::<crate::agent::turn::GoalToolPhaseIntegrityError>()
+                    && !error
+                        .chain()
+                        .any(|cause| cause.is::<crate::agent::turn::GoalToolPhaseIntegrityError>())
+                {
+                    self.refused_parent_checkpoint =
+                        Some((operation.execution().clone(), checkpoint_rows));
+                }
                 let _ = self.publish_parent_turn_failure(&error).await;
                 Err(error)
             }

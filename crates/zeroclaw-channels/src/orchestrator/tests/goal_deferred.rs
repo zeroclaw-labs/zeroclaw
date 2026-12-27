@@ -1359,57 +1359,22 @@ async fn assert_matrix_fenced_parent_failure_delivery(
             .filter(|(_, row)| row.content == failure)
             .collect();
         assert_eq!(notices.len(), 1, "{diagnostic}");
-        let parked: Vec<_> = replies
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| {
-                row.content
-                    .contains("Goal failure lost its execution fence")
-            })
-            .collect();
-        assert_eq!(parked.len(), 1, "{diagnostic}");
         assert!(
-            parked[0].1.content.starts_with("⚠️ Error: "),
-            "{diagnostic}"
-        );
-        if unsettled {
-            assert_eq!(
-                parked[0].1.content,
-                format!(
-                    concat!(
-                        "⚠️ Error: Goal failure lost its execution fence: ",
-                        "Goal accounting is incomplete: an earlier Goal model call has not settled; ",
-                        "no further Goal model call will be admitted: Goal parent operation failed: {}"
-                    ),
-                    unsettled_diagnostic
-                ),
-                "the handed aggregate has its own exact warning role; {diagnostic}"
-            );
-            assert_eq!(
-                parked[0].1.content.matches(unsettled_diagnostic).count(),
-                1,
-                "aggregate retains the complete original diagnostic once, not its hint; {diagnostic}"
-            );
-        } else {
-            assert!(
-                parked[0]
-                    .1
-                    .content
-                    .contains(&original_row.content["⚠️ Error: ".len()..]),
-                "aggregate must retain the complete original diagnostic; {diagnostic}"
-            );
-        }
-        assert_eq!(
-            parked[0]
-                .1
+            replies.iter().all(|row| !row
                 .content
-                .matches("Goal failure lost its execution fence")
-                .count(),
+                .contains("Goal failure lost its execution fence")),
+            "the authorized accounting transition must not emit a lost-fence error; {diagnostic}"
+        );
+        assert_eq!(
+            replies
+                .iter()
+                .map(|row| row.content.matches(original_cause).count())
+                .sum::<usize>(),
             1,
-            "{diagnostic}"
+            "the original error must not be repeated in a second diagnostic; {diagnostic}"
         );
         assert!(
-            original < parked[0].0 && parked[0].0 < notices[0].0 && notices[0].0 < terminal,
+            original < notices[0].0 && notices[0].0 < terminal,
             "{diagnostic}"
         );
     }
@@ -1418,7 +1383,7 @@ async fn assert_matrix_fenced_parent_failure_delivery(
             .iter()
             .filter(|row| row.content.starts_with("⚠️ Error: "))
             .count(),
-        if complete_empty || unsettled { 1 } else { 2 },
+        usize::from(!unsettled),
         "warning roles are distinct from the ordinary backend hint; {diagnostic}"
     );
     if unsettled {
@@ -1433,7 +1398,7 @@ async fn assert_matrix_fenced_parent_failure_delivery(
     }
     assert_eq!(
         replies.len(),
-        if complete_empty { 4 } else { 6 },
+        if complete_empty { 4 } else { 5 },
         "fixed lifecycle and native-error reply count; {diagnostic}"
     );
     assert!(
@@ -1560,6 +1525,11 @@ impl ModelProvider for GoalOrdinaryLaneFailureProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+        if let Some(response) =
+            answer_reply_intent_precheck_chat(self, &request, model, temperature).await
+        {
+            return response;
+        }
         let user = request
             .messages
             .iter()
@@ -2227,7 +2197,7 @@ async fn assert_matrix_failure_delivery_behind_ordinary_lane(case: MatrixFailure
             .iter()
             .filter(|row| row.content.starts_with("⚠️ Error: "))
             .count(),
-        if reset_session { 1 } else { 2 },
+        1 + usize::from(worker_tail && !reset_session),
         "one original and only the owed transition aggregate; {diagnostic}"
     );
     if reset_session {
@@ -2270,34 +2240,30 @@ async fn assert_matrix_failure_delivery_behind_ordinary_lane(case: MatrixFailure
         .unwrap_or_else(|| {
             panic!("failure notice must survive the closed admission checkpoint; {diagnostic}")
         });
-    let transition_cause = if worker_tail {
-        "scripted Goal finish failure"
-    } else {
-        "Goal failure lost its execution fence"
-    };
-    let parked: Vec<_> = replies
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| row.content.contains(transition_cause))
-        .collect();
-    assert_eq!(parked.len(), 1, "one parked native aggregate; {diagnostic}");
-    let (parked_index, parked_row) = parked[0];
-    assert!(parked_row.content.starts_with("⚠️ Error: "), "{diagnostic}");
-    assert_eq!(
-        parked_row.content.matches(transition_cause).count(),
-        1,
-        "{diagnostic}"
-    );
-    assert_eq!(
-        parked_row.content.matches(original_cause).count(),
-        1,
-        "{diagnostic}"
-    );
-    assert!(
-        original < ordinary && ordinary < parked_index && parked_index < notice,
-        "{diagnostic}"
-    );
+    assert!(original < ordinary && ordinary < notice, "{diagnostic}");
     if worker_tail {
+        let transition_cause = "scripted Goal finish failure";
+        let parked: Vec<_> = replies
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.content.contains(transition_cause))
+            .collect();
+        assert_eq!(parked.len(), 1, "one parked native aggregate; {diagnostic}");
+        let (parked_index, parked_row) = parked[0];
+        assert!(
+            ordinary < parked_index && parked_index < notice,
+            "{diagnostic}"
+        );
+        assert_eq!(
+            parked_row.content.matches(transition_cause).count(),
+            1,
+            "{diagnostic}"
+        );
+        assert_eq!(
+            parked_row.content.matches(original_cause).count(),
+            1,
+            "{diagnostic}"
+        );
         assert!(
             parked_row
                 .content
@@ -2312,19 +2278,21 @@ async fn assert_matrix_failure_delivery_behind_ordinary_lane(case: MatrixFailure
             1,
             "storage aggregate must retain parent and semantic causes; {diagnostic}"
         );
-    } else if ack_failure {
+    } else {
         assert!(delivery_waited_for_ordinary);
         assert!(
-            parked_row
+            replies.iter().all(|row| !row
                 .content
-                .contains(&original_row.content["⚠️ Error: ".len()..]),
-            "lost-fence aggregate must retain the complete original diagnostic; {diagnostic}"
+                .contains("Goal failure lost its execution fence")),
+            "the authorized transition must not emit a false lost-fence error; {diagnostic}"
         );
+    }
+    if ack_failure {
         assert!(!replies.iter().any(|row| {
             row.content
                 .starts_with(&channel_runtime_cli_string("goal-mode-terminal"))
         }));
-    } else {
+    } else if !worker_tail {
         assert!(
             delivery_waited_for_ordinary,
             "failure delivery must wait for the ordinary lane"
@@ -2341,12 +2309,6 @@ async fn assert_matrix_failure_delivery_behind_ordinary_lane(case: MatrixFailure
             .position(|row| row.content == channel_runtime_cli_string("goal-mode-pause-pending"))
             .unwrap();
         assert!(ack < original && original < ordinary && ordinary < notice && notice < late);
-        assert!(
-            parked_row
-                .content
-                .contains(&original_row.content["⚠️ Error: ".len()..]),
-            "lost-fence aggregate must retain the complete original diagnostic; {diagnostic}"
-        );
     }
     assert_eq!(
         replies.iter().filter(|row| row.content == failure).count(),
@@ -4580,6 +4542,64 @@ impl Channel for HeldMatrixResetChannel {
     }
 }
 
+#[tokio::test]
+async fn matrix_session_routing_ignores_self_messages_and_cancelled_lease_waiters() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(SqliteSessionBackend::new(directory.path()).unwrap());
+    let channel = Arc::new(SendMessageRecordingChannel::matrix());
+    let mut context = matrix_control_test_ctx();
+    let inner = Arc::make_mut(&mut context);
+    inner.session_store = Some(store.clone());
+    Arc::make_mut(&mut inner.channels_by_name).insert(
+        "matrix".into(),
+        Arc::new(HeldMatrixResetChannel {
+            inner: channel.clone(),
+            reset_count: AtomicUsize::new(0),
+            barriers: std::array::from_fn(|_| MatrixResetSendBarrier::default()),
+        }),
+    );
+
+    let mut echo = matrix_msg("@fixture-bot:example.test");
+    echo.passive_context = true;
+    let echo_key = runtime_conversation_history_key(&context, &echo);
+    process_channel_message(context.clone(), echo, CancellationToken::new()).await;
+    assert!(store.get_session_metadata(&echo_key).is_none());
+
+    let message = matrix_msg("@fixture:example.test");
+    let key = runtime_conversation_history_key(&context, &message);
+    store
+        .set_session_context(
+            &key,
+            zeroclaw_infra::session_backend::SessionContext {
+                channel_id: Some("matrix.default"),
+                room_id: Some("previous-room"),
+                sender_id: Some("previous-sender"),
+            },
+        )
+        .unwrap();
+    let _held = foreground::foreground_lock(&context.persist_locks, &key)
+        .lock_owned()
+        .await;
+    let cancellation = CancellationToken::new();
+    let turn = process_channel_message(context, message, cancellation.clone());
+    tokio::pin!(turn);
+    // Poll through ingress before cancelling; a pre-cancelled turn would return at entry.
+    tokio::select! {
+        biased;
+        () = &mut turn => panic!("the ordinary turn bypassed the foreground lease"),
+        () = std::future::ready(()) => cancellation.cancel(),
+    }
+    tokio::time::timeout(Duration::from_secs(2), turn)
+        .await
+        .expect("cancellation must release the waiter without releasing the lease");
+    let metadata = store.get_session_metadata(&key).unwrap();
+    assert_eq!(metadata.channel_id.as_deref(), Some("matrix.default"));
+    assert_eq!(metadata.room_id.as_deref(), Some("previous-room"));
+    assert_eq!(metadata.sender_id.as_deref(), Some("previous-sender"));
+    assert_eq!(metadata.message_count, 0);
+    assert!(channel.sent_messages.lock().await.is_empty());
+}
+
 async fn assert_matrix_goal_reset_ingress(case: MatrixGoalResetCase) {
     use zeroclaw_runtime::control_plane::{ControlPlaneHandle, TaskStatus};
     use zeroclaw_runtime::cost::CostTracker;
@@ -5869,10 +5889,11 @@ struct MatrixAuditFailureGate {
 
 struct MatrixAuditFailureRegistry {
     registry: Arc<dyn zeroclaw_goal::GoalTaskRegistry>,
-    gate: Arc<MatrixAuditFailureGate>,
+    gate: Option<Arc<MatrixAuditFailureGate>>,
+    fail_once: std::sync::atomic::AtomicBool,
 }
 
-// All methods still reach the concrete store; only one observational read waits.
+// Reject only the first applied write. The retry must reach the concrete store.
 macro_rules! forward_matrix_audit_registry {
     ($($name:ident($($argument:ident: $ty:ty),*) -> $result:ty;)*) => {
         #[async_trait::async_trait]
@@ -5881,15 +5902,27 @@ macro_rules! forward_matrix_audit_registry {
                 self.registry.$name($($argument),*).await
             })*
 
+            async fn settle_control_intent(
+                &self, intent_id: &str, settlement: zeroclaw_goal::task::GoalControlIntentSettlement,
+            ) -> anyhow::Result<zeroclaw_goal::GoalTransitionResult> {
+                if settlement == zeroclaw_goal::task::GoalControlIntentSettlement::Applied
+                    && self.fail_once.swap(false, Ordering::AcqRel)
+                {
+                    anyhow::bail!("private fixture audit detail");
+                }
+                self.registry.settle_control_intent(intent_id, settlement).await
+            }
+
             async fn current_goal_for_session(
                 &self, session_id: &str,
             ) -> anyhow::Result<Option<zeroclaw_api::task::TaskRecord>> {
                 let task = self.registry.current_goal_for_session(session_id).await?;
-                if task.as_ref().is_some_and(|task| task.status == zeroclaw_api::task::TaskStatus::Failed)
-                    && !self.gate.claimed.swap(true, Ordering::AcqRel)
+                if let Some(gate) = &self.gate
+                    && task.as_ref().is_some_and(|task| task.status == zeroclaw_api::task::TaskStatus::Failed)
+                    && !gate.claimed.swap(true, Ordering::AcqRel)
                 {
-                    self.gate.reached.notify_one();
-                    self.gate.release.notified().await;
+                    gate.reached.notify_one();
+                    gate.release.notified().await;
                 }
                 Ok(task)
             }
@@ -5900,7 +5933,6 @@ macro_rules! forward_matrix_audit_registry {
 forward_matrix_audit_registry! {
     record_control_intent(intent: &zeroclaw_goal::task::GoalControlIntent) -> anyhow::Result<()>;
     claim_control_intent(intent_id: &str, owner_boot_id: &str) -> anyhow::Result<zeroclaw_goal::GoalTransitionResult>;
-    settle_control_intent(intent_id: &str, settlement: zeroclaw_goal::task::GoalControlIntentSettlement) -> anyhow::Result<zeroclaw_goal::GoalTransitionResult>;
     latest_active_goal_for_agent(agent: &str) -> anyhow::Result<Option<zeroclaw_api::task::TaskRecord>>;
     latest_active_goal_for_context(agent: &str, route: Option<&str>, principal: Option<&str>) -> anyhow::Result<Option<zeroclaw_api::task::TaskRecord>>;
     latest_active_goal_id_for_context(agent: &str, route: Option<&str>, principal: Option<&str>) -> anyhow::Result<Option<String>>;
@@ -5992,10 +6024,11 @@ async fn assert_matrix_goal_deferred_ingress(
     let audit_gate = matches!(ending, GoalIngressEnding::AuditFailureCompetingStart)
         .then(|| Arc::new(MatrixAuditFailureGate::default()));
     let execution_registry: Arc<dyn zeroclaw_goal::GoalTaskRegistry> =
-        if let Some(gate) = audit_gate.as_ref() {
+        if audit_gate.is_some() || matches!(ending, GoalIngressEnding::AuditFailure) {
             Arc::new(MatrixAuditFailureRegistry {
                 registry: registry.clone(),
-                gate: gate.clone(),
+                gate: audit_gate.clone(),
+                fail_once: true.into(),
             })
         } else {
             registry.clone()
@@ -6266,15 +6299,7 @@ async fn assert_matrix_goal_deferred_ingress(
             ending,
             GoalIngressEnding::AuditFailure | GoalIngressEnding::AuditFailureCompetingStart
         ) {
-            // Fail settlement after the real deferred transition, not admission.
-            audit
-                .execute_batch(
-                    "CREATE TRIGGER fixture_refuse_goal_audit
-                     BEFORE UPDATE OF state ON goal_control_intents
-                     WHEN NEW.state = 'applied'
-                     BEGIN SELECT RAISE(ABORT, 'private fixture audit detail'); END;",
-                )
-                .unwrap();
+            // The registry injects the failure after the real deferred transition.
             return;
         }
         if matches!(ending, GoalIngressEnding::SettingsFailure) {
@@ -6744,9 +6769,6 @@ async fn assert_matrix_goal_deferred_ingress(
                         .as_deref(),
                     Some("executor_start_failed")
                 );
-                audit
-                    .execute_batch("DROP TRIGGER fixture_refuse_goal_audit")
-                    .unwrap();
                 message.content = "/goal start --unlimited competing fixture objective".into();
                 sender.send(message.clone()).await.unwrap();
                 let queued = channel_runtime_cli_string("goal-mode-queued-start");
@@ -6916,15 +6938,22 @@ async fn assert_matrix_goal_deferred_ingress(
                 .as_deref(),
             Some("executor_start_failed")
         );
-        assert_eq!(intent_state(), "abandoned");
-        let reason: String = audit
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while unsettled_intents() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the exact audit retry must settle the claimed intent");
+        assert_eq!(intent_state(), "applied");
+        let reason: Option<String> = audit
             .query_row(
                 "SELECT outcome_reason FROM goal_control_intents WHERE session_id = ?1",
                 [&key],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(reason, "control_dropped");
+        assert_eq!(reason, None);
         let replies = channel.sent_messages.lock().await;
         let queued = channel_runtime_cli_string("goal-mode-queued-start");
         let notice = channel_runtime_cli_string("goal-mode-failure-executor-start");
@@ -7162,11 +7191,11 @@ async fn assert_matrix_goal_deferred_ingress(
         )
         .await
         .expect("budget-limited worker must finish without verifier admission");
-        // The producer's committed budget fence must survive the original
-        // worker drain without converting the resumable pause into failure.
+        // The worker must commit the scoped budget pause without turning
+        // it into a failure or admitting the verifier.
         assert_eq!(
             completion.unwrap(),
-            zeroclaw_goal::GoalExecutionOutcome::Fenced
+            zeroclaw_goal::GoalExecutionOutcome::BudgetPaused
         );
         assert_eq!(
             registry
@@ -7287,17 +7316,13 @@ async fn assert_matrix_goal_deferred_ingress(
             );
         }
         if matches!(ending, GoalIngressEnding::DeferredBudget) {
-            let core_error = channel_user_error_message(
-                &anyhow::Error::new(
-                    zeroclaw_goal::accounting::GoalOperationFenced::BUDGET_EXHAUSTED,
-                ),
-                "Goal budget is exhausted",
-            );
+            let detail = "Goal usage has reached its effective budget";
             assert_eq!(
                 replies
                     .iter()
-                    .filter(|reply| reply.content == core_error)
-                    .count(),
+                    .filter(|reply| reply.content.starts_with("⚠️ Error: "))
+                    .map(|reply| reply.content.matches(detail).count())
+                    .sum::<usize>(),
                 1,
                 "the ordinary core error remains visible exactly once"
             );

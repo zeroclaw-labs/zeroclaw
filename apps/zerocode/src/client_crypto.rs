@@ -28,9 +28,13 @@ pub fn enrollment_sas(pairing_code: &str, ca_fingerprint_hex: &str) -> String {
     hasher.update(pairing_code.trim().as_bytes());
     hasher.update([0u8]);
     hasher.update(ca_fingerprint_hex.trim().to_lowercase().as_bytes());
-    let digest = hex::encode(hasher.finalize());
-    let s = digest[..8].to_uppercase();
-    format!("{}-{}", &s[..4], &s[4..8])
+    let digest = hasher.finalize();
+    // The first four digest bytes as two groups of upper-case hex.
+    format!(
+        "{}-{}",
+        hex::encode_upper(&digest[..2]),
+        hex::encode_upper(&digest[2..4])
+    )
 }
 
 pub fn generate_client_csr(subject_hint: &str) -> Result<(String, Zeroizing<String>)> {
@@ -167,9 +171,8 @@ pub(crate) mod test_pki {
         let mut params = rcgen::CertificateParams::new(sans.to_vec()).expect("server params");
         params.is_ca = rcgen::IsCa::NoCa;
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-        let cert = params
-            .signed_by(&key, ca, ca_key)
-            .expect("sign server cert");
+        let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), ca_key).expect("load CA");
+        let cert = params.signed_by(&key, &issuer).expect("sign server cert");
         (cert.pem(), key.serialize_pem())
     }
 
@@ -187,7 +190,8 @@ pub(crate) mod test_pki {
         params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
         csr.params = params;
-        csr.signed_by(ca, ca_key).expect("sign CSR").pem()
+        let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), ca_key).expect("load CA");
+        csr.signed_by(&issuer).expect("sign CSR").pem()
     }
 
     pub(crate) fn tls_acceptor(cert_pem: &str, key_pem: &str) -> tokio_rustls::TlsAcceptor {
@@ -219,6 +223,11 @@ mod tests {
         assert_eq!(a, enrollment_sas("270391", "AA11BB22"));
         assert_ne!(a, enrollment_sas("270391", "cc33dd44"));
         assert_ne!(a, enrollment_sas("999999", "aa11bb22"));
+    }
+
+    #[test]
+    fn sas_is_the_first_four_digest_bytes_as_grouped_upper_hex() {
+        assert_eq!(enrollment_sas("270391", "aa11bb22"), "6791-21FA");
     }
 
     #[test]

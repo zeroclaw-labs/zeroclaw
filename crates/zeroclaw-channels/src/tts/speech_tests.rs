@@ -39,6 +39,7 @@ async fn speech_fixture() -> (Arc<TtsManager>, MockServer, mpsc::UnboundedReceiv
         zeroclaw_config::schema::OpenAITtsProviderConfig {
             base: TtsProviderConfig {
                 api_key: Some("fixture".into()),
+                model: Some("tts-1".into()),
                 uri: Some(format!("{}/speech", server.uri())),
                 ..Default::default()
             },

@@ -288,7 +288,7 @@ pub(super) fn reserve_matrix_goal_stop(
 ) -> Option<MatrixGoalStopGuard> {
     let pending_stops = Arc::clone(&locks_for_key(locks, key).matrix_goal().pending_stops);
     pending_stops
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
             (count < MAX_PENDING_MATRIX_GOAL_STOPS).then_some(count + 1)
         })
         .ok()?;

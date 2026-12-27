@@ -132,6 +132,17 @@ If a PR changes one of those responsibilities for only one channel, reviewers
 should ask whether it belongs in the shared lifecycle or in typed channel
 capability metadata.
 
+The first message of a conversation, including the first one after `/new`,
+renders the system prompt again from the current workspace files (`SOUL.md`,
+`USER.md`, `MEMORY.md` and the others) and skills. Later turns reuse that text,
+so a workspace file edit during a conversation does not invalidate the
+provider's prompt cache. The edit takes effect after the next `/new` or restart.
+The rendered prompts live in a bounded in-memory cache. When a conversation's
+entry was evicted, its next message renders the prompt once from the current
+files and keeps the result, so eviction is also a refresh boundary.
+Skills can refresh earlier: a conversation routed to a different model than the
+startup one reloads them on each turn.
+
 Speculative speech preparation waits when hook handlers are installed. An
 enabled but empty hook runner does not defer preparation. Permanent narration
 flushes and final replies still cross the outbound hook and leak-detection

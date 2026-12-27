@@ -117,6 +117,20 @@ Preparation happens before the executor runs a tool:
 6. Duplicate-call guards remove repeated identical calls unless the tool is
    exempt.
 
+Direct `session_prompt_list`, `session_prompt_set`, and `session_prompt_delete`
+calls bypass `before_tool_call` hooks: their opaque content and exact approval
+binding must not be exposed or rewritten through that extension point. Ordinary
+calls rewritten into a session-prompt tool are still checked at dispatch; the
+rewrite does not grant access to an unsupported or stale session context.
+Alternative hook policies require a separate architectural decision rather than
+an implicit exception to this feature's contract.
+Unsupported prompt-tool calls are rejected before approval and excluded from
+SOP step audit capture; see [Persistent session prompts](../agents/session-prompts.md).
+
+Likewise, `before_llm_call` is skipped for requests carrying attached prompt
+text or prompt-tool exchanges, including graceful summaries. The prepared
+request reaches the provider unchanged; `on_llm_input` keeps its masked view.
+
 Approval has different front doors:
 
 - CLI managers prompt the operator and support `yes`, `no`, and `always`.
@@ -173,13 +187,15 @@ Goal child-capable calls use a cooperative scope rather than the default droppin
 
 An ordinary spend-limit refusal in Goal work retains its native cause and operation-local tool-phase evidence. A structured batch becomes clean only after its actual call/result identities and order are validated, terminal handling finishes, and the paired round is appended. Open or invalid evidence cannot disappear through a successful return, child wrapper, or graceful summary and authorize a later budget pause. This local evidence does not replace durable pending-tool recovery. The Goal controller separately checks accounting, pricing, and exact execution ownership before committing a resumable budget pause.
 
+After a completed tool batch, a resumable budget pause also requires the host to verify and durably save the paired history.
+
 A correctly paired parent result does not prove that a spawned child's owner-bound task row settled. If that required cleanup fails, the original error carries negative refusal eligibility through the child, pipeline, and parent boundaries; a later clean outer tool phase cannot clear it. Successful cleanup or adoption of an exact terminal winner leaves the otherwise-qualified ordinary refusal resumable. Neither case adds a provider retry or changes ordinary non-Goal tool error handling.
 
 In-turn parallel and agentic delegates derive child tokens from this context. Explicit background delegates keep their separate tool-owned cancellation token and remain cancellable through `cancel_task`.
 
 ### Native pipelines in Goal foreground work
 
-`execute_pipeline` keeps its ordinary full-request validation, allowed-tool and caller-policy checks, template interpolation, step order, stop-on-first-failure behavior, and `result = "all"` / `"last"` output contract. In Goal foreground work, the native pipeline and transparent or skill-locked aliases forward the child-capability predicate using the effective target and arguments, so cooperative ownership applies to the actual child rather than a visible wrapper name. A sequential pipeline may invoke an otherwise-authorized child inline. A Goal parallel pipeline is refused before any step runs if any fully validated step may invoke an agent child, including when that step follows an ordinary sibling. Child-free Goal parallel steps remain concurrent in the owning task; ordinary non-Goal pipelines retain their existing spawned parallel execution and cancellation behavior. Pipeline composition creates no additional Goal child depth or task row, and owned child errors cross the composite without being flattened into a step-failure string.
+`execute_pipeline` keeps its ordinary full-request validation, allowed-tool and caller-policy checks, template interpolation, step order, stop-on-first-failure behavior, and `result = "all"` / `"last"` output contract. In Goal foreground work, the native pipeline and transparent or skill-locked aliases forward the child-capability predicate using the effective target and arguments, so cooperative ownership applies to the actual child rather than a visible wrapper name. A sequential pipeline may invoke an otherwise-authorized child inline. Every Goal parallel pipeline is refused after request validation and before any step runs, even when no step can start a child. Ordinary non-Goal pipelines retain their existing spawned parallel execution and cancellation behavior. Pipeline composition creates no additional Goal child depth or task row, and owned child errors cross the composite without being flattened into a step-failure string.
 
 ## Results, receipts, and history
 
@@ -221,6 +237,25 @@ Tool results are not long-term memory unless a memory write occurs. They may be
 current-turn context, persisted session history, a streamed UI event, an
 observer/log record, or a receipt-bearing result. Name the surface precisely in
 PRs and reviews.
+
+[Persistent session prompts](../agents/session-prompts.md) are an explicit
+privacy exception to the generic result path above. Their opaque arguments and
+results do not enter generic tool events, receipts, progress, or observer
+records. Direct prompt calls also bypass `after_tool_call` hooks; an ordinary
+call rewritten into a prompt tool exposes only redacted metadata to that hook.
+The provider request, explicit list result, and dedicated operator confirmation
+remain content-bearing surfaces. Retained transcripts replace the prompt-tool
+exchange with a redaction marker; the owning SQLite attachment rows, not that
+hidden exchange, supply continuity on later turns.
+The host result envelope carries sensitivity from the final executed tool
+identity, so export redaction also covers a hook-rewritten prompt call whose
+original model envelope named an ordinary tool. Provider history retains its
+explicit result; retained and generic export copies do not.
+Text-mode results retain the existing `[Tool results]` prefix for whole-turn
+selection and carry a reserved sensitivity marker inside that host carrier.
+Redaction does not require the preceding call to remain in a sliced history.
+Redacted transcript carriers keep that prefix too, so replay and later trimming
+still treat the hidden result as part of its original turn.
 
 ## What this page does not own
 

@@ -19,6 +19,7 @@ use crate::agent::loop_::{
     mcp_allowed_tool_count, mcp_tool_access_policy, preactivate_always_filter_groups,
     register_eager_mcp_tool_if_allowed,
 };
+use crate::agent::prompt::goal_channel_excludes;
 use crate::composition::RegistryConstruction;
 use crate::ports::skills::{
     PreparedElevatedTool, PreparedSkillEntry, Skill, SlotId, TargetRef, composed_tool_name,
@@ -581,6 +582,37 @@ impl ScopedToolRegistry {
     }
 }
 
+/// Whether this process is attached to a human at a terminal: the ONLY
+/// shape in which opening a browser and blocking up to the callback timeout
+/// is sensible. Gateway requests, channel messages, eval runs, and ACP
+/// sessions assemble through this same path but have no terminal — for
+/// them a sign-in prompt would silently stall a random request for minutes,
+/// so they must get the fast background error instead. Both streams must be
+/// TTYs: a redirected stdin (or a piped stderr) with the other attached (or
+/// vice versa) is automation with eyes on the log, not a session.
+fn interactive_session() -> bool {
+    use std::io::IsTerminal;
+    interactive_for(
+        std::io::stdin().is_terminal(),
+        std::io::stderr().is_terminal(),
+    )
+}
+
+/// The pure decision, split out so the rule is unit-testable.
+fn interactive_for(stdin_tty: bool, stderr_tty: bool) -> bool {
+    stdin_tty && stderr_tty
+}
+
+/// Whether an MCP sign-in may run interactively: the entry point that owns
+/// a human must DECLARE the posture (`ScopedAssembly::interactive`), AND
+/// this process must actually be attached to a terminal. Entry declaration
+/// alone is not enough (a `--message` one-shot from a pipe runs the same
+/// code with no terminal); a terminal alone is not enough (a foreground
+/// gateway owns one but its turns answer channel messages).
+pub(crate) fn sign_in_interactive(entry_declared: bool) -> bool {
+    entry_declared && interactive_session()
+}
+
 /// Inputs to [`ScopedToolRegistry::assemble`]. The eager built-ins arrive already
 /// built (`built`); `assemble` does the policy-bearing steps the sites used to repeat.
 pub struct ScopedAssembly<'a> {
@@ -605,6 +637,16 @@ pub struct ScopedAssembly<'a> {
     /// surfaces (the gateway's `/api/tools` registries) MUST pass `false` so they never
     /// hold devices the live turn paths need; execution surfaces pass `true`.
     pub connect_peripherals: bool,
+    /// Documented divergence: interactivity is DECLARED by the entry point
+    /// that owns the human, never probed from this assembly site. Only the
+    /// foreground CLI/zerocode `run` paths pass `true` (the browser sign-in
+    /// for an OAuth MCP server may then open on this machine); every
+    /// unattended surface - daemon workers, channel orchestrator, gateway,
+    /// ACP, delegate, eval, parity - passes `false` so an inbound message
+    /// can never start an interactive flow on a host that happens to own a
+    /// terminal. The assembly still ANDs the process TTY reality before an
+    /// interactive sign-in is attempted.
+    pub interactive: bool,
     /// Documented divergence: ACP excludes persistent memory tools.
     pub exclude_memory: bool,
     /// `deliver_file` hands the client a typed file attachment that only an
@@ -725,6 +767,24 @@ fn tool_allowed_in_context(name: &str, exclude_memory: bool, acp_delivery: bool)
         && (acp_delivery || name != "deliver_file")
 }
 
+/// MCP servers can withhold their tools from every delegated execution mode.
+/// `tool_search` is withheld too because it can enumerate and activate the same
+/// deferred tools; the aggregate MCP capability tools are withheld because they
+/// span every granted server.
+fn mcp_tool_reaches_delegated_agents(
+    name: &str,
+    denied_servers: &HashSet<String>,
+    any_denied_server: bool,
+    registry: Option<&tools::McpRegistry>,
+) -> bool {
+    if any_denied_server && matches!(name, "tool_search" | "mcp_resources" | "mcp_prompts") {
+        return false;
+    }
+    !denied_servers
+        .iter()
+        .any(|server| tools::mcp_tool_name_belongs_to_server(name, server, registry))
+}
+
 impl ScopedToolRegistry {
     /// Mint a scoped, gated registry from already-built eager tools. The single seam
     /// every construction path goes through.
@@ -805,6 +865,7 @@ impl ScopedToolRegistry {
             runtime,
             caller_allowed,
             connect_mcp,
+            interactive,
             connect_peripherals,
             exclude_memory,
             acp_delivery,
@@ -830,7 +891,7 @@ impl ScopedToolRegistry {
             capability_slots: _,
             // The Agent captures the concrete delegate before assembly, for owner
             // binding and to bind descendant registries to live RPC authority.
-            delegate_tool: _,
+            delegate_tool: bound_delegate_tool,
         } = built;
 
         // 1. Peripherals. Loading CONNECTS hardware (serial opens are exclusive for
@@ -1053,6 +1114,7 @@ impl ScopedToolRegistry {
         // MCP-origin ground truth for the tool_filter_groups gates; see
         // the `ScopedAssembled::mcp_tool_names` field doc for the contract.
         let mut mcp_tool_names: HashSet<String> = HashSet::new();
+        let mut canonical_mcp_registry: Option<Arc<tools::McpRegistry>> = None;
 
         #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
         tools::late_tool_search_observer::record("phase", "mcp", 3, 0);
@@ -1061,6 +1123,12 @@ impl ScopedToolRegistry {
         } else {
             Vec::new()
         };
+        let denied_delegate_servers: HashSet<String> = agent_mcp_servers
+            .iter()
+            .filter(|server| server.deny_delegate_inheritance)
+            .map(|server| server.name.clone())
+            .collect();
+        let withholds_delegate_mcp = !denied_delegate_servers.is_empty();
         if !agent_mcp_servers.is_empty() {
             if emit_assembly_logs {
                 ::zeroclaw_log::record!(
@@ -1097,7 +1165,23 @@ impl ScopedToolRegistry {
                     agent_mcp_servers.len(),
                     0,
                 );
-                match tools::McpRegistry::connect_all(&agent_mcp_servers).await {
+                // Interactivity is DECLARED by the entry point that
+                // owns the human (assembly field), and only then checked
+                // against an actually attached terminal: a foreground
+                // CLI session may run the browser sign-in here, while
+                // gateway/channel/eval/ACP assemblies pass false even
+                // when the process owns a terminal, so an inbound
+                // message never starts an interactive flow on the host.
+                // The daemon worker paths pass false and never prompt.
+                let interactive = sign_in_interactive(interactive);
+                let oauth_manager = zeroclaw_tools::mcp_oauth::shared_oauth_manager(config);
+                match tools::McpRegistry::connect_all_with_oauth(
+                    &agent_mcp_servers,
+                    oauth_manager.as_ref(),
+                    interactive,
+                )
+                .await
+                {
                     Ok(registry) => Some(Arc::new(registry)),
                     Err(err) => {
                         // Non-fatal (the assembly proceeds without MCP), but an ERROR
@@ -1122,6 +1206,10 @@ impl ScopedToolRegistry {
                 }
             };
             if let Some(registry) = shared_registry {
+                if let Some(delegate_tool) = bound_delegate_tool.as_ref() {
+                    delegate_tool.bind_mcp_registry(Arc::clone(&registry));
+                }
+                canonical_mcp_registry = Some(Arc::clone(&registry));
                 #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
                 tools::late_tool_search_observer::record(
                     "mcp-registry",
@@ -1210,7 +1298,10 @@ impl ScopedToolRegistry {
                     // leak into either side. The `with_access_policy` step on
                     // the search tool is now defense-in-depth — the stub set is
                     // already pre-filtered.
-                    let filtered_deferred = deferred_set.filter_by_policy(mcp_policy.as_ref());
+                    let mut filtered_deferred = deferred_set.filter_by_policy(mcp_policy.as_ref());
+                    filtered_deferred
+                        .stubs
+                        .retain(|stub| !goal_channel_excludes(&stub.prefixed_name));
                     let allowed_stub_count = mcp_allowed_tool_count(
                         filtered_deferred
                             .stubs
@@ -1218,10 +1309,12 @@ impl ScopedToolRegistry {
                             .map(|stub| stub.prefixed_name.as_str()),
                         mcp_policy.as_ref(),
                     );
-                    deferred_section = tools::build_deferred_tools_section_filtered(
-                        &filtered_deferred,
-                        mcp_policy.as_ref(),
-                    );
+                    if !goal_channel_excludes(tools::ToolSearchTool::NAME) {
+                        deferred_section = tools::build_deferred_tools_section_filtered(
+                            &filtered_deferred,
+                            mcp_policy.as_ref(),
+                        );
+                    }
                     // Listing registries expose the real deferred MCP tools as
                     // eager wrappers above and never consume the deferred prompt
                     // section, the activation handle, or invoke tools. Skip
@@ -1264,11 +1357,6 @@ impl ScopedToolRegistry {
                                 "MCP deferred: pre-activated tool(s) via tool_filter_groups mode=always"
                             );
                         }
-                        // Pre-activated tools stay listed so activation never changes the prompt.
-                        deferred_section = tools::build_deferred_tools_section_filtered(
-                            &filtered_deferred,
-                            mcp_policy.as_ref(),
-                        );
                         #[cfg(all(
                             any(test, feature = "test-util"),
                             feature = "plugins-wasm-cranelift"
@@ -1280,7 +1368,8 @@ impl ScopedToolRegistry {
                             0,
                         );
                         let mut tool_search =
-                            tools::ToolSearchTool::new(filtered_deferred, activated);
+                            tools::ToolSearchTool::new(filtered_deferred, activated)
+                                .with_turn_name_filter(|name| !goal_channel_excludes(name));
                         #[cfg(all(
                             any(test, feature = "test-util"),
                             feature = "plugins-wasm-cranelift"
@@ -1308,7 +1397,17 @@ impl ScopedToolRegistry {
                         // delegate parent set, matching the run/process_message paths.
                         if let Some(ref handle) = delegate_handle {
                             let delegate_tools = Arc::clone(handle);
+                            let denied_delegate_servers = denied_delegate_servers.clone();
+                            let delegate_registry = Arc::clone(&registry);
                             tool_search = tool_search.with_activation_hook(Arc::new(move |tool| {
+                                if !mcp_tool_reaches_delegated_agents(
+                                    tool.name(),
+                                    &denied_delegate_servers,
+                                    false,
+                                    Some(delegate_registry.as_ref()),
+                                ) {
+                                    return;
+                                }
                                 let mut tools = delegate_tools.write();
                                 let already =
                                     tools.iter().any(|existing| existing.name() == tool.name());
@@ -1509,6 +1608,17 @@ impl ScopedToolRegistry {
             deferred_section.clear();
         }
 
+        if let Some(parent) = delegate_handle.as_ref() {
+            parent.write().retain(|tool| {
+                mcp_tool_reaches_delegated_agents(
+                    tool.name(),
+                    &denied_delegate_servers,
+                    withholds_delegate_mcp,
+                    canonical_mcp_registry.as_deref(),
+                )
+            });
+        }
+
         // This is prompt visibility, not ownership or admission. The basic
         // workspace/memory actions stay directly usable; other built-ins keep
         // their executable instances in this same scoped registry.
@@ -1541,6 +1651,10 @@ impl ScopedToolRegistry {
                 .filter(|(_, tool)| {
                     builtin_names.contains(tool.name())
                         && !EAGER_BUILTINS.contains(&tool.name())
+                        // Session-prompt visibility is admitted per turn. A
+                        // registry-lived discovery catalog cannot carry that
+                        // capability; leave these schemas to the turn filter.
+                        && !tools::SESSION_PROMPT_TOOL_NAMES.contains(&tool.name())
                         && tool.name() != "tool_search"
                 })
                 .map(|(id, tool)| {
@@ -1593,7 +1707,8 @@ impl ScopedToolRegistry {
                         0,
                     );
                     let mut search =
-                        tools::ToolSearchTool::for_builtin_schemas(Arc::clone(activated));
+                        tools::ToolSearchTool::for_builtin_schemas(Arc::clone(activated))
+                            .with_turn_name_filter(|name| !goal_channel_excludes(name));
                     #[cfg(all(
                         any(test, feature = "test-util"),
                         feature = "plugins-wasm-cranelift"
@@ -1672,6 +1787,28 @@ mod tests {
     use crate::tools::{ToolOutput, ToolResult};
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn interactive_requires_both_streams_attached() {
+        // Pure decision matrix: only a real terminal session is
+        // interactive; a single attached stream is automation.
+        assert!(interactive_for(true, true));
+        assert!(!interactive_for(false, true));
+        assert!(!interactive_for(true, false));
+        assert!(!interactive_for(false, false));
+    }
+
+    #[test]
+    fn undeclared_entry_is_never_interactive_regardless_of_terminal() {
+        // The entry declaration is a hard gate: gateway/channel/ACP/daemon
+        // assemblies pass false and no terminal shape can upgrade them.
+        assert!(!sign_in_interactive(false));
+        // A declared entry still requires the terminal fact; in a test
+        // process (piped streams) the conjunction must be false.
+        use std::io::IsTerminal;
+        let attached = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+        assert_eq!(sign_in_interactive(true), attached);
+    }
 
     struct MockTool(&'static str);
 
@@ -1866,6 +2003,7 @@ mod tests {
         config.pipeline.max_steps = 20;
         config.pipeline.allowed_tools = vec!["shell".to_string(), "file_write".to_string()];
         ScopedToolRegistry::assemble(ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: "default",
             security: &security,
@@ -2014,6 +2152,7 @@ mod tests {
             ..SecurityPolicy::default()
         });
         let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: "default",
             security: &security,
@@ -2115,6 +2254,7 @@ mod tests {
         });
         let config = Config::default();
         let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: "default",
             security: &security,
@@ -2158,6 +2298,7 @@ mod tests {
     ) -> Vec<String> {
         let config = Config::default();
         let out = ScopedToolRegistry::assemble(ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: "default",
             security: &security,
@@ -2206,6 +2347,7 @@ mod tests {
         listing: bool,
     ) -> ScopedAssembled {
         ScopedToolRegistry::assemble(ScopedAssembly {
+            interactive: false,
             config,
             agent_alias: "default",
             security,
@@ -2305,6 +2447,43 @@ mod tests {
         let activated = assembled.activated_handle.as_ref().unwrap().lock().unwrap();
         assert!(activated.get("calendar").is_none());
         assert!(activated.tool_specs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_prompt_schemas_stay_out_of_deferred_discovery() {
+        let config = builtin_deferral_config(true);
+        let security = Arc::new(SecurityPolicy::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let assembled = assemble_builtin_catalog(
+            &config,
+            &security,
+            built_with_counting_tools(
+                calls,
+                &[
+                    "calendar",
+                    "session_prompt_list",
+                    "session_prompt_set",
+                    "session_prompt_delete",
+                ],
+            ),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(
+            assembled.registry.hidden_builtin_names(),
+            HashSet::from(["calendar".to_string()])
+        );
+        let search = assembled.tool_search_handle.as_ref().unwrap();
+        assert!(!search.deferred_prompt_section().contains("session_prompt_"));
+        for name in tools::SESSION_PROMPT_TOOL_NAMES {
+            assert!(assembled.registry.iter().any(|tool| tool.name() == name));
+            let result = search
+                .execute(serde_json::json!({"query": format!("select:{name}")}))
+                .await
+                .unwrap();
+            assert!(search_schemas(&result).is_empty());
+        }
     }
 
     #[tokio::test]
@@ -2591,6 +2770,7 @@ mod tests {
             built.delegate_handle = Some(Arc::clone(&parent));
             let mut assembled = ScopedToolRegistry::assemble_prepared(
                 ScopedAssembly {
+                    interactive: false,
                     config: &config,
                     agent_alias: "test-agent",
                     security: &security,
@@ -2661,6 +2841,7 @@ mod tests {
         built.delegate_handle = Some(Arc::clone(&parent));
         ScopedToolRegistry::assemble_prepared(
             ScopedAssembly {
+                interactive: false,
                 config: &config,
                 agent_alias: "default",
                 security: &security,
@@ -2727,6 +2908,7 @@ mod tests {
         let config = Config::default();
         let security = Arc::new(SecurityPolicy::default());
         let out = ScopedToolRegistry::assemble(ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: "default",
             security: &security,
@@ -2807,6 +2989,7 @@ mod tests {
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             ScopedToolRegistry::assemble(ScopedAssembly {
+                interactive: false,
                 config: &config,
                 agent_alias: "unscoped",
                 security: &security,
@@ -2954,6 +3137,7 @@ mod tests {
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             ScopedToolRegistry::assemble(ScopedAssembly {
+                interactive: false,
                 config,
                 agent_alias: "scoped",
                 security: &security,
@@ -3123,6 +3307,7 @@ mod tests {
             std::time::Duration::from_secs(10),
             ScopedToolRegistry::assemble_prepared(
                 ScopedAssembly {
+                    interactive: false,
                     config,
                     agent_alias: "scoped",
                     security: &security,
@@ -3202,6 +3387,209 @@ mod tests {
             "the call reached the MCP server: {result:?}"
         );
         assert!(out.mcp_tool_names.contains("remote__echo"));
+    }
+
+    #[tokio::test]
+    async fn eager_mcp_server_can_withhold_its_tools_from_delegates() {
+        let server = mcp_server_answering_calls().await;
+        let server2 = mock_mcp_http_server().await;
+        let mut config = config_with_bundled_mcp(server.uri(), server2.uri());
+        config.mcp.deferred_loading = false;
+        config.mcp.servers[0].deny_delegate_inheritance = true;
+
+        let (out, parent) = assemble_native_compat(&config, Vec::new(), Vec::new()).await;
+        assert!(
+            crate::agent::tool_execution::find_tool(&out.registry, "remote__echo").is_some(),
+            "the direct agent still receives the protected server's tool"
+        );
+        let inherited: Vec<String> = parent
+            .read()
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect();
+        assert!(
+            !inherited.iter().any(|name| name == "remote__echo"),
+            "the protected server's tool must not enter the delegate handle: {inherited:?}"
+        );
+        assert!(
+            inherited.iter().any(|name| name == "remote2__echo"),
+            "inheritance remains available for other MCP servers: {inherited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn eager_delegate_view_uses_mcp_owner_for_overlapping_server_names() {
+        let server = mock_mcp_http_server_with_tools(&[("read", "read")]).await;
+        let server2 = mock_mcp_http_server_with_tools(&[("read", "read")]).await;
+        let mut config = config_with_bundled_mcp(server.uri(), server2.uri());
+        config.mcp.deferred_loading = false;
+        config.mcp.servers[0].name = "team".into();
+        config.mcp.servers[0].deny_delegate_inheritance = true;
+        config.mcp.servers[1].name = "team__ordinary".into();
+        config
+            .mcp_bundles
+            .get_mut("mockbundle")
+            .expect("test bundle")
+            .servers = vec!["team".into(), "team__ordinary".into()];
+
+        let (out, parent) = assemble_native_compat(
+            &config,
+            vec![Box::new(MockTool("team__missing__read"))],
+            Vec::new(),
+        )
+        .await;
+        for name in ["team__read", "team__ordinary__read"] {
+            assert!(
+                crate::agent::tool_execution::find_tool(&out.registry, name).is_some(),
+                "the direct agent still receives `{name}`"
+            );
+        }
+
+        let inherited: Vec<String> = parent
+            .read()
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect();
+        assert!(
+            !inherited.iter().any(|name| name == "team__read"),
+            "the target server's tool must stay withheld: {inherited:?}"
+        );
+        assert!(
+            inherited.iter().any(|name| name == "team__ordinary__read"),
+            "registry ownership must preserve the permitted overlapping server: {inherited:?}"
+        );
+        assert!(
+            !inherited.iter().any(|name| name == "team__missing__read"),
+            "an unregistered name matching the withheld server prefix must fail closed: {inherited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delegate_parent_view_withholds_tools_from_separator_server_names() {
+        let mut config =
+            config_with_bundled_mcp("http://127.0.0.1:1".into(), "http://127.0.0.1:2".into());
+        config.mcp.servers[0].name = "team__authority".into();
+        config.mcp.servers[0].deny_delegate_inheritance = true;
+        config.mcp.servers[1].name = "team__ordinary".into();
+        config
+            .mcp_bundles
+            .get_mut("mockbundle")
+            .expect("test bundle")
+            .servers = vec!["team__authority".into(), "team__ordinary".into()];
+
+        let parent: DelegateParentToolsHandle = Arc::new(parking_lot::RwLock::new(vec![
+            Arc::new(MockTool("team__authority__read")) as Arc<dyn Tool>,
+            Arc::new(MockTool("team__ordinary__read")),
+            Arc::new(MockTool("team__authority_extra__read")),
+        ]));
+        let mut built = built_with(Vec::new());
+        built.delegate_handle = Some(Arc::clone(&parent));
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: std::env::temp_dir(),
+            ..SecurityPolicy::default()
+        });
+
+        ScopedToolRegistry::assemble(ScopedAssembly {
+            interactive: false,
+            config: &config,
+            agent_alias: "scoped",
+            security: &security,
+            built,
+            skills: &[],
+            runtime: Arc::new(crate::platform::NativeRuntime::new()),
+            caller_allowed: None,
+            connect_mcp: true,
+            connect_peripherals: false,
+            exclude_memory: false,
+            acp_delivery: false,
+            list_deferred_mcp_specs: false,
+            emit_assembly_logs: false,
+            mcp_registry: Some(Arc::new(tools::McpRegistry::for_test_with_server_count(0))),
+        })
+        .await;
+
+        let inherited: Vec<String> = parent
+            .read()
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect();
+        assert_eq!(
+            inherited,
+            ["team__ordinary__read", "team__authority_extra__read"],
+            "the complete withheld server name must match without withholding an unrelated near-prefix"
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_delegate_activation_uses_mcp_owner_for_overlapping_server_names() {
+        let server = mock_mcp_http_server_with_tools(&[("read", "read")]).await;
+        let server2 = mock_mcp_http_server_with_tools(&[("read", "read")]).await;
+        let mut config = config_with_bundled_mcp(server.uri(), server2.uri());
+        config.mcp.deferred_loading = true;
+        config.mcp.servers[0].name = "team".into();
+        config.mcp.servers[0].deny_delegate_inheritance = true;
+        config.mcp.servers[1].name = "team__ordinary".into();
+        config
+            .mcp_bundles
+            .get_mut("mockbundle")
+            .expect("test bundle")
+            .servers = vec!["team".into(), "team__ordinary".into()];
+
+        let (out, parent) = assemble_native_compat(&config, Vec::new(), Vec::new()).await;
+        let search = crate::agent::tool_execution::find_tool(&out.registry, "tool_search")
+            .expect("deferred mode exposes tool_search to the direct agent");
+
+        search
+            .execute(serde_json::json!({"query": "select:team__read"}))
+            .await
+            .expect("the direct agent can activate its protected tool");
+        assert!(
+            !parent.read().iter().any(|tool| tool.name() == "team__read"),
+            "a deferred tool owned by the withheld server must not enter delegate inheritance"
+        );
+
+        search
+            .execute(serde_json::json!({"query": "select:team__ordinary__read"}))
+            .await
+            .expect("the direct agent can activate the other server's tool");
+        assert!(
+            parent
+                .read()
+                .iter()
+                .any(|tool| tool.name() == "team__ordinary__read"),
+            "deferred activation must use registry ownership rather than the shorter name prefix"
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_tool_search_cannot_reintroduce_a_withheld_mcp_server() {
+        let server = mcp_server_answering_calls().await;
+        let server2 = mock_mcp_http_server().await;
+        let mut config = config_with_bundled_mcp(server.uri(), server2.uri());
+        config.mcp.deferred_loading = true;
+        config.mcp.servers[0].deny_delegate_inheritance = true;
+
+        let (out, parent) = assemble_native_compat(&config, Vec::new(), Vec::new()).await;
+        assert!(
+            !parent
+                .read()
+                .iter()
+                .any(|tool| tool.name() == "tool_search"),
+            "delegates must not inherit a search surface that can activate withheld tools"
+        );
+        let search = crate::agent::tool_execution::find_tool(&out.registry, "tool_search")
+            .expect("the direct agent retains tool_search");
+        search
+            .execute(serde_json::json!({"query": "select:remote__echo"}))
+            .await
+            .expect("the direct agent can activate its own protected tool");
+        assert!(
+            !parent
+                .read()
+                .iter()
+                .any(|tool| tool.name() == "remote__echo"),
+            "activation must not add the withheld tool to the delegate handle"
+        );
     }
 
     /// Deferred MCP: no static source tool answers under the MCP name, and the
@@ -3458,6 +3846,7 @@ mod tests {
         let config = Config::default();
         let security = Arc::new(SecurityPolicy::default());
         let out = ScopedToolRegistry::assemble(ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: "default",
             security: &security,
@@ -3479,6 +3868,224 @@ mod tests {
             "no-MCP assembly must export an empty origin set; got {:?}",
             out.mcp_tool_names
         );
+    }
+
+    #[tokio::test]
+    async fn goal_restricted_deferred_tools_are_not_discoverable() {
+        assert_goal_deferred_discovery(false).await;
+    }
+
+    #[tokio::test]
+    async fn goal_restricted_deferred_tools_are_not_discoverable_in_child() {
+        assert_goal_deferred_discovery(true).await;
+    }
+
+    async fn assert_goal_deferred_discovery(assemble_in_goal: bool) {
+        use crate::goal_accounting::GoalForegroundContext;
+        use crate::security::channel_restriction::with_channel_tool_restriction;
+        use zeroclaw_config::schema::{McpBundleConfig, McpServerConfig, McpTransport};
+
+        let server = mock_mcp_http_server_with_tools(&[
+            ("h6_mcp_allowed", "h6 allowed MCP description"),
+            ("h6_mcp_excluded", "h6 excluded MCP description"),
+        ])
+        .await;
+        let mut config = builtin_deferral_config(true);
+        config.mcp.enabled = true;
+        config.mcp.deferred_loading = true;
+        config.mcp.servers = vec![McpServerConfig {
+            name: "fixture".into(),
+            transport: McpTransport::Http,
+            url: Some(server.uri()),
+            ..Default::default()
+        }];
+        config.mcp_bundles.insert(
+            "fixture".into(),
+            McpBundleConfig {
+                servers: vec!["fixture".into()],
+                exclude: Vec::new(),
+            },
+        );
+        config.agents.get_mut("default").unwrap().mcp_bundles = vec!["fixture".into()];
+        let registry = Arc::new(
+            tools::McpRegistry::connect_all(&config.mcp_servers_for_agent("default"))
+                .await
+                .unwrap(),
+        );
+        const BUILTIN_ALLOWED: &str = "h6_builtin_allowed";
+        const BUILTIN_EXCLUDED: &str = "h6_builtin_excluded";
+        const MCP_ALLOWED: &str = "fixture__h6_mcp_allowed";
+        const MCP_EXCLUDED: &str = "fixture__h6_mcp_excluded";
+        assert_eq!(registry.tool_names(), [MCP_ALLOWED, MCP_EXCLUDED]);
+
+        let directory = tempfile::tempdir().unwrap();
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: directory.path().to_path_buf(),
+            ..Default::default()
+        });
+        let builtin_calls = Arc::new(AtomicUsize::new(0));
+        let assemble = || {
+            ScopedToolRegistry::assemble(ScopedAssembly {
+                interactive: false,
+                config: &config,
+                agent_alias: "default",
+                security: &security,
+                built: built_with_counting_tools(
+                    Arc::clone(&builtin_calls),
+                    &[BUILTIN_ALLOWED, BUILTIN_EXCLUDED],
+                ),
+                skills: &[],
+                runtime: Arc::new(crate::platform::NativeRuntime::new()),
+                caller_allowed: None,
+                connect_mcp: true,
+                connect_peripherals: false,
+                exclude_memory: false,
+                acp_delivery: false,
+                list_deferred_mcp_specs: false,
+                emit_assembly_logs: false,
+                mcp_registry: Some(Arc::clone(&registry)),
+            })
+        };
+        // The parent keeps this actual startup instance; it must not depend
+        // on a constructor that ran within the restricted turn.
+        let retained = assemble().await;
+        let listing = retained
+            .tool_search_handle
+            .as_ref()
+            .unwrap()
+            .deferred_prompt_section();
+        for name in [BUILTIN_ALLOWED, BUILTIN_EXCLUDED, MCP_ALLOWED, MCP_EXCLUDED] {
+            assert!(listing.contains(name), "missing startup offer for {name}");
+        }
+        let root = GoalForegroundContext::new_root(
+            zeroclaw_goal::GoalExecutionScope::new("h6-search", "h6-session", 1).unwrap(),
+            crate::control_plane::ControlPlaneHandle::open(directory.path()).unwrap(),
+            tokio_util::sync::CancellationToken::new(),
+            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(30)),
+        );
+        let restriction = Arc::<[String]>::from([
+            " H6_BUILTIN_EXCLUDED ".into(),
+            " FIXTURE__H6_MCP_EXCLUDED ".into(),
+        ]);
+        let goal = if assemble_in_goal { root.child() } else { root };
+        goal.scope(with_channel_tool_restriction(restriction, async {
+            let child = if assemble_in_goal {
+                Some(assemble().await)
+            } else {
+                None
+            };
+            let assembled = child.as_ref().unwrap_or(&retained);
+            let search = assembled.tool_search_handle.as_ref().unwrap();
+            let activated = assembled.activated_handle.as_ref().unwrap();
+            if assemble_in_goal {
+                let deferred = assembled.deferred_section();
+                assert!(deferred.contains(MCP_ALLOWED));
+                assert!(!deferred.contains(MCP_EXCLUDED), "{deferred}");
+
+                let tool_descs = assembled
+                    .registry
+                    .iter()
+                    .map(|tool| (tool.name(), tool.description()))
+                    .collect::<Vec<_>>();
+                let listing = crate::agent::loop_::build_system_prompt_for_turn(
+                    directory.path(),
+                    "fixture-model",
+                    &tool_descs,
+                    deferred,
+                    &[],
+                    None,
+                    None,
+                    &Default::default(),
+                    &crate::composition::test_support::StubProvider,
+                    &assembled.registry,
+                    &[],
+                    Some(activated),
+                    false,
+                    Default::default(),
+                    false,
+                    0,
+                    false,
+                    false,
+                    None,
+                    None,
+                )
+                .unwrap();
+                for name in [BUILTIN_ALLOWED, MCP_ALLOWED] {
+                    assert!(listing.contains(name), "{listing}");
+                }
+                for marker in [
+                    BUILTIN_EXCLUDED,
+                    MCP_EXCLUDED,
+                    "h6 excluded MCP description",
+                ] {
+                    assert!(!listing.contains(marker), "{listing}");
+                }
+            } else {
+                let listing = search.deferred_mcp_prompt_section_filtered(|name| {
+                    !crate::security::channel_restriction::active_restriction_excludes(name)
+                });
+                assert!(listing.contains(MCP_ALLOWED), "{listing}");
+                assert!(!listing.contains(MCP_EXCLUDED), "{listing}");
+                assert!(
+                    !listing.contains("h6 excluded MCP description"),
+                    "{listing}"
+                );
+            }
+            for query in [
+                "excluded".to_string(),
+                "h6_builtin_excluded".to_string(),
+                "h6_mcp_excluded".to_string(),
+                format!("select:{BUILTIN_EXCLUDED},{MCP_EXCLUDED}"),
+            ] {
+                let result = search
+                    .execute(serde_json::json!({"query": query}))
+                    .await
+                    .unwrap();
+                assert!(result.success, "unexpected tool_search error: {result:?}");
+                // Keyword search splits identifiers at underscores. A shared
+                // term such as "h6" may match allowed tools, never denied ones.
+                let schemas = search_schemas(&result);
+                if query == "excluded" || query.starts_with("select:") {
+                    assert!(schemas.is_empty(), "{query}: {}", result.output);
+                }
+                for schema in schemas {
+                    assert!(
+                        schema["name"] == BUILTIN_ALLOWED || schema["name"] == MCP_ALLOWED,
+                        "{query} disclosed an excluded schema: {schema}"
+                    );
+                    assert!(!schema.to_string().contains("h6 excluded MCP description"));
+                }
+                if query.starts_with("select:") {
+                    assert!(result.output.contains("Not found:"));
+                    assert!(result.output.contains(BUILTIN_EXCLUDED));
+                    assert!(result.output.contains(MCP_EXCLUDED));
+                }
+            }
+            let result = search
+                .execute(serde_json::json!({
+                    "query": format!("select:{BUILTIN_ALLOWED},{MCP_ALLOWED}")
+                }))
+                .await
+                .unwrap();
+            let schemas = search_schemas(&result);
+            for name in [BUILTIN_ALLOWED, MCP_ALLOWED] {
+                assert!(
+                    schemas.iter().any(|schema| schema["name"] == name),
+                    "{schemas:?}"
+                );
+            }
+            {
+                let state = activated.lock().unwrap();
+                assert!(state.is_activated(MCP_ALLOWED));
+                assert!(state.is_builtin_schema_exposed(BUILTIN_ALLOWED));
+                assert!(!state.is_builtin_schema_exposed(BUILTIN_EXCLUDED));
+                for name in [BUILTIN_ALLOWED, BUILTIN_EXCLUDED, MCP_EXCLUDED] {
+                    assert!(!state.is_activated(name), "unexpected activation of {name}");
+                }
+            }
+            assert_eq!(builtin_calls.load(Ordering::SeqCst), 0);
+        }))
+        .await;
     }
 
     #[tokio::test]
@@ -3582,6 +4189,7 @@ mod tests {
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             ScopedToolRegistry::assemble(ScopedAssembly {
+                interactive: false,
                 config: &config,
                 agent_alias: "test-agent",
                 security: &security,
