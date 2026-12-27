@@ -1093,12 +1093,13 @@ counts are omitted; the accepted row uses the response's top-level usage. In
 an otherwise decodable, recognized breakdown, a malformed counter
 or model value in one entry does not discard valid entries. A structurally
 malformed response can fail to decode without retaining its usage. If a response
-shows a handoff but has no per-attempt breakdown, only the returned attempt's
-usage is known; the declined attempt's usage is unknown, not zero. Consumers
-requiring complete accounting must stop on such incomplete reports. If a
-returned attempt's top-level usage omits a counter present only in its
-iteration, an ordinary accepted cost row
-can omit that counter. Context limits remain those of the configured route, and
+shows a handoff without a per-attempt breakdown, only the returned attempt's
+usage is known. If there are more handoffs than earlier entries, the
+reported usage is a lower bound. Missing usage remains unknown in both
+cases. Consumers requiring complete accounting must stop on such reports.
+If a returned attempt's top-level usage omits a counter present only in
+its iteration, an ordinary accepted cost row can omit that counter.
+Context limits remain those of the configured route, and
 reported tokens are not an invoice. When neither an iteration
 breakdown nor a handoff block is present, accounting retains the requested
 route identity; a sticky-routed response missing both cannot be distinguished

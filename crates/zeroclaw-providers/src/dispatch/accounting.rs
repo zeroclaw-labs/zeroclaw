@@ -361,7 +361,8 @@ pub(crate) struct IterationRecord {
     pub(crate) chargeability: AttemptChargeability,
 }
 
-/// The returned attempt and whether its two usage observations agree.
+/// The returned attempt and whether its usage observations agree and
+/// earlier entries cover the visible handoffs.
 #[derive(Debug, Clone)]
 pub(crate) struct TerminalRecord {
     pub(crate) model: Option<String>,

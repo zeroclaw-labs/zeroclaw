@@ -3002,7 +3002,15 @@ impl AnthropicModelProvider {
             .usage
             .as_ref()
             .is_some_and(|usage| usage.input_tokens.is_some() && usage.output_tokens.is_some());
-        let settled = terminal.well_formed
+        let fallback_positions: Vec<_> = blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| (block.kind == "fallback").then_some(index))
+            .collect();
+        // Each visible handoff needs a prior usage entry. A single attempt
+        // can have several entries when the server runs tools.
+        let settled = fallback_positions.len() <= entries.len()
+            && terminal.well_formed
             && top_has_both_counters
             && (single_unidentified_message
                 || terminal
@@ -3010,11 +3018,6 @@ impl AnthropicModelProvider {
                     .as_deref()
                     .is_some_and(|entry| Some(entry) == top_model))
             && Self::usage_equal(terminal.usage.as_ref(), top.as_ref());
-        let fallback_positions: Vec<_> = blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(index, block)| (block.kind == "fallback").then_some(index))
-            .collect();
         let aligned = fallback_positions.len() == entries.len()
             && entries.iter().enumerate().all(|(index, entry)| {
                 let Some(prior_model) = entry.model.as_deref() else {
@@ -3186,6 +3189,9 @@ impl AnthropicModelProvider {
                 }
                 Some(iterations) if iterations.len() > 1 && chain.prior.is_empty() => {
                     "summed_iterations"
+                }
+                Some(_) if fallback_blocks > chain.prior.len() => {
+                    "handoff_without_matching_iteration"
                 }
                 _ => "unsettled_terminal",
             };
@@ -12645,6 +12651,60 @@ data: {\"type\":\"message_stop\"}\n\n";
             Some(150),
             Some(15),
         );
+    }
+
+    #[tokio::test]
+    async fn accounted_handoffs_require_at_least_one_prior_entry_per_decline() {
+        use serde_json::json;
+
+        let prior = json!({"type": "message", "model": "model-a", "input_tokens": 100, "output_tokens": 10});
+        let terminal = json!({"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5});
+        let handoff =
+            json!({"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}});
+        let text = json!({"type": "text", "text": "done"});
+        for refusal in [false, true] {
+            for (iterations, content, expected) in [
+                // One declined model can have multiple entries after server tool use.
+                (
+                    json!([prior, prior, terminal]),
+                    json!([handoff, text]),
+                    "complete",
+                ),
+                (
+                    json!([prior, terminal]),
+                    json!([
+                        {"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-c"}},
+                        {"type": "fallback", "from": {"model": "model-c"}, "to": {"model": "model-b"}},
+                        text
+                    ]),
+                    "unknown",
+                ),
+                (json!([terminal]), json!([handoff, text]), "unknown"),
+            ] {
+                let count = iterations.as_array().unwrap().len();
+                let mut body = accounted_body(iterations);
+                body["content"] = content;
+                if refusal {
+                    body["stop_reason"] = json!("refusal");
+                }
+                let outcome = accounted_messages_response(body, true).await;
+                assert_eq!(outcome.result.is_err(), refusal);
+                let attempts = outcome.accounting.attempts();
+                assert_eq!(attempts.len(), count);
+                let (last, earlier) = attempts.split_last().unwrap();
+                for attempt in earlier {
+                    assert_accounted_attempt(
+                        attempt,
+                        "model-a",
+                        true,
+                        "complete",
+                        Some(100),
+                        Some(10),
+                    );
+                }
+                assert_accounted_attempt(last, "model-b", true, expected, Some(50), Some(5));
+            }
+        }
     }
 
     #[tokio::test]
