@@ -1272,7 +1272,6 @@ pub fn warm_lazy_regexes() {
     // Force the fn-local media-marker regex by running one strip; the
     // result is unused, only the initialization matters.
     let _ = strip_media_markers("");
-    std::sync::LazyLock::force(&AUDIO_MARKER_RE);
 }
 
 /// Text a degraded media marker is replaced with before the history reaches
