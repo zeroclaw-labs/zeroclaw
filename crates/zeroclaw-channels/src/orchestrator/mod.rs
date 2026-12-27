@@ -2486,7 +2486,7 @@ fn is_generated_date_line(body: &str) -> bool {
 }
 
 fn find_latest_date_heading_before(prompt: &str, before: usize) -> Option<(usize, usize)> {
-    let prefix = &prompt[..before];
+    let prefix = prompt.get(..before)?;
     [CURRENT_DATE_HEADING, LEGACY_CURRENT_DATE_TIME_HEADING]
         .iter()
         .filter_map(|heading| prefix.rfind(heading).map(|start| (start, heading.len())))
@@ -4282,10 +4282,6 @@ fn resync_sender_history_after_trim(
 
 /// Update the in-memory working context after trimming. Durable context is
 /// committed by the native session execution lifecycle.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "channel orchestration boundary keeps the runtime dependencies together"
-)]
 fn resync_history_after_trim(
     ctx: &ChannelRuntimeContext,
     sender_key: &str,
@@ -6278,11 +6274,18 @@ fn confirmed_canonical_prefix(sent_prefix: &str, delivered_response: &str) -> us
         // Scanning every byte offset (rather than using non-overlapping string
         // matches) also considers both delimiters in runs such as `\n\n\n`.
         let end = delimiter + 2;
-        if end > sent_prefix.len() || !sent_prefix.ends_with(&delivered_response[..end]) {
+        let Some(delivered_prefix) = delivered_response.get(..end) else {
+            continue;
+        };
+        if end > sent_prefix.len() || !sent_prefix.ends_with(delivered_prefix) {
             continue;
         }
         let start = sent_prefix.len() - end;
-        if start == 0 || sent_prefix[..start].ends_with("\n\n") {
+        if start == 0
+            || sent_prefix
+                .get(..start)
+                .is_some_and(|prefix| prefix.ends_with("\n\n"))
+        {
             return end;
         }
     }
@@ -6398,10 +6401,6 @@ async fn run_draft_updater(
 
 /// Retain the visible frame for MultiMessage finalization while applying the
 /// channel's outbound policy to both drafts and permanent narration flushes.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "channel orchestration boundary keeps the runtime dependencies together"
-)]
 async fn run_draft_updater_with_leak_detection(
     channel: Arc<dyn Channel>,
     reply_target: String,
@@ -6816,10 +6815,6 @@ async fn apply_multi_message_narration_policy(
 /// and lets the approval barrier merely acknowledge a turn already owned rather
 /// than repeating the operation. When the barrier is the first to observe new
 /// narration (no preceding `Status`), it still flushes it — once.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "channel orchestration boundary keeps the runtime dependencies together"
-)]
 async fn flush_completed_narration_turn(
     channel: &Arc<dyn Channel>,
     hooks: Option<&zeroclaw_runtime::hooks::HookRunner>,
@@ -8470,9 +8465,11 @@ fn stream_reasoning_for_config(
                 .telegram
                 .get(alias)
                 .map_or(StreamReasoningMode::Off, |entry| {
-                    (entry.stream_mode == StreamMode::Partial)
-                        .then_some(entry.stream_reasoning)
-                        .unwrap_or(StreamReasoningMode::Off)
+                    if entry.stream_mode == StreamMode::Partial {
+                        entry.stream_reasoning
+                    } else {
+                        StreamReasoningMode::Off
+                    }
                 })
         }
         "slack" => config
@@ -8480,10 +8477,11 @@ fn stream_reasoning_for_config(
             .slack
             .get(alias)
             .map_or(StreamReasoningMode::Off, |entry| {
-                entry
-                    .stream_drafts
-                    .then_some(entry.stream_reasoning)
-                    .unwrap_or(StreamReasoningMode::Off)
+                if entry.stream_drafts {
+                    entry.stream_reasoning
+                } else {
+                    StreamReasoningMode::Off
+                }
             }),
         _ => StreamReasoningMode::Off,
     }
@@ -13948,10 +13946,6 @@ fn build_channel_by_id(
         feature = "channel-line"
     ))]
     let authority = zeroclaw_runtime::LiveConfigAuthority::new(config_arc.snapshot());
-    #[expect(
-        unused_variables,
-        reason = "feature-gated channel implementations share one constructor"
-    )]
     let config = config_arc.read();
     match channel_id {
         #[cfg(feature = "channel-telegram")]
@@ -15615,10 +15609,6 @@ fn collect_configured_channels_with_authority(
     let _ = tool_specs;
     #[cfg(not(feature = "channel-amqp"))]
     let _ = (&sop_engine, &sop_audit, &sop_driver_sink);
-    #[expect(
-        unused_mut,
-        reason = "feature-gated channel implementations may mutate this collection"
-    )]
     let mut channels = Vec::new();
 
     // Shadow `config` with a read guard so the existing body keeps
@@ -17342,10 +17332,6 @@ fn peer_group_dangling_warning_lines(config: &Config) -> Vec<String> {
 /// Run health checks for configured channels.
 pub async fn doctor_channels(config: Config) -> Result<()> {
     let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
-    #[expect(
-        unused_mut,
-        reason = "feature-gated channel implementations may mutate this collection"
-    )]
     let mut channels =
         collect_configured_channels(&config_arc, "health check", &[], None, None, None);
 
@@ -17756,10 +17742,6 @@ pub async fn start_channels(
 
 /// Start all configured channels with the live config authority owned by the
 /// current daemon generation.
-#[expect(
-    clippy::too_many_lines,
-    reason = "channel startup keeps the ordered lifecycle in one boundary"
-)]
 pub async fn start_channels_with_authority(
     authority: zeroclaw_runtime::LiveConfigAuthority,
     canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
@@ -17782,10 +17764,6 @@ pub async fn start_channels_with_authority(
 
 /// Start supervised channels with an owned config snapshot and the daemon
 /// generation's plugin-webhook route registry.
-#[expect(
-    clippy::too_many_lines,
-    reason = "channel startup keeps the ordered lifecycle in one boundary"
-)]
 pub async fn start_channels_with_plugin_webhooks(
     config: Config,
     canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
@@ -17843,10 +17821,6 @@ fn build_channel_text_tool_instructions(
 
 /// Start supervised channels with the shared live-config authority and the
 /// daemon generation's plugin-webhook route registry.
-#[expect(
-    clippy::too_many_lines,
-    reason = "channel startup keeps the ordered lifecycle in one boundary"
-)]
 pub async fn start_channels_with_authority_and_plugin_webhooks(
     authority: zeroclaw_runtime::LiveConfigAuthority,
     canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
@@ -17869,10 +17843,6 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     .await
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "channel startup keeps the ordered lifecycle in one boundary"
-)]
 pub async fn start_channels_with_history(
     authority: zeroclaw_runtime::LiveConfigAuthority,
     canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
@@ -18789,10 +18759,6 @@ pub async fn deliver_announcement(
     })?;
     let channel_type = raw_type.to_ascii_lowercase();
     refuse_disabled_channel_instance(config, &channel_type, alias)?;
-    #[expect(
-        unused_variables,
-        reason = "feature-gated channel implementations share one constructor"
-    )]
     let not_configured = || {
         ::zeroclaw_log::record!(
             ERROR,
