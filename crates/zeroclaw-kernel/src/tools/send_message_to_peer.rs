@@ -139,9 +139,9 @@ impl SendMessageToPeerTool {
         self
     }
 
-    fn target_agent_alias(&self, target: &str) -> Option<&str> {
+    fn target_agent_alias<'a>(config: &'a Config, target: &str) -> Option<&'a str> {
         let target = target.trim().trim_start_matches('@');
-        self.config
+        config
             .agents
             .keys()
             .find(|alias| alias.eq_ignore_ascii_case(target))
@@ -154,8 +154,9 @@ impl Tool for SendMessageToPeerTool {
     fn may_invoke_agent_child(&self, args: &serde_json::Value) -> bool {
         args.get("target")
             .and_then(serde_json::Value::as_str)
-            .and_then(|target| self.target_agent_alias(target))
-            .is_some()
+            .is_some_and(|target| {
+                Self::target_agent_alias(&self.current_config(), target).is_some()
+            })
     }
 
     fn requires_unrestricted_principal(&self) -> bool {
@@ -303,7 +304,7 @@ impl Tool for SendMessageToPeerTool {
             });
         }
 
-        if let Some(canonical) = self.target_agent_alias(&target) {
+        if let Some(canonical) = Self::target_agent_alias(&config, &target) {
             // Agent peers run as detached tasks, which do not inherit Goal
             // accounting. Keep them unavailable until Goal policy permits
             // them and exact child admission and settlement are supported.
@@ -2840,6 +2841,122 @@ mod tests {
             },
         );
         config
+    }
+
+    fn external_recipient_config(install: &std::path::Path) -> Config {
+        let mut config = peer_policy_config(install);
+        config.agents.remove("recipient");
+        let group = config.peer_groups.get_mut("ops").unwrap();
+        group.agents = vec![AgentAlias::new("sender")];
+        group.external_peers = vec![PeerUsername::new("recipient")];
+        config
+    }
+
+    fn reloaded_peer_tool(
+        startup: Config,
+        reloaded: Config,
+    ) -> (SendMessageToPeerTool, Arc<dyn TaskRegistry>) {
+        let control_plane = ControlPlaneHandle::open(&startup.data_dir).unwrap();
+        let store = Arc::clone(&control_plane.store);
+        let security = Arc::new(SecurityPolicy::for_agent(&startup, "sender").unwrap());
+        let live = zeroclaw_config::live::LiveConfig::new(startup.clone());
+        let tool = SendMessageToPeerTool::new_with_live_config_security_and_capability(
+            Arc::new(startup),
+            "sender",
+            Some(live.handle()),
+            security,
+            None,
+        )
+        .with_control_plane(control_plane);
+        live.publish(live.next_revision().unwrap(), reloaded)
+            .unwrap();
+        (tool, store)
+    }
+
+    #[tokio::test]
+    async fn live_peer_added_as_agent_uses_inbox_only_outside_goal() {
+        if reran_in_child("live_peer_added_as_agent_uses_inbox_only_outside_goal").await {
+            return;
+        }
+        let install = tempfile::TempDir::new().unwrap();
+        let mut reloaded = peer_policy_config(install.path());
+        // Exercise real inbox registration but stop the detached turn before provider I/O.
+        reloaded.agents.get_mut("recipient").unwrap().model_provider = "ollama.absent".into();
+        let (tool, store) = reloaded_peer_tool(external_recipient_config(install.path()), reloaded);
+        let args =
+            json!({"channel": "telegram.prod", "target": " @Recipient ", "message": "hello"});
+        let refused =
+            zeroclaw_providers::dispatch::scope_goal_tool_usage(tool.execute(args.clone()))
+                .await
+                .unwrap();
+        assert!(!refused.success);
+        assert_eq!(
+            refused.error.as_deref(),
+            Some(crate::i18n::get_required_cli_string("peer-agent-goal-unavailable").as_str())
+        );
+        assert!(tool.may_invoke_agent_child(&args));
+        assert!(store.list_by_agent("recipient").await.unwrap().is_empty());
+        assert!(delivered().is_empty());
+
+        let accepted = tool.execute(args).await.unwrap();
+        assert!(accepted.success, "{:?}", accepted.error);
+        let tasks = store.list_by_agent("recipient").await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        let task = &tasks[0];
+        assert_eq!(task.kind, TaskKind::PeerInbox);
+        assert!(accepted.output.contains(task.id.as_str()));
+        assert!(delivered().is_empty());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let row = store.get(&task.id).await.unwrap().unwrap();
+                if row.status.is_terminal() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("recipient turn settled before the temporary store is dropped");
+    }
+
+    #[tokio::test]
+    async fn live_peer_removed_as_agent_delivers_externally_with_or_without_goal() {
+        if reran_in_child("live_peer_removed_as_agent_delivers_externally_with_or_without_goal")
+            .await
+        {
+            return;
+        }
+        let install = tempfile::TempDir::new().unwrap();
+        let (tool, store) = reloaded_peer_tool(
+            peer_policy_config(install.path()),
+            external_recipient_config(install.path()),
+        );
+        let args = json!({"channel": "telegram.prod", "target": "recipient", "message": "hello"});
+        let goal = zeroclaw_providers::dispatch::scope_goal_tool_usage(tool.execute(args.clone()))
+            .await
+            .unwrap();
+        assert!(goal.success, "{:?}", goal.error);
+        assert!(!tool.may_invoke_agent_child(&args));
+        let ordinary = tool.execute(args).await.unwrap();
+        assert!(ordinary.success, "{:?}", ordinary.error);
+        let unknown = tool
+            .execute(json!({"channel": "telegram.prod", "target": "unknown", "message": "hello"}))
+            .await
+            .unwrap();
+        assert!(!unknown.success);
+        assert!(store.list_by_agent("recipient").await.unwrap().is_empty());
+        assert_eq!(
+            delivered(),
+            vec![
+                (
+                    "telegram.prod".into(),
+                    "recipient".into(),
+                    "hello".into(),
+                    PeerAddressing::Peer,
+                );
+                2
+            ]
+        );
     }
 
     #[tokio::test]
