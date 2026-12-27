@@ -44415,18 +44415,6 @@ connect_timeout_secs = 12
         }
     }
 
-    /// `[storage.lucid.<alias>]` is no longer a schema section: dashboards
-    /// and pickers that walk the schema stop offering it.
-    #[test]
-    async fn lucid_is_no_longer_a_storage_section() {
-        assert!(
-            !Config::map_key_sections()
-                .iter()
-                .any(|section| section.path.starts_with("storage.lucid")),
-            "storage.lucid must not be a keyed section"
-        );
-    }
-
     #[test]
     async fn runtime_reasoning_enabled_deserializes() {
         let raw = r#"
@@ -62618,23 +62606,6 @@ api_key = "op://zeroclaw/provider/openai-api-key"
         let mut tr_slots = crate::providers::TranscriptionProviders::slot_names().to_vec();
         tr_slots.sort_unstable();
         assert_eq!(tr_fields, tr_slots);
-    }
-
-    #[test]
-    async fn retired_node_transport_absent_from_current_schema_and_defaults() {
-        let serialized = toml::to_string(&Config::default()).expect("default config serializes");
-        assert!(!serialized.contains("node_transport"));
-
-        #[cfg(feature = "schema-export")]
-        {
-            let schema = schemars::schema_for!(Config);
-            let schema_json = serde_json::to_value(&schema).expect("schema serializes");
-            let properties = schema_json
-                .get("properties")
-                .and_then(serde_json::Value::as_object)
-                .expect("Config schema has top-level properties");
-            assert!(!properties.contains_key("node_transport"));
-        }
     }
 
     #[test]

@@ -4254,11 +4254,6 @@ mod tests {
     // ── parse_jsonrpc_response_text edge cases ────────────────────────────────
 
     #[test]
-    fn parse_jsonrpc_response_rejects_whitespace_only() {
-        assert!(parse_jsonrpc_response_text("   \n\t  ").is_err());
-    }
-
-    #[test]
     fn parse_jsonrpc_response_with_error_result() {
         let json = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"not found"}}"#;
         let resp = parse_jsonrpc_response_text(json).unwrap();

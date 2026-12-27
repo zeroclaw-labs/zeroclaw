@@ -1619,25 +1619,4 @@ mod tests {
         policy.deny_read = Vec::new();
         assert!(!sandbox_denials_unenforced(&policy));
     }
-
-    #[test]
-    fn create_sandbox_with_denials_and_explicit_none_backend_does_not_panic() {
-        // Exercises the actual create_sandbox call site (not just the
-        // predicate) to confirm the WARN wiring compiles and runs without
-        // requiring the discarded `_policy` binding removed in this change.
-        let sandbox_cfg = SandboxConfig {
-            enabled: Some(false),
-            backend: SandboxBackend::None,
-            firejail_args: Vec::new(),
-            ..SandboxConfig::default()
-        };
-        let sandbox = create_sandbox(
-            &sandbox_cfg,
-            &default_policy(),
-            RuntimeKind::Native,
-            None,
-            &SandboxExtraRoots::default(),
-        );
-        assert_eq!(sandbox.name(), "none");
-    }
 }

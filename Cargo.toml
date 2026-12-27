@@ -606,6 +606,14 @@ ci-all = [
 incremental = true
 opt-level = 0
 
+# Exercise the real password work factors without running the inner loops
+# of the password hash in unoptimized debug code.
+[profile.test.package.scrypt]
+opt-level = 3
+
+[profile.test.package.salsa20]
+opt-level = 3
+
 [profile.release]
 opt-level = "z"      # Optimize for size
 lto = "fat"          # Maximum cross-crate optimization for smaller binaries

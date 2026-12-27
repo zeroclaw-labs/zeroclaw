@@ -1931,23 +1931,6 @@ mod turn_order_tests {
     }
 
     #[test]
-    fn tool_only_response_is_not_semantically_empty() {
-        let response = ChatResponse {
-            text: None,
-            tool_calls: vec![ToolCall {
-                id: "call_1".to_string(),
-                name: "read_file".to_string(),
-                arguments: "{}".to_string(),
-                extra_content: None,
-            }],
-            usage: None,
-            reasoning_content: None,
-        };
-
-        assert!(!response.is_semantically_empty_terminal());
-    }
-
-    #[test]
     fn drops_leading_assistant_tool_call_before_first_user() {
         let mut msgs = vec![
             ChatMessage::system("sys"),

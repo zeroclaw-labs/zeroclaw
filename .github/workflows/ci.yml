@@ -1866,7 +1866,13 @@ jobs:
   # feature set and checks the artifact ratchet, so the build cannot quietly
   # pick the gateway up again.
   test-cli-only:
-    name: Test (CLI-only build)
+    name: CLI-only (${{ matrix.task }})
+    # The standalone binary must be built without test feature unification.
+    # Run its ratchet alongside Clippy, independently of the test binaries.
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [tests, lint-and-artifact]
     needs: [master-debounce]
     if: ${{ !cancelled() && needs.master-debounce.result != 'failure' }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
@@ -1885,12 +1891,13 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           use-blacksmith: 'true'
-          shared-key: cli-only
+          shared-key: cli-only-${{ matrix.task }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Install test system dependencies
         run: bash scripts/ci/apt_install.sh lld expect python3
       - name: Install cargo-nextest
+        if: matrix.task == 'tests'
         run: |
           curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
           tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
@@ -1900,10 +1907,13 @@ jobs:
           list="$(cargo run --quiet --locked -p xtask --bin generate -- features --selection cli-only --target x86_64-unknown-linux-gnu)"
           echo "list=${list}" >> "$GITHUB_OUTPUT"
       - name: Clippy (CLI-only build)
+        if: matrix.task == 'lint-and-artifact'
         run: cargo clippy --locked -p zeroclaw --all-targets --no-default-features --features "${{ steps.features.outputs.list }}" -- -D warnings
       - name: Test (CLI-only build)
+        if: matrix.task == 'tests'
         run: cargo nextest run --locked -p zeroclaw --no-default-features --features "${{ steps.features.outputs.list }}" --lib --bins --test component --test integration --test system --test architecture
       - name: Artifact ratchet (CLI-only build)
+        if: matrix.task == 'lint-and-artifact'
         run: |
           cargo build --locked -p zeroclaw --bin zeroclaw --no-default-features --features "${{ steps.features.outputs.list }}"
           bash scripts/ci/cli_only_ratchet.sh run x86_64-unknown-linux-gnu target/debug/zeroclaw

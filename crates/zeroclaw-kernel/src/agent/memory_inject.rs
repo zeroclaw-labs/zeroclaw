@@ -2602,7 +2602,7 @@ mod tests {
                 external_rerank: endpoint.map(|endpoint| zeroclaw_memory::ExternalRerankSettings {
                     endpoint,
                     model: String::new(),
-                    timeout: std::time::Duration::from_millis(300),
+                    timeout: std::time::Duration::from_secs(5),
                     max_candidates: 16,
                     allow_private_endpoint: true,
                     nat64_prefixes: Ok(Vec::new()),
@@ -2765,8 +2765,12 @@ mod tests {
             ];
             for (name, template) in failures {
                 let server = server_answering(template).await;
-                let context =
-                    render(&cfg(rerank::RerankStrategy::External, Some(server.uri()))).await;
+                let mut config = cfg(rerank::RerankStrategy::External, Some(server.uri()));
+                if name == "timeout" {
+                    config.external_rerank.as_mut().unwrap().timeout =
+                        std::time::Duration::from_millis(100);
+                }
+                let context = render(&config).await;
                 assert_eq!(context, local, "{name}");
             }
 

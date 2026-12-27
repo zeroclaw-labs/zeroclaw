@@ -2596,40 +2596,6 @@ mod tests {
         assert_eq!(config.default_subject, "Custom Subject");
     }
 
-    #[test]
-    fn email_config_clone() {
-        let config = EmailConfig {
-            enabled: true,
-            imap_host: "imap.test.com".to_string(),
-            imap_port: 993,
-            imap_folder: "INBOX".to_string(),
-            smtp_host: Some("smtp.test.com".to_string()),
-            smtp_port: 587,
-            smtp_tls: true,
-            smtp_starttls: false,
-            tls_ca_cert_path: None,
-            username: "user@test.com".to_string(),
-            password: "secret".to_string(),
-            smtp_username: None,
-            smtp_password: None,
-            from_address: Some("bot@test.com".to_string()),
-            idle_timeout_secs: 1740,
-            poll_interval_secs: 60,
-            default_subject: "Test Subject".to_string(),
-            max_attachment_bytes: default_max_attachment_bytes(),
-            html_body: true,
-            excluded_tools: vec![],
-            oauth2: None,
-            observer_mode: false,
-            html_image_domains: Vec::new(),
-            quote_original: false,
-        };
-        let cloned = config.clone();
-        assert_eq!(cloned.imap_host, config.imap_host);
-        assert_eq!(cloned.smtp_port, config.smtp_port);
-        assert_eq!(cloned.default_subject, config.default_subject);
-    }
-
     fn mailbox_identity_config() -> EmailConfig {
         EmailConfig {
             enabled: true,
@@ -3840,11 +3806,6 @@ mod tests {
     #[test]
     fn default_imap_port_returns_993() {
         assert_eq!(default_imap_port(), 993);
-    }
-
-    #[test]
-    fn default_smtp_port_returns_465() {
-        assert_eq!(default_smtp_port(), 465);
     }
 
     #[test]

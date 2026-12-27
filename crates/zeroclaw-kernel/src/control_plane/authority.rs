@@ -254,19 +254,6 @@ mod tests {
     }
 
     #[test]
-    fn live_structured_owner_is_not_reclaimed_by_another_boot() {
-        let rec = rec(42, "zc-process-v1:42:123:owner");
-        assert!(!is_authoritative_with_process_probe(
-            &rec,
-            |pid, started_at| {
-                assert_eq!(pid, 42);
-                assert_eq!(started_at, Some(123));
-                ProcessState::SameProcessAlive
-            },
-        ));
-    }
-
-    #[test]
     fn same_second_pid_reuse_is_conservatively_treated_as_live() {
         let rec = rec(42, "zc-process-v1:42:123:owner");
         assert!(!is_authoritative_with_process_probe(

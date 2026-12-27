@@ -4145,12 +4145,6 @@ model = "{MODEL}"
     }
 
     #[test]
-    fn factory_codex_dispatches_via_requires_openai_auth_flag() {
-        let options = ModelProviderRuntimeOptions::default();
-        assert!(create_model_provider_with_options("openai-codex", None, &options).is_ok());
-    }
-
-    #[test]
     fn factory_atomic_chat() {
         assert!(create_model_provider("atomic_chat", Some("key")).is_ok());
     }

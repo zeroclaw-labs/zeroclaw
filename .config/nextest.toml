@@ -1,0 +1,5 @@
+# These integration tests wait on real deadlines or child processes. Start
+# them early so their waits overlap the shorter tests on other workers.
+[[profile.default.overrides]]
+filter = 'test(=mcp_oauth::manager::tests::slow_first_sign_in_survives_the_initialize_handshake_timeout) | binary(=oidc_login) | test(=task_ssh::tests::cleanup_timeout_preserves_a_successful_turn)'
+priority = 100
