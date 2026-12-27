@@ -46,6 +46,10 @@ pub(super) fn preserves_message_prefix(request: &[ChatMessage], original: &[Chat
     request.len() >= original.len()
         && request.iter().zip(original).all(|(current, before)| {
             current.role == before.role
+                // Tool-result caps may rewrite only the visible result body;
+                // user/system/assistant rewrites can change the note's turn
+                // boundary and therefore remain structural.
+                && (current.content == before.content || current.role == "tool")
                 && current.timestamp == before.timestamp
                 && current.attachments == before.attachments
                 && current.reasoning_content == before.reasoning_content
