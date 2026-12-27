@@ -14658,16 +14658,16 @@ mod tests {
         let requests = requests.lock();
         assert_eq!(requests.len(), 3, "two turns must include one tool round");
         let second_turn = &requests[2].1;
-        let call = second_turn
-            .iter()
-            .find(|message| {
+        assert!(
+            second_turn.iter().any(|message| {
                 message.role == "assistant"
                     && message
                         .tool_calls
                         .iter()
                         .any(|tool_call| tool_call.id == "local-call")
-            })
-            .expect("the next turn must retain the structured assistant tool call");
+            }),
+            "the next turn must retain the structured assistant tool call"
+        );
         let result = second_turn
             .iter()
             .find(|message| message.role == "tool")
