@@ -52,14 +52,14 @@ pub use crate::nextcloud_talk::NextcloudTalkChannel;
 pub use crate::nostr::NostrChannel;
 #[cfg(feature = "channel-notion")]
 pub use crate::notion::NotionChannel;
-#[cfg(feature = "channel-zulip")]
-pub use crate::zulip::ZulipChannel;
 #[cfg(feature = "channel-qq")]
 pub use crate::qq::QQChannel;
 #[cfg(feature = "channel-reddit")]
 pub use crate::reddit::RedditChannel;
 #[cfg(feature = "channel-sendblue")]
 pub use crate::sendblue::SendblueChannel;
+#[cfg(feature = "channel-zulip")]
+pub use crate::zulip::ZulipChannel;
 
 #[cfg(feature = "channel-signal")]
 pub use crate::signal::SignalChannel;
