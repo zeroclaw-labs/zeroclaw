@@ -206,6 +206,14 @@ struct AgentTotals {
     request_count: u64,
 }
 
+/// Only the attempt recorder knows whether the adapter reported zero or
+/// omitted the counter. Existing tracker callers supply normalized usage.
+#[derive(Default)]
+struct LedgerContext {
+    session_id: Option<String>,
+    cached_input_tokens_reported: Option<bool>,
+}
+
 impl CostTracker {
     /// Create a new cost tracker.
     pub fn new(config: CostConfig, workspace_dir: &Path, session_backend: &str) -> Result<Self> {
@@ -636,7 +644,36 @@ impl CostTracker {
             usage,
             agent_alias,
             task_id,
-            session_id,
+            LedgerContext {
+                session_id,
+                ..Default::default()
+            },
+            true,
+            File::sync_all,
+        )
+    }
+
+    /// As `record_usage_attributed`, preserving the presence of a cache-read
+    /// count before pricing normalized it. A positive count is always reported.
+    /// The flag affects the ledger only.
+    pub fn record_provider_usage_attributed(
+        &self,
+        usage: TokenUsage,
+        agent_alias: Option<&str>,
+        task_id: Option<String>,
+        session_id: Option<String>,
+        cached_input_tokens_reported: bool,
+    ) -> Result<()> {
+        let cached_input_tokens_reported =
+            cached_input_tokens_reported || usage.cached_input_tokens > 0;
+        self.record_usage_with_owned_task_attribution_inner_with_sync(
+            usage,
+            agent_alias,
+            task_id,
+            LedgerContext {
+                session_id,
+                cached_input_tokens_reported: Some(cached_input_tokens_reported),
+            },
             true,
             File::sync_all,
         )
@@ -662,7 +699,7 @@ impl CostTracker {
             usage,
             agent_alias,
             task_id,
-            None,
+            LedgerContext::default(),
             honor_enabled,
             File::sync_all,
         )
@@ -673,7 +710,7 @@ impl CostTracker {
         usage: TokenUsage,
         agent_alias: Option<&str>,
         task_id: Option<String>,
-        session_id: Option<String>,
+        context: LedgerContext,
         honor_enabled: bool,
         sync_file: fn(&File) -> std::io::Result<()>,
     ) -> Result<()> {
@@ -703,8 +740,12 @@ impl CostTracker {
         // Kept past the session-totals move below: the ancestor
         // accumulator loop compares it against each ancestor's alias.
         let recorded_alias = effective_alias.clone();
-        let record =
-            CostRecord::with_attribution(session_id, effective_alias.clone(), task_id, usage);
+        let record = CostRecord::with_attribution(
+            context.session_id,
+            effective_alias.clone(),
+            task_id,
+            usage,
+        );
         // The UTC day this record belongs to. The ledger's rebuild folds
         // the row into this day's aggregates and no other day's, so the
         // descendant accumulator keys on the same day and the two agree
@@ -712,7 +753,11 @@ impl CostTracker {
         let record_day = record.usage.timestamp.naive_utc().date();
 
         let mut storage = self.lock_storage();
-        let append_outcome = storage.add_record_with_sync(record, sync_file)?;
+        let append_outcome = storage.add_record_with_sync(
+            record,
+            context.cached_input_tokens_reported,
+            sync_file,
+        )?;
 
         {
             let mut totals = self.lock_session_totals();
@@ -1491,11 +1536,24 @@ impl CostStorage {
     fn add_record_with_sync(
         &mut self,
         record: CostRecord,
+        cached_input_tokens_reported: Option<bool>,
         sync_file: fn(&File) -> std::io::Result<()>,
     ) -> Result<AppendOutcome> {
         self.ensure_period_cache_current()?;
 
-        let line = serde_json::to_vec(&record)?;
+        // Ledger-only metadata: keep both published Rust structs source
+        // compatible. Readers aggregating normalized counts ignore the flag.
+        #[derive(serde::Serialize)]
+        struct LedgerRow<'a> {
+            #[serde(flatten)]
+            record: &'a CostRecord,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            cached_input_tokens_reported: Option<bool>,
+        }
+        let line = serde_json::to_vec(&LedgerRow {
+            record: &record,
+            cached_input_tokens_reported,
+        })?;
         let append = self.ledger.append(&line, sync_file)?;
 
         let timestamp = record.usage.timestamp.naive_utc();
@@ -1997,6 +2055,63 @@ mod tests {
     }
 
     #[test]
+    fn normalized_usage_keeps_the_original_ledger_shape() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path(), "jsonl").unwrap();
+        tracker
+            .record_usage_attributed(
+                TokenUsage::new("fixture", 10, 2, 0, 1.0, 1.0, 1.0),
+                Some("fixture"),
+                Some("job".into()),
+                Some("conversation".into()),
+            )
+            .unwrap();
+        let path = zeroclaw_infra::cost_ledger::resolve_path(tmp.path(), "jsonl").unwrap();
+        let line = std::fs::read_to_string(path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let record: CostRecord = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(record.session_id.as_deref(), Some("conversation"));
+        assert_eq!(record.task_id.as_deref(), Some("job"));
+        assert_eq!(line.trim_end(), serde_json::to_string(&record).unwrap());
+        assert!(value.get("cached_input_tokens_reported").is_none());
+    }
+
+    #[test]
+    fn ledger_cache_marker_preserves_recovery_and_positive_counts() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path(), "jsonl").unwrap();
+        for cached in [0, 4] {
+            let usage = TokenUsage::new("fixture", 10, 2, cached, 1.0, 1.0, 1.0);
+            tracker
+                .record_provider_usage_attributed(usage, None, None, None, false)
+                .unwrap();
+        }
+        drop(tracker);
+        let path = zeroclaw_infra::cost_ledger::resolve_path(tmp.path(), "jsonl").unwrap();
+        let original = std::fs::read_to_string(&path).unwrap();
+        let flags: Vec<_> = original.lines().map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["cached_input_tokens_reported"].as_bool()
+        }).collect();
+        assert_eq!(flags, [Some(false), Some(true)]);
+        let storage = CostStorage::new(&path, 0).unwrap();
+        let mut counts = Vec::new();
+        assert_eq!(
+            storage
+                .for_each_record(|r| counts.push(r.usage.cached_input_tokens))
+                .unwrap(),
+            0
+        );
+        assert_eq!(counts, [0, 4]);
+        let mut recovered = Vec::new();
+        CostStorage::recover_concatenated_records(&original.replace('\n', ""), |r| {
+            recovered.push(r.usage.cached_input_tokens)
+        })
+        .unwrap();
+        assert_eq!(recovered, counts);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
     fn sync_failure_keeps_all_process_visible_totals_consistent() {
         fn fail_sync(_: &File) -> std::io::Result<()> {
             Err(std::io::Error::other("forced sync failure"))
@@ -2025,7 +2140,7 @@ mod tests {
                 usage,
                 None,
                 Some("task-a".to_string()),
-                None,
+                LedgerContext::default(),
                 true,
                 fail_sync,
             )

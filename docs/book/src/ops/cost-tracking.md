@@ -165,6 +165,14 @@ process-local tracker ID while preserving usage, costs, record IDs, and
 the original file as a backup. Historical records
 without actual session attribution remain unassigned.
 
+For attempts recorded by the agent tool loop, the top-level
+`cached_input_tokens_reported` flag records whether the model adapter
+supplied a cache-read count. `true` with
+no `usage.cached_input_tokens` means a normalized count of zero; `false`
+means no count was supplied. A missing flag (older rows or callers that
+supply only normalized usage) leaves the distinction unknown. This field
+is specific to the raw ledger and does not change pricing or summary totals.
+
 Each `TokenUsage` record carries two pricing-provenance fields:
 
 - `unpriced_tokens`: the input, cached-input, or output token subset whose
