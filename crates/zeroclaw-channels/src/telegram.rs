@@ -2565,6 +2565,9 @@ pub struct TelegramChannel {
     /// Fallback for a handle with no live-config authority; see
     /// `send_transcript_enabled`.
     send_transcript: bool,
+    /// Fallback for a handle with no live-config authority; see
+    /// `register_commands_enabled`.
+    register_commands: bool,
     /// When `false`, group-chat sessions are shared per chat/topic instead of
     /// per sender. See `with_per_user_session`.
     per_user_session: bool,
@@ -4295,6 +4298,7 @@ impl TelegramChannel {
             mention_only,
             rich_messages: false,
             send_transcript: false,
+            register_commands: true,
             per_user_session: true,
             passive_group_context: false,
             bot_username: Mutex::new(None),
@@ -4478,6 +4482,42 @@ impl TelegramChannel {
             .telegram
             .get(&self.alias)
             .is_some_and(|telegram| telegram.rich_messages)
+    }
+
+    /// Skip or keep the startup bot command menu registration.
+    ///
+    /// This value is only the fallback for a handle with no live-config
+    /// authority. A wired authority is read at startup.
+    pub fn with_register_commands(mut self, enabled: bool) -> Self {
+        self.register_commands = enabled;
+        self
+    }
+
+    /// Whether the bot command menu is registered at startup.
+    ///
+    /// A long-lived channel reads `channels.telegram.<alias>.register_commands`
+    /// from the live config. The constructor snapshot is used when no
+    /// authority is wired or the alias is absent, as with one-shot handles and
+    /// tests, so the default stays `true`.
+    fn register_commands_enabled(&self) -> bool {
+        let Some(authority) = &self.persist else {
+            return self.register_commands;
+        };
+        let config = authority.live_handle();
+        let cfg = config.read();
+        cfg.channels
+            .telegram
+            .get(&self.alias)
+            .map_or(self.register_commands, |telegram| {
+                telegram.register_commands
+            })
+    }
+
+    /// Register the command menu at startup unless `register_commands` is off.
+    async fn maybe_register_bot_commands(&self) {
+        if self.register_commands_enabled() {
+            self.register_bot_commands().await;
+        }
     }
 
     /// Echo each voice-note transcript back to the sender when `enabled`.
@@ -11951,7 +11991,7 @@ impl Channel for TelegramChannel {
             "Startup probe succeeded; entering main long-poll loop."
         );
 
-        self.register_bot_commands().await;
+        self.maybe_register_bot_commands().await;
 
         loop {
             if self.mention_only {
@@ -34326,6 +34366,115 @@ mod tests {
         .with_mock_api_base(mock_server.uri());
 
         ch.register_bot_commands().await;
+    }
+
+    #[tokio::test]
+    async fn register_commands_disabled_skips_startup_registration() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/setMyCommands$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "ok": true, "result": true })),
+            )
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+
+        let ch = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri())
+        .with_register_commands(false);
+
+        ch.maybe_register_bot_commands().await;
+        // Mock expectation (0 setMyCommands calls) asserts on MockServer drop.
+    }
+
+    #[tokio::test]
+    async fn register_commands_enabled_registers_at_startup() {
+        use wiremock::matchers::{body_json, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+
+        let expected_body = serde_json::json!({
+            "commands": expected_builtin_command_json()
+        });
+
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/setMyCommands$"))
+            .and(body_json(&expected_body))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "ok": true, "result": true })),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let ch = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri());
+
+        ch.maybe_register_bot_commands().await;
+        // Mock expectation (1 setMyCommands call) asserts on MockServer drop.
+    }
+
+    #[test]
+    fn register_commands_enabled_reads_live_config_not_the_snapshot() {
+        let mut disabled = Config::default();
+        disabled.channels.telegram.insert(
+            "home".to_string(),
+            zeroclaw_config::schema::TelegramConfig {
+                register_commands: false,
+                ..Default::default()
+            },
+        );
+        let from_live_off = TelegramChannel::new(
+            "token".into(),
+            "home".to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_register_commands(true)
+        .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(disabled));
+        assert!(!from_live_off.register_commands_enabled());
+
+        let mut enabled = Config::default();
+        enabled.channels.telegram.insert(
+            "home".to_string(),
+            zeroclaw_config::schema::TelegramConfig::default(),
+        );
+        let from_live_on = TelegramChannel::new(
+            "token".into(),
+            "home".to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_register_commands(false)
+        .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(enabled));
+        assert!(from_live_on.register_commands_enabled());
+
+        let snapshot = TelegramChannel::new(
+            "token".into(),
+            "home".to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_register_commands(false);
+        assert!(!snapshot.register_commands_enabled());
     }
 
     #[tokio::test]

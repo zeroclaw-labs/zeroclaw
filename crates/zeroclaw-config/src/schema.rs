@@ -20444,6 +20444,12 @@ pub struct TelegramConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub send_transcript: bool,
+    /// When `true` (default), register the bot command menu with Telegram via
+    /// `setMyCommands` at channel startup. Set to `false` to skip registration
+    /// without disabling the channel; any existing menu is left untouched.
+    #[tab(Behavior)]
+    #[serde(default = "default_true")]
+    pub register_commands: bool,
     /// When `true` (default), group-chat sessions key on the sender, so
     /// distinct members of the same group (or forum topic) each get an
     /// isolated conversation context (matches the existing behavior). When
@@ -20551,6 +20557,7 @@ impl Default for TelegramConfig {
             unauthorized_message: None,
             rich_messages: false,
             send_transcript: false,
+            register_commands: true,
             per_user_session: true,
             passive_group_context: false,
             ack_reactions: None,
@@ -43787,6 +43794,7 @@ auto_save = true
 
                         rich_messages: false,
                         send_transcript: false,
+                        register_commands: true,
                     },
                 )]),
                 discord: HashMap::new(),
@@ -46493,6 +46501,7 @@ default_temperature = 0.7
 
             rich_messages: false,
             send_transcript: false,
+            register_commands: true,
         };
         let json = serde_json::to_string(&tc).unwrap();
         let parsed: TelegramConfig = serde_json::from_str(&json).unwrap();
@@ -46548,6 +46557,16 @@ stream_mode = "single_message"
         let enabled: TelegramConfig =
             serde_json::from_str(r#"{"bot_token":"t","send_transcript":true}"#).unwrap();
         assert!(enabled.send_transcript);
+    }
+
+    #[test]
+    async fn telegram_config_register_commands_defaults_true_and_parses_false() {
+        let parsed: TelegramConfig = serde_json::from_str(r#"{"bot_token":"t"}"#).unwrap();
+        assert!(parsed.register_commands);
+        assert!(TelegramConfig::default().register_commands);
+        let disabled: TelegramConfig =
+            serde_json::from_str(r#"{"bot_token":"t","register_commands":false}"#).unwrap();
+        assert!(!disabled.register_commands);
     }
 
     #[test]
@@ -55401,6 +55420,7 @@ high_entropy_tokens = false
 
                 rich_messages: false,
                 send_transcript: false,
+                register_commands: true,
             },
         );
 

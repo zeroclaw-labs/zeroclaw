@@ -130,6 +130,10 @@ started and served by the resolved default enabled agent. Declare explicit
 bindings as shown above so an unlisted bot is genuinely inactive rather than
 silently running under the default agent.
 
+### Command menu
+
+Set `channels.telegram.<alias>.register_commands = false` to skip the startup `setMyCommands` call that publishes the bot command menu; plain text commands such as `/new` still work, and any menu already on the bot is left untouched. Default: `true`.
+
 ### Tables and rich messages
 
 Telegram HTML has no table tag. Markdown tables are sent as preformatted text

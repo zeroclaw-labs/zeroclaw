@@ -289,6 +289,7 @@ mod tests {
 
                 rich_messages: false,
                 send_transcript: false,
+                register_commands: true,
             },
         );
         let entries = all_integrations(&config);
