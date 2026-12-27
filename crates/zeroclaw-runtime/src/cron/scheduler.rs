@@ -1339,28 +1339,26 @@ async fn prepare_cron_history_input(
 /// Run one agent job with an explicitly supplied runtime capability graph.
 /// This keeps callers from rebuilding the provider/memory wiring just to
 /// execute the same scheduler path used by due jobs.
-pub fn run_agent_job_with_capabilities<'a>(
-    config: &'a Config,
-    capabilities: &'a crate::composition::RuntimeCapabilities,
-    security: &'a SecurityPolicy,
-    agent_alias: &'a str,
-    job: &'a CronJob,
-) -> impl std::future::Future<Output = (bool, String)> + 'a {
-    async move {
-        run_agent_job_for_occurrence(
-            config,
-            Some(capabilities),
-            security,
-            agent_alias,
-            job,
-            None,
-            &CronOccurrence::Manual {
-                invocation_id: uuid::Uuid::new_v4().to_string(),
-            },
-        )
-        .await
-        .unwrap_or_else(|| (false, "cron_history_predecessor_pending".into()))
-    }
+pub async fn run_agent_job_with_capabilities(
+    config: &Config,
+    capabilities: &crate::composition::RuntimeCapabilities,
+    security: &SecurityPolicy,
+    agent_alias: &str,
+    job: &CronJob,
+) -> (bool, String) {
+    run_agent_job_for_occurrence(
+        config,
+        Some(capabilities),
+        security,
+        agent_alias,
+        job,
+        None,
+        &CronOccurrence::Manual {
+            invocation_id: uuid::Uuid::new_v4().to_string(),
+        },
+    )
+    .await
+    .unwrap_or_else(|| (false, "cron_history_predecessor_pending".into()))
 }
 
 #[cfg(test)]

@@ -2828,7 +2828,7 @@ fn resolve_channel_thinking(
 /// `content` without changing how the runtime interprets it: just after a
 /// leading `/think:` directive, otherwise at the start. `None` when the rest
 /// is empty or a slash command the runtime intercepts before the model.
-#[cfg(any(feature = "channel-matrix", test))]
+#[cfg(feature = "channel-matrix")]
 pub(crate) fn context_insertion_point(channel_name: &str, content: &str) -> Option<usize> {
     let at = zeroclaw_runtime::agent::thinking::parse_thinking_directive(content)
         .map_or(0, |(_, rest)| content.len() - rest.len());

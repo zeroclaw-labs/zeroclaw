@@ -5192,19 +5192,6 @@ impl TelegramChannel {
         Ok(())
     }
 
-    /// Bound requests to a local test fixture.
-    #[cfg(test)]
-    pub(crate) fn with_fixture_timeout(mut self, timeout: Duration) -> Self {
-        self.fixture_http_client = Some(
-            reqwest::Client::builder()
-                .no_proxy()
-                .timeout(timeout)
-                .build()
-                .unwrap(),
-        );
-        self
-    }
-
     /// Override the Telegram Bot API base URL.
     /// Useful for local Bot API servers or testing.
     pub fn with_api_base(mut self, api_base: String) -> Self {

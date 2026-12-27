@@ -939,16 +939,6 @@ impl DashboardAuth {
         })
     }
 
-    pub(crate) fn chat_grants(&self, session: &SessionAuth) -> Option<ResolvedGrants> {
-        if session.ended_now().is_some() {
-            return None;
-        }
-        self.inbound
-            .current_grants(&session.connection)
-            .ok()
-            .filter(crate::dashboard_core::may_chat)
-    }
-
     /// Check again, from a long-lived socket, the session a request admitted
     /// earlier: the same checks as for a request.
     pub(crate) async fn recheck(&self, state: &AppState, session: &SessionAuth) -> DashboardCaller {
@@ -1574,17 +1564,6 @@ impl SessionWatch {
         watch
     }
 
-    pub(crate) fn for_acp_chat(
-        auth: Arc<DashboardAuth>,
-        session: Arc<SessionAuth>,
-        agent: &str,
-        state: &AppState,
-    ) -> Self {
-        let mut watch = Self::for_chat(auth, session, agent, state);
-        watch.require_same_grants = true;
-        watch
-    }
-
     pub(crate) fn principal_id(&self) -> &str {
         self.session.principal().id.as_str()
     }
@@ -1594,14 +1573,6 @@ impl SessionWatch {
             key: self.session.key,
             auth: Arc::downgrade(&self.auth),
         }
-    }
-
-    /// Snapshot handle that evaluates the same live operator check as
-    /// [`Self::is_operator`] for callbacks that outlive the borrow.
-    pub(crate) fn operator_check(&self) -> impl Fn() -> bool + Send + Sync + 'static {
-        let require_admin = self.require_admin;
-        let session = Arc::clone(&self.session);
-        move || require_admin && session.is_admin() && session.ended_now().is_none()
     }
 
     /// The ends a stream can see by itself, without waiting for the task

@@ -118,6 +118,7 @@ async fn handle_socket(
         .with_allow_webchat_policy(true)
         .with_connection_default_agent(default_agent)
     };
+    let server = server.with_principal_id(subject);
     let server = if let Some(source) = state.native_sessions.clone() {
         server.with_session_source(source)
     } else {

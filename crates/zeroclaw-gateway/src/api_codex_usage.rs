@@ -1,11 +1,17 @@
 //! On-demand Codex usage for the Agent owned by an operator's chat socket.
 //! No HTTP cache, session-id lookup, or caller-supplied route/profile/endpoint.
 
+#[cfg(test)]
 use async_trait::async_trait;
+#[cfg(test)]
 use chrono::{DateTime, Utc};
+#[cfg(test)]
 use serde::Serialize;
 use serde_json::{Value, json};
-use zeroclaw_config::{pairing::PairingGuard, schema::Config};
+use zeroclaw_config::pairing::PairingGuard;
+#[cfg(test)]
+use zeroclaw_config::schema::Config;
+#[cfg(test)]
 use zeroclaw_providers::openai_codex::usage::{
     CodexUsage, CodexUsageError, CodexUsageWindow, fetch_dashboard_codex_usage,
 };
@@ -14,12 +20,15 @@ pub(crate) const REQUEST: &str = "check_codex_usage";
 
 /// The socket uses the native lookup; authorization tests can inject a fake.
 #[async_trait]
+#[cfg(test)]
 pub(crate) trait CodexUsageLookup: Send + Sync {
     async fn lookup(&self, config: &Config, route: &str) -> Result<CodexUsage, CodexUsageError>;
 }
 
+#[cfg(test)]
 pub(crate) struct NativeCodexUsage;
 
+#[cfg(test)]
 #[async_trait]
 impl CodexUsageLookup for NativeCodexUsage {
     async fn lookup(&self, config: &Config, route: &str) -> Result<CodexUsage, CodexUsageError> {
@@ -27,6 +36,7 @@ impl CodexUsageLookup for NativeCodexUsage {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 struct WindowBody {
     /// `null` means the server did not report it; it is never a stand-in for 0.
@@ -34,6 +44,7 @@ struct WindowBody {
     resets_at: Option<DateTime<Utc>>,
 }
 
+#[cfg(test)]
 impl From<&CodexUsageWindow> for WindowBody {
     fn from(window: &CodexUsageWindow) -> Self {
         Self {
@@ -44,6 +55,7 @@ impl From<&CodexUsageWindow> for WindowBody {
 }
 
 /// Why no usage was produced, as a stable machine reason (never raw text).
+#[cfg(test)]
 fn failure_reason(error: &CodexUsageError) -> &'static str {
     use CodexUsageError as E;
     match error {
@@ -84,6 +96,7 @@ pub(crate) fn operator(paired: &PairingGuard, bearer_hash: Option<&str>, admin: 
         && (admin || bearer_hash.is_some_and(|hash| paired.token_hash_is_paired(hash)))
 }
 
+#[cfg(test)]
 pub(crate) async fn check<'a>(
     id: u64,
     is_operator: impl Fn() -> bool,
