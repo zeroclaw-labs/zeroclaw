@@ -26164,10 +26164,6 @@ api_key = "anthropic-key"
     /// Test context with executable tools. The explicit Full profile keeps the
     /// lifecycle test focused on the real post-tool transition rather than an
     /// approval-path short circuit.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "channel orchestration boundary keeps the runtime dependencies together"
-    )]
     pub(super) fn test_runtime_ctx_with_observer_and_tools(
         channel: Arc<dyn Channel>,
         model_provider: Arc<dyn ModelProvider>,
@@ -47879,6 +47875,7 @@ api_key = "other-key"
     /// reported failure.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn message_dispatch_late_revoked_model_picker_selection_stays_inert() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -48072,6 +48069,7 @@ api_key = "other-key"
     /// revoked registration instead of retaining it until daemon teardown.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn message_dispatch_unowned_selection_reclaims_revoked_registration() {
         let _registry_guard = crate::model_picker_delivery::registry_test_lock();
         let selection = picker_selection_message("telegram_model_picker_selection_unowned_revoked");
@@ -48105,6 +48103,7 @@ api_key = "other-key"
     /// nothing reported as handled.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn message_dispatch_hook_cancel_reclaims_revoked_model_picker_selection() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -48155,6 +48154,7 @@ api_key = "other-key"
     /// registered.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn message_dispatch_hook_cancel_releases_waiting_model_picker_callback() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -48201,6 +48201,7 @@ api_key = "other-key"
     /// leaves both the registry and route untouched.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn conversation_lane_cancelled_while_waiting_for_previous_turn_settles_model_picker_selection()
      {
         // Serialize on the crate-wide registry test lock: the picker
@@ -48295,6 +48296,7 @@ api_key = "other-key"
     /// timed-out selection must therefore stay revoked across that rewrite.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn message_dispatch_hook_id_rewrite_preserves_picker_revocation() {
         let _registry_guard = crate::model_picker_delivery::registry_test_lock();
         let tmp = tempfile::TempDir::new().unwrap();
@@ -48337,6 +48339,7 @@ api_key = "other-key"
     /// past the early gate, so the gate cannot mask a missing late check.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn runtime_command_late_revoked_model_picker_selection_does_not_mutate_route() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -48398,6 +48401,7 @@ api_key = "other-key"
 
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn runtime_command_late_revoked_model_picker_auto_does_not_mutate_route() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -48457,6 +48461,7 @@ api_key = "other-key"
 
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn telegram_model_picker_username_change_updates_only_current_sender_session() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see

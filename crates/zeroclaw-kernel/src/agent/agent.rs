@@ -19668,7 +19668,7 @@ mod tests {
             .collect();
         assert_eq!(
             agent.response_cache_key_for_messages(&dated, "test-model", None),
-            Some(structured_key),
+            Some(structured_key.clone()),
             "timestamps alone must preserve cache hits"
         );
         for index in 0..structured.len() {
