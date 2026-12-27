@@ -2155,10 +2155,6 @@ struct PromptTokensDetails {
         deserialize_with = "deserialize_optional_token_count"
     )]
     cache_creation_input_tokens: Option<u64>,
-    /// Cache-write tokens in Moonshot/Kimi's Chat Completions shape
-    /// (`prompt_tokens_details.cache_write_tokens`).
-    #[serde(default, deserialize_with = "deserialize_optional_token_count")]
-    cache_write_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -2183,11 +2179,9 @@ impl UsageInfo {
     }
 
     fn cache_creation_input_tokens(&self) -> Option<u64> {
-        self.prompt_tokens_details.as_ref().and_then(|details| {
-            details
-                .cache_creation_input_tokens
-                .or(details.cache_write_tokens)
-        })
+        self.prompt_tokens_details
+            .as_ref()
+            .and_then(|details| details.cache_creation_input_tokens)
     }
 
     fn into_provider_usage(self) -> zeroclaw_api::model_provider::TokenUsage {

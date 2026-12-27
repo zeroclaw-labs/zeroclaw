@@ -289,7 +289,7 @@ impl OpenAiCodexModelProvider {
         let scope = crate::conversation_affinity::scope()?;
         crate::conversation_affinity::keyed_token(
             self.auth.install_secrets(),
-            "zeroclaw.openai_codex.prompt_cache_key.v1",
+            PROMPT_CACHE_KEY_DOMAIN,
             &scope,
         )
     }
