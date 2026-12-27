@@ -12433,7 +12433,7 @@ async fn run_conversation_turn(
         process_channel_message_with_delivery_id(
             ctx,
             msg,
-            generation_cancel,
+            generation_cancel.clone(),
             delivery_message_id,
             inbound_content,
             Some(Arc::clone(&turn_lease)),
