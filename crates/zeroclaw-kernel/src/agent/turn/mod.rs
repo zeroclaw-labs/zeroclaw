@@ -190,18 +190,6 @@ pub(crate) fn retained_context_snapshot_with_memory(
                         if chat.role == "system"
                 )
             })
-            .map(|message| match message {
-                zeroclaw_api::model_provider::ConversationMessage::AssistantToolCalls {
-                    text,
-                    tool_calls,
-                    reasoning_content: _,
-                } => zeroclaw_api::model_provider::ConversationMessage::AssistantToolCalls {
-                    text,
-                    tool_calls,
-                    reasoning_content: None,
-                },
-                other => other,
-            })
             .collect(),
         breadcrumb,
     }
@@ -11942,7 +11930,9 @@ mod tool_lifecycle_abandonment_tests {
                     "{hook:?}, rounds {rounds}, trims {trims}"
                 );
                 assert_eq!(
-                    last.iter().filter(|m| m.content.contains(&args)).count(),
+                    last.iter()
+                        .filter(|m| m.role == "tool" && m.content.contains("\"text\":\""))
+                        .count(),
                     rounds,
                     "{hook:?}: the hook had nothing to cut"
                 );
@@ -13087,8 +13077,8 @@ mod tool_lifecycle_abandonment_tests {
         );
         assert_eq!(
             *provider.calls.lock().expect("provider call counter lock"),
-            3,
-            "the expired re-entry still reaches the provider once"
+            4,
+            "the expired re-entry still completes after the provider reports the missing image"
         );
     }
 }
