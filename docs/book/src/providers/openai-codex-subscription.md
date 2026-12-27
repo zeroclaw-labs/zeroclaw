@@ -114,10 +114,10 @@ endpoints, agents whose route depends on the prompt, and open gateways.
 
 **This conversation · all routes** shows input, output and cached input tokens,
 the share of input served from cache, and estimated spend for the whole chat.
-It works during a reply, including on Codex. **Refresh** in this section reads
-only the gateway's local cost ledger. Without recorded requests, the dashboard
-can show usage observed on this page instead. It warns about unpriced tokens
-and skipped ledger entries when reported.
+The **Refresh** button at the top of the panel updates these totals from the
+gateway's local cost ledger, even during a reply. Without recorded requests,
+the dashboard can show usage observed on this page instead. It warns about
+unpriced tokens and skipped ledger entries when reported.
 
 On metered routes and after a fallback, **Estimated spend** also shows today's
 and this month's totals across all activity, with a breakdown by model (UTC).
@@ -132,12 +132,14 @@ up configuration changes to the agent's route within a few seconds. After that,
 it follows the route installed for the chat. A change of primary route clears
 any Codex result on screen.
 
-Opening **Usage** on a confirmed, idle Codex route requests one read-only
-subscription check via the current chat socket. **Refresh Codex usage** repeats
-that check. Opening during a turn, reconnection or model switch does not queue a
-later check. There is no polling or persistent storage. The panel shows the
-chat route, percentage used and local reset time for each window, and when the
-check ran. Missing windows and failed checks are not shown as 0%.
+On a confirmed, idle Codex route, opening **Usage** or choosing **Refresh**
+also requests one read-only subscription check via the current chat socket.
+During a reply, **Refresh** updates only local totals. It is disabled until the
+route is confirmed after a reconnect or model switch. None of these transitions
+queues a later subscription check. There is no polling or persistent storage.
+The panel shows the chat route, percentage used and local reset time for each
+window, and when the check ran. Missing windows and failed checks are not
+shown as 0%.
 Starting another check clears the previous result, even if
 an account has been relinked under the same alias. An out-of-band relink does
 not notify the dashboard; check again for the newly linked account.
