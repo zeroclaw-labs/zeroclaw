@@ -274,14 +274,27 @@ impl BubblewrapSandbox {
         binds
     }
 
-    /// A path named by both tiers is contradictory configuration, and ordering
-    /// alone cannot settle it: equal depths keep their chain position, so the
-    /// read-only entry would land last and mount the workspace read-only —
-    /// every write then failing with EROFS and no explanation. The written
-    /// grant wins, since the policy named it explicitly and the agent cannot
-    /// work in a workspace it may not write.
+    /// A read-only entry that a write grant already covers is contradictory
+    /// configuration, and ordering alone cannot settle it: equal depths keep
+    /// their chain position, so the read-only entry would land last and mount
+    /// the workspace read-only — every write then failing with EROFS and no
+    /// explanation. The written grant wins, since the policy named it
+    /// explicitly and the agent cannot work in a workspace it may not write.
+    ///
+    /// The same answer holds for a read-only entry NESTED in a writable root:
+    /// `SecurityPolicy::is_resolved_path_allowed` authorizes a write anywhere
+    /// under a write-capable tier, and the read-only tier never denies a
+    /// write, so a nested `--ro-bind` would withhold what the policy grants.
+    /// Leaving that root unbound keeps the writable parent's mount in force
+    /// over it, which is the permission the policy resolves. A read-only root
+    /// no write grant covers stays read-only, and a read-only ANCESTOR of a
+    /// writable root stays read-only with the deeper writable bind winning
+    /// inside it.
     fn is_writable_root(&self, root: &Path) -> bool {
-        self.workspace_dir.as_deref() == Some(root) || self.allowed_roots.iter().any(|w| w == root)
+        self.workspace_dir
+            .iter()
+            .chain(self.allowed_roots.iter())
+            .any(|writable| root.starts_with(writable))
     }
 
     fn extra_root_exists(root: &Path) -> bool {
@@ -633,6 +646,50 @@ mod tests {
                 .windows(3)
                 .any(|window| window == ["--bind", &read_only, &read_only]),
             "a read-only root must never be bound read-write: {args:?}"
+        );
+    }
+
+    /// A read-only root nested in a writable one is not a narrower grant the
+    /// namespace may enforce: the policy authorizes writes anywhere under a
+    /// write-capable tier, so mounting the nested root read-only would fail
+    /// writes the agent is allowed to make. The writable parent's mount stays
+    /// in force over it, while a read-only root outside every write grant is
+    /// still bound read-only.
+    #[test]
+    fn bubblewrap_keeps_a_writable_parent_over_a_nested_read_only_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let read_write = tmp.path().join("rw");
+        let nested = read_write.join("helper");
+        let unrelated = tmp.path().join("ro");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(&unrelated).unwrap();
+        let sandbox = BubblewrapSandbox::for_test_with_roots(
+            None,
+            vec![read_write.clone()],
+            vec![nested.clone(), unrelated.clone()],
+        );
+        let mut cmd = Command::new("echo");
+        sandbox
+            .wrap_command_with_support(&mut cmd, BubblewrapHardeningSupport::default())
+            .unwrap();
+
+        let args = args(&cmd);
+        let read_write = read_write.to_string_lossy().to_string();
+        let nested = nested.to_string_lossy().to_string();
+        let unrelated = unrelated.to_string_lossy().to_string();
+        assert!(
+            args.windows(3)
+                .any(|window| window == ["--bind", &read_write, &read_write]),
+            "the writable parent must still be bound read-write: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == &nested),
+            "a read-only root inside a writable one must not be bound at all: {args:?}"
+        );
+        assert!(
+            args.windows(3)
+                .any(|window| window == ["--ro-bind", &unrelated, &unrelated]),
+            "a read-only root outside every write grant stays read-only: {args:?}"
         );
     }
 
