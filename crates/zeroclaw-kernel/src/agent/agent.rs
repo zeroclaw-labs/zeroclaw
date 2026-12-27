@@ -26544,32 +26544,6 @@ mod capability_construction_tests {
         assert_eq!(agent.model_provider_name, "openai.smart");
     }
 
-    /// `two_provider_config` with `openai.smart` as the `[multimodal]` vision
-    /// route. The route's configured endpoint is unreachable, so a vision
-    /// provider built from config could only fail to connect; it can never
-    /// produce the supplied source's refusal or reply.
-    fn vision_route_config(tmp: &tempfile::TempDir) -> Config {
-        let mut config = two_provider_config(tmp);
-        config
-            .providers
-            .models
-            .openai
-            .get_mut("smart")
-            .expect("the fixture configures openai.smart")
-            .base
-            .uri = Some("http://127.0.0.1:9/v1".to_string());
-        config.multimodal.vision_model_provider = Some("openai.smart".to_string());
-        config
-    }
-
-    /// An image turn on a capability-built agent whose provider lacks vision
-    /// asks the supplied source for the configured vision route, for the
-    /// agent's principal, and a refusal ends the turn instead of falling back
-    /// to a config-built vision provider.
-
-    /// The positive control: a source that serves the vision route answers
-    /// the image turn.
-
     /// Supplied config-backed capabilities with no principal construct and
     /// switch exactly as the adapter does: same provider, model, route
     /// resolver, memory store and tool registry at construction, and the
