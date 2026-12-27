@@ -2921,8 +2921,7 @@ fn parse_sse_chunk(line: &str) -> StreamResult<Option<StreamChunkResponse>> {
     }
 
     let chunk: StreamChunkResponse = serde_json::from_str(data).map_err(StreamError::Json)?;
-    if chunk.choices.is_empty()
-        && let Some(ref error) = chunk.error
+    if let Some(ref error) = chunk.error
         && !error.is_null()
     {
         let message = match error {
@@ -15473,6 +15472,14 @@ mod tests {
             .expect_err("in-band SSE error envelope must fail the stream");
         assert!(
             matches!(err, StreamError::ModelProvider(ref msg) if msg.contains("Upstream rate limit exceeded")),
+            "expected StreamError::ModelProvider with upstream message, got: {err:?}"
+        );
+
+        let error_with_choice = r#"data: {"error":{"message":"Upstream failed"},"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}"#;
+        let err = parse_sse_chunk(error_with_choice)
+            .expect_err("non-null error must fail even when choices is populated");
+        assert!(
+            matches!(err, StreamError::ModelProvider(ref msg) if msg.contains("Upstream failed")),
             "expected StreamError::ModelProvider with upstream message, got: {err:?}"
         );
 
