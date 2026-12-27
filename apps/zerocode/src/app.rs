@@ -1171,10 +1171,10 @@ fn parse_sgr_mouse_button(cb: u8) -> Option<(MouseEventKind, KeyModifiers)> {
 
 /// Returns whether an application-level confirmation modal owns an input event.
 ///
-/// Confirmation dialogs sit above every pane and intentionally consume paste
-/// events so text or file paths cannot mutate a hidden composer.
+/// Block clicks on underlying controls and pastes into the composer. Keys
+/// continue to the quit and reload handlers, including configured shortcuts.
 fn confirmation_modal_owns_event(event: &Event, reload_confirm: bool, quit_confirm: bool) -> bool {
-    matches!(event, Event::Paste(_)) && (reload_confirm || quit_confirm)
+    (reload_confirm || quit_confirm) && matches!(event, Event::Mouse(_) | Event::Paste(_))
 }
 
 fn mouse_drag_button(event: &Event) -> Option<crossterm::event::MouseButton> {
@@ -2529,8 +2529,6 @@ pub async fn run(
         };
 
         if confirmation_modal_owns_event(&input_event, reload_confirm, quit_confirm) {
-            // The visible confirmation modal is the authoritative input
-            // owner; discard paste instead of forwarding it underneath.
             continue;
         }
 
@@ -5501,6 +5499,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn confirmation_modals_block_mouse_input_but_leave_keys_to_modal_handlers() {
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::ScrollDown,
+        ] {
+            let event = mouse_event(kind, 27, 1);
+            assert!(!confirmation_modal_owns_event(&event, false, false));
+            assert!(confirmation_modal_owns_event(&event, true, false));
+            assert!(confirmation_modal_owns_event(&event, false, true));
+        }
+
+        for event in [
+            key_event(KeyCode::Enter),
+            key_event(KeyCode::Esc),
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        ] {
+            assert!(!confirmation_modal_owns_event(&event, true, false));
+            assert!(!confirmation_modal_owns_event(&event, false, true));
+        }
+    }
+
+    #[test]
     fn confirmation_modals_consume_text_and_path_paste_before_pane_dispatch() {
         let paste_payloads = ["hidden composer text", "/tmp/hidden-attachment.txt"];
         let modal_states = [(true, false), (false, true), (true, true)];
@@ -5521,11 +5543,6 @@ pub(crate) mod tests {
         assert!(!confirmation_modal_owns_event(
             &Event::Paste("visible composer text".to_owned()),
             false,
-            false
-        ));
-        assert!(!confirmation_modal_owns_event(
-            &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-            true,
             false
         ));
     }
