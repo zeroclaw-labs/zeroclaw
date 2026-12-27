@@ -338,7 +338,7 @@ impl SkillCreator {
                 .take_while(|&i| i <= 64)
                 .last()
                 .unwrap_or(0);
-            let truncated = &trimmed[..safe_index];
+            let truncated = trimmed.get(..safe_index).unwrap_or(trimmed);
             truncated.trim_end_matches('-').to_string()
         } else {
             trimmed.to_string()
@@ -581,7 +581,7 @@ fn extract_frontmatter_block(raw: &str) -> String {
         return text.to_string();
     }
     if let Some(idx) = text.find("\n---\n") {
-        return text[idx + 1..].to_string();
+        return text.get(idx + 1..).unwrap_or_default().to_string();
     }
     text.to_string()
 }

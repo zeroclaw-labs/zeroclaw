@@ -362,7 +362,7 @@ fn summarize_actions(
         // Use floor_char_boundary to avoid panicking on multi-byte chars.
         let max = 80.min(first_line.len());
         let end = first_line.floor_char_boundary(max);
-        first_line[..end].to_string()
+        first_line.get(..end).unwrap_or(first_line).to_string()
     }
 }
 
@@ -383,9 +383,9 @@ fn extract_action_summary(receipt: &str) -> Option<String> {
 
 fn extract_quoted_slug(s: &str) -> Option<String> {
     let start = s.find('\'')?;
-    let rest = &s[start + 1..];
+    let rest = s.get(start + 1..)?;
     let end = rest.find('\'')?;
-    Some(rest[..end].to_string())
+    Some(rest.get(..end)?.to_string())
 }
 
 #[cfg(test)]

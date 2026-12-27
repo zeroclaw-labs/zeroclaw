@@ -1463,7 +1463,7 @@ impl AcpServer {
                         vec![
                             ("workspace_dir", serde_json::json!(wsd)),
                             ("interaction_surface", serde_json::json!(surface)),
-                            ("principal_id", serde_json::Value::Null),
+                            ("principal_id", serde_json::json!(principal.as_deref())),
                         ],
                     );
                     // Reuse this catalog: opening the repository again while
@@ -1482,7 +1482,12 @@ impl AcpServer {
                     return Ok(1);
                 }
                 store.create_session_with_interaction_surface(
-                    &sid, "acp", &alias, &wsd, surface, None,
+                    &sid,
+                    "acp",
+                    &alias,
+                    &wsd,
+                    surface,
+                    principal.as_deref(),
                 )
             })
             .await;

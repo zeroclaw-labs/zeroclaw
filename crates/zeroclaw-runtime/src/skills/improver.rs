@@ -33,10 +33,7 @@ impl SkillImprover {
                 return false;
             }
         }
-        if self.is_on_disk_cooldown(slug) {
-            return false;
-        }
-        true
+        !self.is_on_disk_cooldown(slug)
     }
 
     // SKILL.md front-matter's `updated_at:` is bumped on every successful
@@ -155,7 +152,10 @@ fn split_front_matter(content: &str) -> Option<(String, String)> {
     let normalized = content.replace("\r\n", "\n");
     let rest = normalized.strip_prefix("---\n")?;
     if let Some(idx) = rest.find("\n---\n") {
-        Some((rest[..idx].to_string(), rest[idx + 5..].to_string()))
+        Some((
+            rest.get(..idx)?.to_string(),
+            rest.get(idx + 5..)?.to_string(),
+        ))
     } else {
         rest.strip_suffix("\n---")
             .map(|front| (front.to_string(), String::new()))
@@ -274,7 +274,7 @@ pub fn extract_skill_executions_from_history(history: &[ChatMessage]) -> Vec<(St
         let Some(dot_pos) = result.tool_name.find('.') else {
             continue;
         };
-        let slug = result.tool_name[..dot_pos].to_string();
+        let slug = result.tool_name.get(..dot_pos)?.to_string();
         if slug.is_empty() {
             continue;
         }

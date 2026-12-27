@@ -6352,8 +6352,8 @@ async fn run_draft_updater_with_leak_detection(
     turn_flush_narration: bool,
     outbound_hooks: Option<Arc<zeroclaw_runtime::hooks::HookRunner>>,
     outbound_channel: String,
-    turn_routing: Option<(tools::TurnRoutingHandle, Option<bool>)>,
-    reasoning_mode: zeroclaw_config::schema::StreamReasoningMode,
+    _turn_routing: Option<(tools::TurnRoutingHandle, Option<bool>)>,
+    _reasoning_mode: zeroclaw_config::schema::StreamReasoningMode,
     tool_status_mode: zeroclaw_config::schema::ToolStatusMode,
     mut rx: tokio::sync::mpsc::Receiver<zeroclaw_runtime::agent::loop_::DraftEvent>,
 ) {
@@ -6442,7 +6442,7 @@ async fn run_draft_updater_with_leak_detection(
             // when `tool_status_mode` is `off`, only the internal narration
             // phase boundary advances and no ⏳/✅ line reaches the draft.
             event @ (StreamDelta::ToolStart { .. } | StreamDelta::ToolComplete { .. }) => {
-                if let Some(text) = event.legacy_status() {
+                if let Some(text) = event.legacy_status_for_mode(tool_status_mode) {
                     let visible = sanitize_streaming_draft_text(&text, &known_tool_names);
                     if let Err(e) = session_history::observe_delivery(
                         "update_draft_progress",
