@@ -10,6 +10,8 @@ use zeroclaw_api::media::{
     image_mime_from_magic, is_provider_image_mime,
 };
 use zeroclaw_api::model_provider::ChatMessage;
+#[cfg(test)]
+use zeroclaw_api::tool_carrier::render_prompt_tool_carrier;
 use zeroclaw_api::tool_carrier::{classify, is_tool_result_carrier, rebuild_carrier};
 use zeroclaw_config::schema::MultimodalConfig;
 
@@ -709,15 +711,8 @@ struct ParsedImageMarkers {
     cleaned: String,
     refs: Vec<String>,
     loadable_count: usize,
-    rejected_count: usize,
     /// Bytes retained as text before the cleaned output's outer trim.
     text_bytes: usize,
-    /// Byte offsets `(marker_start, end)` of each under-ceiling loadable
-    /// marker, in document order. Positions into the borrowed input, not
-    /// owned bodies — they let a caller select a subset of the loadable set
-    /// (the per-image cap trim keeps the newest `k`) without the parser
-    /// having materialized any of them.
-    loadable_spans: Vec<(usize, usize)>,
 }
 
 /// What a [`parse_image_markers_inner`] call may own.
@@ -788,10 +783,8 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
     // surrounding prose plus a fixed sentinel.
     let mut cleaned = String::new();
     let mut loadable_count = 0usize;
-    let mut rejected_count = 0usize;
     let mut text_bytes = 0usize;
     let mut retained_ends_with_whitespace = None;
-    let mut loadable_spans: Vec<(usize, usize)> = Vec::new();
     let mut cursor = 0usize;
 
     while let Some(rel_start) = content
@@ -818,7 +811,6 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
         else {
             let marker_len = content.len() - marker_start;
             if marker_len > MAX_IMAGE_MARKER_BYTES {
-                rejected_count += 1;
                 push_rejected_image_marker(
                     &mut cleaned,
                     materialize,
@@ -875,7 +867,6 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
                     );
                 }
                 MarkerSpanClass::Loadable | MarkerSpanClass::Undecidable => {
-                    rejected_count += 1;
                     push_rejected_image_marker(
                         &mut cleaned,
                         materialize,
@@ -917,7 +908,6 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
                 );
             }
             MarkerSpanClass::Undecidable => {
-                rejected_count += 1;
                 push_rejected_image_marker(
                     &mut cleaned,
                     materialize,
@@ -927,7 +917,6 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
             }
             MarkerSpanClass::Loadable => {
                 loadable_count += 1;
-                loadable_spans.push((marker_start, end));
                 if collect_refs {
                     let candidate = collapse_wrapped_marker(
                         content
@@ -964,9 +953,7 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
         },
         refs,
         loadable_count,
-        rejected_count,
         text_bytes,
-        loadable_spans,
     }
 }
 
@@ -2574,27 +2561,6 @@ fn trim_message_images(message: &ChatMessage, drop_here: usize) -> ChatMessage {
     // survive the image cap.
     // Marker-looking text and legacy carrier bodies are literal text.
     message.clone()
-}
-
-fn compose_multimodal_message(text: &str, data_uris: &[String]) -> String {
-    let mut content = String::new();
-    let trimmed = text.trim();
-
-    if !trimmed.is_empty() {
-        content.push_str(trimmed);
-        content.push_str("\n\n");
-    }
-
-    for (index, data_uri) in data_uris.iter().enumerate() {
-        if index > 0 {
-            content.push('\n');
-        }
-        content.push_str(IMAGE_MARKER_PREFIX);
-        content.push_str(data_uri);
-        content.push(']');
-    }
-
-    content
 }
 
 struct NormalizedImageReferences {
@@ -10803,10 +10769,6 @@ mod tests {
 
         let scanned = parse_image_markers_inner(&input, ParseMode::Scan);
         assert_eq!(scanned.loadable_count, 2, "both markers count as loadable");
-        assert_eq!(
-            scanned.rejected_count, 0,
-            "neither marker is over the ceiling"
-        );
         assert!(
             scanned.refs.is_empty(),
             "the scan must not own any candidate body"
