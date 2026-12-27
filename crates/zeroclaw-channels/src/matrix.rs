@@ -788,7 +788,7 @@ mod context {
 
     use std::{collections::HashSet, sync::Arc};
 
-    use matrix_sdk::ruma::{OwnedEventId, events::room::message::MessageType};
+    use matrix_sdk::ruma::{OwnedEventId, UserId, events::room::message::MessageType};
     use tokio::sync::RwLock;
 
     pub(super) fn format_preamble(sender: &str, body: &str) -> String {
@@ -819,20 +819,37 @@ mod context {
         threads_seen.write().await.insert(thread_id);
     }
 
-    /// Strips a rich-reply fallback (the parent quoted as leading `> ` lines)
-    /// from a reply's plain-text `body`. Matrix v1.13 dropped the fallback,
-    /// but older clients and bridges still send it and the spec asks
-    /// receivers to remove it: drop leading lines that start with `> `, plus
-    /// the blank separator line that follows them.
+    /// Strips only a recognizable legacy rich-reply fallback. Newer clients
+    /// omit it, so leading Markdown quotes alone do not identify a fallback.
     pub(super) fn strip_reply_fallback(body: &str) -> &str {
-        let mut rest = body;
-        while let Some(quoted) = rest.strip_prefix("> ") {
-            rest = quoted.split_once('\n').map_or("", |(_, tail)| tail);
-        }
-        if rest.len() == body.len() {
+        let Some(header) = body.lines().next().and_then(|line| line.strip_prefix("> ")) else {
+            return body;
+        };
+        let header = header.strip_prefix("* ").unwrap_or(header);
+        let Some((sender, quoted)) = header
+            .strip_prefix('<')
+            .and_then(|header| header.split_once('>'))
+        else {
+            return body;
+        };
+        if UserId::parse(sender).is_err() || !(quoted.is_empty() || quoted.starts_with(' ')) {
             return body;
         }
-        rest.strip_prefix('\n').unwrap_or(rest)
+
+        let mut rest = body;
+        while rest.starts_with("> ") {
+            let Some((_, tail)) = rest.split_once('\n') else {
+                return body;
+            };
+            rest = tail;
+        }
+        let Some(reply) = rest
+            .strip_prefix('\n')
+            .or_else(|| rest.strip_prefix("\r\n"))
+        else {
+            return body;
+        };
+        if reply.trim().is_empty() { body } else { reply }
     }
 
     pub(super) fn body_for(msg: &MessageType) -> String {
@@ -2557,7 +2574,7 @@ mod inbound {
                 room::{
                     encrypted::OriginalSyncRoomEncryptedEvent,
                     member::{MembershipState, StrippedRoomMemberEvent},
-                    message::{MessageType, OriginalSyncRoomMessageEvent},
+                    message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
                 },
             },
             serde::Raw,
@@ -3264,7 +3281,12 @@ mod inbound {
 
         let reply_target = extract_in_reply_to(&raw);
         let body = ctx_mod::body_for(&ev.content.msgtype);
-        let body = if reply_target.is_some() {
+        // A thread's compatibility relation is not a rich reply.
+        let is_thread_fallback = matches!(
+            ev.content.relates_to.as_ref(),
+            Some(Relation::Thread(thread)) if thread.is_falling_back
+        );
+        let body = if reply_target.is_some() && !is_thread_fallback {
             ctx_mod::strip_reply_fallback(&body).to_owned()
         } else {
             body
@@ -9455,6 +9477,79 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn reply_fallback_free_quotes_reach_agent_unchanged() {
+            let parent = text_event("$parent:localhost", "parent text", serde_json::Value::Null);
+            let bodies = [
+                "> quoted text\n\nExplain the quote.",
+                "> quote-only message",
+            ];
+            let replies: Vec<_> = bodies
+                .iter()
+                .enumerate()
+                .map(|(index, body)| {
+                    text_event(
+                        &format!("$quoted-reply-{index}:localhost"),
+                        body,
+                        serde_json::json!({ "m.in_reply_to": { "event_id": "$parent:localhost" } }),
+                    )
+                })
+                .collect();
+            let forwarded = forward_events(
+                &parent,
+                &replies,
+                Arc::new(TokioRwLock::new(HashSet::new())),
+            )
+            .await;
+
+            for (message, body) in forwarded.iter().zip(bodies) {
+                assert_eq!(message.content, body);
+            }
+        }
+
+        #[tokio::test]
+        async fn thread_reply_fallback_flag_preserves_user_quotes() {
+            let root = text_event("$root:localhost", "root text", serde_json::Value::Null);
+            let cases = [
+                (true, "> thread quote", "> thread quote"),
+                (
+                    true,
+                    "> <@test_user:localhost> authored quote\n\nExplain the quote.",
+                    "> <@test_user:localhost> authored quote\n\nExplain the quote.",
+                ),
+                (
+                    false,
+                    "> <@test_user:localhost> parent text\n\n> reply quote",
+                    "> reply quote",
+                ),
+            ];
+            let replies: Vec<_> = cases
+                .iter()
+                .enumerate()
+                .map(|(index, (is_falling_back, body, _))| {
+                    text_event(
+                        &format!("$thread-quote-{index}:localhost"),
+                        body,
+                        serde_json::json!({
+                            "rel_type": "m.thread",
+                            "event_id": "$root:localhost",
+                            "m.in_reply_to": { "event_id": "$root:localhost" },
+                            "is_falling_back": is_falling_back,
+                        }),
+                    )
+                })
+                .collect();
+            let threads_seen = Arc::new(TokioRwLock::new(HashSet::from([
+                matrix_sdk::ruma::owned_event_id!("$root:localhost"),
+            ])));
+            let forwarded = forward_events(&root, &replies, threads_seen).await;
+
+            for (message, (_, _, expected)) in forwarded.iter().zip(cases) {
+                assert_eq!(message.content, expected);
+                assert_eq!(message.thread_ts.as_deref(), Some("$root:localhost"));
+            }
+        }
+
+        #[tokio::test]
         async fn thread_command_reaches_runtime_without_root_preamble() {
             let root = text_event("$root:localhost", "root text", serde_json::Value::Null);
             let in_thread =
@@ -14989,6 +15084,41 @@ mod tests {
             );
             assert_eq!(strip_reply_fallback("no fallback"), "no fallback");
             assert_eq!(strip_reply_fallback(">no space"), ">no space");
+        }
+
+        #[test]
+        fn reply_fallback_strip_preserves_quotes_and_incomplete_fallbacks() {
+            use super::super::context::strip_reply_fallback;
+
+            for body in [
+                "> quoted text\n\nExplain the quote.",
+                "> quote-only message",
+                "> <not-a-matrix-user> quoted text\n\nReply",
+                "> <@test_user:localhost> quoted text\nReply without a separator",
+                "> <@test_user:localhost> quote-only message",
+                "> <@test_user:localhost> quoted text\n\n",
+                "> <@test_user:localhost> quoted text\n\n \t\n",
+            ] {
+                assert_eq!(strip_reply_fallback(body), body, "body: {body:?}");
+            }
+        }
+
+        #[test]
+        fn reply_fallback_strip_keeps_reply_quotes_and_legacy_emotes() {
+            use super::super::context::strip_reply_fallback;
+
+            assert_eq!(
+                strip_reply_fallback("> <@test_user:localhost> parent\n\n> reply quote"),
+                "> reply quote"
+            );
+            assert_eq!(
+                strip_reply_fallback("> * <@test_user:localhost> waves\n\nReply"),
+                "Reply"
+            );
+            assert_eq!(
+                strip_reply_fallback("> <@test_user:localhost> parent\r\n> more\r\n\r\nReply"),
+                "Reply"
+            );
         }
 
         #[test]
