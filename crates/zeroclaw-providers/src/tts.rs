@@ -257,10 +257,7 @@ impl TtsProvider for ElevenLabsTtsProvider {
                 .json()
                 .await
                 .unwrap_or_else(|_| serde_json::json!({"error": "unknown"}));
-            let msg = error_body["detail"]["message"]
-                .as_str()
-                .or_else(|| error_body["detail"].as_str())
-                .unwrap_or("unknown error");
+            let msg = elevenlabs_error_message(&error_body);
             bail!("ElevenLabs TTS API error ({}): {}", status, msg);
         }
 
@@ -281,6 +278,53 @@ impl TtsProvider for ElevenLabsTtsProvider {
             .iter()
             .map(|s| (*s).to_string())
             .collect()
+    }
+}
+
+/// Pull the operator-facing message out of an ElevenLabs error body.
+///
+/// Most errors put an object with a `message` field (or, on older
+/// endpoints, a plain string) under `detail`. Request validation failures
+/// (HTTP 422) use the FastAPI shape instead: `detail` is an array of
+/// `{loc, msg, type}` entries, one per rejected field.
+fn elevenlabs_error_message(body: &serde_json::Value) -> String {
+    let detail = &body["detail"];
+    if let Some(msg) = detail["message"].as_str().or_else(|| detail.as_str()) {
+        return msg.to_string();
+    }
+    let msgs: Vec<String> = detail
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let msg = item["msg"].as_str()?;
+                    let loc = item["loc"]
+                        .as_array()
+                        .map(|parts| {
+                            parts
+                                .iter()
+                                .map(|part| match part {
+                                    serde_json::Value::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(".")
+                        })
+                        .unwrap_or_default();
+                    Some(if loc.is_empty() {
+                        msg.to_string()
+                    } else {
+                        format!("{loc}: {msg}")
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if msgs.is_empty() {
+        "unknown error".to_string()
+    } else {
+        msgs.join("; ")
     }
 }
 
@@ -1651,6 +1695,43 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn elevenlabs_error_message_reads_validation_error_array() {
+        // HTTP 422 body shape from the ElevenLabs API reference
+        // (`detail` is a list of ValidationError objects).
+        let body = serde_json::json!({
+            "detail": [
+                {
+                    "loc": ["body", "voice_settings", "stability"],
+                    "msg": "Input should be less than or equal to 1",
+                    "type": "less_than_equal"
+                },
+                {
+                    "loc": ["body", "model_id"],
+                    "msg": "Field required",
+                    "type": "missing"
+                }
+            ]
+        });
+        assert_eq!(
+            elevenlabs_error_message(&body),
+            "body.voice_settings.stability: Input should be less than or equal to 1; \
+             body.model_id: Field required"
+        );
+    }
+
+    #[test]
+    fn elevenlabs_error_message_keeps_object_and_string_detail() {
+        let object = serde_json::json!({
+            "detail": { "status": "voice_not_found", "message": "Voice not found" }
+        });
+        assert_eq!(elevenlabs_error_message(&object), "Voice not found");
+        let string = serde_json::json!({ "detail": "Not authenticated" });
+        assert_eq!(elevenlabs_error_message(&string), "Not authenticated");
+        let empty = serde_json::json!({ "error": "unknown" });
+        assert_eq!(elevenlabs_error_message(&empty), "unknown error");
     }
 
     #[test]
