@@ -1133,6 +1133,96 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_preserves_explicit_cost_caps_across_global_inheritance_changes() {
+        let (_tmp, live, _) = fixture();
+        let handle = live.handle();
+        let publish = |cap| {
+            let mut config = handle.snapshot();
+            config.agents.get_mut("worker").unwrap().runtime_profile = "budget".into();
+            config
+                .runtime_profiles
+                .entry("budget".into())
+                .or_default()
+                .max_cost_per_day_cents = cap;
+            live.publish(live.next_revision().unwrap(), config).unwrap();
+        };
+
+        publish(0);
+        let inherited = Arc::new(SecurityPolicy::for_agent(&handle.snapshot(), "worker").unwrap());
+        publish(100);
+        assert!(matches!(
+            DispatchPolicy::pin(&handle, "worker", &inherited),
+            Err(Refusal::BindingChanged)
+        ));
+
+        let capped = Arc::new(SecurityPolicy::for_agent(&handle.snapshot(), "worker").unwrap());
+        publish(0);
+        let scope = DispatchPolicy::pin(&handle, "worker", &capped).unwrap();
+        assert_eq!(scope.effective.max_cost_per_day_cents, 100);
+    }
+
+    #[test]
+    fn dispatch_refuses_ambiguous_shell_timeout_changes() {
+        let (_tmp, live, installed) = fixture();
+        let handle = live.handle();
+        for (before, after) in [(0, 10), (10, 0)] {
+            let mut config = handle.snapshot();
+            config.agents.get_mut("worker").unwrap().runtime_profile = "shell".into();
+            config
+                .runtime_profiles
+                .entry("shell".into())
+                .or_default()
+                .shell_timeout_secs = after;
+            live.publish(live.next_revision().unwrap(), config).unwrap();
+            let mut prior = installed.clone();
+            Arc::make_mut(&mut prior).shell_timeout_secs = before;
+            assert_eq!(
+                DispatchPolicy::pin(&handle, "worker", &prior).err(),
+                Some(Refusal::BindingChanged),
+                "timeout {before} -> {after}"
+            );
+        }
+    }
+
+    #[test]
+    fn delegation_checks_inherited_limits_against_the_parent() {
+        let (_tmp, live, installed) = fixture();
+        let handle = live.handle();
+        for (parent_limits, child_limits, allowed) in [
+            ((100, 30), (0, 30), false),
+            ((0, 30), (100, 30), true),
+            ((100, 30), (100, 0), false),
+            ((100, 0), (100, 30), false),
+            ((0, 0), (0, 0), true),
+            ((100, 30), (50, 15), true),
+        ] {
+            let mut config = handle.snapshot();
+            config
+                .agents
+                .insert("child".into(), config.agents["worker"].clone());
+            // A child may only work inside a directory its parent can write.
+            config.agents.get_mut("child").unwrap().workspace.path =
+                Some(installed.workspace_dir.join("child"));
+            for (agent, (cost, timeout)) in [("worker", parent_limits), ("child", child_limits)] {
+                config.agents.get_mut(agent).unwrap().runtime_profile = agent.into();
+                let profile = config.runtime_profiles.entry(agent.into()).or_default();
+                profile.max_cost_per_day_cents = cost;
+                profile.shell_timeout_secs = timeout;
+            }
+            let parent = Arc::new(SecurityPolicy::for_agent(&config, "worker").unwrap());
+            let mut child = SecurityPolicy::for_agent(&config, "child").unwrap();
+            child.tracker = parent.tracker.clone();
+            live.publish(live.next_revision().unwrap(), config).unwrap();
+            let scope = DispatchPolicy::pin(&handle, "worker", &parent).unwrap();
+            assert_eq!(
+                scope.delegate(&handle, "child", &Arc::new(child)).err(),
+                (!allowed).then_some(Refusal::ChildExceedsParent),
+                "parent {parent_limits:?}, child {child_limits:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_blank_command_entry_is_no_grant_to_compare() {
         let (_tmp, live, _) = fixture();
         let handle = live.handle();
