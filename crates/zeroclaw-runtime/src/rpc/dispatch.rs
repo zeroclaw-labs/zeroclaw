@@ -6095,7 +6095,7 @@ impl RpcDispatcher {
             let mut message_count = 0;
             let mut seed_event = None;
             let mut plan = Vec::new();
-            let mut plan_persistence_failure: Option<PlanPersistenceFailure> = None;
+            let plan_persistence_failure: Option<PlanPersistenceFailure> = None;
             match chat_mode {
                 crate::rpc::types::ChatMode::Acp => {
                     // Reuse the data already loaded for cwd recovery on resume so the
@@ -8100,6 +8100,7 @@ impl RpcDispatcher {
         // the latest TodoWrite plan (store-then-emit) before the plan
         // notification goes out. See `persist_plan_if_any`.
         let sessions_for_plan = self.ctx.sessions.clone();
+        let session_generation_for_events = session_generation;
         let metadata_error_for_events = Arc::clone(&metadata_error);
         let metadata_cancel = cancel.clone();
         let metadata_port = native_session.clone();
@@ -8211,6 +8212,7 @@ impl RpcDispatcher {
                 let acp_token_store = acp_token_store.clone();
                 let metadata_port = metadata_port.clone();
                 let sessions_for_plan = sessions_for_plan.clone();
+                let session_generation = session_generation_for_events;
                 let metadata_error = Arc::clone(&metadata_error_for_events);
                 let metadata_cancel = metadata_cancel.clone();
                 let local_diff_delivery = Arc::clone(&local_diff_delivery);
@@ -8248,8 +8250,28 @@ impl RpcDispatcher {
                         })
                         .await;
                     }
-                    persist_plan_if_any(&sessions_for_plan, acp_token_store.as_ref(), &sid, &event)
-                        .await;
+                    let plan_outcome = persist_plan_if_any(
+                        &sessions_for_plan,
+                        acp_token_store.as_ref(),
+                        &sid,
+                        &event,
+                    )
+                    .await;
+                    if let PlanPersistOutcome::Failed(failure) = &plan_outcome {
+                        log_plan_persistence_failure(&sid, failure);
+                    }
+                    if record_plan_write_failure_notice(
+                        &sessions_for_plan,
+                        &sid,
+                        session_generation,
+                        &plan_outcome,
+                    )
+                    .await
+                        && let Some(notification) =
+                            plan_persistence_notification(&sid, PlanPersistenceOperation::Write)
+                    {
+                        let _ = rpc.send_raw(notification).await;
+                    }
                     if metadata_error.lock().await.is_none()
                         && let Some(notification) = notification_for_turn_event(&sid, &event)
                     {
@@ -25662,28 +25684,6 @@ mod tests {
         for key in ["c-del", "rpc_c-del", "gw_c-del"] {
             assert!(chat_backend.get_session_metadata(key).is_some());
             assert_eq!(chat_backend.list_session_prompts(key).unwrap().len(), 1);
-        }
-    }
-
-    /// A chat backend that keeps transcripts but cannot record an owner.
-    struct OwnerlessChatBackend;
-
-    impl zeroclaw_infra::session_backend::SessionBackend for OwnerlessChatBackend {
-        fn load(&self, _key: &str) -> Vec<zeroclaw_api::model_provider::ChatMessage> {
-            Vec::new()
-        }
-        fn append(
-            &self,
-            _key: &str,
-            _msg: &zeroclaw_api::model_provider::ChatMessage,
-        ) -> std::io::Result<()> {
-            Ok(())
-        }
-        fn remove_last(&self, _key: &str) -> std::io::Result<bool> {
-            Ok(false)
-        }
-        fn list_sessions(&self) -> Vec<String> {
-            Vec::new()
         }
     }
 

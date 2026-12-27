@@ -224,6 +224,59 @@ pub fn is_history_trim_breadcrumb_text(text: &str) -> bool {
     text == crate::i18n::get_required_cli_string("history-trim-breadcrumb")
 }
 
+/// Legacy interactive history compatibility used only while an entry point
+/// migrates to the native session event store. New durable writes should use
+/// the session host; these helpers preserve the old call shape for callers
+/// that have not been cut over yet.
+pub fn load_interactive_session_history(
+    path: &std::path::Path,
+    fallback_system_prompt: &str,
+) -> anyhow::Result<Vec<ChatMessage>> {
+    let text = std::fs::read_to_string(path)?;
+    let mut history = if let Ok(history) = serde_json::from_str::<Vec<ChatMessage>>(&text) {
+        history
+    } else {
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<ChatMessage>(line).ok())
+            .collect()
+    };
+    if history.is_empty() || history.first().is_none_or(|m| m.role != "system") {
+        history.insert(0, ChatMessage::system(fallback_system_prompt));
+    }
+    Ok(history)
+}
+
+pub fn load_interactive_session_history_with_crumb(
+    path: &std::path::Path,
+    fallback_system_prompt: &str,
+) -> anyhow::Result<(Vec<ChatMessage>, bool)> {
+    let history = load_interactive_session_history(path, fallback_system_prompt)?;
+    let crumb = history.iter().skip_while(|m| m.role == "system").any(|m| {
+        m.role == "user"
+            && m.content == crate::i18n::get_required_cli_string("history-trim-breadcrumb")
+    });
+    Ok((history, crumb))
+}
+
+pub fn save_interactive_session_history(
+    path: &std::path::Path,
+    history: &[ChatMessage],
+) -> anyhow::Result<()> {
+    save_interactive_session_history_with_crumb(path, history, false)
+}
+
+pub fn save_interactive_session_history_with_crumb(
+    path: &std::path::Path,
+    history: &[ChatMessage],
+    _crumb: bool,
+) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_vec(history)?)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,57 +564,4 @@ mod tests {
         assert_eq!(result.elided_bytes, 0);
         assert_eq!(result.output, "small result");
     }
-}
-
-/// Legacy interactive history compatibility used only while an entry point
-/// migrates to the native session event store. New durable writes should use
-/// the session host; these helpers preserve the old call shape for callers
-/// that have not been cut over yet.
-pub fn load_interactive_session_history(
-    path: &std::path::Path,
-    fallback_system_prompt: &str,
-) -> anyhow::Result<Vec<ChatMessage>> {
-    let text = std::fs::read_to_string(path)?;
-    let mut history = if let Ok(history) = serde_json::from_str::<Vec<ChatMessage>>(&text) {
-        history
-    } else {
-        text.lines()
-            .filter_map(|line| serde_json::from_str::<ChatMessage>(line).ok())
-            .collect()
-    };
-    if history.is_empty() || history.first().is_none_or(|m| m.role != "system") {
-        history.insert(0, ChatMessage::system(fallback_system_prompt));
-    }
-    Ok(history)
-}
-
-pub fn load_interactive_session_history_with_crumb(
-    path: &std::path::Path,
-    fallback_system_prompt: &str,
-) -> anyhow::Result<(Vec<ChatMessage>, bool)> {
-    let history = load_interactive_session_history(path, fallback_system_prompt)?;
-    let crumb = history.iter().skip_while(|m| m.role == "system").any(|m| {
-        m.role == "user"
-            && m.content == crate::i18n::get_required_cli_string("history-trim-breadcrumb")
-    });
-    Ok((history, crumb))
-}
-
-pub fn save_interactive_session_history(
-    path: &std::path::Path,
-    history: &[ChatMessage],
-) -> anyhow::Result<()> {
-    save_interactive_session_history_with_crumb(path, history, false)
-}
-
-pub fn save_interactive_session_history_with_crumb(
-    path: &std::path::Path,
-    history: &[ChatMessage],
-    _crumb: bool,
-) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, serde_json::to_vec(history)?)?;
-    Ok(())
 }

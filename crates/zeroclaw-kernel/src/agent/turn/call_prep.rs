@@ -1380,11 +1380,11 @@ mod tests {
 
     #[tokio::test]
     async fn rewritten_session_prompt_result_is_redacted_from_history_exports() {
-        for (target, use_native_tools) in [
-            ("session_prompt_list", false),
-            ("session_prompt_list", true),
-            ("session_prompt_set", false),
-            ("session_prompt_set", true),
+        for target in [
+            "session_prompt_list",
+            "session_prompt_list",
+            "session_prompt_set",
+            "session_prompt_set",
         ] {
             let observer = NoopObserver;
             let pacing = PacingConfig::default();

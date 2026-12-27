@@ -6719,7 +6719,7 @@ mod tests {
             session_prompt_tool_result: false,
         });
         let replayed = Agent::replay_loop_messages(&[message], None);
-        let ConversationMessage::ToolResults(results) = &replayed[0] else {
+        let ConversationMessage::ToolResults(_) = &replayed[0] else {
             panic!("typed tool results expected");
         };
         assert!(
@@ -12287,9 +12287,6 @@ mod tests {
     /// withhold the tools too; without the handle it goes as well.
     #[tokio::test]
     async fn withholding_session_data_tools_removes_aliases_and_nested_executors() {
-        let session_dir = tempfile::TempDir::new().unwrap();
-        let sessions: Arc<dyn zeroclaw_infra::session_backend::SessionBackend> =
-            Arc::new(zeroclaw_infra::session_store::SessionStore::new(session_dir.path()).unwrap());
         let history_calls = Arc::new(AtomicUsize::new(0));
         let history: Arc<dyn Tool> = Arc::new(SessionHistoryProbe {
             calls: Arc::clone(&history_calls),

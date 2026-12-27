@@ -763,15 +763,6 @@ impl RpcInboundAuth {
         (arrived, release)
     }
 
-    #[cfg(test)]
-    pub(crate) async fn wait_refresh_release_pause(&self) {
-        let pause = self.refresh_release_pause.lock().unwrap().take();
-        if let Some((arrived, release)) = pause {
-            arrived.notify_one();
-            release.notified().await;
-        }
-    }
-
     /// Test-only: park the next authentication where provider verification
     /// awaits. Returns `(arrived, release)`.
     #[cfg(test)]

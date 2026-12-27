@@ -140,7 +140,7 @@ async fn skill_review_routes_vision_through_the_turns_binding() {
             max_review_iterations: 2,
         };
 
-        crate::skills::review::maybe_run_skill_review(
+        let _ = crate::skills::review::maybe_run_skill_review(
             Some(&config),
             workspace.path().to_path_buf(),
             review_config,
@@ -220,7 +220,7 @@ async fn skill_review_fork_records_cost_usage_under_parent_scope() {
         max_review_iterations: 2,
     };
 
-    TOOL_LOOP_COST_TRACKING_CONTEXT
+    let _ = TOOL_LOOP_COST_TRACKING_CONTEXT
         .scope(
             Some(ctx),
             crate::skills::review::maybe_run_skill_review(
@@ -310,7 +310,7 @@ async fn skill_review_fork_respects_budget_under_parent_scope() {
         max_review_iterations: 2,
     };
 
-    TOOL_LOOP_COST_TRACKING_CONTEXT
+    let _ = TOOL_LOOP_COST_TRACKING_CONTEXT
         .scope(
             Some(ctx),
             crate::skills::review::maybe_run_skill_review(
@@ -423,7 +423,7 @@ async fn skill_review_fork_survives_history_trim_without_panic() {
         max_review_iterations: 2,
     };
 
-    crate::skills::review::maybe_run_skill_review(
+    let _ = crate::skills::review::maybe_run_skill_review(
         None,
         workspace.path().to_path_buf(),
         review_config,

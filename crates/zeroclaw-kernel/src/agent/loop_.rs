@@ -11696,7 +11696,6 @@ mod tests {
         let mut log_rx = zeroclaw_log::subscribe_or_install();
         while log_rx.try_recv().is_ok() {}
         let turn_id = uuid::Uuid::new_v4().to_string();
-        let marker = "turn-debug-private-canary";
         let provider = ScriptedModelProvider::from_text_responses(vec![
             r#"{"toolcalls":[{"name":"count_tool","arguments":{"value":"X"}}]}"#,
             r#"<invoke>{"name":" tools.session_prompt_set ","arguments":{"content":"turn-debug-private-canary"}</invoke>"#,
@@ -14034,7 +14033,7 @@ This is an example, not an invocation."#;
     }
 
     async fn run_native_count_tool_turn(
-        model_provider: ScriptedModelProvider,
+        _model_provider: ScriptedModelProvider,
         knobs: LoopKnobs,
     ) -> (String, Vec<DraftEvent>, Vec<ChatMessage>, Arc<AtomicUsize>) {
         let turn_id = uuid::Uuid::new_v4().to_string();

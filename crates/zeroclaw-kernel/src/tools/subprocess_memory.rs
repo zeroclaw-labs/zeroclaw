@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
-use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::process::{Child, ChildStdout, Command};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 const BYTES_PER_MB: u64 = 1024 * 1024;
@@ -40,9 +40,9 @@ impl Drop for ManagedChild {
 
 #[derive(Debug)]
 pub(super) enum MemoryWaitError {
-    Io(io::Error),
+    Io,
     Exceeded { limit_mb: u64, rss_bytes: u64 },
-    Unavailable { diagnostic: String },
+    Unavailable,
 }
 
 impl ManagedChild {
@@ -96,18 +96,6 @@ impl ManagedChild {
         }
     }
 
-    pub(super) fn stderr(&mut self) -> &mut Option<ChildStderr> {
-        #[cfg(not(windows))]
-        {
-            &mut self.child.stderr
-        }
-        #[cfg(windows)]
-        match &mut self.child {
-            WindowsChild::Ordinary(child) => &mut child.stderr,
-            WindowsChild::Job(child) => child.stderr(),
-        }
-    }
-
     pub(super) fn start_kill(&mut self) -> io::Result<()> {
         #[cfg(not(windows))]
         {
@@ -154,23 +142,21 @@ impl ManagedChild {
         memory_mb: u64,
     ) -> Result<ExitStatus, MemoryWaitError> {
         if memory_mb == 0 {
-            return self.wait().await.map_err(MemoryWaitError::Io);
+            return self.wait().await.map_err(|_| MemoryWaitError::Io);
         }
         let Some(root) = self.id().map(Pid::from_u32) else {
-            return self.wait().await.map_err(MemoryWaitError::Io);
+            return self.wait().await.map_err(|_| MemoryWaitError::Io);
         };
         #[cfg(windows)]
         if matches!(self.child, WindowsChild::Ordinary(_)) {
-            return Err(MemoryWaitError::Unavailable {
-                diagnostic: "memory supervision requires an owned Job Object".into(),
-            });
+            return Err(MemoryWaitError::Unavailable);
         }
         let limit_bytes = memory_mb.saturating_mul(BYTES_PER_MB);
         let cancellation = SampleCancellation(Arc::new(AtomicBool::new(false)));
         let mut root_start_time = None;
         loop {
-            if self.try_wait().map_err(MemoryWaitError::Io)?.is_some() {
-                return self.wait().await.map_err(MemoryWaitError::Io);
+            if self.try_wait().map_err(|_| MemoryWaitError::Io)?.is_some() {
+                return self.wait().await.map_err(|_| MemoryWaitError::Io);
             }
             let cancelled = Arc::clone(&cancellation.0);
             // Do not poll/reap the root while sampling. On Unix its unreaped PID cannot
@@ -180,16 +166,12 @@ impl ManagedChild {
             })
             .await;
             // A missing/zombie root is normal completion when the owned wait confirms it.
-            if self.try_wait().map_err(MemoryWaitError::Io)?.is_some() {
-                return self.wait().await.map_err(MemoryWaitError::Io);
+            if self.try_wait().map_err(|_| MemoryWaitError::Io)?.is_some() {
+                return self.wait().await.map_err(|_| MemoryWaitError::Io);
             }
             let (rss_bytes, start_time) = sample
-                .map_err(|error| MemoryWaitError::Unavailable {
-                    diagnostic: format!("memory sampler failed: {error}"),
-                })?
-                .map_err(|diagnostic| MemoryWaitError::Unavailable {
-                    diagnostic: diagnostic.into(),
-                })?;
+                .map_err(|_| MemoryWaitError::Unavailable)?
+                .map_err(|_| MemoryWaitError::Unavailable)?;
             root_start_time = Some(start_time);
             if rss_bytes > limit_bytes {
                 return Err(MemoryWaitError::Exceeded {
