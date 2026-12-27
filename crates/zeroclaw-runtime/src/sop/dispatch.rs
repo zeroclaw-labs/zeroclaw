@@ -1152,7 +1152,13 @@ async fn dispatch_sop_event_filtered(
             }
             if let Some((failed_sop, reason)) = activation_failure {
                 for (_sop_name, action) in &activated {
-                    eng.rollback_activated_run(extract_run_id_from_action(action));
+                    let run_id = extract_run_id_from_action(action);
+                    if eng.rollback_activated_run(run_id).is_err() {
+                        crate::health::mark_component_error(
+                            "sop_dispatch",
+                            format!("AMQP rollback pending for run {run_id}"),
+                        );
+                    }
                 }
                 for reservation in remaining {
                     eng.release_reservation(reservation);
@@ -1165,7 +1171,7 @@ async fn dispatch_sop_event_filtered(
                             "failed_sop": failed_sop.as_str(), "reason": reason.as_str()
                         })),
                     &format!(
-                        "SOP dispatch: AMQP batch activation of '{failed_sop}' failed; rolled the batch back and deferred the whole delivery for requeue"
+                        "SOP dispatch: AMQP batch activation of '{failed_sop}' failed; deferred the whole delivery for requeue"
                     )
                 );
                 for sop_name in &admit_names {
@@ -3535,6 +3541,9 @@ mod tests {
 
     #[tokio::test]
     async fn amqp_multi_match_rolls_back_and_defers_when_a_sibling_activation_fails() {
+        use crate::sop::store::{SopRunStore, SqliteRunStore};
+        use crate::sop::types::SopRunStatus;
+
         // 2b: activation is atomic. If a later sibling fails to activate after an earlier one
         // already activated, the batch rolls the earlier one back and defers the WHOLE
         // delivery for requeue - never leaving one sibling Started while another is dropped.
@@ -3542,12 +3551,19 @@ mod tests {
             routing_key: "anitya.update".into(),
             condition: None,
         };
-        let good = test_sop("good-amqp", vec![amqp_trigger()]);
+        let mut good = test_sop("good-amqp", vec![amqp_trigger()]);
+        good.max_concurrent = 1;
+        good.cooldown_secs = 3600;
         // `broken-amqp` has no step numbered 1, so activating it (which dispatches step 1)
         // fails - modelling a post-reservation activation error mid-batch.
         let mut broken = test_sop("broken-amqp", vec![amqp_trigger()]);
         broken.steps[0].number = 2;
-        let engine = test_engine(vec![good, broken]);
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("runs.db");
+        let mut first = SopEngine::new(SopConfig::default())
+            .with_store(Arc::new(SqliteRunStore::open(&db).unwrap()));
+        first.set_sops_for_test(vec![good.clone(), broken.clone()]);
+        let engine = Arc::new(Mutex::new(first));
         let audit = test_audit();
 
         let results = dispatch_untrusted_fan_in(
@@ -3556,7 +3572,7 @@ mod tests {
             SopTriggerSource::Amqp,
             Some("anitya.update"),
             Some(r#"{"name":"curl"}"#),
-            None,
+            Some(("amqp:rollback".into(), false)),
         )
         .await;
 
@@ -3585,6 +3601,40 @@ mod tests {
             engine.lock().unwrap().active_runs().is_empty(),
             "the rolled-back sibling leaves no live run (no partial start leaked): {results:?}"
         );
+        drop(engine);
+
+        // Boot against the same database. A claim release alone would leave
+        // the first sibling live and restore would claim its only slot again.
+        let store = Arc::new(SqliteRunStore::open(&db).unwrap());
+        let mut fresh = SopEngine::new(SopConfig::default()).with_store(store.clone());
+        broken.steps[0].number = 1;
+        fresh.set_sops_for_test(vec![good, broken]);
+        fresh.restore_runs();
+        assert!(fresh.active_runs().is_empty());
+        assert_eq!(store.claim_counts("good-amqp").unwrap(), (0, 0));
+        let history = fresh.finished_runs(Some("good-amqp"));
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, SopRunStatus::Cancelled);
+        assert!(history[0].completed_at.is_some());
+
+        let engine = Arc::new(Mutex::new(fresh));
+        let retry = dispatch_untrusted_fan_in(
+            &engine,
+            &audit,
+            SopTriggerSource::Amqp,
+            Some("anitya.update"),
+            Some(r#"{"name":"curl"}"#),
+            Some(("amqp:rollback".into(), true)),
+        )
+        .await;
+        assert_eq!(retry.len(), 2);
+        assert!(
+            retry
+                .iter()
+                .all(|r| matches!(r, DispatchResult::Started { .. })),
+            "{retry:?}"
+        );
+        assert_eq!(store.claim_counts("good-amqp").unwrap(), (1, 2));
     }
 
     #[tokio::test]
