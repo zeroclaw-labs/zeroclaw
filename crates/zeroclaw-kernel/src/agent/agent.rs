@@ -2107,14 +2107,24 @@ impl Agent {
     fn encode_response_cache_transcript(messages: &[ChatMessage]) -> String {
         let mut transcript = String::new();
         for message in messages {
-            transcript.push_str("role=");
-            transcript.push_str(&message.role.len().to_string());
+            // The cache key describes the provider-visible semantic request.
+            // Message timestamps are rendered separately by the provider
+            // boundary and therefore must not make otherwise identical turns
+            // miss the cache. Structured tool calls, results, reasoning, and
+            // attachments do affect the request and must remain in the key.
+            let semantic = (
+                &message.role,
+                &message.content,
+                &message.attachments,
+                &message.tool_calls,
+                &message.tool_result,
+                &message.reasoning_content,
+            );
+            let encoded = serde_json::to_string(&semantic)
+                .expect("ChatMessage semantic fields are serializable");
+            transcript.push_str(&encoded.len().to_string());
             transcript.push(':');
-            transcript.push_str(&message.role);
-            transcript.push_str(";content=");
-            transcript.push_str(&message.content.len().to_string());
-            transcript.push(':');
-            transcript.push_str(&message.content);
+            transcript.push_str(&encoded);
             transcript.push('\n');
         }
         transcript
@@ -10920,14 +10930,12 @@ mod tests {
             for (index, id, output) in [(1, "call-one", "result-1"), (2, "call-two", "result-2")] {
                 let messages = &captured[index].1;
                 let result = messages.iter().rfind(|m| m.role == "tool").unwrap();
-                let result: serde_json::Value = serde_json::from_str(&result.content).unwrap();
-                assert_eq!(result["tool_call_id"], id);
-                assert_eq!(result["content"], output);
+                let result_meta = result.tool_result.as_ref().expect("typed tool result");
+                assert_eq!(result_meta.tool_call_id, id);
+                assert_eq!(result.content, output);
                 let assistant = messages.iter().rfind(|m| m.role == "assistant").unwrap();
-                let assistant: serde_json::Value =
-                    serde_json::from_str(&assistant.content).unwrap();
-                assert_eq!(assistant["tool_calls"].as_array().unwrap().len(), 1);
-                assert_eq!(assistant["tool_calls"][0]["id"], id);
+                assert_eq!(assistant.tool_calls.len(), 1);
+                assert_eq!(assistant.tool_calls[0].id, id);
             }
             let mut ordered = Vec::new();
             while let Ok(event) = rx.try_recv() {
@@ -14652,17 +14660,21 @@ mod tests {
         let second_turn = &requests[2].1;
         let call = second_turn
             .iter()
-            .filter(|message| message.role == "assistant")
-            .filter_map(|message| serde_json::from_str::<serde_json::Value>(&message.content).ok())
-            .find(|message| message["tool_calls"][0]["id"] == "local-call")
+            .find(|message| {
+                message.role == "assistant"
+                    && message
+                        .tool_calls
+                        .iter()
+                        .any(|tool_call| tool_call.id == "local-call")
+            })
             .expect("the next turn must retain the structured assistant tool call");
         let result = second_turn
             .iter()
             .find(|message| message.role == "tool")
             .expect("the next turn must retain the structured tool result");
-        let result: serde_json::Value = serde_json::from_str(&result.content).unwrap();
-        assert_eq!(result["tool_call_id"], call["tool_calls"][0]["id"]);
-        assert_eq!(result["content"], "tool-out");
+        let result_meta = result.tool_result.as_ref().expect("typed tool result");
+        assert_eq!(result_meta.tool_call_id, "local-call");
+        assert_eq!(result.content, "tool-out");
     }
 
     #[tokio::test]

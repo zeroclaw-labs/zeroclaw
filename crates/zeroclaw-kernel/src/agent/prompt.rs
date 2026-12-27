@@ -1,6 +1,3 @@
-#[cfg(test)]
-pub(crate) const SESSION_PROMPT_HISTORY_RESULT_KEY: &str = "history";
-
 use crate::agent::personality;
 use crate::identity;
 use crate::ports::skills::Skill;

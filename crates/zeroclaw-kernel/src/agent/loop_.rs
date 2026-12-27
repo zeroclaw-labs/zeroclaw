@@ -5447,15 +5447,9 @@ mod tests {
     fn truncate_tool_message_preserves_json_structure() {
         use crate::agent::history::truncate_tool_result;
         let big_content = "x".repeat(5000);
-        let msg = serde_json::json!({
-            "tool_call_id": "call_abc123",
-            "content": big_content,
-        })
-        .to_string();
-        let result = truncate_tool_result(&msg, 2000);
-        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(parsed["tool_call_id"], "call_abc123");
-        assert!(parsed["content"].as_str().unwrap().contains("[... "));
+        let result = truncate_tool_result(&big_content, 2000);
+        assert!(result.contains("[... "));
+        assert!(result.len() < big_content.len());
     }
 
     #[test]
@@ -5470,8 +5464,8 @@ mod tests {
     #[test]
     fn truncate_tool_message_short_passthrough() {
         use crate::agent::history::truncate_tool_result;
-        let msg = r#"{"tool_call_id":"call_1","content":"ok"}"#;
-        assert_eq!(truncate_tool_result(msg, 2000), msg);
+        let content = "ok";
+        assert_eq!(truncate_tool_result(content, 2000), content);
     }
 
     // ── estimate_history_tokens tests ─────────────────────────────
@@ -7163,7 +7157,7 @@ mod tests {
 
         history
             .iter()
-            .find(|msg| msg.role == "user" && msg.content.starts_with("[Tool results]"))
+            .find(|msg| msg.tool_result.is_some())
             .expect("tool results message should be present")
             .content
             .clone()
@@ -9213,17 +9207,18 @@ mod tests {
             "tools should execute successfully"
         );
 
-        let tool_results_message = history
+        let result_names: Vec<_> = history
             .iter()
-            .find(|msg| msg.role == "user" && msg.content.starts_with("[Tool results]"))
-            .expect("tool results message should be present");
-        let idx_a = tool_results_message
-            .content
-            .find("name=\"delay_a\"")
+            .filter_map(|message| message.tool_result.as_ref())
+            .map(|result| result.tool_name.as_str())
+            .collect();
+        let idx_a = result_names
+            .iter()
+            .position(|name| *name == "delay_a")
             .expect("delay_a result should be present");
-        let idx_b = tool_results_message
-            .content
-            .find("name=\"delay_b\"")
+        let idx_b = result_names
+            .iter()
+            .position(|name| *name == "delay_b")
             .expect("delay_b result should be present");
         assert!(
             idx_a < idx_b,
@@ -10465,7 +10460,7 @@ mod tests {
 
         let tool_results = history
             .iter()
-            .find(|msg| msg.role == "user" && msg.content.starts_with("[Tool results]"))
+            .find(|msg| msg.tool_result.is_some())
             .expect("prompt-mode tool result payload should be present");
         assert!(tool_results.content.contains("counted:A"));
         assert!(tool_results.content.contains("Skipped duplicate tool call"));
@@ -10572,7 +10567,7 @@ mod tests {
 
         let tool_results = history
             .iter()
-            .find(|msg| msg.role == "user" && msg.content.starts_with("[Tool results]"))
+            .find(|msg| msg.tool_result.is_some())
             .expect("tool results message should be present");
         assert!(tool_results.content.contains("hello"));
         assert!(!tool_results.content.contains("Denied by user."));
@@ -10668,7 +10663,7 @@ mod tests {
 
         let tool_results = history
             .iter()
-            .find(|msg| msg.role == "user" && msg.content.starts_with("[Tool results]"))
+            .find(|msg| msg.tool_result.is_some())
             .expect("tool results message should be present");
         assert!(
             !tool_results.content.contains("Denied by user."),
@@ -11019,7 +11014,7 @@ mod tests {
 
         let tool_results = history
             .iter()
-            .find(|msg| msg.role == "user" && msg.content.starts_with("[Tool results]"))
+            .find(|msg| msg.tool_result.is_some())
             .expect("prompt-mode tool result payload should be present");
         assert!(tool_results.content.contains("counted:"));
         assert!(tool_results.content.contains("Skipped duplicate tool call"));
@@ -11236,7 +11231,7 @@ mod tests {
 
         let tool_results = history
             .iter()
-            .find(|msg| msg.role == "user" && msg.content.starts_with("[Tool results]"))
+            .find(|msg| msg.tool_result.is_some())
             .expect("prompt-mode tool result payload should be present");
         assert!(
             !tool_results.content.contains("Skipped duplicate tool call"),
@@ -11675,14 +11670,16 @@ mod tests {
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
         assert!(
             history.iter().any(|msg| {
-                msg.role == "tool" && msg.content.contains("\"tool_call_id\":\"call_abc\"")
+                msg.tool_result
+                    .as_ref()
+                    .is_some_and(|result| result.tool_call_id == "call_abc")
             }),
             "tool result should preserve parsed fallback tool_call_id in native mode"
         );
         assert!(
             history
                 .iter()
-                .all(|msg| !(msg.role == "user" && msg.content.starts_with("[Tool results]"))),
+                .all(|msg| !(msg.role == "user" && msg.tool_result.is_some())),
             "native mode should use role=tool history instead of prompt fallback wrapper"
         );
     }

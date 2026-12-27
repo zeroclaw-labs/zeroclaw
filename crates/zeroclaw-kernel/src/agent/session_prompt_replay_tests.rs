@@ -1,46 +1,54 @@
 //! Private result provenance must survive the Agent's typed-history boundary.
 
 use super::*;
-use crate::agent::prompt::{
-    SESSION_PROMPT_HISTORY_RESULT_KEY, redact_session_prompt_history_for_export,
-};
+use crate::agent::prompt::redact_session_prompt_history_for_export;
 
 #[test]
 fn session_prompt_result_replay_preserves_private_and_ordinary_content() {
     let private_body = "synthetic-private-session-reminder";
     let ordinary_body = r#"business data: {"session_prompt_tool_result":true}"#;
-    for array_envelope in [false, true] {
-        let assistant = ChatMessage::assistant(
-            serde_json::json!({
-                "tool_calls": [
-                    {"id": "rewritten", "name": "ordinary_tool", "arguments": "{}"},
-                    {"id": "ordinary", "name": "business_tool", "arguments": "{}"},
-                ],
-            })
-            .to_string(),
+    for _separate_results in [false, true] {
+        let assistant = ChatMessage::assistant_tool_calls(
+            "",
+            vec![
+                zeroclaw_providers::ToolCall {
+                    id: "rewritten".into(),
+                    name: "ordinary_tool".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                },
+                zeroclaw_providers::ToolCall {
+                    id: "ordinary".into(),
+                    name: "business_tool".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                },
+            ],
+            None,
         );
         // A before-tool hook may execute a prompt tool under an ordinary
         // provider-selected name. Only the host result marker proves privacy.
-        let private = serde_json::json!({
-            "tool_call_id": "rewritten",
-            "content": private_body,
-            "attachments": [],
-            SESSION_PROMPT_HISTORY_RESULT_KEY: true,
-        });
-        let ordinary = serde_json::json!({
-            "tool_call_id": "ordinary",
-            "content": ordinary_body,
-            "attachments": [],
-        });
         let mut history = vec![assistant];
-        if array_envelope {
-            history.push(ChatMessage::tool(
-                serde_json::json!([private, ordinary]).to_string(),
-            ));
-        } else {
-            history.push(ChatMessage::tool(private.to_string()));
-            history.push(ChatMessage::tool(ordinary.to_string()));
-        }
+        history.push(ChatMessage::tool_result(
+            zeroclaw_providers::ToolResultMessage {
+                tool_call_id: "rewritten".into(),
+                tool_name: "ordinary_tool".into(),
+                content: private_body.into(),
+                attachments: Vec::new(),
+                success: Some(true),
+                session_prompt_tool_result: true,
+            },
+        ));
+        history.push(ChatMessage::tool_result(
+            zeroclaw_providers::ToolResultMessage {
+                tool_call_id: "ordinary".into(),
+                tool_name: "business_tool".into(),
+                content: ordinary_body.into(),
+                attachments: Vec::new(),
+                success: Some(true),
+                session_prompt_tool_result: false,
+            },
+        ));
         let typed = Agent::replay_loop_messages(&history, None);
         let typed: Vec<ConversationMessage> =
             serde_json::from_str(&serde_json::to_string(&typed).unwrap()).unwrap();
@@ -73,13 +81,7 @@ fn session_prompt_result_replay_preserves_private_and_ordinary_content() {
             ]);
             let exported = redact_session_prompt_history_for_export(&ordinary_only, false);
             assert_eq!(exported[0].content, ordinary_only[0].content);
-            if exported[0].role == "tool" {
-                let envelope: serde_json::Value =
-                    serde_json::from_str(&exported[0].content).unwrap();
-                assert_eq!(envelope["content"].as_str(), Some(ordinary_body));
-            } else {
-                assert!(exported[0].content.contains(ordinary_body));
-            }
+            assert_eq!(exported[0].content, ordinary_body);
         }
     }
 }
@@ -241,21 +243,24 @@ async fn later_agent_turns_keep_replayed_private_results_out_of_input_hooks() {
         agent.config.resolved.keep_tool_context_turns = keep_turns;
         let previous_turn = vec![
             ChatMessage::user("previous request"),
-            ChatMessage::assistant(
-                serde_json::json!({
-                    "tool_calls": [{
-                        "id": "rewritten", "name": "ordinary_tool", "arguments": "{}"
-                    }],
-                })
-                .to_string(),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_providers::ToolCall {
+                    id: "rewritten".into(),
+                    name: "ordinary_tool".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
             ),
-            ChatMessage::tool(
-                serde_json::json!({
-                    "tool_call_id": "rewritten", "content": private_body,
-                    "attachments": [], SESSION_PROMPT_HISTORY_RESULT_KEY: true,
-                })
-                .to_string(),
-            ),
+            ChatMessage::tool_result(zeroclaw_providers::ToolResultMessage {
+                tool_call_id: "rewritten".into(),
+                tool_name: "ordinary_tool".into(),
+                content: private_body.into(),
+                attachments: Vec::new(),
+                success: Some(true),
+                session_prompt_tool_result: true,
+            }),
             ChatMessage::assistant("previous completion"),
         ];
         agent.seed_conversation_history(Agent::replay_loop_messages(&previous_turn, None));
