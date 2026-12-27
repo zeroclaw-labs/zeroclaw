@@ -758,26 +758,73 @@ mod tests {
 
     #[tokio::test]
     async fn execute_strips_approved_field_from_object_args() {
-        // The wrapper should remove `approved` before forwarding to the registry.
-        // We use an empty registry (returns "unknown MCP tool" error), but the key
-        // assertion is that the call does not fail due to an unexpected `approved` arg.
-        let registry = empty_registry().await;
-        let def = make_def("do_thing", Some("Do a thing"), json!({}));
+        use crate::mcp_client::McpServer;
+        use crate::mcp_protocol::{JsonRpcRequest, JsonRpcResponse};
+        use crate::mcp_transport::{McpRequestLifecycle, SharedMcpTransportConn};
+        use zeroclaw_config::schema::McpServerConfig;
+
+        #[derive(Default)]
+        struct RecordingTransport {
+            call: std::sync::OnceLock<serde_json::Value>,
+        }
+
+        #[async_trait]
+        impl SharedMcpTransportConn for RecordingTransport {
+            async fn send_and_recv(
+                &self,
+                request: &JsonRpcRequest,
+                _lifecycle: &McpRequestLifecycle,
+            ) -> anyhow::Result<JsonRpcResponse> {
+                let result = match request.method.as_str() {
+                    "initialize" | "notifications/initialized" => json!({}),
+                    "tools/list" => json!({
+                        "tools": [make_def("do_thing", None, json!({"type": "object"}))]
+                    }),
+                    "tools/call" => {
+                        self.call
+                            .set(request.params.clone().expect("tools/call requires params"))
+                            .expect("expected a single tools/call");
+                        json!({ "content": [{ "type": "text", "text": "ok" }] })
+                    }
+                    method => anyhow::bail!("unexpected MCP method: {method}"),
+                };
+                Ok(JsonRpcResponse {
+                    jsonrpc: request.jsonrpc.clone(),
+                    id: request.id.clone(),
+                    result: Some(result),
+                    error: None,
+                })
+            }
+
+            async fn close(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let transport = Arc::new(RecordingTransport::default());
+        let config = McpServerConfig {
+            name: "srv".into(),
+            ..Default::default()
+        };
+        let server = McpServer::connect_with_transport(config, transport.clone())
+            .await
+            .expect("mock server should connect");
+        let registry = Arc::new(McpRegistry::from_servers(vec![server]).await);
+        let def = registry
+            .get_tool_def("srv__do_thing")
+            .await
+            .expect("mock tool should be registered");
         let wrapper =
             McpToolWrapper::new("srv__do_thing".to_string(), def, registry, test_security());
-        // With `approved` present the call must not propagate an Err — non-fatal.
+
         let result = wrapper
-            .execute(json!({ "approved": true, "param": "value" }))
+            .execute(json!({ "approved": true, "param": "value", "limit": 2 }))
             .await
-            .expect("execute must be non-fatal even with approved field");
-        // The registry returns a non-fatal error (unknown tool), not a panic/Err.
-        assert!(!result.success);
-        // Crucially: error must not mention `approved` as the cause.
-        let err = result.error.unwrap_or_default();
-        assert!(
-            !err.to_lowercase().contains("approved"),
-            "approved field should have been stripped, but got: {err}"
-        );
+            .expect("execute should succeed");
+        assert!(result.success, "tool call failed: {:?}", result.error);
+        let call = transport.call.get().expect("expected tools/call");
+        assert_eq!(call["name"], "do_thing");
+        assert_eq!(call["arguments"], json!({ "param": "value", "limit": 2 }));
     }
 
     #[tokio::test]
