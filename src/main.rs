@@ -25745,6 +25745,7 @@ type = "string"
             P::StateRead,
             P::StateWrite,
             P::AgentDispatch,
+            P::CallerIdentity,
         ] {
             let uses_declaration = match permission {
                 P::HttpClient | P::WebSocketClient | P::SocketClient => true,
@@ -25755,7 +25756,8 @@ type = "string"
                 | P::MemoryWrite
                 | P::StateRead
                 | P::StateWrite
-                | P::AgentDispatch => false,
+                | P::AgentDispatch
+                | P::CallerIdentity => false,
             };
             let name = serde_json::to_value(permission).expect("a permission serializes");
             let (manifest, rows) = rows_for(&[name.as_str().expect("a permission is a string")]);

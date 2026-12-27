@@ -9752,7 +9752,11 @@ mod tests {
         for (id, value) in [("call_a", "A"), ("call_b", "B"), ("call_c", "C")] {
             let msg = tool_messages
                 .iter()
-                .find(|m| m.content.contains(id))
+                .find(|m| {
+                    m.tool_result
+                        .as_ref()
+                        .is_some_and(|result| result.tool_call_id == id)
+                })
                 .unwrap_or_else(|| panic!("missing tool message for {id}: {tool_messages:?}"));
             assert!(
                 msg.content.contains(&format!("ok:{value}")),
@@ -10460,10 +10464,18 @@ mod tests {
 
         let tool_results = history
             .iter()
-            .find(|msg| msg.tool_result.is_some())
-            .expect("prompt-mode tool result payload should be present");
-        assert!(tool_results.content.contains("counted:A"));
-        assert!(tool_results.content.contains("Skipped duplicate tool call"));
+            .filter(|msg| msg.tool_result.is_some())
+            .collect::<Vec<_>>();
+        assert!(
+            tool_results
+                .iter()
+                .any(|msg| msg.content.contains("counted:A"))
+        );
+        assert!(
+            tool_results
+                .iter()
+                .any(|msg| msg.content.contains("Skipped duplicate tool call"))
+        );
     }
 
     #[tokio::test]
@@ -11014,10 +11026,18 @@ mod tests {
 
         let tool_results = history
             .iter()
-            .find(|msg| msg.tool_result.is_some())
-            .expect("prompt-mode tool result payload should be present");
-        assert!(tool_results.content.contains("counted:"));
-        assert!(tool_results.content.contains("Skipped duplicate tool call"));
+            .filter(|msg| msg.tool_result.is_some())
+            .collect::<Vec<_>>();
+        assert!(
+            tool_results
+                .iter()
+                .any(|msg| msg.content.contains("counted:"))
+        );
+        assert!(
+            tool_results
+                .iter()
+                .any(|msg| msg.content.contains("Skipped duplicate tool call"))
+        );
     }
 
     #[tokio::test]

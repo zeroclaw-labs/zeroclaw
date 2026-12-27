@@ -2073,7 +2073,7 @@ impl MattermostChannel {
                 reason.is_none(),
             )
             .await?;
-        Ok(outcome == crate::approval::PendingApprovalResolution::Resolved)
+        Ok(outcome == crate::util::PendingApprovalResolution::Resolved)
     }
 
     /// Consume recognized approval traffic, including rejected and late
