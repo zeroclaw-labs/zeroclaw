@@ -5878,12 +5878,10 @@ mod tests {
         assert!(!rendered.contains("All model providers/models failed"));
     }
 
-    #[cfg(any())]
     struct NonVisionModelProvider {
         calls: Arc<AtomicUsize>,
     }
 
-    #[cfg(any())]
     #[async_trait]
     impl ModelProvider for NonVisionModelProvider {
         async fn chat_with_system(
@@ -5897,7 +5895,6 @@ mod tests {
             Ok("ok".to_string())
         }
     }
-    #[cfg(any())]
     impl ::zeroclaw_api::attribution::Attributable for NonVisionModelProvider {
         fn role(&self) -> ::zeroclaw_api::attribution::Role {
             ::zeroclaw_api::attribution::Role::Provider(
