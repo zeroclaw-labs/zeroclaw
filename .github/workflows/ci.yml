@@ -662,7 +662,8 @@ jobs:
       - name: Check voice-wake
         if: runner.os != 'Linux'
         shell: bash
-        run: cargo check --locked -p zeroclaw-channels --no-default-features --features voice-wake --target ${{ matrix.target }}
+        # Keep the feature selection isolated but reuse the macOS check's dependencies.
+        run: cargo check --profile ci --locked -p zeroclaw-channels --no-default-features --features voice-wake --target ${{ matrix.target }}
       - name: Test voice-wake
         if: runner.os == 'Linux'
         shell: bash
@@ -866,8 +867,8 @@ jobs:
             features: plugins-wasm-cranelift
             suite: runtime
             cache-key: plugins-cranelift-runtime
-            # Six serial test steps. Warm-cache runs reached 18-20 minutes
-            # and hit the shared 20-minute limit (#10558).
+            # Keep headroom for the admission fixtures. Earlier warm-cache
+            # runs hit the shared 20-minute limit (#10558).
             timeout-minutes: 30
           - name: plugins pulley backend
             features: plugins-wasm-pulley
@@ -1429,8 +1430,10 @@ jobs:
       # and asserts on real loopback socket hits, so this is the step that
       # proves a granted destination is reached and an ungranted or wrong-host
       # destination never sees a packet.
+      # Run it once on the components leg. Its root build also serves the
+      # CLI tests while the runtime leg handles the admission fixtures.
       - name: Run channel egress boundary e2e
-        if: steps.changed.outputs.run == 'true' && matrix.features == 'plugins-wasm-cranelift' && matrix.suite != 'smoke'
+        if: steps.changed.outputs.run == 'true' && matrix.suite == 'components'
         run: cargo test --locked --features plugins-wasm-cranelift --test channel_egress_e2e
       # Channel WebSocket lifecycle proof. A root target for the same
       # crate-graph reason as the two steps above: it drives the production
@@ -1452,7 +1455,7 @@ jobs:
       # through `plugin update` against a local registry serving the in-tree
       # tool fixture, built for the fixture target installed above.
       - name: Run root CLI plugin tests
-        if: steps.changed.outputs.run == 'true' && matrix.suite == 'runtime'
+        if: steps.changed.outputs.run == 'true' && matrix.suite == 'components'
         run: |
           cargo test --locked --features plugins-wasm-cranelift --bin zeroclaw
           cargo test --locked --features plugins-wasm-cranelift --test component -- plugin_info_cli plugin_update_cli
