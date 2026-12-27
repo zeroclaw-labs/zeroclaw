@@ -5179,7 +5179,10 @@ data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\"
                 let mut builder = AnthropicModelProvider::builder("test")
                     .credential(Some("test-key"))
                     .base_url(&format!("http://{addr}"))
-                    .timeout_secs(1);
+                    .timeout_secs(1)
+                    // Isolate the phase timers from the inherited whole-stream
+                    // deadline, which can otherwise expire in reqwest first.
+                    .stream_request_timeout(Some(zeroclaw_config::provider_registry::Override::Clear));
                 if clear {
                     builder = builder.without_timeout();
                 }
