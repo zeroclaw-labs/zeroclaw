@@ -4795,7 +4795,6 @@ impl Agent {
                 .map(|_| target.index)
         });
         let mut replayed: Vec<ConversationMessage> = Vec::with_capacity(loop_messages.len());
-        let mut tool_names = std::collections::HashMap::<String, String>::new();
         let push_tool_results = |replayed: &mut Vec<ConversationMessage>,
                                  results: Vec<ToolResultMessage>| {
             if let Some(ConversationMessage::ToolResults(previous)) = replayed.last_mut() {
@@ -4830,9 +4829,6 @@ impl Agent {
                         tool_calls,
                         reasoning_content,
                     } => {
-                        for call in &tool_calls {
-                            tool_names.insert(call.id.clone(), call.name.clone());
-                        }
                         replayed.push(ConversationMessage::AssistantToolCalls {
                             text,
                             tool_calls,
@@ -4847,112 +4843,6 @@ impl Agent {
                     }
                 }
                 continue;
-            }
-            if msg.role == "assistant"
-                && let Ok(serde_json::Value::Object(obj)) =
-                    serde_json::from_str::<serde_json::Value>(&msg.content)
-                && let Some(calls) = obj.get("tool_calls").and_then(|c| c.as_array())
-                && !calls.is_empty()
-                && calls.iter().all(|c| {
-                    c.get("id").is_some_and(serde_json::Value::is_string)
-                        && c.get("name").is_some_and(serde_json::Value::is_string)
-                })
-            {
-                let tool_calls: Vec<_> = calls
-                    .iter()
-                    .map(|c| zeroclaw_providers::ToolCall {
-                        id: c
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                        name: c
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                        arguments: c
-                            .get("arguments")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                        extra_content: c.get("extra_content").filter(|v| !v.is_null()).cloned(),
-                    })
-                    .collect();
-                for call in &tool_calls {
-                    tool_names.insert(call.id.clone(), call.name.clone());
-                }
-                replayed.push(ConversationMessage::AssistantToolCalls {
-                    text: obj
-                        .get("content")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                    tool_calls,
-                    reasoning_content: obj
-                        .get("reasoning_content")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                });
-                continue;
-            }
-            if msg.role == "tool" {
-                if let Ok(vals) = serde_json::from_str::<Vec<serde_json::Value>>(&msg.content) {
-                    let results: Vec<ToolResultMessage> = vals
-                        .into_iter()
-                        .filter_map(|v| {
-                            Some(ToolResultMessage {
-                                session_prompt_tool_result: v
-                                    .get(crate::agent::prompt::SESSION_PROMPT_HISTORY_RESULT_KEY)
-                                    .and_then(serde_json::Value::as_bool)
-                                    .unwrap_or(false),
-                                tool_call_id: v.get("tool_call_id")?.as_str()?.to_string(),
-                                content: v
-                                    .get("content")
-                                    .and_then(|c| c.as_str())
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                success: v.get("success").and_then(serde_json::Value::as_bool),
-                                attachments: Vec::new(),
-                                tool_name: tool_names
-                                    .get(v.get("tool_call_id")?.as_str()?)
-                                    .cloned()
-                                    .unwrap_or_default(),
-                            })
-                        })
-                        .collect();
-                    if !results.is_empty() {
-                        push_tool_results(&mut replayed, results);
-                        continue;
-                    }
-                }
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.content) {
-                    let result = ToolResultMessage {
-                        session_prompt_tool_result: v
-                            .get(crate::agent::prompt::SESSION_PROMPT_HISTORY_RESULT_KEY)
-                            .and_then(serde_json::Value::as_bool)
-                            .unwrap_or(false),
-                        tool_call_id: v
-                            .get("tool_call_id")
-                            .and_then(|id| id.as_str())
-                            .unwrap_or("unknown")
-                            .to_string(),
-                        content: v
-                            .get("content")
-                            .and_then(|c| c.as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                        success: v.get("success").and_then(serde_json::Value::as_bool),
-                        attachments: Vec::new(),
-                        tool_name: v
-                            .get("tool_call_id")
-                            .and_then(|id| id.as_str())
-                            .and_then(|id| tool_names.get(id))
-                            .cloned()
-                            .unwrap_or_default(),
-                    };
-                    push_tool_results(&mut replayed, vec![result]);
-                    continue;
-                }
             }
             let stripped = if strip_at == Some(index) {
                 crate::agent::memory_inject::strip_memory_context_preamble(

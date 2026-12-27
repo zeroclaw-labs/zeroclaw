@@ -489,32 +489,18 @@ impl CollapsedToolContext {
 fn is_tool_call_carrier(message: &ChatMessage, known_tools: &HashSet<String>) -> bool {
     message.role == "assistant"
         && crate::agent::history_pruner::extract_assistant_tool_call_ids(message).is_some()
-        && assistant_tool_call_names(&message.content)
+        && assistant_tool_call_names(message)
             .iter()
             .any(|name| known_tools.contains(&name.to_ascii_lowercase()))
 }
 
-/// The tool names an assistant row's `tool_calls` array carries, in either
-/// the flat (`name`) or the OpenAI (`function.name`) layout.
-fn assistant_tool_call_names(content: &str) -> Vec<String> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
-        return Vec::new();
-    };
-    value
-        .get("tool_calls")
-        .and_then(serde_json::Value::as_array)
-        .map(|calls| {
-            calls
-                .iter()
-                .filter_map(|call| {
-                    call.get("name")
-                        .or_else(|| call.get("function").and_then(|f| f.get("name")))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// The tool names carried by an assistant's structured call fields.
+fn assistant_tool_call_names(message: &ChatMessage) -> Vec<String> {
+    message
+        .tool_calls
+        .iter()
+        .map(|call| call.name.clone())
+        .collect()
 }
 
 /// A closing reply is a turn's last assistant row when it is not a tool-call

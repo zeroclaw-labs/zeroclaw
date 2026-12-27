@@ -273,19 +273,8 @@ fn split_note(request: &[ChatMessage]) -> (Vec<ChatMessage>, Option<String>) {
         return (request, None);
     };
     assert_eq!(last.content.matches(NOTE).count(), 1, "one note a request");
-    let note;
-    if last.role == "tool" {
-        let mut envelope: serde_json::Value =
-            serde_json::from_str(&last.content).expect("the envelope still parses");
-        let text = envelope["content"].as_str().unwrap();
-        let (result, tail) = text.split_at(text.find(NOTE).unwrap());
-        note = tail.to_string();
-        envelope["content"] = result.strip_suffix("\n\n").unwrap().into();
-        last.content = envelope.to_string();
-    } else {
-        note = last.content.split_off(at);
-        last.content = last.content.strip_suffix("\n\n").unwrap().into();
-    }
+    let note = last.content.split_off(at);
+    last.content = last.content.strip_suffix("\n\n").unwrap().into();
     (request, Some(note))
 }
 

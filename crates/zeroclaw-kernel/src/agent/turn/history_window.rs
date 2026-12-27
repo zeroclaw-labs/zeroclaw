@@ -73,16 +73,7 @@ pub(super) fn append_loop_note(
     let (Some(newest), Some(note)) = (newest, note) else {
         return false;
     };
-    if newest.role == "tool"
-        && let Ok(mut envelope) = serde_json::from_str::<serde_json::Value>(&newest.content)
-    {
-        let Some(serde_json::Value::String(text)) = envelope.get_mut("content") else {
-            return false;
-        };
-        text.push_str("\n\n");
-        text.push_str(note);
-        newest.content = envelope.to_string();
-    } else if zeroclaw_providers::multimodal::ends_with_image_outcome(newest) {
+    if zeroclaw_providers::multimodal::ends_with_image_outcome(newest) {
         newest.content = format!("{note}\n\n{}", newest.content);
     } else if matches!(newest.role.as_str(), "tool" | "user") {
         newest.content = format!("{}\n\n{note}", newest.content);
