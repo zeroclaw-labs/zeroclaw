@@ -18790,7 +18790,7 @@ pub async fn deliver_announcement(
                     .with_rich_messages(tg.rich_messages)
                     .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
-            Ok(());
+            Ok(())
         }
         #[cfg(not(feature = "channel-telegram"))]
         "telegram" => {
@@ -18817,7 +18817,7 @@ pub async fn deliver_announcement(
             .with_channel_ids(dc.channel_ids.clone())
             .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
-            Ok(());
+            Ok(())
         }
         #[cfg(not(feature = "channel-discord"))]
         "discord" => {
@@ -18849,7 +18849,7 @@ pub async fn deliver_announcement(
             )
             .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
-            Ok(());
+            Ok(())
         }
         #[cfg(not(feature = "channel-slack"))]
         "slack" => {
@@ -18877,7 +18877,7 @@ pub async fn deliver_announcement(
             )
             .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
-            Ok(());
+            Ok(())
         }
         #[cfg(not(feature = "channel-signal"))]
         "signal" => {
@@ -18902,7 +18902,7 @@ pub async fn deliver_announcement(
             )?
             .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
-            Ok(());
+            Ok(())
         }
         #[cfg(not(feature = "channel-wechat"))]
         "wechat" => {
@@ -18923,7 +18923,7 @@ pub async fn deliver_announcement(
             .with_proxy_url(qq.proxy_url.clone())
             .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
-            Ok(());
+            Ok(())
         }
         #[cfg(not(feature = "channel-qq"))]
         "qq" => {
@@ -18979,7 +18979,7 @@ pub async fn deliver_announcement(
                 .with_ack_reactions(lk.ack_reactions.unwrap_or(config.channels.ack_reactions))
                 .with_streaming(lk.stream_mode, lk.draft_update_interval_ms);
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
-            Ok(());
+            Ok(())
         }
         #[cfg(not(feature = "channel-lark"))]
         "lark" | "feishu" => {
@@ -19005,7 +19005,7 @@ pub async fn deliver_announcement(
                 wh.retry_max_delay_ms,
             );
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
-            Ok(());
+            Ok(())
         }
         #[cfg(not(feature = "channel-webhook"))]
         "webhook" => {
@@ -19031,7 +19031,7 @@ pub async fn deliver_announcement(
                 Arc::new(move || peers.clone());
             let ch = EmailChannel::new(em.clone(), alias.to_string(), peer_resolver);
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
-            Ok(());
+            Ok(())
         }
         #[cfg(not(feature = "channel-email"))]
         "email" => {
@@ -19063,7 +19063,7 @@ pub async fn deliver_announcement(
             )
             .with_workspace_dir(config.channel_workspace_dir(&format!("whatsapp.{alias}")));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
-            Ok(());
+            Ok(())
         }
         #[cfg(not(feature = "whatsapp-web"))]
         "whatsapp" | "whatsapp-web" | "whatsapp_web" => {
@@ -19092,7 +19092,7 @@ pub async fn deliver_announcement(
             .with_dm_enabled(zc.dm_enabled.unwrap_or(true))
             .with_tls_ca_cert_path(zc.tls_ca_cert_path.as_deref())?;
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
-            Ok(());
+            Ok(())
         }
         #[cfg(not(feature = "channel-zulip"))]
         "zulip" => {
@@ -19116,7 +19116,7 @@ pub async fn deliver_announcement(
                 Arc::new(move || peers.clone());
             let ch = MsTeamsChannel::new(alias.to_string(), config_resolver, peer_resolver);
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
-            Ok(());
+            Ok(())
         }
         #[cfg(not(feature = "channel-msteams"))]
         "msteams" => {
