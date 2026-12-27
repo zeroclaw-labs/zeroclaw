@@ -183,9 +183,12 @@ or prove that a subsequent Goal's accounting is complete.
 For attempts recorded by the agent tool loop, the top-level
 `cached_input_tokens_reported` flag records whether the model adapter
 supplied a cache-read count. `true` with
-no `usage.cached_input_tokens` means a normalized count of zero; `false`
-means no count was supplied. A missing flag (older rows or callers that
-supply only normalized usage) leaves the distinction unknown. This field
+no `usage.cached_input_tokens` means a normalized count of zero. This
+can also happen when Goal settlement discards an invalid cache split.
+The row retains the token lower bound without pricing it. The flag
+records presence only. `false` means no count was supplied. A missing flag
+(older rows or callers that supply only normalized usage) leaves the
+distinction unknown. This field
 is specific to the raw ledger and does not change pricing or summary totals.
 
 Each `TokenUsage` record carries two pricing-provenance fields:

@@ -4119,59 +4119,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn goal_ledger_distinguishes_omitted_cache_reads_from_reported_zero_per_attempt() {
-        let (store, factory, tracker, scope, directory) = fixture().await;
-        let accountant = factory.for_scope(scope.clone());
-        accountant
-            .admit(GoalOperationRequest::new("fallback", "model"))
-            .await
-            .unwrap();
-        let events = [None, Some(0), Some(2)]
-            .into_iter()
-            .map(|cached_input_tokens| GoalUsageEvent {
-                provider_ref: "fallback".to_owned(),
-                model: "model".to_owned(),
-                usage: TokenUsage {
-                    cached_input_tokens,
-                    ..usage(10, 1)
-                },
-                pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
-            })
-            .collect();
-        accountant
-            .settle(GoalOperationSettlement {
-                accounting_state: GoalAccountingState::Complete,
-                events,
-            })
-            .await
-            .unwrap();
-
-        let ledger = std::fs::read_to_string(directory.path().join("state/costs.jsonl")).unwrap();
-        let rows: Vec<serde_json::Value> = ledger
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(rows.len(), 3);
-        for (row, reported) in rows.iter().zip([false, true, true]) {
-            assert_eq!(row["cached_input_tokens_reported"], reported);
-            assert_eq!(row["provider_ref"], "fallback");
-            assert_eq!(row["goal_task_id"], scope.task_id());
-        }
-        assert_eq!(rows[2]["usage"]["cached_input_tokens"], 2);
-        assert_eq!(rows[0]["usage"]["cost_usd"], rows[1]["usage"]["cost_usd"]);
-        assert_eq!(
-            tracker
-                .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
-                .unwrap()
-                .0,
-            33
-        );
-        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
-        assert!(goal.pending_call_id.is_none());
-        assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
-    }
-
-    #[tokio::test]
     async fn actual_provider_usage_is_durable_before_the_pending_fence_is_cleared() {
         let (store, factory, tracker, scope, directory) = fixture().await;
         let accountant = factory.for_scope(scope.clone());
