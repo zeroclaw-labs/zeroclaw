@@ -1082,10 +1082,11 @@ missing, add it under `[cost.rates.providers.models.anthropic.<resource>]`
 using the reported model ID as the resource. See
 [pricing at request time](../ops/cost-tracking.md#pricing-at-request-time).
 
-Reported tokens from an attributed refusal known to be unbilled still count
-toward token totals but have zero cost. When available provider evidence does
-not establish whether a refusal is billed, its usage remains unpriced rather
-than being assumed free or charged at the model's normal rates.
+A direct refusal without a server-side handoff or usage breakdown keeps
+the model's normal pricing. For a structured, non-streaming server-side
+fallback, tokens from an attributed refusal known to be unbilled count
+toward token totals but have zero cost. If the evidence does not establish
+whether that fallback refusal is billed, its usage remains unpriced.
 Classification uses the refusal category and evidence of output. Anthropic
 defines the billing categories and can change them.
 String-only provider entrypoints do not record that breakdown. In a recognized
