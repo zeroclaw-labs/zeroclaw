@@ -13077,9 +13077,13 @@ mod tool_lifecycle_abandonment_tests {
             None,
         )
         .await;
-        assert_eq!(
-            reentered_result.expect_err("ephemeral attachment must expire after its scope"),
-            "provider call omitted the declared image"
+        let reentry_error =
+            reentered_result.expect_err("ephemeral attachment must expire after its scope");
+        assert!(
+            reentry_error
+                .to_string()
+                .contains("provider call omitted the declared image"),
+            "unexpected expired-attachment error: {reentry_error:#}"
         );
         assert_eq!(
             *provider.calls.lock().expect("provider call counter lock"),
