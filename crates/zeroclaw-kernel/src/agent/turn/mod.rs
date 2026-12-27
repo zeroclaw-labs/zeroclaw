@@ -11777,12 +11777,12 @@ mod tool_lifecycle_abandonment_tests {
                             }
                         }
                         for message in messages.iter_mut().filter(|m| m.role == "tool") {
-                            let mut result: serde_json::Value =
-                                serde_json::from_str(&message.content).unwrap();
-                            let text = result["content"].as_str().unwrap();
-                            if text.len() > LIMIT {
-                                result["content"] = text[..LIMIT].into();
-                                message.content = result.to_string();
+                            if message.content.len() > LIMIT {
+                                let mut end = LIMIT;
+                                while !message.content.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                message.content.truncate(end);
                             }
                         }
                     }

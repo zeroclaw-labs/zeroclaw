@@ -107,51 +107,33 @@ mod tests {
 
     #[test]
     fn a_loop_note_only_changes_the_end_of_a_request() {
-        use zeroclaw_api::tool_carrier::classify;
-        let native = r#"{"attachments":[{"kind":"image","target":"/a.png"}],"content":"{\"lines\":42}","tool_call_id":"c1"}"#;
-        let prompt = "[Tool results]\n[Tool attachments: 1]\n[IMAGE:/a.png]\nbody";
-        for (role, content) in [("tool", native), ("user", prompt)] {
-            let mut request = vec![
+        let native = ChatMessage::tool_result(zeroclaw_providers::ToolResultMessage {
+            tool_call_id: "c1".into(),
+            tool_name: "shell".into(),
+            content: "body".into(),
+            success: Some(true),
+            attachments: vec![zeroclaw_api::media::AttachmentReference {
+                target: "/a.png".into(),
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+            }],
+            session_prompt_tool_result: false,
+        });
+        for mut request in [
+            vec![msg("system", "prompt"), msg("user", "task"), native],
+            vec![
                 msg("system", "prompt"),
                 msg("user", "task"),
-                msg(role, content),
-            ];
+                msg("user", "body"),
+            ],
+        ] {
+            let original = request[2].clone();
             append(&mut request, None);
-            assert_eq!(request[2].content, content);
+            assert_eq!(request[2].content, original.content);
             assert!(append(&mut request, Some("note")));
             assert_eq!(request.len(), 3, "no message is added");
-            let before = classify(role, content).expect("a tool result");
-            let after = classify(role, &request[2].content).expect("still a tool result");
-            assert_eq!(after.text, format!("{}\n\nnote", before.text));
-            assert_eq!(after.attachments, before.attachments);
-            assert_eq!(
-                after.attachments.len(),
-                usize::from(role == "user" || !before.attachments.is_empty())
-            );
+            assert_eq!(request[2].content, "body\n\nnote");
+            assert_eq!(request[2].attachments, original.attachments);
             assert_eq!(request[1].content, "task");
-            if role == "tool" {
-                let envelope: serde_json::Value =
-                    serde_json::from_str(&request[2].content).unwrap();
-                assert_eq!(envelope["tool_call_id"], "c1");
-            }
-        }
-
-        for (role, content) in [("tool", "raw"), ("user", "steer")] {
-            let mut request = vec![msg("system", "prompt"), msg(role, content)];
-            assert!(append(&mut request, Some("note")));
-            assert_eq!(request.len(), 2);
-            assert_eq!(request[1].content, format!("{content}\n\nnote"));
-        }
-
-        // JSON without text in `content` has no place for the note.
-        for result in [
-            r#"{"tool_call_id":"c1","content":{"ok":true}}"#,
-            r#"{"tool_call_id":"c1","error":"quota exceeded"}"#,
-            r#"["quota exceeded"]"#,
-        ] {
-            let mut request = vec![msg("tool", result)];
-            assert!(!append(&mut request, Some("note")));
-            assert_eq!(request[0].content, result);
         }
 
         // The note joins the newest message from before the hooks, not one they

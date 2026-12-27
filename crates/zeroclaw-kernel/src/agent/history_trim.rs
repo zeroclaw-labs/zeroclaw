@@ -1438,16 +1438,27 @@ mod tests {
         use crate::agent::history_pruner::remove_orphaned_tool_messages;
         let big = "q".repeat(3000);
         let asst_call = |id: &str| {
-            asst(
-                &serde_json::json!({
-                    "content": "",
-                    "tool_calls": [{"id": id, "name": "file_read", "arguments": "{}"}]
-                })
-                .to_string(),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ToolCall {
+                    id: id.into(),
+                    name: "file_read".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
             )
         };
-        let tool_res =
-            |id: &str| tool(&serde_json::json!({"tool_call_id": id, "content": "ok"}).to_string());
+        let tool_res = |id: &str| {
+            ChatMessage::tool_result(ToolResultMessage {
+                tool_call_id: id.into(),
+                tool_name: "file_read".into(),
+                content: "ok".into(),
+                success: Some(true),
+                attachments: Vec::new(),
+                session_prompt_tool_result: false,
+            })
+        };
         let h = vec![
             sys("system"),
             user(&format!("turn1 {big}")),
@@ -1474,17 +1485,29 @@ mod tests {
     #[test]
     fn preserves_kept_tool_call_id_envelope_when_trimming_whole_turns() {
         let old_big = "old ".repeat(2000);
-        let envelope = serde_json::json!({
-            "tool_call_id": "call_1",
-            "content": "raw tool output",
-        });
         let h = vec![
             sys("system"),
             user(&format!("old turn {old_big}")),
             asst("old answer"),
             user("recent"),
-            asst("calling tool"),
-            tool(&envelope.to_string()),
+            ChatMessage::assistant_tool_calls(
+                "calling tool",
+                vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
+            ChatMessage::tool_result(ToolResultMessage {
+                tool_call_id: "call_1".into(),
+                tool_name: "shell".into(),
+                content: "raw tool output".into(),
+                success: Some(true),
+                attachments: Vec::new(),
+                session_prompt_tool_result: false,
+            }),
             asst("done"),
         ];
 
@@ -1497,20 +1520,9 @@ mod tests {
             .iter()
             .find(|msg| msg.role == "tool")
             .expect("recent tool result should be kept");
-        let kept_envelope: serde_json::Value =
-            serde_json::from_str(&kept_tool.content).expect("tool content remains JSON");
-        assert_eq!(
-            kept_envelope
-                .get("tool_call_id")
-                .and_then(serde_json::Value::as_str),
-            Some("call_1"),
-        );
-        assert_eq!(
-            kept_envelope
-                .get("content")
-                .and_then(serde_json::Value::as_str),
-            Some("raw tool output"),
-        );
+        let result = kept_tool.tool_result.as_ref().expect("typed tool result");
+        assert_eq!(result.tool_call_id, "call_1");
+        assert_eq!(kept_tool.content, "raw tool output");
     }
 
     #[test]
@@ -2208,6 +2220,7 @@ mod tests {
 #[cfg(test)]
 mod collapse_tests {
     use super::*;
+    use zeroclaw_providers::{ToolCall, ToolResultMessage};
 
     fn sys(c: &str) -> ChatMessage {
         ChatMessage::system(c)
@@ -2219,16 +2232,28 @@ mod collapse_tests {
         ChatMessage::assistant(c)
     }
     fn tool(c: &str) -> ChatMessage {
-        ChatMessage::tool(c)
+        ChatMessage::tool_result(ToolResultMessage {
+            tool_call_id: "test-call".into(),
+            tool_name: "shell".into(),
+            content: c.into(),
+            success: Some(true),
+            attachments: Vec::new(),
+            session_prompt_tool_result: false,
+        })
     }
     /// A runtime-issued carrier: every call names the `shell` tool the loop
-    /// can execute, as the runtime's own serialization does.
+    /// can execute, as the runtime's own structured representation does.
     fn carrier(ids: &[&str]) -> ChatMessage {
-        let calls: Vec<String> = ids
+        let calls: Vec<ToolCall> = ids
             .iter()
-            .map(|id| format!("{{\"id\":\"{id}\",\"name\":\"shell\",\"arguments\":\"{{}}\"}}"))
+            .map(|id| ToolCall {
+                id: (*id).into(),
+                name: "shell".into(),
+                arguments: "{}".into(),
+                extra_content: None,
+            })
             .collect();
-        asst(&format!("{{\"tool_calls\":[{}]}}", calls.join(",")))
+        ChatMessage::assistant_tool_calls("", calls, None)
     }
 
     /// The tools the loop can execute in these tests.
@@ -2241,19 +2266,31 @@ mod collapse_tests {
         vec![
             user(&format!("request {n}")),
             carrier(&[&format!("call_{n}")]),
-            tool(&format!(
-                "{{\"tool_call_id\":\"call_{n}\",\"content\":\"result {n}\"}}"
-            )),
+            ChatMessage::tool_result(ToolResultMessage {
+                tool_call_id: format!("call_{n}"),
+                tool_name: "shell".into(),
+                content: format!("result {n}"),
+                success: Some(true),
+                attachments: Vec::new(),
+                session_prompt_tool_result: false,
+            }),
             asst(&format!("answer {n}")),
         ]
     }
 
-    /// user → assistant(call) → user([Tool results]) → assistant(final)
+    /// user → assistant(call) → tool result → assistant(final)
     fn prompt_mode_turn(n: usize) -> Vec<ChatMessage> {
         vec![
             user(&format!("request {n}")),
-            asst(&format!("[tool_call] shell {n}")),
-            user(&format!("[Tool results]\nresult {n}")),
+            carrier(&[&format!("call_{n}")]),
+            ChatMessage::tool_result(ToolResultMessage {
+                tool_call_id: format!("call_{n}"),
+                tool_name: "shell".into(),
+                content: format!("result {n}"),
+                success: Some(true),
+                attachments: Vec::new(),
+                session_prompt_tool_result: false,
+            }),
             asst(&format!("answer {n}")),
         ]
     }
@@ -2332,16 +2369,16 @@ mod collapse_tests {
         assert_eq!(c.collapsed_turns, 2);
         assert_eq!(c.dropped_messages, 4);
         assert_eq!(count_turns(&c.messages), 3);
-        assert!(
-            !c.messages
-                .iter()
-                .any(|m| m.content == "[Tool results]\nresult 1")
-        );
-        assert!(
-            c.messages
-                .iter()
-                .any(|m| m.content == "[Tool results]\nresult 3")
-        );
+        assert!(!c.messages.iter().any(|m| {
+            m.tool_result
+                .as_ref()
+                .is_some_and(|r| r.content == "result 1")
+        }));
+        assert!(c.messages.iter().any(|m| {
+            m.tool_result
+                .as_ref()
+                .is_some_and(|r| r.content == "result 3")
+        }));
         assert_eq!(c.messages[2].content, "answer 1");
     }
 
