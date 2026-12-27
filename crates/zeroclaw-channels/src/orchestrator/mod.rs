@@ -11430,6 +11430,7 @@ async fn process_channel_message_body(
 
     let history_key = runtime_conversation_history_key(ctx.as_ref(), &msg);
     if msg.passive_context {
+        stamp_session_routing_context(ctx.as_ref(), &msg, &history_key);
         record_passive_context(ctx.as_ref(), &msg, &history_key);
         return;
     }
@@ -37612,7 +37613,7 @@ BTC is currently around $65,000 based on latest tool output."#
         let channel: Arc<dyn Channel> = channel_impl.clone();
         let provider_impl = Arc::new(HistoryCaptureModelProvider::default());
         let provider: Arc<dyn ModelProvider> = provider_impl.clone();
-        let runtime_ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+        let mut runtime_ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
             channel,
             provider,
             zeroclaw_config::schema::Config::default(),
@@ -37620,6 +37621,12 @@ BTC is currently around $65,000 based on latest tool output."#
             "test-provider",
             None,
         );
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(SqliteSessionBackend::new(directory.path()).unwrap());
+        let inner = Arc::make_mut(&mut runtime_ctx);
+        inner.session_store = Some(store.clone());
+        Arc::make_mut(&mut inner.channels_by_name)
+            .insert("whatsapp.team".into(), channel_impl.clone());
 
         let passive_msg = zeroclaw_api::channel::ChannelMessage {
             id: "passive-1".into(),
@@ -37627,6 +37634,7 @@ BTC is currently around $65,000 based on latest tool output."#
             reply_target: "group-1@g.us".into(),
             content: "the release codename is quartz".into(),
             channel: "whatsapp".into(),
+            channel_alias: Some("team".into()),
             timestamp: 1,
             passive_context: true,
             conversation_scope: zeroclaw_api::channel::ChannelConversationScope::ReplyTarget,
@@ -37654,6 +37662,17 @@ BTC is currently around $65,000 based on latest tool output."#
         assert_eq!(channel_impl.start_typing_calls.load(Ordering::SeqCst), 0);
         assert_eq!(channel_impl.stop_typing_calls.load(Ordering::SeqCst), 0);
 
+        // A passive-only room must be discoverable before anyone addresses the bot.
+        let key = runtime_conversation_history_key(&runtime_ctx, &passive_msg);
+        let first = store.get_session_metadata(&key).unwrap();
+        assert_eq!(first.channel_id.as_deref(), Some("whatsapp.team"));
+        assert_eq!(first.room_id.as_deref(), Some("group-1@g.us"));
+        assert_eq!(first.sender_id.as_deref(), Some("bob"));
+        assert_eq!(first.message_count, 1);
+        let history = store.load(&key);
+        assert_eq!(history.len(), 1);
+        assert!(history[0].content.contains(&passive_msg.content));
+
         let active_msg = zeroclaw_api::channel::ChannelMessage {
             id: "active-1".into(),
             sender: "alice".into(),
@@ -37669,6 +37688,11 @@ BTC is currently around $65,000 based on latest tool output."#
         );
 
         process_channel_message(runtime_ctx, active_msg, CancellationToken::new()).await;
+
+        let active = store.get_session_metadata(&key).unwrap();
+        assert_eq!(active.channel_id, first.channel_id);
+        assert_eq!(active.room_id, first.room_id);
+        assert_eq!(active.sender_id.as_deref(), Some("alice"));
 
         let calls = provider_impl
             .calls

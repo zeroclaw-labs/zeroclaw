@@ -4186,6 +4186,64 @@ impl Channel for HeldMatrixResetChannel {
     }
 }
 
+#[tokio::test]
+async fn matrix_session_routing_ignores_self_messages_and_cancelled_lease_waiters() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(SqliteSessionBackend::new(directory.path()).unwrap());
+    let channel = Arc::new(SendMessageRecordingChannel::matrix());
+    let mut context = matrix_control_test_ctx();
+    let inner = Arc::make_mut(&mut context);
+    inner.session_store = Some(store.clone());
+    Arc::make_mut(&mut inner.channels_by_name).insert(
+        "matrix".into(),
+        Arc::new(HeldMatrixResetChannel {
+            inner: channel.clone(),
+            reset_count: AtomicUsize::new(0),
+            barriers: std::array::from_fn(|_| MatrixResetSendBarrier::default()),
+        }),
+    );
+
+    let mut echo = matrix_msg("@fixture-bot:example.test");
+    echo.passive_context = true;
+    let echo_key = runtime_conversation_history_key(&context, &echo);
+    process_channel_message(context.clone(), echo, CancellationToken::new()).await;
+    assert!(store.get_session_metadata(&echo_key).is_none());
+
+    let message = matrix_msg("@fixture:example.test");
+    let key = runtime_conversation_history_key(&context, &message);
+    store
+        .set_session_context(
+            &key,
+            zeroclaw_infra::session_backend::SessionContext {
+                channel_id: Some("matrix.default"),
+                room_id: Some("previous-room"),
+                sender_id: Some("previous-sender"),
+            },
+        )
+        .unwrap();
+    let _held = foreground::foreground_lock(&context.persist_locks, &key)
+        .lock_owned()
+        .await;
+    let cancellation = CancellationToken::new();
+    let turn = process_channel_message(context, message, cancellation.clone());
+    tokio::pin!(turn);
+    // Poll through ingress before cancelling; a pre-cancelled turn would return at entry.
+    tokio::select! {
+        biased;
+        () = &mut turn => panic!("the ordinary turn bypassed the foreground lease"),
+        () = std::future::ready(()) => cancellation.cancel(),
+    }
+    tokio::time::timeout(Duration::from_secs(2), turn)
+        .await
+        .expect("cancellation must release the waiter without releasing the lease");
+    let metadata = store.get_session_metadata(&key).unwrap();
+    assert_eq!(metadata.channel_id.as_deref(), Some("matrix.default"));
+    assert_eq!(metadata.room_id.as_deref(), Some("previous-room"));
+    assert_eq!(metadata.sender_id.as_deref(), Some("previous-sender"));
+    assert_eq!(metadata.message_count, 0);
+    assert!(channel.sent_messages.lock().await.is_empty());
+}
+
 async fn assert_matrix_goal_reset_ingress(case: MatrixGoalResetCase) {
     use zeroclaw_runtime::control_plane::{ControlPlaneHandle, TaskStatus};
     use zeroclaw_runtime::cost::CostTracker;
