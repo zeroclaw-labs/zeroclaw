@@ -2034,7 +2034,7 @@ impl LarkChannel {
                                     .and_then(|t| t.as_str())
                                     .filter(|s| !s.is_empty())
                                 {
-                                    Some(t) => t.to_string(),
+                                    Some(t) => resolve_lark_mention_placeholders(t, &lark_msg.mentions),
                                     None => {
                                         send_lark_ws_ack(&mut write, &frame).await;
                                         continue;
@@ -3091,7 +3091,9 @@ impl LarkChannel {
                             .filter(|s| !s.is_empty())
                             .map(String::from)
                     })?;
-                PendingInboundPayload::Ready(extracted)
+                PendingInboundPayload::Ready(resolve_lark_mention_placeholders(
+                    &extracted, &mentions,
+                ))
             }
             "post" => {
                 let parsed = self.parse_gated_post_content(content_str, chat_type, &mentions)?;
@@ -3592,7 +3594,7 @@ impl LarkChannel {
                             .map(String::from)
                     });
                 match extracted {
-                    Some(t) => (t, Vec::new()),
+                    Some(t) => (resolve_lark_mention_placeholders(&t, &mentions), Vec::new()),
                     None => return messages,
                 }
             }
@@ -5311,6 +5313,46 @@ fn extract_inline_text(el: &serde_json::Value, out: &mut String) {
     }
 }
 
+/// Feishu/Lark text messages carry `@` mentions as `@_user_N` placeholders,
+/// with the mentioned member's name in `message.mentions[]` under the same
+/// `key`. Swap each placeholder back to `@name` so the agent sees what the
+/// sender typed. Done in one left-to-right pass, longest key first, so
+/// `@_user_1` never eats the prefix of `@_user_10` and a replaced name is not
+/// rewritten again.
+fn resolve_lark_mention_placeholders(text: &str, mentions: &[serde_json::Value]) -> String {
+    let mut pairs: Vec<(&str, &str)> = mentions
+        .iter()
+        .filter_map(|mention| {
+            let key = mention.get("key")?.as_str()?;
+            let name = mention.get("name")?.as_str()?.trim();
+            (!key.is_empty() && !name.is_empty()).then_some((key, name))
+        })
+        .collect();
+    if pairs.is_empty() {
+        return text.to_string();
+    }
+    pairs.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
+
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    'scan: while !rest.is_empty() {
+        for (key, name) in &pairs {
+            if let Some(after) = rest.strip_prefix(key) {
+                out.push('@');
+                out.push_str(name);
+                rest = after;
+                continue 'scan;
+            }
+        }
+        let mut chars = rest.chars();
+        if let Some(ch) = chars.next() {
+            out.push(ch);
+        }
+        rest = chars.as_str();
+    }
+    out
+}
+
 fn mention_matches_bot_open_id(mention: &serde_json::Value, bot_open_id: &str) -> bool {
     mention
         .pointer("/id/open_id")
@@ -6965,6 +7007,60 @@ mod tests {
             }
         });
         assert_eq!(ch.parse_event_payload(&bot_mention_payload).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn lark_parse_text_message_resolves_mention_placeholders() {
+        let ch = with_bot_open_id(
+            LarkChannel::new(
+                "cli_app123".into(),
+                "secret".into(),
+                "token".into(),
+                None,
+                "lark_test_alias",
+                resolver_from(vec!["*".into()]),
+                true,
+            ),
+            "ou_bot_123",
+        );
+
+        // Feishu puts `@_user_N` placeholders in text content and the real
+        // names in `message.mentions[].key/name`.
+        let payload = serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_user" } },
+                "message": {
+                    "message_type": "text",
+                    "content": "{\"text\":\"@_user_1 ask @_user_10 about @_user_2\"}",
+                    "chat_type": "group",
+                    "chat_id": "oc_chat",
+                    "mentions": [
+                        { "key": "@_user_1", "id": { "open_id": "ou_bot_123" }, "name": "Bot" },
+                        { "key": "@_user_2", "id": { "open_id": "ou_bob" }, "name": "Bob" },
+                        { "key": "@_user_10", "id": { "open_id": "ou_tom" }, "name": "Tom" }
+                    ]
+                }
+            }
+        });
+
+        let msgs = ch.parse_event_payload(&payload).await;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, "@Bot ask @Tom about @Bob");
+    }
+
+    #[test]
+    fn lark_mention_placeholders_are_replaced_in_one_pass() {
+        let mentions = vec![
+            serde_json::json!({ "key": "@_user_1", "name": "@_user_2" }),
+            serde_json::json!({ "key": "@_user_2", "name": "Bob" }),
+            serde_json::json!({ "key": "@_user_3" }),
+        ];
+        assert_eq!(
+            resolve_lark_mention_placeholders("@_user_1 @_user_2 @_user_3 @_all", &mentions),
+            "@@_user_2 @Bob @_user_3 @_all"
+        );
+        assert_eq!(resolve_lark_mention_placeholders("hi 你好", &[]), "hi 你好");
     }
 
     #[tokio::test]
