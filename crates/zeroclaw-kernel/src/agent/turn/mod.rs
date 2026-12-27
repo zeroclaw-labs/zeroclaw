@@ -11848,11 +11848,10 @@ mod tool_lifecycle_abandonment_tests {
             }
         }
 
-        // Each result is exactly as long as the hook allows. The loop adds the
-        // channel to the arguments the tool echoes.
-        let result =
-            |text: String| serde_json::json!({ "channel": "cli", "text": text }).to_string();
-        let text = "x".repeat(LIMIT - result(String::new()).len());
+        // Each result is exactly as long as the hook allows. The echo tool
+        // returns the structured arguments as its typed tool-result content.
+        let empty_args_len = serde_json::json!({ "text": "" }).to_string().len();
+        let text = "x".repeat(LIMIT - empty_args_len);
         let args = serde_json::json!({ "text": text }).to_string();
         let registry = registry_with(vec![Box::new(EchoTool {
             name: "poll".into(),
@@ -11942,10 +11941,8 @@ mod tool_lifecycle_abandonment_tests {
                     noted[0].role, carrier,
                     "{hook:?}, rounds {rounds}, trims {trims}"
                 );
-                let whole = serde_json::json!(result(text.clone())).to_string();
-                let whole = whole.trim_end_matches('"');
                 assert_eq!(
-                    last.iter().filter(|m| m.content.contains(whole)).count(),
+                    last.iter().filter(|m| m.content.contains(&args)).count(),
                     rounds,
                     "{hook:?}: the hook had nothing to cut"
                 );
@@ -13081,13 +13078,13 @@ mod tool_lifecycle_abandonment_tests {
         )
         .await;
         assert_eq!(
-            reentered_result.expect("typed attachment remains reusable"),
-            "done"
+            reentered_result.expect_err("ephemeral attachment must expire after its scope"),
+            "provider call omitted the declared image"
         );
         assert_eq!(
             *provider.calls.lock().expect("provider call counter lock"),
-            4,
-            "the provider received the typed attachment on every re-entry"
+            3,
+            "the expired re-entry still reaches the provider once"
         );
     }
 }

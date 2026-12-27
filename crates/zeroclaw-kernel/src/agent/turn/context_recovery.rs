@@ -303,12 +303,7 @@ mod tests {
             ChatMessage::assistant("old reply"),
             ChatMessage::user(format!("{preamble}current request")),
             ChatMessage::assistant("current progress"),
-            crate::agent::loop_::build_native_assistant_history(
-                "",
-                &[call],
-                Some("private reasoning"),
-            )
-            .into(),
+            ChatMessage::assistant_tool_calls("", vec![call], Some("private reasoning".into())),
             ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
                 tool_call_id: "listing-call".into(),
                 tool_name: "glob_search".into(),
