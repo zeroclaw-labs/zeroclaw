@@ -3113,164 +3113,104 @@ mod tests {
         );
     }
 
-    // ── Item 2: double-failure returns original standard result ───────
+    async fn mock_firecrawl(
+        server: &wiremock::MockServer,
+        url: &str,
+        response: wiremock::ResponseTemplate,
+    ) -> FirecrawlConfig {
+        use wiremock::Mock;
+        use wiremock::matchers::{body_partial_json, method, path};
+
+        Mock::given(method("POST"))
+            .and(path("/scrape"))
+            .and(body_partial_json(json!({ "url": url })))
+            .respond_with(response)
+            .expect(1)
+            .mount(server)
+            .await;
+
+        FirecrawlConfig {
+            enabled: true,
+            // Cargo supplies a non-secret value without mutating the process environment.
+            api_key_env: "CARGO_PKG_NAME".into(),
+            api_url: server.uri(),
+            ..FirecrawlConfig::default()
+        }
+    }
 
     #[tokio::test]
     async fn execute_double_failure_returns_original_result() {
-        use wiremock::matchers::method;
+        use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let server = MockServer::start().await;
-        let addr = server.address();
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        // Both an unsuccessful Firecrawl result and a response parsing error
+        // must leave the original HTTP failure intact.
+        for fallback in [
+            ResponseTemplate::new(502),
+            ResponseTemplate::new(200).set_body_string("invalid JSON"),
+        ] {
+            let server = MockServer::start().await;
+            let url = format!("{}/page", server.uri());
+            Mock::given(method("GET"))
+                .and(path("/page"))
+                .respond_with(ResponseTemplate::new(403))
+                .expect(1)
+                .mount(&server)
+                .await;
 
-        // Standard fetch returns 403 (failure)
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(403))
-            .mount(&server)
-            .await;
+            let mut tool =
+                test_tool_with_private_hosts(vec!["127.0.0.1"], vec![], vec!["127.0.0.1"]);
+            tool.firecrawl = mock_firecrawl(&server, &url, fallback).await;
+            let result = tool.execute(json!({ "url": url })).await.unwrap();
 
-        // Ensure Firecrawl API key env is missing so fallback also fails
-        // SAFETY: test-only, single-threaded test runner.
-        unsafe { std::env::remove_var("FIRECRAWL_DOUBLE_FAIL_KEY") };
-
-        let security = Arc::new(SecurityPolicy {
-            autonomy: AutonomyLevel::Supervised,
-            ..SecurityPolicy::default()
-        });
-        let tool = WebFetchTool::new(
-            security,
-            vec!["*".into()],
-            vec![],
-            500_000,
-            30,
-            FirecrawlConfig {
-                enabled: true,
-                api_key_env: "FIRECRAWL_DOUBLE_FAIL_KEY".into(),
-                api_url: format!("http://{addr}"),
-                ..FirecrawlConfig::default()
-            },
-            vec![],
-            vec![],
-        )
-        .unwrap();
-
-        // Bypass SSRF-guarded execute() — call standard_fetch + fallback
-        // logic directly so wiremock on 127.0.0.1 is reachable.
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap();
-
-        let url = format!("http://{addr}/page");
-        let standard_result = tool.standard_fetch(&client, &url).await;
-
-        // standard_fetch should fail with 403
-        assert!(!standard_result.success);
-        assert!(tool.should_fallback_to_firecrawl(&standard_result, false));
-
-        // Firecrawl fallback should also fail (missing API key)
-        let firecrawl_result = Box::pin(tool.fetch_via_firecrawl(&url)).await;
-        assert!(
-            firecrawl_result.is_err() || !firecrawl_result.as_ref().unwrap().success,
-            "Expected Firecrawl fallback to fail without API key"
-        );
-
-        // The orchestration should return the original 403 error
-        assert!(
-            standard_result
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("403"),
-            "Expected original HTTP 403 error, got: {:?}",
-            standard_result.error
-        );
+            assert!(!result.success);
+            assert!(result.output.is_empty());
+            let error = result.error.expect("original HTTP error");
+            assert!(error.starts_with("HTTP 403 Forbidden"), "{error}");
+        }
     }
-
-    // ── Item 3: end-to-end fallback orchestration in execute() ───────
 
     #[tokio::test]
     async fn execute_falls_back_to_firecrawl_on_short_body() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        // Standard-fetch server: returns a very short body (JS-only placeholder)
-        let standard_server = MockServer::start().await;
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let server = MockServer::start().await;
+        let url = format!("{}/page", server.uri());
         Mock::given(method("GET"))
+            .and(path("/page"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_string("<html><body>Loading...</body></html>")
-                    .insert_header("content-type", "text/html"),
+                    .set_body_raw("<html><body>Loading...</body></html>", "text/html"),
             )
-            .mount(&standard_server)
+            .expect(2)
+            .mount(&server)
             .await;
 
-        // Firecrawl server: returns rich markdown content
-        let firecrawl_server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/scrape"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        // An HTTP error also triggers fallback. First prove that the same
+        // page succeeds with only a short placeholder when Firecrawl is off.
+        let mut tool = test_tool_with_private_hosts(vec!["127.0.0.1"], vec![], vec!["127.0.0.1"]);
+        let standard = tool.execute(json!({ "url": url })).await.unwrap();
+        assert!(standard.success, "error={:?}", standard.error);
+        assert_eq!(standard.output.trim(), "Loading...");
+
+        let markdown = "# Real Content\n\nThe rendered page.";
+        tool.firecrawl = mock_firecrawl(
+            &server,
+            &url,
+            ResponseTemplate::new(200).set_body_json(json!({
                 "success": true,
-                "data": {
-                    "markdown": "# Real Content\n\nThis is the full page content extracted by Firecrawl, with enough text to be clearly above the minimum body length threshold."
-                }
-            })))
-            .mount(&firecrawl_server)
-            .await;
-
-        // Set up API key env var for this test
-        // SAFETY: test-only, single-threaded test runner.
-        unsafe { std::env::set_var("FIRECRAWL_E2E_TEST_KEY", "test-key-12345") };
-
-        let security = Arc::new(SecurityPolicy {
-            autonomy: AutonomyLevel::Supervised,
-            ..SecurityPolicy::default()
-        });
-        let standard_addr = standard_server.address();
-        let firecrawl_addr = firecrawl_server.address();
-        let tool = WebFetchTool::new(
-            security,
-            vec!["*".into()],
-            vec![],
-            500_000,
-            30,
-            FirecrawlConfig {
-                enabled: true,
-                api_key_env: "FIRECRAWL_E2E_TEST_KEY".into(),
-                api_url: format!("http://{firecrawl_addr}"),
-                ..FirecrawlConfig::default()
-            },
-            vec![],
-            vec![],
+                "data": { "markdown": markdown }
+            })),
         )
-        .unwrap();
+        .await;
+        let result = tool.execute(json!({ "url": url })).await.unwrap();
 
-        // Bypass SSRF-guarded execute() — call standard_fetch + fallback
-        // logic directly so wiremock on 127.0.0.1 is reachable.
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap();
-
-        let url = format!("http://{standard_addr}/page");
-        let standard_result = tool.standard_fetch(&client, &url).await;
-
-        // Standard fetch returns short body, should trigger fallback
-        assert!(tool.should_fallback_to_firecrawl(&standard_result, false));
-
-        // Firecrawl fallback should succeed with rich content
-        let result = Box::pin(tool.fetch_via_firecrawl(&url)).await.unwrap();
-
-        assert!(result.success, "Expected successful Firecrawl fallback");
-        assert!(
-            result.output.contains("Real Content"),
-            "Expected Firecrawl markdown content, got: {}",
-            result.output
-        );
-
-        // Clean up env var
-        // SAFETY: test-only, single-threaded test runner.
-        unsafe { std::env::remove_var("FIRECRAWL_E2E_TEST_KEY") };
+        assert!(result.success, "error={:?}", result.error);
+        assert_eq!(result.output, markdown);
+        assert!(result.error.is_none());
     }
 
     // ── Allowed private hosts ─────────────────────────────────────
