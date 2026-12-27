@@ -567,8 +567,8 @@ test('picker labels prefer a title, then the id', async () => {
   await settle();
   const rows = mounted.renderer.root.findAllByType('button').map(nodeText);
   assert.ok(rows.some((text) => text.startsWith('Postgres migration4 messages')), rows.join(' | '));
-  assert.ok(rows.some((text) => text.startsWith('Billing DB6 messages')), rows.join(' | '));
-  assert.equal(rows.some((text) => text.includes('Database work')), false, rows.join(' | '));
+  assert.ok(rows.some((text) => text.startsWith('Database work6 messages')), rows.join(' | '));
+  assert.equal(rows.some((text) => text.includes('Billing DB')), false, rows.join(' | '));
 
   // Renaming a titled conversation starts from its title.
   const rename = mounted.renderer.root.findAllByType('button')
