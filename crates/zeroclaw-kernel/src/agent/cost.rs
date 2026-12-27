@@ -638,11 +638,12 @@ fn record_tool_loop_cost_usage_inner_with_live(
                 .flatten()
         });
     if let Some(tracker) = &ctx.tracker
-        && let Err(error) = tracker.record_usage_attributed(
+        && let Err(error) = tracker.record_provider_usage_attributed(
             cost_usage.clone(),
             ctx.agent_alias.as_deref(),
             None,
             conversation_id,
+            usage.cached_input_tokens.is_some(),
         )
     {
         ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_category(::zeroclaw_log::EventCategory::Provider).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": model_provider_name, "model": model, "error": format!("{}", error)})), "Failed to record cost tracking usage: ");
@@ -1913,6 +1914,68 @@ mod tests {
             serde_json::from_str(stored.lines().next().expect("one record")).unwrap();
         assert_eq!(record.usage.cached_input_tokens, 4_000);
         assert_eq!(record.usage.billable_input_tokens(), 1_000);
+    }
+
+    #[tokio::test]
+    async fn ledger_distinguishes_absent_cache_read_count_from_reported_zero() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let tracker = Arc::new(
+            CostTracker::new(
+                zeroclaw_config::schema::CostConfig::default(),
+                workspace.path(),
+            )
+            .unwrap(),
+        );
+        let ctx = ToolLoopCostTrackingContext::new(
+            tracker,
+            Arc::new(HashMap::from([(
+                "fixture".to_string(),
+                pricing_with_cache("fixture-model", 2.0, 1.0, 3.0),
+            )])),
+        );
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ctx), async {
+                for cached_input_tokens in [None, Some(0), Some(200)] {
+                    let usage = zeroclaw_providers::traits::TokenUsage {
+                        input_tokens: Some(500),
+                        output_tokens: Some(30),
+                        cached_input_tokens,
+                        ..Default::default()
+                    };
+                    record_tool_loop_cost_usage("fixture", "fixture-model", &usage).unwrap();
+                    record_rejected_tool_loop_cost_usage("fixture", "fixture-model", &usage)
+                        .unwrap();
+                }
+            })
+            .await;
+        let stored =
+            std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl")).unwrap();
+        let rows: Vec<serde_json::Value> = stored
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 6);
+        for (row, expected) in rows
+            .iter()
+            .zip([None, None, Some(0), Some(0), Some(200), Some(200)])
+        {
+            let u = &row["usage"];
+            assert_eq!(
+                row["cached_input_tokens_reported"].as_bool(),
+                Some(expected.is_some())
+            );
+            assert_eq!(
+                u["cached_input_tokens"].as_u64().unwrap_or_default(),
+                expected.unwrap_or_default()
+            );
+            assert_eq!(u["total_tokens"], 530);
+            let _: zeroclaw_config::cost::CostRecord = serde_json::from_value(row.clone()).unwrap();
+        }
+        assert_eq!(rows[0]["usage"]["cost_usd"], rows[2]["usage"]["cost_usd"]);
+        assert!(
+            rows[4]["usage"]["cost_usd"].as_f64().unwrap()
+                < rows[0]["usage"]["cost_usd"].as_f64().unwrap()
+        );
     }
 
     #[test]
