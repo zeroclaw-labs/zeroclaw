@@ -294,12 +294,6 @@ impl OpenAiCodexModelProvider {
         )
     }
 
-    /// Read-idle bound for this provider's requests:
-    /// `max(STREAM_IDLE_TIMEOUT, timeout_secs)`.
-    fn stream_idle_bound(&self) -> crate::StreamIdleBound {
-        crate::stream_idle_timeout(self.timeout_secs)
-    }
-
     fn http_client(&self) -> Client {
         zeroclaw_config::schema::build_runtime_proxy_client_with_read_timeout(
             "model_provider.openai",
