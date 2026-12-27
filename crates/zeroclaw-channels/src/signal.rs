@@ -138,12 +138,75 @@ struct DataMessage {
     /// Native signal-cli daemon 0.14.x emits poll responses as `pollVote`.
     #[serde(rename = "pollVote", default)]
     poll_vote: Option<PollAnswer>,
+    /// `@`-mentions. Signal puts a U+FFFC placeholder in `message` for each
+    /// one and carries the mentioned account here.
+    #[serde(default)]
+    mentions: Option<Vec<SignalMention>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct GroupInfo {
     #[serde(rename = "groupId", default)]
     group_id: Option<String>,
+}
+
+/// One entry of `dataMessage.mentions`, matching signal-cli's `JsonMention`.
+/// `start` and `length` index `message` in UTF-16 code units.
+#[derive(Debug, Deserialize)]
+struct SignalMention {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    number: Option<String>,
+    #[serde(default)]
+    uuid: Option<String>,
+    #[serde(default)]
+    start: usize,
+    #[serde(default)]
+    length: usize,
+}
+
+impl SignalMention {
+    fn label(&self) -> Option<&str> {
+        [&self.number, &self.uuid, &self.name]
+            .into_iter()
+            .find_map(|v| v.as_deref().filter(|v| !v.is_empty()))
+    }
+}
+
+/// Replace the U+FFFC placeholders Signal puts in a message body for
+/// `@`-mentions with `@<number>`, or `@<uuid>` when the number is not
+/// shared. Mentions that don't start on a character boundary, overlap an
+/// earlier one, or carry no identifier are left as they are.
+fn resolve_mention_placeholders(text: &str, mentions: &[SignalMention]) -> String {
+    let mut pending: Vec<&SignalMention> = mentions
+        .iter()
+        .filter(|m| m.length > 0 && m.label().is_some())
+        .collect();
+    if pending.is_empty() {
+        return text.to_string();
+    }
+    pending.sort_by_key(|m| m.start);
+    let mut pending = pending.into_iter().peekable();
+
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    let mut skip_until = 0usize;
+    for c in text.chars() {
+        if pos >= skip_until {
+            while pending.next_if(|m| m.start < pos).is_some() {}
+            if let Some(m) = pending.next_if(|m| m.start == pos) {
+                out.push('@');
+                out.push_str(m.label().unwrap_or_default());
+                skip_until = pos.saturating_add(m.length);
+            }
+        }
+        if pos >= skip_until {
+            out.push(c);
+        }
+        pos += c.len_utf16();
+    }
+    out
 }
 
 /// One entry of `dataMessage.attachments`, matching signal-cli's
@@ -623,7 +686,10 @@ impl SignalChannel {
             }
         } else {
             match data_msg.message.as_deref().filter(|t| !t.is_empty()) {
-                Some(text) => vec![text.to_string()],
+                Some(text) => vec![resolve_mention_placeholders(
+                    text,
+                    data_msg.mentions.as_deref().unwrap_or_default(),
+                )],
                 // Attachment-only message: emit one empty-bodied entry that
                 // `attach_inbound_media` fills in after this sender check.
                 // With `ignore_attachments` there are no entries, so it drops.
@@ -1733,6 +1799,7 @@ mod tests {
                 attachments: None,
                 poll_answer: None,
                 poll_vote: None,
+                mentions: None,
             }),
             story_message: None,
             timestamp: Some(1_700_000_000_000),
@@ -1906,6 +1973,7 @@ mod tests {
             attachments: None,
             poll_answer: None,
             poll_vote: None,
+            mentions: None,
         };
         assert!(ch.matches_group(&dm));
 
@@ -1918,6 +1986,7 @@ mod tests {
             attachments: None,
             poll_answer: None,
             poll_vote: None,
+            mentions: None,
         };
         assert!(ch.matches_group(&group));
     }
@@ -1946,6 +2015,7 @@ mod tests {
             attachments: None,
             poll_answer: None,
             poll_vote: None,
+            mentions: None,
         };
         assert!(ch.matches_group(&matching));
 
@@ -1958,6 +2028,7 @@ mod tests {
             attachments: None,
             poll_answer: None,
             poll_vote: None,
+            mentions: None,
         };
         assert!(!ch.matches_group(&non_matching));
     }
@@ -1984,6 +2055,7 @@ mod tests {
             attachments: None,
             poll_answer: None,
             poll_vote: None,
+            mentions: None,
         };
         assert!(ch.matches_group(&dm));
 
@@ -1996,6 +2068,7 @@ mod tests {
             attachments: None,
             poll_answer: None,
             poll_vote: None,
+            mentions: None,
         };
         assert!(!ch.matches_group(&group));
     }
@@ -2022,6 +2095,7 @@ mod tests {
             attachments: None,
             poll_answer: None,
             poll_vote: None,
+            mentions: None,
         };
         assert_eq!(ch.reply_target(&dm, "+1111111111"), "+1111111111");
     }
@@ -2050,6 +2124,7 @@ mod tests {
             attachments: None,
             poll_answer: None,
             poll_vote: None,
+            mentions: None,
         };
         assert_eq!(ch.reply_target(&group, "+1111111111"), "group:group123");
     }
@@ -2203,6 +2278,7 @@ mod tests {
                 attachments: None,
                 poll_answer: None,
                 poll_vote: None,
+                mentions: None,
             }),
             story_message: None,
             timestamp: Some(1_700_000_000_000),
@@ -2263,6 +2339,7 @@ mod tests {
                 attachments: None,
                 poll_answer: None,
                 poll_vote: None,
+                mentions: None,
             }),
             story_message: None,
             timestamp: Some(1_700_000_000_000),
@@ -2492,6 +2569,7 @@ mod tests {
                 attachments: Some(vec![serde_json::json!({"contentType": "image/png"})]),
                 poll_answer: None,
                 poll_vote: None,
+                mentions: None,
             }),
             story_message: None,
             timestamp: Some(1_700_000_000_000),
@@ -2527,6 +2605,7 @@ mod tests {
                 attachments: None,
                 poll_answer: None,
                 poll_vote: None,
+                mentions: None,
             }),
             story_message: None,
             timestamp: Some(1_700_000_000_000),
@@ -2584,6 +2663,7 @@ mod tests {
                 attachments: None,
                 poll_answer: None,
                 poll_vote: None,
+                mentions: None,
             }),
             story_message: None,
             timestamp: Some(1_700_000_000_000),
@@ -2640,6 +2720,64 @@ mod tests {
         assert_eq!(
             dm.group_info.as_ref().unwrap().group_id.as_deref(),
             Some("abc123")
+        );
+    }
+
+    #[test]
+    fn process_envelope_replaces_mention_placeholders() {
+        // signal-cli puts U+FFFC in `message` for each @-mention and the
+        // mentioned account in `mentions[]` (start/length in UTF-16 units).
+        let json = r#"{
+            "envelope": {
+                "sourceNumber": "+1111111111",
+                "timestamp": 1700000000000,
+                "dataMessage": {
+                    "timestamp": 1700000000000,
+                    "message": "\ufffc can you ask \ufffc about \ud83d\ude00 \ufffc?",
+                    "groupInfo": { "groupId": "abc123" },
+                    "mentions": [
+                        { "name": "+1234567890", "number": "+1234567890", "uuid": "a1b2c3d4-0000-4000-8000-000000000001", "start": 0, "length": 1 },
+                        { "name": "+2222222222", "number": "+2222222222", "uuid": "a1b2c3d4-0000-4000-8000-000000000002", "start": 14, "length": 1 },
+                        { "name": "a1b2c3d4-0000-4000-8000-000000000003", "uuid": "a1b2c3d4-0000-4000-8000-000000000003", "start": 25, "length": 1 }
+                    ]
+                }
+            }
+        }"#;
+        let sse: SseEnvelope = serde_json::from_str(json).unwrap();
+        let ch = make_channel();
+        let msgs = ch.process_envelope(&sse.envelope.unwrap());
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            msgs[0].content,
+            "@+1234567890 can you ask @+2222222222 about \u{1F600} @a1b2c3d4-0000-4000-8000-000000000003?"
+        );
+    }
+
+    #[test]
+    fn mention_placeholders_ignore_out_of_range_entries() {
+        let mentions = vec![
+            SignalMention {
+                number: Some("+2222222222".into()),
+                uuid: None,
+                name: None,
+                start: 3,
+                length: 1,
+            },
+            SignalMention {
+                number: Some("+3333333333".into()),
+                uuid: None,
+                name: None,
+                start: 40,
+                length: 1,
+            },
+        ];
+        assert_eq!(
+            resolve_mention_placeholders("hi \u{FFFC}!", &mentions),
+            "hi @+2222222222!"
+        );
+        assert_eq!(
+            resolve_mention_placeholders("no mentions", &[]),
+            "no mentions"
         );
     }
 
@@ -2897,6 +3035,7 @@ mod tests {
                 attachments: None,
                 poll_answer: None,
                 poll_vote: None,
+                mentions: None,
             }),
             story_message: None,
             timestamp: Some(1_700_000_000_000),
@@ -2979,6 +3118,7 @@ mod tests {
                     selected_titles: selected_titles.iter().map(|s| s.to_string()).collect(),
                 }),
                 poll_vote: None,
+                mentions: None,
             }),
             story_message: None,
             timestamp: Some(1_700_000_000_000),
@@ -3001,6 +3141,7 @@ mod tests {
                     selected_indices: option_indexes,
                     selected_titles: Vec::new(),
                 }),
+                mentions: None,
             }),
             story_message: None,
             timestamp: Some(1_700_000_000_000),
@@ -3138,6 +3279,7 @@ mod tests {
                 attachments: Some(attachments),
                 poll_answer: None,
                 poll_vote: None,
+                mentions: None,
             }),
             story_message: None,
             timestamp: Some(1_700_000_000_000),
