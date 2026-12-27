@@ -363,10 +363,15 @@ mod tests {
             match message {
                 zeroclaw_api::model_provider::ConversationMessage::AssistantToolCalls {
                     tool_calls,
-                    reasoning_content: Some("private reasoning".into()),
+                    reasoning_content,
                     ..
+                } if reasoning_content.as_deref() == Some("private reasoning") => {
+                    tool_calls
+                        .first()
+                        .and_then(|call| call.extra_content.as_ref())
+                        == Some(&signature)
                 }
-                | zeroclaw_api::model_provider::ConversationMessage::Chat(
+                zeroclaw_api::model_provider::ConversationMessage::Chat(
                     zeroclaw_api::model_provider::ChatMessage { tool_calls, .. },
                 ) => {
                     tool_calls

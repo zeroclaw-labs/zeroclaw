@@ -627,7 +627,7 @@ mod tests {
             .expect("assistant envelope survives the degrade path");
         assert_eq!(
             assistant_prepared.reasoning_content.as_deref(),
-            Some(reasoning.as_str())
+            Some(reasoning)
         );
         assert_eq!(assistant_prepared.tool_calls.len(), 1);
         assert_eq!(
@@ -1091,12 +1091,12 @@ vision = false
         std::fs::write(&first, png).unwrap();
         std::fs::write(&second, png).unwrap();
         let dangling = workspace.path().join("dangling.png");
-        let missing_target = workspace.path().join("no-such-target.png");
+        let _missing_target = workspace.path().join("no-such-target.png");
         // Position 3: a dangling symlink inside the workspace. On
         // non-unix there is no symlink to make, so the path simply stays
         // missing and the expected counts are unchanged.
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&missing_target, &dangling).unwrap();
+        std::os::unix::fs::symlink(&_missing_target, &dangling).unwrap();
         let outside_file = outside.path().join("host-secret.png");
         std::fs::write(&outside_file, b"an existing file outside the read boundary").unwrap();
         let policy = SecurityPolicy {
