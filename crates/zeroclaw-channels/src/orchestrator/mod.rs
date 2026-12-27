@@ -61702,6 +61702,7 @@ Done."#;
             "plugin",
             "acp-server",
             "acp_server",
+            "xmpp",
         ]);
 
         for (_, type_keys, compiled) in crate::listing::channel_compile_specs_for_tests() {
