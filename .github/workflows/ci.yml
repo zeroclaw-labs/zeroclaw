@@ -2017,7 +2017,7 @@ jobs:
     timeout-minutes: 20
     services:
       mysql:
-        image: mysql:8.4
+        image: mysql@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea # 8.4.13.1
         env:
           MYSQL_ROOT_PASSWORD: zeroclaw_root
           MYSQL_DATABASE: zeroclaw_test
