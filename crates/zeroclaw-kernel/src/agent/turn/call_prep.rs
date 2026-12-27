@@ -13,7 +13,6 @@ use super::outcome::ToolLoopCancelled;
 use super::redact::scrub_credentials;
 use crate::agent::tool_execution::ToolExecutionOutcome;
 use crate::util::truncate_with_ellipsis;
-use anyhow::Context;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
