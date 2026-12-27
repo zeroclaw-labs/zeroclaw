@@ -30315,6 +30315,77 @@ api_key = "anthropic-key"
         });
     }
 
+    /// Runs `check` on both built-in backends after another handle removed the
+    /// first row of a transcript this sender had already cached. `check` gets
+    /// what the cache had seen before the removal.
+    fn with_row_removed_behind_the_cache(
+        check: impl Fn(&ChannelRuntimeContext, &Arc<dyn SessionBackend>, &str, Seen),
+    ) {
+        let jsonl = tempfile::TempDir::new().unwrap();
+        let sqlite = tempfile::TempDir::new().unwrap();
+        let backends: [Arc<dyn SessionBackend>; 2] = [
+            Arc::new(zeroclaw_infra::session_store::SessionStore::new(jsonl.path()).unwrap()),
+            Arc::new(
+                zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(sqlite.path()).unwrap(),
+            ),
+        ];
+        for store in backends {
+            let key = "synthetic_cursor_view";
+            let removed = ChatMessage::user("removed");
+            let row = store
+                .append_identified(key, &removed)
+                .unwrap()
+                .expect("both built-in backends name their rows");
+            store
+                .append(key, &ChatMessage::assistant("removed reply"))
+                .unwrap();
+            let ctx = test_channel_ctx_with_backend(Arc::clone(&store));
+            let admitted =
+                append_sender_turn_admitted(&ctx, key, ChatMessage::user("pending"), true).unwrap();
+            assert!(matches!(
+                store.remove_identified(key, &row, &removed).unwrap(),
+                RowRemoval::Removed { .. }
+            ));
+            check(&ctx, &store, key, admitted.seen);
+        }
+    }
+
+    #[test]
+    fn cursor_view_trim_writeback_does_not_restore_a_removed_row() {
+        with_row_removed_behind_the_cache(|ctx, store, key, seen| {
+            let cached = [
+                ChatMessage::user("removed"),
+                ChatMessage::assistant("removed reply"),
+                ChatMessage::user("pending"),
+            ];
+            let mut row = AdmittedRow::NotStored;
+
+            resync_sender_history_after_trim(
+                ctx, key, &cached, false, &cached, false, seen, &mut row,
+            );
+
+            assert_eq!(contents(store, key), ["removed reply", "pending"]);
+        });
+    }
+
+    #[test]
+    fn cursor_view_cache_reloads_after_a_row_it_saw_was_removed() {
+        with_row_removed_behind_the_cache(|ctx, _store, key, _seen| {
+            assert!(refresh_tracked_cache(ctx, key));
+
+            let cached: Vec<String> = ctx
+                .conversation_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .peek(key)
+                .expect("the cache is reloaded")
+                .iter()
+                .map(|row| row.content.clone())
+                .collect();
+            assert_eq!(cached, ["removed reply", "pending"]);
+        });
+    }
+
     #[test]
     fn should_rollback_failed_user_turn_ignores_stream_idle_timeouts() {
         // A stream idle timeout is a transport stall, not a client error: the

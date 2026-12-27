@@ -7,6 +7,8 @@ pub mod acp_session_store;
 pub mod cli_input;
 pub mod conversation_owners;
 pub mod cron_expr;
+#[cfg(test)]
+mod cursor_contract_tests;
 pub mod debounce;
 pub mod gateway_session;
 pub mod health;
