@@ -2581,7 +2581,7 @@ impl Memory for SqliteMemory {
             .await??;
         }
 
-        // Step 2: Re-embed memories with NULL vectors, if embedder is configured
+        // Step 2: Only shared rows may reach the embedding cache or provider.
         if self.embedder.read().dimensions() == 0 {
             return Ok(0);
         }
@@ -2589,8 +2589,10 @@ impl Memory for SqliteMemory {
         let conn = self.conn.clone();
         let entries: Vec<(String, String)> = tokio::task::spawn_blocking(move || {
             let conn = conn.lock();
-            let mut stmt =
-                conn.prepare("SELECT id, content FROM memories WHERE embedding IS NULL")?;
+            let mut stmt = conn.prepare(
+                "SELECT id, content FROM memories
+                 WHERE principal_id IS NULL AND embedding IS NULL",
+            )?;
             let rows = stmt.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
@@ -2623,7 +2625,8 @@ impl Memory for SqliteMemory {
                 count += tokio::task::spawn_blocking(move || {
                     conn.lock().execute(
                         "UPDATE memories SET embedding = ?1
-                         WHERE id = ?2 AND content = ?3 AND embedding IS NULL",
+                         WHERE id = ?2 AND content = ?3 AND embedding IS NULL
+                           AND principal_id IS NULL",
                         params![bytes, id, content],
                     )
                 })
@@ -5104,6 +5107,41 @@ mod tests {
         // FTS should still work after rebuild
         let results = mem.recall("reindex", 10, None, None, None).await.unwrap();
         assert_eq!(results.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn reindex_only_embeds_shared_rows_even_with_a_cached_private_match() {
+        let (tmp, mem) = temp_sqlite();
+        mem.store("note", "shared backfill", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        drop(mem);
+
+        let (mem, texts) = recording_sqlite(tmp.path(), None);
+        // Prime the cache through a shared write. A matching private row
+        // must stay vectorless even when it would need no provider call.
+        mem.store("seed", "cached text", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        texts.lock().clear();
+        let scope = PrincipalScope::new("user:test_user");
+        for (key, content) in [("note", "private only"), ("duplicate", "cached text")] {
+            mem.store_for_principal(&scope, key, content, MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        }
+
+        let repaired = mem.reindex().await.unwrap();
+        assert_eq!(*texts.lock(), ["shared backfill"]);
+        assert_eq!(repaired, 1);
+        assert_eq!(
+            count_scalar(
+                &mem,
+                "SELECT COUNT(*) FROM memories WHERE principal_id IS NOT NULL AND embedding IS NULL"
+            ),
+            2
+        );
+        assert_eq!(mem.reindex().await.unwrap(), 0);
     }
 
     #[tokio::test]
