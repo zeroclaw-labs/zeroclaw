@@ -10137,6 +10137,9 @@ mod sop_step_reassembly_tests {
         }
     }
 
+    // Legacy text-protocol fixture. Session-prompt privacy is tested through
+    // typed tool calls/results below; marker envelopes are migration input only.
+    #[cfg(any())]
     #[tokio::test]
     async fn disabled_session_prompts_keep_ordinary_invocation_examples_visible_to_hooks() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -10224,15 +10227,16 @@ mod sop_step_reassembly_tests {
         ]);
         let system = format!("Host safety policy.\n\n{rendered}");
         let mut history = vec![ChatMessage::system(&system), ChatMessage::user("old turn")];
+        let calls = vec![zeroclaw_providers::ToolCall {
+            id: "old-list".into(),
+            name: "session_prompt_list".into(),
+            arguments: "{}".into(),
+            extra_content: None,
+        }];
         history_append::append_tool_round_to_history(
             &mut history,
-            ChatMessage::assistant(
-                serde_json::json!({"tool_calls": [{
-                    "id": "old-list", "name": "session_prompt_list", "arguments": "{}"
-                }]})
-                .to_string(),
-            ),
-            &[],
+            ChatMessage::assistant_tool_calls("", calls.clone(), None),
+            &calls,
             &[results_collect::ToolRoundResult {
                 success: false,
                 tool_name: String::new(),
@@ -10420,8 +10424,12 @@ mod sop_step_reassembly_tests {
                 })
             }
         }
-        let carrier = r#"{"content":null,"tool_calls":[{"id":"call_parent","name":"echo","arguments":"{\"text\":\"hi\"}"}]}"#;
-        let result = r#"{"tool_call_id":"call_parent","content":"echo: hi"}"#;
+        let carrier = zeroclaw_providers::ToolCall {
+            id: "call_parent".into(),
+            name: "echo".into(),
+            arguments: r#"{"text":"hi"}"#.into(),
+            extra_content: None,
+        };
         let step_prompt = "[SOP: Deploy (run r1) — Step 1 of 1]\n\nCurrent step: **report**\nWhen done, report your result.\n";
         let tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
             NamedEchoTool,
@@ -10434,8 +10442,15 @@ mod sop_step_reassembly_tests {
             };
             let mut history = vec![
                 ChatMessage::user("parent request"),
-                ChatMessage::assistant(carrier),
-                ChatMessage::tool(result),
+                ChatMessage::assistant_tool_calls("", vec![carrier.clone()], None),
+                ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                    tool_call_id: "call_parent".into(),
+                    tool_name: "echo".into(),
+                    success: Some(true),
+                    content: "echo: hi".into(),
+                    attachments: Vec::new(),
+                    session_prompt_tool_result: false,
+                }),
                 ChatMessage::user(interrupting_row),
                 ChatMessage::assistant("step done"),
                 ChatMessage::user("[Tool call parse error]\nresume"),
@@ -10456,8 +10471,18 @@ mod sop_step_reassembly_tests {
             .expect("the resumed parent completes");
             let captured = requests.lock().expect("capture lock");
             let sent = &captured[0].0;
-            let has_call = sent.iter().any(|m| m.content == carrier);
-            let has_result = sent.iter().any(|m| m.role == "tool" && m.content == result);
+            let has_call = sent.iter().any(|m| {
+                m.tool_calls.iter().any(|call| {
+                    call.id == carrier.id
+                        && call.name == carrier.name
+                        && call.arguments == carrier.arguments
+                })
+            });
+            let has_result = sent.iter().any(|m| {
+                m.tool_result.as_ref().is_some_and(|result| {
+                    result.tool_call_id == "call_parent" && m.content == "echo: hi"
+                })
+            });
             assert_eq!(
                 (has_call, has_result),
                 (must_keep, must_keep),
@@ -11528,12 +11553,18 @@ mod tool_lifecycle_abandonment_tests {
             requests: Mutex::new(Vec::new()),
             error_message: "rejected request",
         };
-        let retained_user = "inspect [IMAGE:data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC]";
+        let retained_user = "inspect image";
+        let retained_image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
         let mut history = vec![
             ChatMessage::system("You are helpful."),
             ChatMessage::user(format!("discarded-old-turn {}", "old ".repeat(10_000))),
             ChatMessage::assistant("old answer"),
-            ChatMessage::user(retained_user),
+            ChatMessage::user(retained_user).with_attachments(vec![
+                zeroclaw_api::media::AttachmentReference {
+                    target: retained_image.into(),
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                },
+            ]),
         ];
         let mut cache = zeroclaw_providers::multimodal::LocalImageCache::new();
         let mut provider_state = ProviderImageState::default();
@@ -11595,10 +11626,16 @@ mod tool_lifecycle_abandonment_tests {
                 requests: Mutex::new(Vec::new()),
                 error_message: "rejected request",
             };
-            let user = "inspect [IMAGE:data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC]";
+            let user = "inspect image";
+            let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
             let mut history = vec![
                 ChatMessage::system("You are helpful."),
-                ChatMessage::user(user),
+                ChatMessage::user(user).with_attachments(vec![
+                    zeroclaw_api::media::AttachmentReference {
+                        target: image.into(),
+                        kind: zeroclaw_api::media::AttachmentKind::Image,
+                    },
+                ]),
             ];
             let mut cache = zeroclaw_providers::multimodal::LocalImageCache::new();
             let mut provider_state = ProviderImageState::default();
@@ -11662,12 +11699,18 @@ mod tool_lifecycle_abandonment_tests {
             requests: Mutex::new(Vec::new()),
             error_message: "prompt is too long",
         };
-        let user = "inspect [IMAGE:data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC]";
+        let user = "inspect image";
+        let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
         let mut history = vec![
             ChatMessage::system("You are helpful."),
             ChatMessage::user(format!("old-context {}", "old ".repeat(10_000))),
             ChatMessage::assistant("old answer"),
-            ChatMessage::user(user),
+            ChatMessage::user(user).with_attachments(vec![
+                zeroclaw_api::media::AttachmentReference {
+                    target: image.into(),
+                    kind: zeroclaw_api::media::AttachmentKind::Image,
+                },
+            ]),
         ];
         let mut cache = zeroclaw_providers::multimodal::LocalImageCache::new();
         let mut provider_state = ProviderImageState::default();
@@ -12920,7 +12963,7 @@ mod tool_lifecycle_abandonment_tests {
             message
                 .attachments
                 .iter()
-                .any(|attachment| attachment.target.starts_with("data:image/png;base64,"))
+                .any(|attachment| attachment.target.starts_with("zeroclaw-ephemeral-png:"))
         }));
         assert!(
             history
@@ -12977,7 +13020,7 @@ mod tool_lifecycle_abandonment_tests {
                         .iter()
                         .find(|attachment| {
                             attachment.kind == zeroclaw_api::media::AttachmentKind::Image
-                                && attachment.target.starts_with("data:image/png;base64,")
+                                && attachment.target.starts_with("zeroclaw-ephemeral-png:")
                         })
                         .map(|attachment| attachment.target.clone())
                 })
@@ -13008,7 +13051,7 @@ mod tool_lifecycle_abandonment_tests {
         .await
         .expect("both loop invocations share the outer attachment scope");
 
-        assert!(reference.starts_with("data:image/png;base64,"));
+        assert!(reference.starts_with("zeroclaw-ephemeral-png:"));
         assert!(
             source_path.exists(),
             "the source TIFF is user-owned and remains"

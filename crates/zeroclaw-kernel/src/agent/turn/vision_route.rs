@@ -581,29 +581,22 @@ mod tests {
     }
 
     /// The text-only degrade path clears typed attachments while preserving
-    /// every text field, including signed reasoning inside an assistant
-    /// envelope. The envelope is built with the production
-    /// `build_native_assistant_history` builder the adapters parse back; the
+    /// every text field and the structured reasoning/tool-call fields. The
     /// `/tmp` paths are literal text only and nothing is read from disk on the
     /// degrade path.
     #[tokio::test]
     async fn degrade_omits_fields_and_preserves_literal_media_text_and_signed_reasoning() {
         let path = "/tmp/a.png";
         let marker = format!("[{}:{}]", "IMAGE", path);
-        let reasoning =
-            format!(r#"{{"thinking":"check {marker} before answering","signature":"sig_abc"}}"#);
-        let envelope = super::super::parse_response::build_native_assistant_history(
-            &format!("saved {marker}"),
-            &[zeroclaw_api::model_provider::ToolCall {
-                id: "toolu_1".into(),
-                name: "shell".into(),
-                arguments: "{}".into(),
-                extra_content: Some(serde_json::json!({
-                    "google": {"thought_signature": "sig_gemini"}
-                })),
-            }],
-            Some(&reasoning),
-        );
+        let reasoning = "{\"thinking\":\"check [IMAGE:/tmp/a.png] before answering\",\"signature\":\"sig_abc\"}";
+        let tool_call = zeroclaw_api::model_provider::ToolCall {
+            id: "toolu_1".into(),
+            name: "shell".into(),
+            arguments: "{}".into(),
+            extra_content: Some(serde_json::json!({
+                "google": {"thought_signature": "sig_gemini"}
+            })),
+        };
         let history = vec![
             ChatMessage::user(format!("look {marker}")).with_attachments(vec![
                 zeroclaw_api::media::AttachmentReference {
@@ -611,12 +604,15 @@ mod tests {
                     kind: zeroclaw_api::media::AttachmentKind::Image,
                 },
             ]),
-            ChatMessage::assistant(envelope).with_attachments(vec![
-                zeroclaw_api::media::AttachmentReference {
-                    target: path.into(),
-                    kind: zeroclaw_api::media::AttachmentKind::Image,
-                },
-            ]),
+            ChatMessage::assistant_tool_calls(
+                format!("saved {marker}"),
+                vec![tool_call],
+                Some(reasoning.to_string()),
+            )
+            .with_attachments(vec![zeroclaw_api::media::AttachmentReference {
+                target: path.into(),
+                kind: zeroclaw_api::media::AttachmentKind::Image,
+            }]),
             tool_result("done"),
         ];
         let cfg = MultimodalConfig::default();

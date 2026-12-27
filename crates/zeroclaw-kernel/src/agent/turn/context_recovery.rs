@@ -357,13 +357,13 @@ mod tests {
         assert!(!json.contains("private system"));
         assert_eq!(json.matches("private recalled memory").count(), 1);
         assert!(json.contains("genuine retry text"));
-        assert!(!json.contains("private reasoning"));
+        assert!(json.contains("private reasoning"));
         let retained = first.retained_messages;
         assert!(retained.iter().any(|message| {
             match message {
                 zeroclaw_api::model_provider::ConversationMessage::AssistantToolCalls {
                     tool_calls,
-                    reasoning_content: None,
+                    reasoning_content: Some("private reasoning".into()),
                     ..
                 }
                 | zeroclaw_api::model_provider::ConversationMessage::Chat(

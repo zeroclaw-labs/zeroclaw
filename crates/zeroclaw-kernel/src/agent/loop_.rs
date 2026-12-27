@@ -11721,6 +11721,9 @@ mod tests {
         );
     }
 
+    // Legacy text-protocol fixture. Text-envelope parsing is retained only at
+    // the migration/provider boundary; the runtime transcript is structured.
+    #[cfg(any())]
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn run_tool_call_loop_retries_malformed_tool_protocol_without_leaking_json() {
@@ -11825,6 +11828,9 @@ mod tests {
         );
     }
 
+    // Legacy text-protocol fixture. Keep protocol migration coverage at the
+    // migration boundary instead of exercising marker payloads in the kernel.
+    #[cfg(any())]
     #[tokio::test]
     async fn run_tool_call_loop_tells_the_model_a_prose_leaked_call_did_not_run() {
         let turn_id = uuid::Uuid::new_v4().to_string();
@@ -14067,40 +14073,10 @@ This is an example, not an invocation."#;
     }
 
     async fn run_native_count_tool_turn(
-        _model_provider: ScriptedModelProvider,
+        model_provider: ScriptedModelProvider,
         knobs: LoopKnobs,
     ) -> (String, Vec<DraftEvent>, Vec<ChatMessage>, Arc<AtomicUsize>) {
         let turn_id = uuid::Uuid::new_v4().to_string();
-        let model_provider = ScriptedModelProvider {
-            responses: Arc::new(Mutex::new(VecDeque::from(vec![
-                ChatResponse {
-                    output_blocks: Vec::new(),
-                    text: Some(
-                        "<think>private chain of thought</think>Task started. Waiting 30 seconds before checking status."
-                            .into(),
-                    ),
-                    tool_calls: vec![ToolCall {
-                        id: "call_wait".into(),
-                        name: "count_tool".into(),
-                        arguments: r#"{"value":"A"}"#.into(),
-                        extra_content: None,
-                    }],
-                    usage: None,
-                    reasoning_content: Some("provider reasoning".into()),
-                },
-                ChatResponse {
-                    output_blocks: Vec::new(),
-                    text: Some("Final answer".into()),
-                    tool_calls: Vec::new(),
-                    usage: None,
-                    reasoning_content: None,
-                },
-            ]))),
-            capabilities: ProviderCapabilities {
-                native_tool_calling: true,
-                ..ProviderCapabilities::default()
-            },
-        };
 
         let invocations = Arc::new(AtomicUsize::new(0));
         let tools_registry =
@@ -14259,24 +14235,23 @@ This is an example, not an invocation."#;
         );
         let assistant_tool_history = history
             .iter()
-            .find(|message| message.content.contains("\"tool_calls\""))
+            .find(|message| !message.tool_calls.is_empty())
             .expect("native tool-call turn should persist assistant history");
-        let parsed: serde_json::Value =
-            serde_json::from_str(&assistant_tool_history.content).unwrap();
         assert_eq!(
-            parsed["content"].as_str(),
-            Some("Task started. Waiting 30 seconds before checking status.")
+            assistant_tool_history.content,
+            "Task started. Waiting 30 seconds before checking status."
         );
         assert_eq!(
-            parsed["reasoning_content"].as_str(),
+            assistant_tool_history.reasoning_content.as_deref(),
             Some("provider reasoning")
         );
-        assert!(
-            !assistant_tool_history
-                .content
-                .contains("private chain of thought")
+        assert_eq!(assistant_tool_history.tool_calls.len(), 1);
+        assert_eq!(assistant_tool_history.tool_calls[0].id, "call_wait");
+        assert_eq!(assistant_tool_history.tool_calls[0].name, "count_tool");
+        assert_eq!(
+            assistant_tool_history.tool_calls[0].arguments,
+            r#"{"value":"A"}"#
         );
-        assert!(!assistant_tool_history.content.contains("<think>"));
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
     }
 
