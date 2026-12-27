@@ -222,11 +222,11 @@ Limitations:
 
 User-namespace-based sandbox from Flatpak. Confines filesystem and runs without network access. Requires `bubblewrap` installed.
 
-The namespace starts with system roots only: `/usr`, `/bin`, `/sbin`, `/lib*` read-only, `/dev` and `/proc`, the host's `/tmp` bound writable, and the named files a local command needs to resolve its account and interpreter (`/etc/ld.so.cache`, `/etc/passwd`, `/etc/group`, `/etc/nsswitch.conf`, `/etc/alternatives`, `/etc/localtime`). `/etc` as a whole is never bound — it carries other services' credentials, including the private keys the Landlock backend refuses to cover. Each of these is bound only if it exists, since availability is decided by building this same set.
+The namespace starts with system roots only: `/usr`, `/bin`, `/sbin`, `/lib*` read-only, `/dev` and `/proc`, the host's `/tmp` bound writable, and the named files a local command needs to resolve its account and interpreter (`/etc/ld.so.cache`, `/etc/passwd`, `/etc/group`, `/etc/nsswitch.conf`, `/etc/alternatives`, `/etc/localtime`). `/etc` as a whole is never bound, because it carries other services' credentials, including the private keys the Landlock backend refuses to cover. Each of these is bound only if it exists, since availability is decided by building this same set.
 
 The agent workspace and the `allowed_roots` and `allowed_roots_read_only` tiers are bound on top of that, ordered parent-first so the most specific rule survives: a read-only `/srv` does not swallow a writable `/srv/agent/ws`. A path named by both tiers stays writable. An entry that does not exist is skipped, so one stale path in a shared policy does not disable the backend.
 
-A command that already carries a working directory has it selected inside the namespace; one that does not keeps whatever it inherits, which `bwrap` preserves when that path exists inside and otherwise replaces with `/`. Binding the workspace is therefore what puts a command in the right place — a directory outside the bound roots is the case that ends up at `/`.
+A command that already carries a working directory has it selected inside the namespace; one that does not keeps whatever it inherits, which `bwrap` preserves when that path exists inside and otherwise replaces with `/`. Binding the workspace is therefore what puts a command in the right place: a directory outside the bound roots is the case that ends up at `/`.
 
 Two configurations make Bubblewrap refuse. Under `auto` it reports itself unavailable and selection moves on; when it is named explicitly it is still selected and blocks every command with the reason, since a refusal must not turn into running with no sandbox at all:
 
