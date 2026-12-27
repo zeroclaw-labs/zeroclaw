@@ -919,6 +919,7 @@ async fn child_capture_uses_a_distinct_stream_and_parent_receipt_never_replays()
                                             messages: &messages,
                                             tools: None,
                                             thinking: None,
+                                            thinking_level: None,
                                         },
                                         "fixture",
                                         None,

@@ -432,6 +432,7 @@ mod tests {
                 runtime_profile: "consumer".into(),
                 memory: AgentMemoryConfig {
                     backend: MemoryBackendKind::None,
+                    auto_recall: false,
                 },
                 workspace: AgentWorkspaceConfig {
                     path: Some(workspace),

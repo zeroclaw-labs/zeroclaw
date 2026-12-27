@@ -124,6 +124,9 @@ mod tests {
                 output_tokens: Some(50),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                reasoning_tokens: None,
+                provider_total_tokens: None,
+                provider_cost_usd: None,
             }),
             reasoning_content: None,
         };
@@ -345,6 +348,7 @@ mod tests {
             messages: &[ChatMessage::user("Hello")],
             tools: Some(&tools),
             thinking: None,
+            thinking_level: None,
         };
 
         let response = model_provider
@@ -364,6 +368,7 @@ mod tests {
             messages: &[ChatMessage::user("Hello")],
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
 
         let response = model_provider
@@ -499,6 +504,7 @@ mod tests {
             ],
             tools: Some(&tools),
             thinking: None,
+            thinking_level: None,
         };
 
         let response = model_provider
@@ -525,6 +531,7 @@ mod tests {
             messages: &[ChatMessage::system("BASE"), ChatMessage::user("Hello")],
             tools: Some(&tools),
             thinking: None,
+            thinking_level: None,
         };
 
         let response = model_provider
@@ -551,6 +558,7 @@ mod tests {
             messages: &[ChatMessage::user("Hello")],
             tools: Some(&tools),
             thinking: None,
+            thinking_level: None,
         };
 
         let err = model_provider
@@ -615,6 +623,7 @@ mod tests {
                 messages: &[ChatMessage::user("hi")],
                 tools: None,
                 thinking: None,
+                thinking_level: None,
             },
             "model",
             Some(TEST_GREEDY_TEMPERATURE),

@@ -2480,12 +2480,11 @@ async fn run_quickstart_cli(
                 }
             }
             QuickstartChecklistAction::Memory => {
-                let kinds: [MemoryChoice; 6] = [
+                let kinds: [MemoryChoice; 5] = [
                     MemoryChoice::Sqlite,
                     MemoryChoice::Markdown,
                     MemoryChoice::Postgres,
                     MemoryChoice::Qdrant,
-                    MemoryChoice::Lucid,
                     MemoryChoice::None,
                 ];
                 #[allow(clippy::no_effect_underscore_binding)]
@@ -2495,7 +2494,6 @@ async fn run_quickstart_cli(
                     | MemoryChoice::Postgres
                     | MemoryChoice::Mariadb
                     | MemoryChoice::Qdrant
-                    | MemoryChoice::Lucid
                     | MemoryChoice::None => (),
                 };
                 let labels: Vec<String> = kinds
@@ -3835,7 +3833,10 @@ fn with_update_pointer(
     let zeroclaw::plugins::error::PluginError::AlreadyLoaded(name) = &error else {
         return error.into();
     };
-    let command = crate::plugins::update::update_command(config_dir, name, source, &[]);
+    let Some(command) = crate::plugins::update::update_command(config_dir, name, source, &[])
+    else {
+        return anyhow::Error::from(error).context(plugin_command_unavailable());
+    };
     let pointer = ta(
         "cli-plugin-install-already-installed",
         &[("name", name.as_str()), ("command", command.as_str())],
@@ -6613,7 +6614,7 @@ enum UpdateFrom<'a> {
     /// The registry index, fetched once for the whole command, and the
     /// `--registry` URL the operator passed, if any.
     Registry {
-        index: &'a zeroclaw::plugins::registry::PluginRegistryIndex,
+        index: &'a zeroclaw::plugins::registry::RegistryCollection,
         registry: Option<&'a str>,
     },
     /// A local package directory, as an absolute path.
@@ -6653,11 +6654,11 @@ enum PluginUpdateOutcome {
     NeedsApproval {
         version: String,
         items: Vec<String>,
-        command: String,
+        command: Option<String>,
     },
     /// No package of that name is installed. `install` is the command that
     /// installs it from the source the update named.
-    NotInstalled { install: String },
+    NotInstalled { install: Option<String> },
     /// The installed package was not replaced. `kept` is its version, when
     /// one is installed. Config rows created for the replacement, and a
     /// displaced copy recovery put back, stay as they are.
@@ -6675,7 +6676,7 @@ enum PluginUpdateOutcome {
     Interrupted {
         error: String,
         preserved: std::path::PathBuf,
-        command: String,
+        command: Option<String>,
     },
 }
 
@@ -6806,7 +6807,7 @@ async fn run_plugin_update(
         let from = if let Some(dir) = &local {
             UpdateFrom::Local(dir)
         } else {
-            let registry_url = plugin_registry::registry_url(registry.as_deref());
+            let registry_url = plugin_registry::registry_url(registry.as_deref())?;
             println!(
                 "{}",
                 t(
@@ -6815,9 +6816,8 @@ async fn run_plugin_update(
                 )
             );
             fetched = plugin_registry::fetch_registry_index(&registry_url).await?;
-            zeroclaw::plugins::registry::write_cached_registry_index(
+            zeroclaw::plugins::registry::write_cached_registry_collection(
                 &config.data_dir,
-                &registry_url,
                 &fetched,
             )?;
             UpdateFrom::Registry {
@@ -6998,6 +6998,14 @@ fn recover_before_update(
     }
 }
 
+#[cfg(feature = "plugins-wasm")]
+fn plugin_command_unavailable() -> String {
+    t(
+        "cli-plugin-command-unavailable",
+        "No copy-ready command is available. Supply the original arguments separately for the intended source.",
+    )
+}
+
 /// The note `plugin list` and `plugin update --all` print for a package an
 /// interrupted update left displaced, with both commands from
 /// [`plugin_displaced_commands`].
@@ -7010,6 +7018,13 @@ fn plugin_displaced_note(
     let (command, local) =
         plugin_displaced_commands(egress_command_config_dir(config), name, registry);
     let name = crate::plugins::update::printable(name);
+    let (Some(command), Some(local)) = (command, local) else {
+        return ta(
+            "cli-plugin-displaced-command-unavailable",
+            &[("name", &name)],
+            "Displaced package; no copy-ready recovery command.",
+        );
+    };
     ta(
         "cli-plugin-list-displaced",
         &[("name", &name), ("command", &command), ("local", &local)],
@@ -7030,7 +7045,7 @@ fn plugin_displaced_commands(
     config_dir: &std::path::Path,
     name: &str,
     registry: Option<&str>,
-) -> (String, String) {
+) -> (Option<String>, Option<String>) {
     use crate::plugins::update::{UpdateSource, update_command};
 
     (
@@ -7115,7 +7130,17 @@ async fn update_one_plugin(
                 name: name.to_string(),
                 version: pin.map(str::to_string),
             };
-            let Ok(entry) = zeroclaw::plugins::registry::resolve_entry(index, &spec) else {
+            // Installed metadata does not establish a registry publisher.
+            // Never infer one from whichever origin happens to list the name today.
+            if registry.is_none_or(|url| url.trim().is_empty()) && index.registries.len() > 1 {
+                return failed(ta(
+                    "cli-plugin-registry-ambiguous",
+                    &[("name", name)],
+                    "Select a registry with --registry <url>",
+                ));
+            }
+            let Ok(entry) = zeroclaw::plugins::registry::resolve_registry_entry(index, &spec)
+            else {
                 if policy.all {
                     return PluginUpdateOutcome::NotListed;
                 }
@@ -7132,15 +7157,15 @@ async fn update_one_plugin(
                     version: installed.version.clone(),
                 };
             }
-            downloaded = match plugin_registry::download_registry_entry(entry).await {
+            downloaded = match plugin_registry::download_registry_entry(entry.entry).await {
                 Ok(downloaded) => downloaded,
                 Err(error) => return failed(format!("{error:#}")),
             };
             (
                 downloaded.plugin_dir().to_path_buf(),
                 UpdateSource::Registry {
-                    version: Some(&entry.version),
-                    registry,
+                    version: Some(&entry.entry.version),
+                    registry: Some(entry.origin),
                 },
             )
         }
@@ -7516,6 +7541,10 @@ fn plugin_update_outcome_text(name: &str, outcome: &PluginUpdateOutcome) -> Vec<
                     )
                 ));
             }
+            let Some(command) = command else {
+                lines.push(plugin_command_unavailable());
+                return lines;
+            };
             lines.push(ta(
                 "cli-plugin-update-approval-command",
                 &[("command", command)],
@@ -7523,7 +7552,14 @@ fn plugin_update_outcome_text(name: &str, outcome: &PluginUpdateOutcome) -> Vec<
             ));
             lines
         }
-        PluginUpdateOutcome::NotInstalled { install } => vec![ta(
+        PluginUpdateOutcome::NotInstalled { install: None } => vec![ta(
+            "cli-plugin-not-installed-command-unavailable",
+            &[("name", name)],
+            "Package not installed; no copy-ready install command.",
+        )],
+        PluginUpdateOutcome::NotInstalled {
+            install: Some(install),
+        } => vec![ta(
             "cli-plugin-update-not-installed",
             &[("name", name), ("command", install)],
             format!("Could not update '{name}': it is not installed. Install it with: {install}"),
@@ -7558,6 +7594,13 @@ fn plugin_update_outcome_text(name: &str, outcome: &PluginUpdateOutcome) -> Vec<
             command,
         } => {
             let preserved = preserved.display().to_string();
+            let Some(command) = command else {
+                return vec![ta(
+                    "cli-plugin-interrupted-command-unavailable",
+                    &[("name", name), ("error", error), ("preserved", &preserved)],
+                    "Interrupted update; no copy-ready recovery command.",
+                )];
+            };
             vec![ta(
                 "cli-plugin-update-interrupted",
                 &[
@@ -10638,27 +10681,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     &authority, acp_config, store,
                 )
                 .with_connection_default_agent(agent);
-                let capability = zeroclaw_runtime::AgentExecutionCapability::from_parts(
-                    authority.live_handle(),
-                    authority.agent_lifecycle().clone(),
-                );
-                let server = server.with_session_history(
-                    source,
-                    std::sync::Arc::new(move |alias, stream| {
-                        Ok(std::sync::Arc::new(
-                            zeroclaw_runtime::live_config_authority::AgentHistoryAuthority {
-                                admission: capability.admit(alias)?.into(),
-                                actor: zeroclaw_api::session_events::EventActor::Principal {
-                                    principal_id:
-                                        zeroclaw_api::principal::PrincipalId::shared_operator().0,
-                                },
-                                stream,
-                                origin: zeroclaw_api::ingress::TurnOrigin::Interactive,
-                                parent_alias: None,
-                            },
-                        ))
-                    }),
-                );
+                let server = server.with_session_source(source);
                 std::sync::Arc::new(server).run().await
             }
             #[cfg(not(feature = "channel-acp-server"))]
@@ -11269,6 +11292,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                           reload_controls,
                           tui_registry,
                           daemon_authority,
+                          _gateway_session_coordination,
                           ready_tx| {
                         let canvas_store = canvas_store_for_gateway.clone();
                         let sop_engine = sop_e.clone();
@@ -13500,10 +13524,6 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 return Ok(());
                             }
                             crate::alias_cli::AgentMutationRoute::Offline(ownership) => {
-                                // The route reloaded `config` from disk once it
-                                // held ownership, so the snapshot is retaken from
-                                // that config before the edit is staged on it again.
-                                before = config_publication::AuthSnapshot::capture(&config)?;
                                 Some(ownership)
                             }
                         }
@@ -14285,11 +14305,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                 Ok(())
             }
             PluginCommands::Search { query, registry } => {
-                let registry_url = plugin_registry::registry_url(registry.as_deref());
+                let registry_url = plugin_registry::registry_url(registry.as_deref())?;
                 let index = plugin_registry::fetch_registry_index(&registry_url).await?;
-                zeroclaw::plugins::registry::write_cached_registry_index(
+                zeroclaw::plugins::registry::write_cached_registry_collection(
                     &config.data_dir,
-                    &registry_url,
                     &index,
                 )?;
                 let matches = plugin_registry::search_entries(&index, &query);
@@ -14325,7 +14344,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                             ta(
                                 "cli-plugin-search-result",
                                 &[
-                                    ("name", &plugin.name),
+                                    (
+                                        "name",
+                                        &ta("cli-plugin-registry-origin", &[("name", &plugin.name), ("origin", &zeroclaw::plugins::registry::registry_origin_label(plugin.origin))], "Plugin registry origin")
+                                    ),
                                     ("version", &plugin.version),
                                     ("description", description),
                                 ],
@@ -14384,7 +14406,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                     ))
                     .await?
                 } else {
-                    let registry_url = plugin_registry::registry_url(registry.as_deref());
+                    let registry_url = plugin_registry::registry_url(registry.as_deref())?;
                     println!(
                         "{}",
                         ta(
@@ -14393,7 +14415,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             "Resolving plugin from registry..."
                         )
                     );
-                    let downloaded = plugin_registry::download_registry_plugin(
+                    let (downloaded, origin) = plugin_registry::download_registry_plugin(
                         &registry_url,
                         &source,
                         Some(&config.data_dir),
@@ -14409,7 +14431,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             egress_command_config_dir(&config),
                             crate::plugins::update::UpdateSource::Registry {
                                 version: pinned.as_deref(),
-                                registry: registry.as_deref(),
+                                registry: Some(&origin),
                             },
                         )
                     })?;
@@ -14571,15 +14593,16 @@ Add pricing to the active provider profile or supply a catalog entry."
                 let target_str = target.display().to_string();
                 let legacy_dirs = crate::config::schema::legacy_plugin_dirs_with_entries(&config);
                 let mut total = 0usize;
+                let mut skipped = 0usize;
                 for legacy in &legacy_dirs {
-                    let moved = zeroclaw::plugins::host::migrate_plugins_dir(legacy, &target)?;
-                    if moved > 0 {
+                    let report = zeroclaw::plugins::host::migrate_plugins_dir(legacy, &target)?;
+                    if report.moved > 0 {
                         println!(
                             "{}",
                             ta(
                                 "cli-plugin-migrated",
                                 &[
-                                    ("count", &moved.to_string()),
+                                    ("count", &report.moved.to_string()),
                                     ("path", &legacy.display().to_string()),
                                     ("target", &target_str),
                                 ],
@@ -14587,9 +14610,27 @@ Add pricing to the active provider profile or supply a catalog entry."
                             )
                         );
                     }
-                    total += moved;
+                    for name in &report.skipped {
+                        println!(
+                            "{}",
+                            ta(
+                                "cli-plugin-migrate-skipped",
+                                &[
+                                    ("name", name),
+                                    ("path", &legacy.display().to_string()),
+                                    ("target", &target_str),
+                                ],
+                                format!(
+                                    "Skipped {name} from {}: a package named {name} already exists in {target_str}.",
+                                    legacy.display()
+                                ),
+                            )
+                        );
+                    }
+                    skipped += report.skipped.len();
+                    total += report.moved;
                 }
-                if total == 0 {
+                if total == 0 && skipped == 0 {
                     println!("{}", t("cli-plugin-migrate-none", "Nothing to migrate."));
                 }
                 Ok(())
@@ -16076,6 +16117,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 auth_service: &auth_service,
                 client: &client,
                 format_cli: &auth_cli_formatter,
+                assume_yes: false,
             };
             provider
                 .flow()
@@ -16095,6 +16137,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 auth_service: &auth_service,
                 client: &client,
                 format_cli: &auth_cli_formatter,
+                assume_yes: false,
             };
             let input_str: Option<String> = match input {
                 Some(value) => Some(value),
@@ -16192,6 +16235,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 auth_service: &auth_service,
                 client: &client,
                 format_cli: &auth_cli_formatter,
+                assume_yes: false,
             };
             let status = provider
                 .flow()
@@ -28965,6 +29009,7 @@ hosts = ["api.example.com", "api2.example.com"]
             },
             &increase,
         );
+        let command = command.unwrap();
         // The shell only tokenizes these synthetic literals into positional
         // arguments; it never runs the rendered zeroclaw command.
         let out = std::process::Command::new("/bin/sh")
@@ -29041,19 +29086,21 @@ hosts = ["api.example.com", "api2.example.com"]
     fn unfetchable_index(
         name: &str,
         version: &str,
-    ) -> zeroclaw::plugins::registry::PluginRegistryIndex {
-        zeroclaw::plugins::registry::PluginRegistryIndex {
-            plugins: vec![zeroclaw::plugins::registry::PluginRegistryEntry {
-                name: name.to_string(),
-                version: version.to_string(),
-                description: None,
-                author: None,
-                capabilities: Vec::new(),
-                url: "http://127.0.0.1:9/never-downloaded.zip".to_string(),
-                sha256: None,
-            }],
-            registry_url: None,
-        }
+    ) -> zeroclaw::plugins::registry::RegistryCollection {
+        zeroclaw::plugins::registry::RegistryCollection::from(
+            zeroclaw::plugins::registry::PluginRegistryIndex {
+                plugins: vec![zeroclaw::plugins::registry::PluginRegistryEntry {
+                    name: name.to_string(),
+                    version: version.to_string(),
+                    description: None,
+                    author: None,
+                    capabilities: Vec::new(),
+                    url: "http://127.0.0.1:9/never-downloaded.zip".to_string(),
+                    sha256: None,
+                }],
+                registry_url: Some(plugin_registry::DEFAULT_REGISTRY_URL.into()),
+            },
+        )
     }
 
     #[cfg(feature = "plugins-wasm")]
@@ -29110,6 +29157,7 @@ hosts = ["api.example.com", "api2.example.com"]
             panic!("expected NeedsApproval, got {outcome:?}");
         };
         assert_eq!(version, "2.0.0");
+        let command = command.unwrap();
         assert_eq!(items, ["permission:http_client"]);
         for part in [
             "plugin update",
@@ -29271,6 +29319,62 @@ capabilities = ["tool"]
                 .version,
             "1.0.0"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "plugins-wasm")]
+    async fn registry_update_rejects_cross_origin_names_even_with_a_unique_pinned_version() {
+        let plugins = tempfile::tempdir().unwrap();
+        let mut host = host_with_installed_tool(plugins.path(), "weather");
+        let config_dir = tempfile::tempdir().unwrap();
+        let mut config = config_in_dir(config_dir.path());
+        let mut a = unfetchable_index("weather", "1.0.0");
+        a.registries[0].registry_url = Some("https://a.invalid/index".to_string());
+        let mut b = unfetchable_index("weather", "2.0.0");
+        b.registries[0].registry_url = Some("https://b.invalid/index".to_string());
+        a.registries.extend(b.registries);
+        for all in [false, true] {
+            let policy = update_policy(
+                UpdateFrom::Registry {
+                    index: &a,
+                    registry: None,
+                },
+                &[],
+                all,
+            );
+            let outcome = Box::pin(update_one_plugin(
+                &mut host,
+                &mut config,
+                "weather",
+                Some("1.0.0"),
+                &policy,
+            ))
+            .await;
+            assert!(
+                matches!(outcome, PluginUpdateOutcome::Failed { ref error, .. } if error.contains("--registry")),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(host.get_plugin("weather").unwrap().version, "1.0.0");
+        // An explicitly selected single-origin view retains the old current-version path.
+        a.registries.truncate(1);
+        let policy = update_policy(
+            UpdateFrom::Registry {
+                index: &a,
+                registry: Some("https://a.invalid/index"),
+            },
+            &[],
+            false,
+        );
+        let outcome = Box::pin(update_one_plugin(
+            &mut host,
+            &mut config,
+            "weather",
+            None,
+            &policy,
+        ))
+        .await;
+        assert!(matches!(outcome, PluginUpdateOutcome::UpToDate { .. }));
     }
 
     /// The version the registry selects being the installed one is up to date,
@@ -29695,7 +29799,7 @@ type = "integer"
             &PluginUpdateOutcome::NeedsApproval {
                 version: "2.0.0\u{1b}[2K".to_string(),
                 items: vec!["provides:tele\u{1b}[8mgram".to_string()],
-                command: "zeroclaw plugin update 'weather@2.0.0\u{1b}[2K'".to_string(),
+                command: Some("zeroclaw plugin update 'weather@2.0.0\u{1b}[2K'".to_string()),
             },
         );
         assert!(
@@ -29720,7 +29824,7 @@ type = "integer"
                     "permission:http_client".to_string(),
                     "capability:channel".to_string(),
                 ],
-                command: command.to_string(),
+                command: Some(command.to_string()),
             },
         );
         assert_eq!(lines.len(), 4, "{lines:#?}");
@@ -29778,6 +29882,7 @@ type = "integer"
         let registry = "https://registry.example/i.json";
         let (command, local) =
             plugin_displaced_commands(config_dir.path(), "weather", Some(registry));
+        let (command, local) = (command.unwrap(), local.unwrap());
 
         assert!(
             command.contains("--registry") && !command.contains("--from"),
@@ -29886,6 +29991,7 @@ type = "integer"
             },
         );
 
+        let command = command.unwrap();
         assert_eq!(lines.len(), 1, "{lines:#?}");
         assert!(
             lines[0].contains(
