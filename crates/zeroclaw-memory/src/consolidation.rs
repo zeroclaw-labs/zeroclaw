@@ -230,6 +230,11 @@ pub async fn consolidate_turn_reporting(
             anyhow::bail!("memory consolidation write denied by policy: {e}");
         }
 
+        let update_kind = memory_config
+            .types
+            .enabled
+            .then(|| classify::kind_of_core(&result));
+
         // A: write-time near-duplicate detection.
         let candidates = consolidation_candidates(memory, update, memory_config).await?;
         match dedup::dedup_gate(&candidates, update, memory_config) {
@@ -246,23 +251,11 @@ pub async fn consolidate_turn_reporting(
             }
             DedupAction::Merge { into } => {
                 if let Some(survivor) = candidates.iter().find(|entry| entry.id == into) {
-                    let merged = merge::merge_into_survivor(survivor, update);
-                    let options = StoreOptions {
-                        namespace: Some(survivor.namespace.clone()),
-                        importance: merged.importance,
-                        kind: survivor.kind.clone().or_else(|| {
-                            memory_config
-                                .types
-                                .enabled
-                                .then(|| classify::kind_of_core(&result))
-                        }),
-                        pinned: survivor.pinned,
-                        tenant_id: survivor.tenant_id.clone(),
-                    };
+                    let (content, options) = merge_core_update(survivor, update, update_kind);
                     memory
                         .store_with_options(
                             &survivor.key,
-                            &merged.content,
+                            &content,
                             MemoryCategory::Core,
                             survivor.session_id.as_deref(),
                             options,
@@ -299,10 +292,7 @@ pub async fn consolidate_turn_reporting(
         // Store with importance metadata (+ kind when types are enabled).
         let options = StoreOptions {
             importance: Some(imp),
-            kind: memory_config
-                .types
-                .enabled
-                .then(|| classify::kind_of_core(&result)),
+            kind: update_kind,
             ..StoreOptions::default()
         };
         memory
@@ -325,6 +315,42 @@ pub async fn consolidate_turn_reporting(
     }
 
     Ok(())
+}
+
+/// A preference label must cover the entire merged text. Compare the actual
+/// merge result so duplicates and contained updates keep the original label.
+fn merge_core_update(
+    survivor: &MemoryEntry,
+    incoming: &str,
+    incoming_kind: Option<MemoryKind>,
+) -> (String, StoreOptions) {
+    use MemoryKind::Semantic;
+    use SemanticSubtype::{Fact, Preference};
+
+    let merged = merge::merge_into_survivor(survivor, incoming);
+    let changed = merged.content != survivor.content.trim();
+    let kind = match (&survivor.kind, incoming_kind) {
+        // With types disabled, clear an extended preference without assigning a new kind.
+        (Some(Semantic(Preference)), None) if changed => None,
+        (Some(Semantic(Preference)), Some(kind)) if changed && kind != Semantic(Preference) => {
+            Some(Semantic(Fact))
+        }
+        // An untyped row can become a preference only if the incoming
+        // preference replaces it and accounts for the entire result.
+        (None, Some(Semantic(Preference))) if !changed => None,
+        (None, Some(Semantic(Preference))) if merged.content != incoming.trim() => {
+            Some(Semantic(Fact))
+        }
+        (existing, new) => existing.clone().or(new),
+    };
+    let options = StoreOptions {
+        namespace: Some(survivor.namespace.clone()),
+        importance: merged.importance,
+        kind,
+        pinned: survivor.pinned,
+        tenant_id: survivor.tenant_id.clone(),
+    };
+    (merged.content, options)
 }
 
 async fn consolidation_candidates(
@@ -409,20 +435,14 @@ async fn store_typed_facts(
             }
             DedupAction::Merge { into } => {
                 if let Some(survivor) = candidates.iter().find(|entry| entry.id == into) {
-                    let merged = merge::merge_into_survivor(survivor, fact);
+                    let (content, options) = merge_core_update(survivor, fact, fact_kind.clone());
                     memory
                         .store_with_options(
                             &survivor.key,
-                            &merged.content,
+                            &content,
                             MemoryCategory::Core,
                             survivor.session_id.as_deref(),
-                            StoreOptions {
-                                namespace: Some(survivor.namespace.clone()),
-                                importance: merged.importance,
-                                kind: survivor.kind.clone().or_else(|| fact_kind.clone()),
-                                pinned: survivor.pinned,
-                                tenant_id: survivor.tenant_id.clone(),
-                            },
+                            options,
                         )
                         .await?;
                     report.merged_keys.push(survivor.key.clone());
