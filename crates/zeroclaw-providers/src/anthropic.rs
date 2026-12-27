@@ -3112,15 +3112,17 @@ impl AnthropicModelProvider {
                             Some(prior) => Some(prior) == model.as_deref(),
                             None => !fallback_ran,
                         });
-                let earlier_output = entries.iter().skip(usize::from(skip_first)).any(|entry| {
-                    entry
-                        .usage
-                        .as_ref()
-                        .and_then(|usage| usage.output_tokens)
-                        .is_some_and(|n| n > 0)
-                });
+                // Only an explicit zero rules out output from a possible earlier source.
+                let possible_earlier_output =
+                    entries.iter().skip(usize::from(skip_first)).any(|entry| {
+                        entry
+                            .usage
+                            .as_ref()
+                            .and_then(|usage| usage.output_tokens)
+                            .is_none_or(|n| n > 0)
+                    });
                 // Some categories are billed with or without output.
-                if earlier_output && by_category != AttemptChargeability::Billable {
+                if possible_earlier_output && by_category != AttemptChargeability::Billable {
                     AttemptChargeability::Unknown
                 } else {
                     AttemptChargeability::Billable
@@ -11437,8 +11439,11 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[test]
     fn refusal_billing_preserves_independent_output_and_category_evidence() {
+        assert_independent_refusal_billing(refusal_with_earlier_output());
+    }
+
+    fn assert_independent_refusal_billing(original: serde_json::Value) {
         use serde_json::json;
-        let original = refusal_with_earlier_output();
         let billable = |body| {
             assert_eq!(
                 fixture_chain(body, "model-a").terminal.chargeability,
@@ -11479,6 +11484,97 @@ data: {\"type\":\"message_stop\"}\n\n";
             fixture_chain(body, "model-a").terminal.chargeability,
             AttemptChargeability::NotBilled
         );
+    }
+
+    fn refusal_without_prior_output_count() -> serde_json::Value {
+        let mut body = refusal_with_earlier_output();
+        body["usage"]["iterations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("output_tokens");
+        body
+    }
+
+    #[test]
+    fn refusal_billing_requires_evidence_to_rule_out_prior_output() {
+        use serde_json::json;
+        let original = refusal_without_prior_output_count();
+        let mut cases = vec![original.clone()];
+        for count in [json!(null), json!("invalid"), json!(-1), json!(1.5)] {
+            let mut body = original.clone();
+            body["usage"]["iterations"][0]["output_tokens"] = count;
+            cases.push(body);
+        }
+        for details in [
+            json!({}),
+            json!({"category": null}),
+            json!({"category": "other"}),
+        ] {
+            let mut body = original.clone();
+            body["stop_details"] = details;
+            cases.push(body);
+        }
+        let mut unnamed = original.clone();
+        unnamed["usage"]["iterations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("model");
+        cases.push(unnamed);
+        let mut different = original.clone();
+        different["usage"]["iterations"][1]["type"] = json!("message");
+        cases.push(different);
+        let mut middle = original;
+        middle["usage"]["iterations"].as_array_mut().unwrap().insert(
+            0, json!({"type": "message", "model": "model-c", "input_tokens": 5, "output_tokens": 0})
+        );
+        cases.push(middle);
+        let actual: Vec<_> = cases
+            .into_iter()
+            .map(|body| fixture_chain(body, "model-a").terminal.chargeability)
+            .collect();
+        assert_eq!(actual, [AttemptChargeability::Unknown; 11]);
+    }
+
+    #[test]
+    fn refusal_billing_preserves_proof_independent_of_missing_prior_output() {
+        use serde_json::json;
+        assert_independent_refusal_billing(refusal_without_prior_output_count());
+
+        let mut body = refusal_without_prior_output_count();
+        body["usage"]["iterations"][0]["input_tokens"] = json!("invalid");
+        body["usage"]["iterations"][0]["output_tokens"] = json!(0);
+        assert_eq!(
+            fixture_chain(body, "model-a").terminal.chargeability,
+            AttemptChargeability::Billable
+        );
+    }
+
+    #[tokio::test]
+    async fn refusal_billing_keeps_usage_when_prior_output_is_missing() {
+        use crate::dispatch::{AttemptUsageOutcome, CallAccountingState, InvalidUsageReason};
+        let outcome = accounted_messages_response(refusal_without_prior_output_count(), true).await;
+        assert!(
+            outcome
+                .result
+                .is_err_and(|error| error.is::<AnthropicRefusalError>())
+        );
+        assert_ne!(
+            outcome.accounting.accounting_state(),
+            CallAccountingState::Complete
+        );
+        let attempts = outcome.accounting.attempts();
+        assert_eq!(attempts.len(), 2);
+        assert_accounted_attempt(&attempts[0], "model-a", true, "invalid", Some(100), None);
+        assert!(matches!(
+            attempts[0].outcome(),
+            AttemptUsageOutcome::Invalid {
+                reason: InvalidUsageReason::MissingOutput,
+                ..
+            }
+        ));
+        assert_accounted_attempt(&attempts[1], "model-b", true, "complete", Some(50), Some(0));
+        assert_eq!(attempts[0].chargeability(), AttemptChargeability::Unknown);
+        assert_eq!(attempts[1].chargeability(), AttemptChargeability::Unknown);
     }
 
     #[test]
