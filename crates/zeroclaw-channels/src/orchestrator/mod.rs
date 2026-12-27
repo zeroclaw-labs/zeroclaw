@@ -12439,10 +12439,10 @@ async fn run_conversation_turn(
             Some(Arc::clone(&turn_lease)),
         )
         .await;
-        if let Some(receipt) = ingress_receipt {
-            if !generation_cancel.is_cancelled() {
-                let _ = receipt.channel.inbound_returned(&receipt.message).await;
-            }
+        if let Some(receipt) = ingress_receipt
+            && !generation_cancel.is_cancelled()
+        {
+            let _ = receipt.channel.inbound_returned(&receipt.message).await;
         }
         dispatch_ownership.release();
         drop(execution_permit);
@@ -12485,10 +12485,10 @@ async fn run_conversation_turn(
         Some(Arc::clone(&turn_lease)),
     )
     .await;
-    if let Some(receipt) = ingress_receipt {
-        if !generation_cancel.is_cancelled() {
-            let _ = receipt.channel.inbound_returned(&receipt.message).await;
-        }
+    if let Some(receipt) = ingress_receipt
+        && !generation_cancel.is_cancelled()
+    {
+        let _ = receipt.channel.inbound_returned(&receipt.message).await;
     }
     drop(registration);
     dispatch_ownership.release();
