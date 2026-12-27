@@ -5968,7 +5968,7 @@ impl Agent {
                 crate::agent::turn::InitialIngressSubject::AlreadyAdmitted
             };
             let sop_memory_owner = self.sop_step_memory_owner();
-                let round_loop = crate::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+            let round_loop = crate::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                 Some(cost_context.clone()),
                 crate::agent::tool_receipts::scope_receipts(
                     receipt_scope.clone(),

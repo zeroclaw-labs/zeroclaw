@@ -6082,7 +6082,8 @@ impl DelegateTool {
             let activity_forwarder = parent_turn_events.clone().map(|parent| {
                 super::delegate_activity::DelegateActivityForwarder::new(parent, agent_name)
             });
-            let loop_observer: &dyn Observer = match (self.progress.as_deref(), &activity_forwarder) {
+            let loop_observer: &dyn Observer = match (self.progress.as_deref(), &activity_forwarder)
+            {
                 (Some(sink), _) => {
                     sink.set_timeout_budget(agentic_timeout_secs);
                     sink

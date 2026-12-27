@@ -1852,6 +1852,7 @@ fn zulip_agent_topic_prefixes(
             .map(|zc| zc.agent_topic_prefixes.clone())
             .unwrap_or_default()
     })
+}
 
 pub fn conversation_history_key(msg: &zeroclaw_api::channel::ChannelMessage) -> String {
     conversation_history_key_in_scope(msg, &channel_scope(msg))
